@@ -363,6 +363,12 @@ pub trait DeviceImpl: Send + Sync {
         let _ = (native, desc);
         Err(crate::Error::Unsupported(format!("native texture adoption on the {} backend", self.backend().name())))
     }
+    /// A density map someone else owns (`Device::adopt_density_map`; the core checked the
+    /// capability and the state). Safety: `native` names a live image of this device.
+    unsafe fn adopt_density_map(&self, native: &crate::NativeResource, width: u32, height: u32) -> Result<Arc<dyn ResourceImpl>> {
+        let _ = (native, width, height);
+        Err(crate::Error::Unsupported(format!("fragment density maps on the {} backend", self.backend().name())))
+    }
     /// A BLAS (`tlas: None`) or a TLAS of room for `tlas` instances of the device this one was
     /// adopted from, or that adopted this one: traced and referenced, never built here.
     /// Safety: `native` names a live acceleration structure of this device.

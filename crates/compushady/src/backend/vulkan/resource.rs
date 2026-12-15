@@ -877,6 +877,49 @@ impl VulkanResource {
         })
     }
 
+    /// A density map of someone else's (`Device::adopt_density_map`): only ever the density
+    /// map attachment of a pass, in the layout it rests in.
+    ///
+    /// # Safety
+    /// `native` names a live R8G8_UNORM image of `width` x `height` on this `VkDevice`, with
+    /// FRAGMENT_DENSITY_MAP usage, in FRAGMENT_DENSITY_MAP_OPTIMAL_EXT, outliving the result.
+    pub unsafe fn adopt_density_map(logical: Arc<Logical>, native: &crate::NativeResource, width: u32, height: u32) -> Result<Self> {
+        use vk::Handle;
+        let desc = TextureDesc::d2(width, height, crate::DENSITY_MAP_FORMAT);
+        let image = vk::Image::from_raw(native.handles[0]);
+        if image == vk::Image::null() {
+            return Err(Error::Value("the native density map has a null VkImage".into()));
+        }
+        let req = unsafe { logical.device.get_image_memory_requirements(image) };
+        let (row_pitch, size) = texture_size(&desc);
+        let (view, level0, extended_usage) = texture_views(&logical, image, &desc, vk::ImageUsageFlags::FRAGMENT_DENSITY_MAP_EXT, vk::ImageCreateFlags::empty())?;
+        let extent = vk::Extent3D { width, height, depth: 1 };
+        Ok(Self {
+            logical,
+            kind: Kind::Image { image, view, extent, format: vk::Format::R8G8_UNORM },
+            owned_memory: vk::DeviceMemory::null(),
+            memory: vk::DeviceMemory::null(),
+            mapping: None,
+            offset: 0,
+            info: ResourceInfo { texture: Some(desc), buffer: None, size, heap_size: req.size, row_pitch, heap_type: HeapType::Default },
+            tiles: TileInfo::default(),
+            _heap: None,
+            view_of: None,
+            buffer_view: None,
+            level0,
+            extended_usage,
+            address: std::sync::OnceLock::new(),
+            adopted: true,
+            rest_layout: Some(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT),
+            present_rest: false,
+            memory_type: u32::MAX,
+            shared_handle: std::sync::OnceLock::new(),
+            imported: false,
+            shading_rate: false,
+            density_map: true,
+        })
+    }
+
     /// The layout the image is in while the tracker has it in `access`: GENERAL, except a
     /// target of someone else's (`rest_layout`) while it is a target, and a swapchain image
     /// while it rests (`present_rest`).
@@ -885,6 +928,7 @@ impl VulkanResource {
         match (self.rest_layout, access) {
             (_, Access::Common) if self.present_rest => vk::ImageLayout::PRESENT_SRC_KHR,
             (Some(layout), Access::ColorTarget | Access::DepthTarget) => layout,
+            (Some(layout), Access::ShadingRate) if self.density_map => layout,
             _ => vk::ImageLayout::GENERAL,
         }
     }

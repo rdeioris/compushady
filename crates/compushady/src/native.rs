@@ -25,6 +25,9 @@ pub const NATIVE_STATE_RENDER_TARGET: u32 = 1;
 /// As [`NATIVE_STATE_RENDER_TARGET`], for a depth texture (D3D12 DEPTH_WRITE, Vulkan
 /// DEPTH_STENCIL_ATTACHMENT_OPTIMAL: there `D32_FLOAT` only).
 pub const NATIVE_STATE_DEPTH_WRITE: u32 = 2;
+/// A density map someone else owns ([`Device::adopt_density_map`](crate::Device::adopt_density_map)):
+/// the Vulkan layout FRAGMENT_DENSITY_MAP_OPTIMAL_EXT, where it stays.
+pub const NATIVE_STATE_DENSITY_MAP: u32 = 3;
 
 /// [`NativeDevice::features`] of a Vulkan device someone else created (an OpenXR runtime, or the
 /// application for it): the device has timeline semaphores (the `timelineSemaphore` feature of

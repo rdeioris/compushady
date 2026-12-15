@@ -75,7 +75,7 @@ pub use heap::{DescriptorHeap, DescriptorHeapDesc};
 pub use layout::SubresourceLayout;
 pub use lost::{DeviceLostReport, LostCandidate};
 pub use native::{
-    NATIVE_BACKEND_D3D12, NATIVE_BACKEND_METAL, NATIVE_BACKEND_VULKAN, NATIVE_STATE_COMMON, NATIVE_STATE_DEPTH_WRITE, NATIVE_STATE_RENDER_TARGET, NATIVE_VERSION, NATIVE_VULKAN_DYNAMIC_RENDERING, NATIVE_VULKAN_FRAGMENT_DENSITY_MAP, NATIVE_VULKAN_FRAGMENT_DENSITY_MAP_PLAIN_TARGETS, NATIVE_VULKAN_MULTIVIEW,
+    NATIVE_BACKEND_D3D12, NATIVE_BACKEND_METAL, NATIVE_BACKEND_VULKAN, NATIVE_STATE_COMMON, NATIVE_STATE_DENSITY_MAP, NATIVE_STATE_DEPTH_WRITE, NATIVE_STATE_RENDER_TARGET, NATIVE_VERSION, NATIVE_VULKAN_DYNAMIC_RENDERING, NATIVE_VULKAN_FRAGMENT_DENSITY_MAP, NATIVE_VULKAN_FRAGMENT_DENSITY_MAP_PLAIN_TARGETS, NATIVE_VULKAN_MULTIVIEW,
     NATIVE_VULKAN_TIMELINE_SEMAPHORE, NativeDevice, NativeLock, NativeResource,
 };
 #[cfg_attr(not(any(feature = "vulkan", test)), allow(unused_imports))]
@@ -191,8 +191,8 @@ fn check_native_resource(native: &NativeResource, texture: bool) -> Result<()> {
     }
     match native.state {
         NATIVE_STATE_COMMON => Ok(()),
-        NATIVE_STATE_RENDER_TARGET | NATIVE_STATE_DEPTH_WRITE if texture => Ok(()),
-        NATIVE_STATE_RENDER_TARGET | NATIVE_STATE_DEPTH_WRITE => Err(Error::Value("a buffer is adopted in NATIVE_STATE_COMMON only".into())),
+        NATIVE_STATE_RENDER_TARGET | NATIVE_STATE_DEPTH_WRITE | NATIVE_STATE_DENSITY_MAP if texture => Ok(()),
+        NATIVE_STATE_RENDER_TARGET | NATIVE_STATE_DEPTH_WRITE | NATIVE_STATE_DENSITY_MAP => Err(Error::Value("a buffer is adopted in NATIVE_STATE_COMMON only".into())),
         other => Err(Error::Value(format!("native resource state {other} is not defined"))),
     }
 }
@@ -761,6 +761,9 @@ impl Device {
         if desc.sparse || desc.samples > 1 {
             return Err(Error::Unsupported("adopting a sparse or multisampled texture".into()));
         }
+        if native.state == NATIVE_STATE_DENSITY_MAP {
+            return Err(Error::Value("NATIVE_STATE_DENSITY_MAP is for Device::adopt_density_map".into()));
+        }
         if desc.subsampled && native.state != NATIVE_STATE_RENDER_TARGET && native.state != NATIVE_STATE_DEPTH_WRITE {
             return Err(Error::Value("a subsampled texture is adopted as a render target (NATIVE_STATE_RENDER_TARGET or NATIVE_STATE_DEPTH_WRITE)".into()));
         }
@@ -781,6 +784,44 @@ impl Device {
             self.state.lock().unwrap_or_else(|e| e.into_inner()).rest_as(tracked_key(&texture.inner), access);
         }
         Ok(texture)
+    }
+
+    /// A density map someone else made and owns, of `width` x `height` texels: the image an
+    /// OpenXR runtime hands out for a swapchain it foveates (`XR_FB_foveation_vulkan`:
+    /// `XrSwapchainImageFoveationVulkanFB`), which says where the eye will not see the
+    /// difference. Passes take it with
+    /// [`CommandList::set_density_map`](crate::CommandList::set_density_map) like a map of
+    /// [`create_density_map`](Self::create_density_map), and the pipelines drawn with it have
+    /// [`RasterizerDesc::density_map`]. It is never written, copied or bound here: the owner
+    /// fills it, and it must hold its densities whenever a pass that uses it is recorded.
+    ///
+    /// `native` is filled by hand: `handles[0]` the `VkImage` (`R8G8_UNORM`, created with
+    /// FRAGMENT_DENSITY_MAP usage), `handles[1]` 0, and `state`
+    /// [`NATIVE_STATE_DENSITY_MAP`]: the image is in FRAGMENT_DENSITY_MAP_OPTIMAL_EXT and
+    /// stays there. The targets of such a swapchain are usually subsampled: adopt them with
+    /// [`TextureDesc::subsampled`]. Vulkan devices with
+    /// [`Capabilities::density_map`](crate::Capabilities::density_map) only.
+    ///
+    /// # Safety
+    /// `native` names a live image as described, of this device, that outlives the result and
+    /// every submission that uses it.
+    pub unsafe fn adopt_density_map(&self, native: &NativeResource, width: u32, height: u32) -> Result<Texture> {
+        self.alive()?;
+        check_native_resource(native, true)?;
+        if self.density_map_limits().is_none() {
+            return Err(Error::Unsupported(format!("fragment density maps on this {} device", self.backend().name())));
+        }
+        if native.state != NATIVE_STATE_DENSITY_MAP {
+            return Err(Error::Value("a density map is adopted in NATIVE_STATE_DENSITY_MAP".into()));
+        }
+        if width == 0 || height == 0 {
+            return Err(Error::Value("a density map has at least 1 x 1 texels".into()));
+        }
+        let inner = self.observe(unsafe { self.inner.adopt_density_map(native, width, height) })?;
+        let map = self.adopted(inner);
+        // Where the tracker keeps it: no barrier ever moves it.
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).rest_as(tracked_key(&map.inner), tracker::Access::ShadingRate);
+        Ok(map)
     }
 
     /// A buffer of `desc` over the memory another device or API exported
@@ -1654,6 +1695,9 @@ impl Resource {
         }
         if self.inner.is_view() || dst.inner.is_view() {
             return Err(Error::Value("views cannot be copied: copy the texture with src_mip/src_slice/src_plane, or the buffer with offsets".into()));
+        }
+        if [self, dst].iter().any(|r| r.inner.is_density_map() && r.device.state.lock().unwrap_or_else(|e| e.into_inner()).rest_target(tracked_key(&r.inner)).is_some()) {
+            return Err(Error::Value("an adopted density map is its owner's to write and read".into()));
         }
         if [self, dst].iter().any(|r| r.info().texture.is_some_and(|t| t.subsampled)) {
             return Err(Error::Value("a subsampled texture cannot be copied, uploaded or read back: draw into it, and read it as an SRV through a subsampled sampler".into()));

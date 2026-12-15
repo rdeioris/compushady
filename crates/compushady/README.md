@@ -1977,6 +1977,14 @@ device.submit(list)?.wait()?;
   `XR_SWAPCHAIN_USAGE_SAMPLED_BIT`. `TextureDesc::mutable_format` is not for these images.
 - A depth image is `D32_FLOAT`: a format with stencil is `Unsupported` in
   `NATIVE_STATE_DEPTH_WRITE` (one layout for both aspects, two tracked planes).
+- A runtime that foveates the swapchain (`XR_FB_foveation_vulkan`) gives each image a density
+  map (`XrSwapchainImageFoveationVulkanFB`: `image`, `width`, `height`).
+  `Device::adopt_density_map` wraps it (`handles[0]` the image, `state`
+  `NATIVE_STATE_DENSITY_MAP`: FRAGMENT_DENSITY_MAP_OPTIMAL_EXT, where it stays), and the eye's
+  pass takes it with `CommandList::set_density_map` and pipelines of
+  `RasterizerDesc::density_map`. The eye image is then adopted with `TextureDesc::subsampled`
+  if the swapchain was created with `XR_SWAPCHAIN_CREATE_SUBSAMPLED_BIT_FB`. Only the owner
+  writes the map.
 - The submission that renders an eye must be made (not necessarily finished) before
   `xrReleaseSwapchainImage`, and both under `NativeDevice::queue_lock` as far as they touch the
   queue.

@@ -3144,6 +3144,9 @@ impl DeviceImpl for VulkanDevice {
     unsafe fn adopt_texture(&self, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(unsafe { VulkanResource::adopt_texture(self.logical()?, native, desc)? }))
     }
+    unsafe fn adopt_density_map(&self, native: &crate::NativeResource, width: u32, height: u32) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(unsafe { VulkanResource::adopt_density_map(self.logical()?, native, width, height)? }))
+    }
     unsafe fn adopt_accel(&self, native: &crate::NativeResource, tlas: Option<u32>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(unsafe { raytracing::VulkanAccelerationStructure::adopt(self.logical()?, native, tlas)? }))
     }

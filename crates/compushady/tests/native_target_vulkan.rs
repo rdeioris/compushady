@@ -433,6 +433,115 @@ fn two_layers_are_drawn_with_multiview() {
     clean_layouts(&device);
 }
 
+/// The density map of someone else, as an OpenXR runtime hands out the one of a foveated
+/// swapchain (XrSwapchainImageFoveationVulkanFB): filled by its owner, in
+/// FRAGMENT_DENSITY_MAP_OPTIMAL_EXT before and after every pass that takes it.
+#[test]
+fn a_density_map_of_someone_else_thins_a_pass() {
+    const TARGET: u32 = 512;
+    const FDM: vk::ImageLayout = vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+    let Some(device) = vulkan() else { return };
+    let Some(limits) = device.density_map_limits() else {
+        let nothing = native(vk::Image::from_raw(1), NATIVE_STATE_DENSITY_MAP);
+        assert!(matches!(unsafe { device.adopt_density_map(&nothing, 8, 8) }, Err(Error::Unsupported(_))));
+        return;
+    };
+    let owner = Owner::of(&device);
+    let (min, max) = (limits.min_size(TARGET, TARGET), limits.max_size(TARGET, TARGET));
+    let (w, h) = (16.clamp(min.0, max.0), 16.clamp(min.1, max.1));
+    println!("{limits:?}: a {w} x {h} map, {}", device.debug_render_path());
+    // The runtime's map: every texel at `density`.
+    let map_of = |density: f32| {
+        let d = &owner.device;
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8_UNORM)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::FRAGMENT_DENSITY_MAP_EXT | vk::ImageUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        unsafe {
+            let image = d.create_image(&info, None).unwrap();
+            let req = d.get_image_memory_requirements(image);
+            let props = owner.instance.get_physical_device_memory_properties(owner.physical);
+            let ty = (0..props.memory_type_count)
+                .find(|i| req.memory_type_bits & (1 << i) != 0 && props.memory_types[*i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+                .unwrap();
+            let memory = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None).unwrap();
+            d.bind_image_memory(image, memory, 0).unwrap();
+            let colour = vk::ImageAspectFlags::COLOR;
+            owner.run(|cmd| {
+                owner.barrier(cmd, image, colour, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                let range = vk::ImageSubresourceRange::default().aspect_mask(colour).level_count(1).layer_count(1);
+                d.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [density, density, 0.0, 0.0] }, &[range]);
+                owner.barrier(cmd, image, colour, vk::ImageLayout::TRANSFER_DST_OPTIMAL, FDM);
+            });
+            (image, memory)
+        }
+    };
+    let (vs, ps) = (shaders::wgsl(WGSL, "vs"), shaders::wgsl(WGSL, "blue"));
+    let format = Format::R8G8B8A8_UNORM;
+    let r = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[format], density_map: true, cull: CullMode::None, ..Default::default() }).unwrap();
+    let target = device.create_texture(TextureDesc::d2(TARGET, TARGET, format).with_subsampled(!limits.plain_targets)).unwrap();
+    let statistics = device.capabilities().pipeline_statistics.then(|| device.create_queries(QueryKind::PipelineStatistics, 1).unwrap());
+    let readback = device.create_buffer(BufferDesc { size: PipelineStatistics::SIZE, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+    let mut counts = Vec::new();
+    for density in [1.0, 0.25] {
+        let foreign = map_of(density);
+        let map = unsafe { device.adopt_density_map(&native(foreign.0, NATIVE_STATE_DENSITY_MAP), w, h) }.unwrap();
+        // Two frames with the same map: it is where it was after the first.
+        for _ in 0..2 {
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear(RED), store: true, resolve: None }], depth: None }).unwrap();
+            list.set_density_map(&map).unwrap();
+            if let Some(q) = &statistics {
+                list.begin_query(q, 0).unwrap();
+            }
+            list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+            if let Some(q) = &statistics {
+                list.end_query(q, 0).unwrap();
+            }
+            list.end_render().unwrap();
+            if let Some(q) = &statistics {
+                list.resolve_queries(q, 0..1, &readback, 0).unwrap();
+            }
+            device.submit(list).unwrap().wait().unwrap();
+            owner.expect(foreign.0, vk::Format::R8G8_UNORM, FDM);
+        }
+        if limits.plain_targets {
+            let rb = device.create_buffer(BufferDesc { size: target.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+            target.copy_to(&rb, &CopyRegion::default()).unwrap();
+            let all = rb.readback2d(target.row_pitch(), TARGET, TARGET, 4).unwrap();
+            assert!(all.chunks_exact(4).all(|p| p == [0, 0, 255, 255]), "density {density}: the triangle covers the target");
+        }
+        counts.push(statistics.as_ref().map(|_| PipelineStatistics::from_bytes(&readback.readback(0, 0).unwrap()).unwrap().pixel_invocations));
+        // The owner's to write and read.
+        assert!(matches!(device.upload_densities(&map, &vec![[1.0, 1.0]; (w * h) as usize]), Err(Error::Value(_))));
+        let rb = device.create_buffer(BufferDesc { size: map.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        assert!(matches!(map.copy_to(&rb, &CopyRegion::default()), Err(Error::Value(_))));
+        let mut list = device.create_command_list().unwrap();
+        assert!(matches!(list.copy(&map, &rb, &CopyRegion::default()), Err(Error::Value(_))));
+        drop(list);
+        // Each state has its own call.
+        assert!(matches!(unsafe { device.adopt_density_map(&native(foreign.0, NATIVE_STATE_COMMON), w, h) }, Err(Error::Value(_))));
+        assert!(matches!(unsafe { device.adopt_density_map(&native(vk::Image::null(), NATIVE_STATE_DENSITY_MAP), w, h) }, Err(Error::Value(_))));
+        assert!(matches!(unsafe { device.adopt_texture(&native(foreign.0, NATIVE_STATE_DENSITY_MAP), TextureDesc::d2(w, h, DENSITY_MAP_FORMAT)) }, Err(Error::Value(_))));
+        drop(map);
+        device.wait_idle().unwrap();
+        owner.destroy(foreign);
+    }
+    println!("pixel shader invocations at full and at quarter density: {counts:?}");
+    if let [Some(full), Some(coarse)] = counts[..] {
+        assert!(coarse < full, "{counts:?}");
+    }
+    clean_layouts(&device);
+    clean(&device);
+}
+
 #[test]
 fn the_state_must_fit_the_image() {
     let Some(device) = vulkan() else { return };

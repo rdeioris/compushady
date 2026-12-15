@@ -542,7 +542,13 @@ fn pass_targets(logical: &Logical, pass: &RenderPassImpl<'_>) -> Result<PassTarg
         }
         None => None,
     };
-    let density = pass.density_map.map(|map| resource(&**map)?.attachment_view().map(|(view, _)| view)).transpose()?;
+    let density = pass
+        .density_map
+        .map(|map| {
+            let map = resource(&**map)?;
+            map.attachment_view().map(|(view, _)| (view, map.target_layout()))
+        })
+        .transpose()?;
     let tile = logical.shading_rate.as_ref().map_or(0, |(_, l)| l.image_tile_size);
     let shading_rate = pass.shading_rate.map(|image| resource(&**image)?.attachment_view().map(|(view, _)| (view, tile))).transpose()?;
     Ok(PassTargets { color, resolve, depth, depth_resolve, stencil, width: pass.width, height: pass.height, samples: pass.samples, views: pass.views, shading_rate, density })
