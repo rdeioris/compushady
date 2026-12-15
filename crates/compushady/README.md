@@ -467,8 +467,9 @@ edges.
 ## Multiview
 
 One draw can render to several views at once (`Capabilities::max_views`: 4 on D3D12 with view
-instancing, the device's `maxMultiviewViewCount` on Vulkan with dynamic rendering, 0 on Metal
-and wgpu): the two eyes of a headset, the cascades of a shadow map. The targets of the render
+instancing, the device's `maxMultiviewViewCount` on Vulkan with dynamic rendering, up to 8 on
+Metal through vertex amplification, the adapter's count on wgpu, where a fragment shader
+cannot read the view index over Vulkan): the two eyes of a headset, the cascades of a shadow map. The targets of the render
 pass are 2D arrays (or views of several slices of one) with one slice per view, the pipeline
 has that many `RasterizerDesc::views`, and the shaders read the view as `SV_ViewID` (HLSL
 profiles 6.1 and up; `@builtin(view_index)` in WGSL). View `i` goes to slice `i`.
