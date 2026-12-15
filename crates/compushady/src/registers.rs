@@ -25,7 +25,20 @@ pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderB
     if stages.iter().all(|s| s.registers_are_slots()) {
         #[cfg(feature = "dxc")]
         check_bound(blobs, bound, push_size)?;
-        return Ok(Registers::SlotIsRegister);
+        // The immediates are after every uniform of each stage's module, which the pipeline
+        // need not bind all of (a uniform of another entry point): the root constants go
+        // where the stages read them.
+        let cbvs = bound[0].len() as u32;
+        let push: Vec<Option<u32>> = stages.iter().map(|s| s.push_register()).collect();
+        if push_size == 0 || push.iter().all(|p| p.is_none_or(|r| r == cbvs)) {
+            return Ok(Registers::SlotIsRegister);
+        }
+        if let Some(r) = push.iter().flatten().find(|r| bound[0].get(**r as usize).copied().unwrap_or(false)) {
+            return Err(crate::Error::Value(format!("a constant buffer is bound at slot {r}, where the shader reads its push constants (b{r}): it declares only {r} uniforms")));
+        }
+        let classes = [crate::BindingClass::Cbv, crate::BindingClass::Srv, crate::BindingClass::Uav, crate::BindingClass::Sampler];
+        let slots: Vec<_> = classes.iter().zip(bound).flat_map(|(c, b)| b.iter().enumerate().filter(|(_, bound)| **bound).map(|(i, _)| (*c, i as u32, i as u32))).collect();
+        return Ok(Registers::PerStage(push.into_iter().map(|push| StageRegisters { slots: slots.clone(), push }).collect()));
     }
     #[cfg(feature = "dxc")]
     {

@@ -930,3 +930,61 @@ fn unused_textures_and_samplers_below_the_used_ones() {
         clean(&device);
     }
 }
+
+/// WGSL immediates in a module that also declares a uniform the pipeline's entry points do
+/// not read: the root constants go where each stage's DXIL reads them, not after the CBVs
+/// the pipeline binds.
+#[test]
+fn wgsl_immediates_beside_a_uniform_of_another_entry_point() {
+    const SRC: &str = r#"
+struct P { a: u32, b: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<uniform> u: vec4<f32>;
+@group(0) @binding(1) var<uniform> far: vec4<f32>;
+@group(0) @binding(1024) var t: texture_2d<f32>;
+
+@vertex
+fn v(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
+    let xy = vec2<f32>(f32((id << 1u) & 2u), f32(id & 2u)) * 2.0 - 1.0;
+    return vec4<f32>(xy * f32(p.a), 0.0, 1.0);
+}
+@fragment
+fn f(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(t, vec2<i32>(0, 0), 0) * f32(p.b) / 2.0;
+}
+@fragment
+fn g() -> @location(0) vec4<f32> { return u + far; }
+@fragment
+fn h() -> @location(0) vec4<f32> { return far * f32(p.b) / 2.0; }
+"#;
+    for device in devices().into_iter().filter(|d| d.capabilities().rasterizer && d.capabilities().push_constants && d.backend() != BackendKind::Wgpu) {
+        if device.backend() == BackendKind::D3D12 && !shaders::dxc::available() {
+            continue;
+        }
+        let b = device.backend();
+        let s = |entry| shaders::wgsl(SRC, entry);
+        let target = device.create_texture(TextureDesc::d2(4, 4, Format::R8G8B8A8_UNORM)).unwrap();
+        let source = texel(&device, [255, 128, 0, 255]);
+        let push = bytes(&[1u32, 2u32]);
+        let draw = |r: &Rasterizer| {
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget::new(&target, Load::Clear([0.0; 4]), true)], depth: None }).unwrap();
+            list.draw(r, 3, 1, 0, 0, &push).unwrap();
+            list.end_render().unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            pixel(&device, &target)
+        };
+        // No uniform bound at all: the immediates are still found.
+        let r = device
+            .create_rasterizer(&s("v"), &s("f"), RasterizerDesc { rtv_formats: &[Format::R8G8B8A8_UNORM], srv: &[&source], push_size: 8, cull: CullMode::None, ..Default::default() })
+            .unwrap_or_else(|e| panic!("{b:?}: {e}"));
+        assert_eq!(draw(&r), [255, 128, 0, 255], "{b:?}");
+        // Every uniform bound, one read with the immediates.
+        let far = constants(&device, &bytes(&[0.0f32, 1.0, 0.0, 1.0]));
+        let r = device
+            .create_rasterizer(&s("v"), &s("h"), RasterizerDesc { rtv_formats: &[Format::R8G8B8A8_UNORM], cbv: &[&far, &far], push_size: 8, cull: CullMode::None, ..Default::default() });
+        let r = r.unwrap_or_else(|e| panic!("{b:?}: {e}"));
+        assert_eq!(draw(&r), [0, 255, 0, 255], "{b:?}: far uniform");
+        clean(&device);
+    }
+}

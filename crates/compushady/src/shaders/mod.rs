@@ -284,6 +284,12 @@ pub trait ShaderSource {
     fn registers_are_slots(&self) -> bool {
         false
     }
+    /// The register (`b#`) the DXIL reads its push constants at, when the source says (WGSL and
+    /// GLSL through naga: after every uniform of the module, not only those the pipeline binds).
+    #[doc(hidden)]
+    fn push_register(&self) -> Option<u32> {
+        None
+    }
     /// Metal compute: the resources the compiled MSL numbers its buffers, textures and samplers
     /// over (every one the SPIR-V it was made from declares), once compiled; `None` when not
     /// known (MSL blobs).
@@ -314,6 +320,19 @@ impl ShaderSource for Shader {
     }
     fn registers_are_slots(&self) -> bool {
         matches!(*self.source, Source::Wgsl { .. } | Source::Glsl { .. })
+    }
+    fn push_register(&self) -> Option<u32> {
+        #[cfg(feature = "naga")]
+        {
+            let module = match &*self.source {
+                Source::Wgsl { source, .. } => naga_compile::parse_wgsl(source).ok()?,
+                Source::Glsl { source, .. } => naga_compile::parse_glsl(source).ok()?,
+                _ => return None,
+            };
+            naga_compile::immediates_register(&module)
+        }
+        #[cfg(not(feature = "naga"))]
+        None
     }
     fn msl_numbered(&self) -> Option<Arc<Vec<MslSlot>>> {
         self.msl_numbered.lock().unwrap().clone()

@@ -174,6 +174,13 @@ pub fn hlsl_profile(module: &Module, entry_point: &str) -> Result<&'static str> 
     })
 }
 
+/// The HLSL register (`b#`) of the module's immediates, `None` without any: right after every
+/// uniform the module declares, read by the pipeline's entry points or not. The D3D12 pipeline
+/// puts the root constants there (`ShaderSource::push_register`).
+pub fn immediates_register(module: &Module) -> Option<u32> {
+    module.global_variables.iter().any(|(_, v)| v.space == AddressSpace::Immediate).then(|| module.global_variables.iter().filter(|(_, v)| v.space == AddressSpace::Uniform).count() as u32)
+}
+
 /// HLSL for an entry point (compute, vertex or fragment), resources at `register(b#/t#/u#/s#)` in space 0 following
 /// compushady's slots. Returns `(hlsl, entry name in the HLSL, workgroup size)`.
 pub fn to_hlsl(module: &Module, entry_point: &str) -> Result<(String, String, [u32; 3])> {
@@ -198,8 +205,7 @@ pub fn to_hlsl_with(module: &Module, entry_point: &str, options: crate::shaders:
             binding_map.insert(rb, hlsl::BindTarget { space: 0, register, ..Default::default() });
         }
     }
-    // Push constants: compushady's D3D12 root constants live right after the CBVs.
-    let cbv_count = module.global_variables.iter().filter(|(_, v)| v.space == AddressSpace::Uniform).count() as u32;
+    let cbv_count = immediates_register(module).unwrap_or(0);
     let options = hlsl::Options {
         // naga writes the same text for 64-bit atomics at 6.0 and 6.6; the profile is what DXC
         // checks (`hlsl_profile`).
