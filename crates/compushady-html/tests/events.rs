@@ -1,0 +1,80 @@
+use std::time::Duration;
+
+use compushady_html::{HtmlEvent, Page, PageDesc, PointerButton};
+
+const HTML: &str = "<html><body style='margin:0'>\
+<button id='go' style='position:absolute;left:10px;top:10px;width:100px;height:40px'><span>Go</span></button>\
+<a id='link' href='https://example.com/x' style='position:absolute;left:10px;top:100px;width:100px;height:20px;display:block'>link</a>\
+<input type='checkbox' id='chk' style='position:absolute;left:10px;top:200px;width:20px;height:20px;margin:0'>\
+</body></html>";
+
+fn page(scale: f32) -> Page {
+    let mut page = Page::new(PageDesc { width: (800.0 * scale) as u32, height: (600.0 * scale) as u32, scale });
+    page.load_html(HTML);
+    page.update(Duration::ZERO);
+    page.poll_events();
+    page
+}
+
+fn click(page: &mut Page, x: f32, y: f32) -> Vec<HtmlEvent> {
+    page.pointer_move(x, y);
+    page.pointer_down(x, y, PointerButton::Main);
+    page.pointer_up(x, y, PointerButton::Main);
+    page.poll_events()
+}
+
+fn clicked_ids(events: &[HtmlEvent]) -> Vec<Option<&str>> {
+    events.iter().filter_map(|e| match e { HtmlEvent::Click { id, .. } => Some(id.as_deref()), _ => None }).collect()
+}
+
+#[test]
+fn clicking_a_button_reports_its_id() {
+    let mut page = page(1.0);
+    let events = click(&mut page, 30.0, 30.0);
+    assert_eq!(clicked_ids(&events), [Some("go")], "the span inside the button resolves to the button's id");
+}
+
+#[test]
+fn clicking_nothing_reports_no_id() {
+    let mut page = page(1.0);
+    let events = click(&mut page, 500.0, 500.0);
+    assert_eq!(clicked_ids(&events), [None]);
+}
+
+#[test]
+fn coordinates_are_view_pixels() {
+    let mut page = page(2.0);
+    assert_eq!(clicked_ids(&click(&mut page, 60.0, 60.0)), [Some("go")]);
+    assert_eq!(clicked_ids(&click(&mut page, 300.0, 60.0)), [None], "x=300 is 150 CSS px: right of the button");
+}
+
+#[test]
+fn a_link_reports_navigation_and_loads_nothing() {
+    let mut page = page(1.0);
+    let events = click(&mut page, 20.0, 105.0);
+    assert!(events.contains(&HtmlEvent::Navigate { url: "https://example.com/x".into(), method: "GET".into() }), "{events:?}");
+    assert!(page.query("#go").unwrap().is_some(), "the document is still there");
+}
+
+#[test]
+fn a_checkbox_reports_its_new_value() {
+    let mut page = page(1.0);
+    let events = click(&mut page, 15.0, 205.0);
+    let values: Vec<_> = events.iter().filter_map(|e| match e { HtmlEvent::Input { id, value, .. } => Some((id.as_deref(), value.as_str())), _ => None }).collect();
+    assert_eq!(values, [(Some("chk"), "true")]);
+}
+
+#[test]
+fn events_are_drained_by_poll() {
+    let mut page = page(1.0);
+    click(&mut page, 30.0, 30.0);
+    assert!(page.poll_events().is_empty());
+}
+
+#[test]
+fn input_marks_the_page_changed() {
+    let mut page = page(1.0);
+    assert!(!page.update(Duration::from_millis(16)));
+    page.pointer_move(30.0, 30.0);
+    assert!(page.update(Duration::from_millis(32)));
+}

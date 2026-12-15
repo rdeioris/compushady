@@ -4,11 +4,15 @@
 //! events. It needs no GPU. No JavaScript runs and nothing is fetched from the network.
 
 mod dom;
+mod events;
 mod page;
 mod resources;
 
 pub use dom::NodeHandle;
 pub use page::{Page, PageDesc};
+pub use blitz_traits::events::MouseEventButton as PointerButton;
+pub use cursor_icon::CursorIcon;
+pub use events::HtmlEvent;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -1,0 +1,158 @@
+//! Input goes in as pointer, wheel and key calls; what the page did with it comes out of
+//! `Page::poll_events`. Blitz does the hit testing, hover, focus and default actions.
+
+use std::sync::{Arc, Mutex};
+
+use blitz_dom::{Document, EventDriver, EventHandler, LocalName, NodeId};
+use blitz_traits::events::{
+    BlitzPointerEvent, BlitzPointerId, DomEvent, DomEventData, EventState, MouseEventButton, MouseEventButtons, PointerCoords, UiEvent, UiEventData,
+};
+use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
+use blitz_traits::shell::ShellProvider;
+use cursor_icon::CursorIcon;
+
+use crate::{NodeHandle, Page};
+
+/// Something the page did in response to input.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HtmlEvent {
+    /// A click. `id` is the `id` attribute of the clicked element or of its nearest ancestor
+    /// that has one.
+    Click { node: NodeHandle, id: Option<String> },
+    /// A form control changed: the text of a text field, `"true"`/`"false"` for a checkbox.
+    Input { node: NodeHandle, id: Option<String>, value: String },
+    /// A link was clicked or a form submitted. The page loads nothing: the host decides.
+    Navigate { url: String, method: String },
+    /// The pointer should look like this now (`None`: hidden).
+    Cursor(Option<CursorIcon>),
+}
+
+/// The events not polled yet. Also what Blitz calls for navigation and cursor changes.
+pub(crate) struct EventQueue {
+    events: Mutex<Vec<HtmlEvent>>,
+    cursor: Mutex<Option<CursorIcon>>,
+}
+
+impl EventQueue {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self { events: Mutex::new(Vec::new()), cursor: Mutex::new(Some(CursorIcon::Default)) })
+    }
+
+    fn push(&self, event: HtmlEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    fn drain(&self) -> Vec<HtmlEvent> {
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+}
+
+impl NavigationProvider for EventQueue {
+    fn navigate_to(&self, options: NavigationOptions) {
+        self.push(HtmlEvent::Navigate { url: options.url.to_string(), method: options.method.to_string() });
+    }
+}
+
+impl ShellProvider for EventQueue {
+    fn set_cursor(&self, icon: Option<CursorIcon>) {
+        let mut last = self.cursor.lock().unwrap();
+        if *last != icon {
+            *last = icon;
+            self.push(HtmlEvent::Cursor(icon));
+        }
+    }
+}
+
+/// Sees every DOM event Blitz dispatches, before its default action.
+struct Collector<'a> {
+    queue: &'a EventQueue,
+    generation: u32,
+}
+
+impl EventHandler for Collector<'_> {
+    fn handle_event(&mut self, chain: &[NodeId], event: &mut DomEvent, doc: &mut dyn Document, _state: &mut EventState) {
+        let node = NodeHandle { id: event.target, generation: self.generation };
+        let id = || {
+            let doc = doc.inner();
+            // The chain is the target followed by its ancestors.
+            chain.iter().find_map(|n| doc.get_node(*n)?.attr(LocalName::from("id")).map(str::to_string))
+        };
+        match &event.data {
+            DomEventData::Click(_) => self.queue.push(HtmlEvent::Click { node, id: id() }),
+            DomEventData::Input(input) => self.queue.push(HtmlEvent::Input { node, id: id(), value: input.value.clone() }),
+            _ => {}
+        }
+    }
+}
+
+fn button_flag(button: MouseEventButton) -> MouseEventButtons {
+    match button {
+        MouseEventButton::Main => MouseEventButtons::Primary,
+        MouseEventButton::Auxiliary => MouseEventButtons::Auxiliary,
+        MouseEventButton::Secondary => MouseEventButtons::Secondary,
+        MouseEventButton::Fourth => MouseEventButtons::Fourth,
+        MouseEventButton::Fifth => MouseEventButtons::Fifth,
+    }
+}
+
+impl Page {
+    /// View pixels to the CSS pixels Blitz works in.
+    pub(crate) fn coords(&self, x: f32, y: f32) -> PointerCoords {
+        let (x, y) = (x / self.desc.scale, y / self.desc.scale);
+        PointerCoords { page_x: x, page_y: y, screen_x: x, screen_y: y, client_x: x, client_y: y }
+    }
+
+    fn pointer(&self, x: f32, y: f32, button: MouseEventButton) -> BlitzPointerEvent {
+        BlitzPointerEvent {
+            id: BlitzPointerId::MOUSE,
+            is_primary: true,
+            coords: self.coords(x, y),
+            button,
+            buttons: self.buttons,
+            mods: Default::default(),
+            details: Default::default(),
+            element: Default::default(),
+            active_pointers: Default::default(),
+        }
+    }
+
+    /// Run one input event through Blitz, and then the events it queued for itself (a click
+    /// is queued by the pointer release).
+    pub(crate) fn dispatch(&mut self, data: UiEventData) {
+        let handler = Collector { queue: &self.queue, generation: self.generation };
+        let mut driver = EventDriver::new(&mut self.doc, handler);
+        driver.handle_ui_event(UiEvent::new(data, self.now));
+        driver.flush_pending_events();
+        // Hover, focus and pressed states change how things look; Blitz does not say whether
+        // they did, so every input counts as a change.
+        self.dirty = true;
+    }
+
+    /// Dispatch the events the document queued for itself.
+    pub(crate) fn flush_events(&mut self) {
+        let handler = Collector { queue: &self.queue, generation: self.generation };
+        EventDriver::new(&mut self.doc, handler).flush_pending_events();
+    }
+
+    pub fn pointer_move(&mut self, x: f32, y: f32) {
+        let event = self.pointer(x, y, MouseEventButton::Main);
+        self.dispatch(UiEventData::PointerMove(event));
+    }
+
+    pub fn pointer_down(&mut self, x: f32, y: f32, button: MouseEventButton) {
+        self.buttons |= button_flag(button);
+        let event = self.pointer(x, y, button);
+        self.dispatch(UiEventData::PointerDown(event));
+    }
+
+    pub fn pointer_up(&mut self, x: f32, y: f32, button: MouseEventButton) {
+        self.buttons &= !button_flag(button);
+        let event = self.pointer(x, y, button);
+        self.dispatch(UiEventData::PointerUp(event));
+    }
+
+    /// What happened since the last call, oldest first.
+    pub fn poll_events(&mut self) -> Vec<HtmlEvent> {
+        self.queue.drain()
+    }
+}
