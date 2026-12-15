@@ -15,6 +15,8 @@ use crate::resources::{LocalNet, font_context};
 pub struct PageDesc {
     pub width: u32,
     pub height: u32,
+    /// View pixels per CSS pixel. A scale that is not finite and greater than zero is
+    /// replaced by 1.0.
     pub scale: f32,
 }
 
@@ -38,6 +40,11 @@ pub struct Page {
     pub(crate) queue: Arc<EventQueue>,
     /// The pointer buttons held down.
     pub(crate) buttons: MouseEventButtons,
+}
+
+/// `scale`, or 1.0 when it is not finite and greater than zero (Blitz panics on those).
+fn sane_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
 }
 
 pub(crate) fn viewport(desc: &PageDesc) -> Viewport {
@@ -65,8 +72,9 @@ pub(crate) fn make_doc(html: &str, desc: &PageDesc, net: &Arc<LocalNet>, fonts: 
 const MAX_EXTRA_STEPS: u32 = 3;
 
 impl Page {
-    /// An empty page.
+    /// An empty page. A `desc.scale` that is not finite and greater than zero becomes 1.0.
     pub fn new(desc: PageDesc) -> Self {
+        let desc = PageDesc { scale: sane_scale(desc.scale), ..desc };
         let net = LocalNet::new();
         let queue = EventQueue::new();
         Self {
@@ -95,16 +103,19 @@ impl Page {
     }
 
     /// Change the size in pixels and the scale. The document is kept and laid out again.
+    /// A `scale` that is not finite and greater than zero becomes 1.0.
     pub fn resize(&mut self, width: u32, height: u32, scale: f32) {
-        self.desc = PageDesc { width, height, scale };
+        self.desc = PageDesc { width, height, scale: sane_scale(scale) };
         self.doc.set_viewport(viewport(&self.desc));
         self.dirty = true;
     }
 
     /// Bring style and layout up to date for time `now` (since the page was created).
     /// Returns whether the page may look different from the last call.
+    ///
+    /// Time never goes backwards: a `now` earlier than the last one is taken as the last one.
     pub fn update(&mut self, now: Duration) -> bool {
-        self.now = Timestamp::from_duration(now);
+        self.now = self.now.max(Timestamp::from_duration(now));
         // Blitz asks for a redraw when something it did changes what the page looks like:
         // a mutation, hover, focus, typing, scrolling, a resource that arrived.
         let mut changed = self.queue.take_redraw();

@@ -193,3 +193,26 @@ fn remove_attribute_is_a_change() {
     page.remove_attribute(a, "class").unwrap();
     assert!(page.update(Duration::from_millis(16)));
 }
+
+#[test]
+fn a_scale_that_is_not_finite_and_positive_becomes_one() {
+    for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let mut page = Page::new(PageDesc { width: 800, height: 600, scale });
+        assert_eq!(page.desc().scale, 1.0, "new with {scale}");
+        page.load_html(HTML);
+        page.update(Duration::ZERO);
+        page.resize(800, 600, 2.0);
+        page.update(Duration::from_millis(16));
+        page.resize(400, 300, scale);
+        assert_eq!(page.desc().scale, 1.0, "resize with {scale}");
+        page.update(Duration::from_millis(32));
+        assert_eq!(page.bounds(page.query("#b").unwrap().unwrap()).unwrap().unwrap(), [10.0, 20.0, 100.0, 30.0]);
+    }
+}
+
+#[test]
+fn time_never_goes_backwards() {
+    let mut page = page(1.0);
+    page.update(Duration::from_secs(1));
+    page.update(Duration::ZERO);
+}
