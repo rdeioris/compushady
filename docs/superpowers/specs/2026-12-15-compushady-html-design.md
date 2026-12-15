@@ -1,6 +1,6 @@
 # compushady-html: HTML/CSS drawn into compushady textures
 
-Date: 2026-12-15. Status: design approved, not implemented.
+Date: 2026-12-15. Status: stages 1 and 2 implemented (headless page; GPU painter for rectangles, borders, clips, text and paths). Layers, gradients, shadows and images are not drawn yet.
 
 ## Goal
 
@@ -107,7 +107,7 @@ view.resize(width, height, scale);
 - **`update` and `draw` are separate** so the HUD can be updated at a lower rate than the scene.
   `draw` with nothing changed since the last `update` re-records the same draws: no CPU paint,
   no buffer writes.
-- **Errors**: `compushady::Result`. A node handle of a replaced document is an `Error::Value`.
+- **Errors**: `compushady_html::Error`; compushady's errors arrive as `Error::Gpu`.
 
 ## Painter
 
@@ -120,8 +120,9 @@ colour, kind, paint reference (solid, gradient row, image rectangle), mask atlas
 rectangle and rounded clip.
 
 The vertex shader reads instances from the buffer by instance index and emits a quad (no vertex
-buffers, so no dependence on `Capabilities::vertex_buffers`). The first instance of a draw is
-passed in push constants, because `SV_InstanceID` differs between D3D12 and the other backends.
+buffers, so no dependence on `Capabilities::vertex_buffers`). Every draw starts at instance 0,
+because `SV_InstanceID` differs between D3D12 and the other backends; push constants carry the
+target size, the page origin and the output encoding.
 
 ### What the pixel shader evaluates
 
@@ -151,9 +152,10 @@ atlas.
   fold of the accumulated value.
 - A cache hit costs nothing. A miss costs segment generation and its quads. A path that changes
   every frame is redrawn into its slot every frame.
-- Eviction: least recently used entries are dropped when the atlas is full; if a single frame
-  needs more than the atlas holds, the atlas grows (up to the device limit, then
-  `Error::Value`).
+- The atlas only fills up: when a repaint does not fit, every mask is forgotten and the page is
+  painted again into the empty atlas; if it still does not fit, the atlas doubles (up to 4096,
+  then an error). Per-entry eviction and a separate area for paths that change every frame are
+  later work.
 - Masks are generated in a render pass before the page's pass, in the same command list.
 
 ### Clips and layers
@@ -201,7 +203,8 @@ atlas.
 Blitz is large (the spike executable was 24 MB), so it does not go into `compushady_native`.
 A separate cdylib and optional Python package share the caller's device through the native
 adoption mechanism (`crates/compushady-adopt-test` exercises it). API: the same calls as above,
-with node handles as integers and events as a polled array.
+with node handles as integers and events as a polled array. The Python module is
+`compushady.html` (a thin module in the main package that loads an optional native wheel).
 
 ## Testing
 
@@ -226,6 +229,21 @@ with node handles as integers and events as a polled array.
    test-only reference painter. Headless tests.
 2. Verify on every backend (Quest included) that an `R16_FLOAT` target blends additively; if
    one does not, the mask pass there falls back to `R32_FLOAT` or to two 8-bit channels.
+
+   | backend | format | result |
+   |---|---|---|
+   | Vulkan (Linux RADV) | R16_FLOAT | ok |
+   | Vulkan (Linux RADV) | R32_FLOAT | ok |
+   | Wgpu (Linux) | R16_FLOAT | ok |
+   | Wgpu (Linux) | R32_FLOAT | ok |
+   | Metal (macOS) | R16_FLOAT | ok |
+   | Metal (macOS) | R32_FLOAT | ok |
+   | Vulkan (macOS, likely MoltenVK) | R16_FLOAT | ok |
+   | Vulkan (macOS, likely MoltenVK) | R32_FLOAT | ok |
+   | Wgpu (macOS) | R16_FLOAT | ok |
+   | Wgpu (macOS) | R32_FLOAT | ok |
+   | D3D12 | both | not verified |
+   | Android/Quest | both | not verified |
 3. GPU painter: solid and rounded rectangles, borders, rectangular and rounded clips, glyph
    masks. Fidelity tests for those.
 4. Gradients, opacity layers, box shadows, images, arbitrary path masks.
