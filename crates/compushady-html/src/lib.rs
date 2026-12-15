@@ -6,6 +6,8 @@
 mod dom;
 mod events;
 mod page;
+#[cfg(feature = "reference")]
+mod reference;
 mod resources;
 
 pub use dom::NodeHandle;

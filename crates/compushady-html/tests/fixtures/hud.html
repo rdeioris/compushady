@@ -1,0 +1,29 @@
+<!DOCTYPE html><html><head><style>
+html, body { margin:0; background: transparent; width:100%; height:100%; font-family: sans-serif; color:#d8ffe0; }
+.panel { position:absolute; background: rgba(10,30,20,0.55); border:2px solid rgba(120,255,160,0.8); border-radius:12px; padding:12px 16px; }
+#tl { left:24px; top:24px; width:300px; }
+#tr { right:24px; top:24px; width:340px; }
+#bl { left:24px; bottom:24px; width:420px; }
+#br { right:24px; bottom:24px; width:300px; }
+#top { left:50%; top:24px; width:600px; margin-left:-300px; text-align:center; }
+.big { font-size:56px; font-weight:bold; line-height:1; }
+.unit { font-size:18px; opacity:0.7; margin-left:6px; }
+.label { font-size:14px; letter-spacing:2px; opacity:0.8; }
+.row { display:flex; justify-content:space-between; font-size:14px; padding:2px 0; border-bottom:1px solid rgba(120,255,160,0.15); }
+.bar { height:14px; background: rgba(255,255,255,0.12); border-radius:7px; overflow:hidden; margin:6px 0 10px 0; }
+.fill { height:100%; background: linear-gradient(90deg,#2fd36b,#e8d44a,#e2533a); border-radius:7px; }
+.warn { color:#ffb347; font-weight:bold; }
+#cross { position:absolute; left:50%; top:50%; width:80px; height:80px; margin:-40px 0 0 -40px; border:2px solid rgba(120,255,160,0.9); border-radius:50%; }
+</style></head><body>
+<div id="cross"></div>
+<div class="panel" id="tl"><div class="label">AIRSPEED</div><div><span class="big" id="speed">000</span><span class="unit">kt</span></div>
+  <div class="label">ALTITUDE</div><div><span class="big" id="alt">00000</span><span class="unit">ft</span></div></div>
+<div class="panel" id="top"><div class="label">HEADING</div><div class="big" id="hdg">000</div>
+  <div class="bar"><div class="fill" id="hdgbar" style="width:10%"></div></div></div>
+<div class="panel" id="tr"><div class="label">TELEMETRY</div><div id="rows"></div></div>
+<div class="panel" id="bl"><div class="label">THROTTLE</div><div class="bar"><div class="fill" id="thr" style="width:40%"></div></div>
+  <div class="label">FUEL</div><div class="bar"><div class="fill" id="fuel" style="width:80%"></div></div>
+  <div class="warn" id="warn">SYSTEMS NOMINAL</div></div>
+<div class="panel" id="br"><div class="label">MISSION TIME</div><div class="big" id="clock">00:00.0</div>
+  <div class="label">G-LOAD</div><div><span class="big" id="g">1.0</span><span class="unit">g</span></div></div>
+</body></html>
