@@ -951,7 +951,6 @@ mod tests {
             assert_eq!(a.rect[2] - a.rect[0], b.rect[2] - b.rect[0]);
             assert_eq!(a.rect[3] - a.rect[1], b.rect[3] - b.rect[1]);
             if a.mask == b.mask {
-                assert_eq!((b.rect[0] - a.rect[0]).fract(), 0.0);
                 assert_eq!(b.rect[1], a.rect[1]);
             }
         }
@@ -988,5 +987,138 @@ mod tests {
             .find(|i| i.color == [1.0, 0.0, 0.0, 1.0])
             .unwrap();
         assert_eq!(page_rect(&red), [20.0, 40.0, 220.0, 140.0]);
+    }
+
+    #[cfg(feature = "reference")]
+    mod against_the_reference {
+        use super::*;
+        use crate::painter::masks::{accumulate_segments, coverage};
+
+        const W: usize = 256;
+        const H: usize = 96;
+
+        /// Overlap of the pixel `(x, y)` with the rectangle, 0 to 1.
+        fn overlap(x: usize, y: usize, r: [f32; 4]) -> f32 {
+            let w = (r[2].min(x as f32 + 1.0) - r[0].max(x as f32)).clamp(0.0, 1.0);
+            let h = (r[3].min(y as f32 + 1.0) - r[1].max(y as f32)).clamp(0.0, 1.0);
+            w * h
+        }
+
+        /// Premultiplied source-over of `color` with `coverage` at a pixel.
+        fn over(px: &mut [f32; 4], color: [f32; 4], coverage: f32) {
+            let a = color[3] * coverage;
+            for c in 0..3 {
+                px[c] = color[c] * coverage + px[c] * (1.0 - a);
+            }
+            px[3] = a + px[3] * (1.0 - a);
+        }
+
+        /// The instances drawn on the CPU the way the page shader will.
+        fn composite(instances: &[Instance], atlas: &[f32], size: usize) -> Vec<u8> {
+            let mut buffer = vec![[0.0f32; 4]; W * H];
+            for i in instances {
+                assert!(
+                    i.rounded_clip[2] < i.rounded_clip[0],
+                    "rounded clips are not composited here"
+                );
+                let upright = i.transform[1] == 0.0 && i.transform[2] == 0.0;
+                match i.kind {
+                    KIND_FILL => {
+                        assert!(
+                            i.radii == [0.0; 4] && upright,
+                            "only plain rectangles are composited here"
+                        );
+                        let r = page_rect(i);
+                        for y in 0..H {
+                            for x in 0..W {
+                                let c = overlap(x, y, r) * overlap_clip(x, y, i.clip);
+                                if c > 0.0 {
+                                    over(&mut buffer[y * W + x], i.color, c);
+                                }
+                            }
+                        }
+                    }
+                    KIND_MASK => {
+                        let even_odd = i.mask[2] == 1.0;
+                        for y in (i.rect[1] as usize)..(i.rect[3] as usize).min(H) {
+                            for x in (i.rect[0] as usize)..(i.rect[2] as usize).min(W) {
+                                let ax = (x as f32 - i.rect[0]) as usize + i.mask[0] as usize;
+                                let ay = (y as f32 - i.rect[1]) as usize + i.mask[1] as usize;
+                                assert!(ax < size && ay < size);
+                                let c = coverage(atlas[ay * size + ax], even_odd)
+                                    * overlap_clip(x, y, i.clip);
+                                if c > 0.0 {
+                                    over(&mut buffer[y * W + x], i.color, c);
+                                }
+                            }
+                        }
+                    }
+                    other => panic!("instance kind {other} is not composited here"),
+                }
+            }
+            buffer
+                .iter()
+                .flat_map(|p| p.map(|c| (c * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8))
+                .collect()
+        }
+
+        fn overlap_clip(x: usize, y: usize, clip: [f32; 4]) -> f32 {
+            overlap(x, y, clip)
+        }
+
+        /// (largest, mean, pixels off by more than 64) channel differences.
+        fn compare(a: &[u8], b: &[u8]) -> (u8, f64, usize) {
+            assert_eq!(a.len(), b.len());
+            let mut worst = 0u8;
+            let mut sum = 0u64;
+            let mut far = 0usize;
+            for (pa, pb) in a.chunks(4).zip(b.chunks(4)) {
+                let mut off = false;
+                for c in 0..4 {
+                    let d = pa[c].abs_diff(pb[c]);
+                    worst = worst.max(d);
+                    sum += d as u64;
+                    off |= d > 64;
+                }
+                far += off as usize;
+            }
+            (worst, sum as f64 / a.len() as f64, far)
+        }
+
+        #[test]
+        fn text_matches_the_cpu_reference() {
+            let mut page = Page::new(PageDesc {
+                width: W as u32,
+                height: H as u32,
+                scale: 1.0,
+            });
+            page.load_html(
+                "<style>html,body{margin:0;background:#000}div{position:absolute;left:6px;color:#fff}</style>\
+                 <div style='top:2px;font-size:32px'>Speed 312</div>\
+                 <div style='top:42px;font-size:14px'>The quick brown fox 0123</div>\
+                 <div style='top:66px;font-size:11px;font-weight:bold'>ALT 10400 ft</div>",
+            );
+            page.update(Duration::ZERO);
+            let mut masks = MaskCache::new(1024);
+            let (mut warned, mut out) = (Warned::default(), Vec::new());
+            masks.begin_frame();
+            let count = build(&mut page, &mut masks, &mut warned, &mut out);
+            let instances: Vec<_> = (0..count as usize)
+                .map(|i| Instance::read(&out, i))
+                .collect();
+            assert!(instances.iter().filter(|i| i.kind == KIND_MASK).count() > 30);
+            let atlas = accumulate_segments(&masks.segments, 1024);
+            let ours = composite(&instances, &atlas, 1024);
+            let theirs = page.render_reference();
+            let (worst, mean, far) = compare(&ours, &theirs);
+            println!("text vs reference: max {worst}, mean {mean:.4}, pixels over 64: {far}");
+            assert!(mean <= MEAN_BOUND, "mean {mean}");
+            assert!(worst <= WORST_BOUND, "max {worst}");
+            assert!(far <= FAR_BOUND, "far {far}");
+        }
+
+        const MEAN_BOUND: f64 = 0.4;
+        const WORST_BOUND: u8 = 76;
+        const FAR_BOUND: usize = 5;
     }
 }

@@ -219,6 +219,28 @@ pub(crate) fn contribution(px: f32, py: f32, p0: [f32; 2], p1: [f32; 2]) -> f32 
 }
 
 /// The accumulation buffer the GPU produces for `lines` (`x0, y0, x1, y1` each), row by row.
+/// The atlas the GPU produces from segments (`SEGMENT_FLOATS` each: `x0, y0, x1, y1`, the right
+/// edge of the mask, padding): each segment adds its `contribution` to the pixels of its rows
+/// from its left end to the right edge. `size * size` values, row by row.
+#[cfg(all(test, feature = "reference"))]
+pub(crate) fn accumulate_segments(segments: &[f32], size: u32) -> Vec<f32> {
+    let n = size as i32;
+    let mut out = vec![0.0f32; (size * size) as usize];
+    for s in segments.chunks_exact(SEGMENT_FLOATS) {
+        let (p0, p1, right) = ([s[0], s[1]], [s[2], s[3]], s[4]);
+        let y_lo = (p0[1].min(p1[1]).floor() as i32).max(0);
+        let y_hi = (p0[1].max(p1[1]).ceil() as i32).min(n);
+        let x_lo = (p0[0].min(p1[0]).floor() as i32).max(0);
+        let x_hi = (right.ceil() as i32).min(n);
+        for y in y_lo..y_hi {
+            for x in x_lo..x_hi {
+                out[(y * n + x) as usize] += contribution(x as f32, y as f32, p0, p1);
+            }
+        }
+    }
+    out
+}
+
 #[allow(dead_code)] // used from Task 5 (the CPU mirror of the mask shader)
 pub(crate) fn accumulate(lines: &[[f32; 4]], width: u32, height: u32) -> Vec<f32> {
     let mut out = vec![0.0f32; (width * height) as usize];
