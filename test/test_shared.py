@@ -161,7 +161,17 @@ class SharedFenceTests(unittest.TestCase):
     def test_a_fence_orders_two_devices(self):
         from compushady import QueueKind, SHARED_FENCE_OPAQUE_FD
 
-        device = compushady.get_current_device()
+        # A device of its own: the Vulkan validation layer 1.4.341 (Ubuntu 26.04) dereferences
+        # null in its synchronization validation of vkSignalSemaphore once its device's main
+        # queue ran a sparse binding (test_mips) and then submissions of the device and of an
+        # adopted copy of it (test_native), with no validation report before. Layer 1.4.363
+        # (Windows) runs the same calls; COMPUSHADY_SYNC_VALIDATION=0 avoids the crash too.
+        current = compushady.get_current_device()
+        if current.luid:
+            device = compushady.open_device(luid=current.luid)
+        else:
+            device = compushady.open_device(index=[d.name for d in compushady.get_discovered_devices()].index(current.name))
+        self.assertEqual(device.name, current.name)
         timeline = device.create_shared_fence(1)
         self.assertEqual(timeline.value, 1)
         timeline.signal(3)
@@ -177,10 +187,10 @@ class SharedFenceTests(unittest.TestCase):
         self.assertTrue(timeline.wait(5, timeout=10))
         self.assertTrue(twin.wait(5, timeout=10))
         # later work waits on the GPU for a CPU signal
-        up = Buffer(4, HEAP_UPLOAD)
+        up = Buffer(4, HEAP_UPLOAD, device=device)
         up.upload(struct.pack("I", 77))
-        rb = Buffer(4, HEAP_READBACK)
-        command_list = compushady.CommandList()
+        rb = Buffer(4, HEAP_READBACK, device=device)
+        command_list = compushady.CommandList(device=device)
         command_list.copy(up, rb)
         queue.wait_shared(timeline, 6)
         fence = queue.submit(command_list)
