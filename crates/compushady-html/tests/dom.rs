@@ -261,7 +261,10 @@ fn a_scale_that_is_not_finite_and_positive_becomes_one() {
 fn time_never_goes_backwards() {
     let mut page = page(1.0);
     page.update(Duration::from_secs(1));
-    page.update(Duration::ZERO);
+    assert!(
+        !page.update(Duration::ZERO),
+        "an earlier time is the same frame time"
+    );
 }
 
 #[test]
@@ -269,4 +272,71 @@ fn node_handles_can_be_hashed() {
     let page = page(1.0);
     let rows: std::collections::HashSet<_> = page.query_all(".row").unwrap().into_iter().collect();
     assert_eq!(rows.len(), 2);
+}
+
+fn width_of(page: &Page, selector: &str) -> f32 {
+    page.bounds(page.query(selector).unwrap().unwrap())
+        .unwrap()
+        .unwrap()[2]
+}
+
+#[test]
+fn the_frame_a_keyframe_animation_ends_on_is_a_change() {
+    let mut page = Page::new(PageDesc {
+        width: 800,
+        height: 600,
+        scale: 1.0,
+    });
+    page.load_html(
+        "<html><head><style>@keyframes grow { from { width: 10px } to { width: 100px } }\
+#a { position: absolute; height: 10px; width: 50px; animation: grow 1s linear }</style></head>\
+<body><div id='a'></div></body></html>",
+    );
+    page.update(Duration::ZERO);
+    assert!(page.update(Duration::from_millis(990)));
+    assert!(
+        width_of(&page, "#a") > 90.0,
+        "animating, got {}",
+        width_of(&page, "#a")
+    );
+    assert!(
+        page.update(Duration::from_millis(2000)),
+        "the animation ended: back to the base width"
+    );
+    assert_eq!(width_of(&page, "#a"), 50.0);
+    assert!(
+        !page.update(Duration::from_millis(2016)),
+        "nothing changed since"
+    );
+}
+
+#[test]
+fn the_frame_a_transition_ends_on_is_a_change() {
+    let mut page = Page::new(PageDesc {
+        width: 800,
+        height: 600,
+        scale: 1.0,
+    });
+    page.load_html(
+        "<html><body><div id='b' style='position:absolute;height:10px;width:10px;transition:width 1s linear'></div></body></html>",
+    );
+    page.update(Duration::ZERO);
+    let b = page.query("#b").unwrap().unwrap();
+    page.set_style(b, "width", "100px").unwrap();
+    assert!(page.update(Duration::from_millis(16)));
+    assert!(page.update(Duration::from_millis(1000)));
+    assert!(
+        width_of(&page, "#b") < 100.0,
+        "transitioning, got {}",
+        width_of(&page, "#b")
+    );
+    assert!(
+        page.update(Duration::from_millis(2000)),
+        "the transition ended at the final width"
+    );
+    assert_eq!(width_of(&page, "#b"), 100.0);
+    assert!(
+        !page.update(Duration::from_millis(2016)),
+        "nothing changed since"
+    );
 }

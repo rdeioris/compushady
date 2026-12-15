@@ -142,6 +142,9 @@ impl Page {
         // Blitz asks for a redraw when something it did changes what the page looks like:
         // a mutation, hover, focus, typing, scrolling, a resource that arrived.
         let mut changed = self.queue.take_redraw();
+        // The step that ends an animation also stops `is_animating`, and asks no redraw:
+        // that last frame still changes the page.
+        let was_animating = self.doc.is_animating();
         self.step();
         // A step can itself ask for a redraw: a background image fetched while resolving
         // styles only lands with the next `handle_messages`, an event flushed above may have
@@ -157,7 +160,7 @@ impl Page {
             self.step();
             rounds += 1;
         }
-        let changed = changed || self.dirty || self.doc.is_animating();
+        let changed = changed || self.dirty || was_animating || self.doc.is_animating();
         self.dirty = false;
         changed
     }
