@@ -6,7 +6,6 @@ struct Shelf {
     x: u32,
 }
 
-#[allow(dead_code)] // used from Task 5
 /// Rectangles packed in rows inside a `size` x `size` square.
 pub(crate) struct Shelves {
     size: u32,
@@ -14,7 +13,6 @@ pub(crate) struct Shelves {
     next_y: u32,
 }
 
-#[allow(dead_code)] // used from Task 5
 impl Shelves {
     pub(crate) fn new(size: u32) -> Self {
         Self {
