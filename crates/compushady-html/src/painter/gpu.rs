@@ -535,15 +535,29 @@ mod tests {
     use super::*;
     use compushady::ShaderBinaryType;
 
-    /// Both shaders compile for SPIR-V (Vulkan) and MSL (Metal, through SPIRV-Cross), with no
-    /// device: a compiler feature missing from Cargo.toml shows here. wgpu takes the WGSL as is.
+    /// Both shaders compile, with no device, for SPIR-V (Vulkan), MSL on Apple platforms (Metal,
+    /// through SPIRV-Cross) and DXIL (D3D12, through naga's HLSL and DXC) when a DXC library is
+    /// already there (`dxc::available` only loads one; nothing is downloaded at run time). A
+    /// compiler feature missing from Cargo.toml shows here. wgpu takes the WGSL as is.
     #[test]
     fn the_shaders_compile() {
+        let mut targets = vec![ShaderBinaryType::Spirv];
+        if cfg!(target_vendor = "apple") {
+            targets.push(ShaderBinaryType::Msl);
+        }
+        if shaders::dxc::available() {
+            println!("the_shaders_compile: DXC found, compiling DXIL");
+            targets.push(ShaderBinaryType::Dxil);
+        } else {
+            println!("the_shaders_compile: no DXC library, DXIL skipped");
+        }
         for (source, name) in [(MASK_WGSL, "mask"), (PAGE_WGSL, "page")] {
             for entry in ["vs", "ps"] {
-                for target in [ShaderBinaryType::Spirv, ShaderBinaryType::Msl] {
-                    shaders::compile_wgsl(source, entry, target)
+                for &target in &targets {
+                    let blob = shaders::compile_wgsl(source, entry, target)
                         .unwrap_or_else(|e| panic!("{name} {entry} {target:?}: {e}"));
+                    assert!(!blob.code.is_empty(), "{name} {entry} {target:?}: empty");
+                    println!("{name} {entry} {target:?}: {} bytes", blob.code.len());
                 }
             }
         }
