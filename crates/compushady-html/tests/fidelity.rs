@@ -10,6 +10,11 @@ use gpu_common::{clean, devices, read, target};
 
 const BASE: &str = "<style>html,body{margin:0;background:#101820}div{position:absolute}</style>";
 const SIZE: (u32, u32) = (256, 192);
+/// The page background of `BASE`, opaque #101820.
+const BACKGROUND: [u8; 4] = [0x10, 0x18, 0x20, 0xff];
+/// Every document paints at least this many pixels other than the background in the
+/// reference, so a document whose CSS both painters ignore cannot pass.
+const PAINTED: usize = 500;
 
 struct Difference {
     max: u8,
@@ -73,6 +78,16 @@ fn compare(name: &str, body: &str, scale: f32, max: u8, mean: f64, far: usize) {
         )
         .unwrap();
         let gpu = read(&device, &texture);
+        assert_eq!(
+            gpu.len(),
+            reference.len(),
+            "{backend:?} {name}: image sizes"
+        );
+        let painted = reference.chunks(4).filter(|p| *p != BACKGROUND).count();
+        assert!(
+            painted >= PAINTED,
+            "{backend:?} {name}: the reference paints only {painted} pixels"
+        );
         let d = difference(&gpu, &reference, SIZE.0);
         println!(
             "fidelity: {backend:?} {name}: max {} mean {:.3} far {} worst at {:?}",
@@ -165,13 +180,14 @@ fn clips() {
 fn paths() {
     // The CSS triangle, an ellipse and dashes: none is a rectangle or a round-cornered box.
     // Blitz clips each dashed side to its corner trapezoid, a path clip this stage does not
-    // draw, so only the top and bottom are dashed: with no side borders those clips are
-    // rectangles.
+    // draw, so each box is dashed on two opposite sides only (horizontal dashes on one,
+    // vertical on the other): with no adjacent side borders those clips are rectangles.
     compare(
         "paths",
         "<div style='left:20px;top:20px;width:0;height:0;border-left:50px solid transparent;border-right:50px solid transparent;border-bottom:80px solid #e04040'></div>\
          <div style='left:140px;top:30px;width:100px;height:50px;background:#40c0ff;border-radius:50%'></div>\
-         <div style='left:20px;top:120px;width:200px;height:40px;border-top:3px dashed #ffd040;border-bottom:3px dashed #ffd040'></div>",
+         <div style='left:20px;top:120px;width:200px;height:40px;border-top:3px dashed #ffd040;border-bottom:3px dashed #ffd040'></div>\
+         <div style='left:232px;top:100px;width:12px;height:80px;border-left:3px dashed #40c060;border-right:3px dashed #40c060'></div>",
         1.0,
         48,
         0.3,
@@ -181,6 +197,7 @@ fn paths() {
 
 #[test]
 fn text() {
+    // Measured: max 2, mean 0.060 (Linux) / 0.048 (macOS), far 0: rounding only.
     compare(
         "text",
         "<div style='left:8px;top:8px;color:#fff;font-size:32px'>Speed 312 km/h</div>\
@@ -188,21 +205,22 @@ fn text() {
          <div style='left:8px;top:90px;color:#ffd040;font-size:11px;font-weight:bold'>ALT 10400 ft / HDG 271 / FUEL 62%</div>\
          <div style='left:8px;top:120px;color:#e04040;font-size:48px;font-style:italic'>Agy</div>",
         1.0,
-        96,
-        1.0,
-        60,
+        8,
+        0.1,
+        0,
     );
 }
 
 #[test]
 fn scale_two() {
+    // Measured: max 54, mean 0.072, far 20, all on the arcs of the 12 px (6 CSS px) corners.
     compare(
         "scale2",
         "<div style='left:5px;top:5px;width:50px;height:30px;background:#e04040;border-radius:6px;border:2px solid #fff'></div>\
          <div style='left:5px;top:45px;color:#fff;font-size:16px'>Scale 2.0</div>",
         2.0,
-        96,
-        0.6,
-        30,
+        60,
+        0.1,
+        24,
     );
 }
