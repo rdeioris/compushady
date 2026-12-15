@@ -46,18 +46,80 @@ pub struct DrawDesc {
     pub clear: Option<[f32; 4]>,
 }
 
+/// The mask cache, and how much of the last repaint has reached a command list. Kept apart
+/// from the GPU so the bookkeeping is tested without a device.
+struct Pending {
+    masks: MaskCache,
+    /// Instance and segment floats staged by the last repaint and not recorded yet.
+    staged: Option<(usize, usize)>,
+    /// Masks were added to the cache since the last repaint that was recorded: they may never
+    /// reach the atlas (the repaint failed, or its `draw` or submission did).
+    uncommitted: bool,
+}
+
+impl Pending {
+    fn new(atlas_size: u32) -> Self {
+        Self {
+            masks: MaskCache::new(atlas_size),
+            staged: None,
+            uncommitted: false,
+        }
+    }
+
+    /// Forgets every mask; the atlas is cleared at the next mask pass.
+    fn forget_masks(&mut self) {
+        let size = self.masks.size();
+        self.masks.reset(size);
+    }
+
+    /// Before a repaint builds the scene. Masks of an earlier repaint that was never recorded
+    /// are in the cache but maybe not in the atlas: they are all made again.
+    fn begin_repaint(&mut self) {
+        if self.uncommitted {
+            self.forget_masks();
+        }
+        self.uncommitted = true;
+        self.staged = None;
+    }
+
+    /// A repaint stopped with an error: the masks it added will not be drawn.
+    fn repaint_failed(&mut self) {
+        self.forget_masks();
+        self.staged = None;
+    }
+
+    /// What the next `record` copies, and whether it clears the atlas.
+    fn to_record(&self) -> (Option<(usize, usize)>, bool) {
+        (self.staged, self.masks.fresh)
+    }
+
+    /// `record` put the copies and the mask pass in a command list.
+    fn recorded(&mut self) {
+        self.staged = None;
+        self.masks.fresh = false;
+        self.uncommitted = false;
+    }
+
+    /// A list that `recorded` was about failed to submit or to finish: it may or may not have
+    /// run, so its copies and mask draws cannot simply be recorded again (the atlas adds, and
+    /// would count them twice). Every mask is forgotten; the caller paints the page again.
+    fn list_lost(&mut self) {
+        self.forget_masks();
+        self.staged = None;
+        self.uncommitted = false;
+    }
+}
+
 /// A page drawn by the GPU. It derefs to [`Page`] for the document, input and events.
 pub struct HtmlView {
     page: Page,
     gpu: Gpu,
-    masks: MaskCache,
+    pending: Pending,
     warned: Warned,
     instances: Vec<f32>,
     count: u32,
     /// The page revision the instances were built from.
     painted: Option<u64>,
-    /// Instance and segment floats staged by the last repaint and not copied to the GPU yet.
-    staged: Option<(usize, usize)>,
 }
 
 impl HtmlView {
@@ -71,47 +133,44 @@ impl HtmlView {
         let gpu = Gpu::new(device, desc.atlas_size, desc.white_scale)?;
         Ok(Self {
             page,
-            masks: MaskCache::new(gpu.atlas_size()),
+            pending: Pending::new(gpu.atlas_size()),
             gpu,
             warned: Warned::default(),
             instances: Vec::new(),
             count: 0,
             painted: None,
-            staged: None,
         })
     }
 
     /// Paints the page again; makes the atlas empty or larger when the masks do not fit.
     fn repaint(&mut self) -> Result<()> {
-        // A repaint whose segments never reached a command list (its `draw` failed): its masks
-        // are in the cache but not in the atlas, so make every mask again.
-        if self.staged.is_some() {
-            let size = self.masks.size();
-            self.masks.reset(size);
+        self.pending.begin_repaint();
+        let result = self.paint_and_upload();
+        if result.is_err() {
+            // Nothing staged: draw nothing until a repaint succeeds.
+            self.pending.repaint_failed();
+            self.instances.clear();
+            self.count = 0;
         }
+        result
+    }
+
+    fn paint_and_upload(&mut self) -> Result<()> {
+        let masks = &mut self.pending.masks;
         let mut just_reset = false;
         loop {
-            self.masks.begin_frame();
+            masks.begin_frame();
             self.instances.clear();
-            self.count = scene::build(
-                &mut self.page,
-                &mut self.masks,
-                &mut self.warned,
-                &mut self.instances,
-            );
-            if !self.masks.overflow {
+            self.count = scene::build(&mut self.page, masks, &mut self.warned, &mut self.instances);
+            if !masks.overflow {
                 break;
             }
             // First make room by forgetting old masks; if an empty atlas is still too small,
             // grow it, up to the largest the device takes.
-            let mut size = self.masks.size();
+            let mut size = masks.size();
             if just_reset {
                 let max = self.gpu.max_atlas_size();
                 if size >= max {
-                    // Nothing was staged: the instances refer to masks that are not there.
-                    self.instances.clear();
-                    self.count = 0;
-                    self.masks.reset(size);
                     return Err(compushady::Error::Value(
                         "the page needs more glyph and path masks than the largest atlas holds"
                             .into(),
@@ -121,11 +180,11 @@ impl HtmlView {
                 size = size.saturating_mul(2).min(max);
                 self.gpu.resize_atlas(size)?;
             }
-            self.masks.reset(size);
+            masks.reset(size);
             just_reset = true;
         }
-        self.gpu.upload(&self.instances, &self.masks.segments)?;
-        self.staged = Some((self.instances.len(), self.masks.segments.len()));
+        self.gpu.upload(&self.instances, &masks.segments)?;
+        self.pending.staged = Some((self.instances.len(), masks.segments.len()));
         self.painted = Some(self.page.revision());
         Ok(())
     }
@@ -136,23 +195,29 @@ impl HtmlView {
     ///
     /// `target` is a 2D render target in `R8G8B8A8_UNORM`, `B8G8R8A8_UNORM`, one of their sRGB
     /// variants, or `R16G16B16A16_FLOAT`. The page is blended over it with premultiplied alpha.
+    ///
+    /// Submit `list`, and the lists of earlier draws, in the order they were drawn. A draw that
+    /// repaints (the page changed since the last draw) writes one of three staging buffers
+    /// that its list copies from on the GPU, so at most three repainting lists may be pending:
+    /// before a draw that repaints, the list of the draw that repainted three repaints earlier
+    /// must have finished on the GPU (wait for its submission). Draws without a change write
+    /// nothing and do not count. [`render_to`](Self::render_to) waits, so it needs no care.
     pub fn draw(&mut self, list: &mut CommandList, target: &Texture, desc: DrawDesc) -> Result<()> {
         // Nothing is laid out before the first update that reported a change.
         if self.page.revision() != 0 && self.painted != Some(self.page.revision()) {
             self.repaint()?;
         }
+        let (staged, clear_atlas) = self.pending.to_record();
         self.gpu.record(
             list,
             target,
             [desc.x, desc.y],
             desc.clear,
             self.count,
-            self.staged,
-            self.masks.fresh,
+            staged,
+            clear_atlas,
         )?;
-        // Recorded: the copies and the atlas clear are in `list` now.
-        self.staged = None;
-        self.masks.fresh = false;
+        self.pending.recorded();
         Ok(())
     }
 
@@ -161,8 +226,16 @@ impl HtmlView {
         let device = self.gpu.device().clone();
         let mut list = device.create_command_list()?;
         self.draw(&mut list, target, desc)?;
-        device.submit(list)?.wait()?;
-        Ok(())
+        let done = match device.submit(list) {
+            Ok(submission) => submission.wait(),
+            Err(e) => Err(e),
+        };
+        if done.is_err() {
+            // The next draw paints the page and its masks again.
+            self.pending.list_lost();
+            self.painted = None;
+        }
+        Ok(done?)
     }
 }
 
@@ -177,5 +250,96 @@ impl Deref for HtmlView {
 impl DerefMut for HtmlView {
     fn deref_mut(&mut self) -> &mut Page {
         &mut self.page
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kurbo::Shape;
+
+    use super::*;
+    use crate::painter::masks::{self, Key};
+
+    /// What a repaint does to the cache: adds one mask, and stages it.
+    fn paint_one_mask(pending: &mut Pending) -> Key {
+        let polygons = masks::polygons(&kurbo::Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1));
+        let bounds = masks::bounds(&polygons).unwrap();
+        let key = Key::Path {
+            hash: 7,
+            width: 12,
+            height: 12,
+            even_odd: false,
+        };
+        pending.begin_repaint();
+        pending.masks.begin_frame();
+        pending
+            .masks
+            .insert(key.clone(), &polygons, bounds, [0, 0])
+            .unwrap();
+        pending.staged = Some((36, pending.masks.segments.len()));
+        key
+    }
+
+    #[test]
+    fn a_recorded_repaint_keeps_its_masks() {
+        let mut pending = Pending::new(64);
+        let key = paint_one_mask(&mut pending);
+        let (staged, clear) = pending.to_record();
+        assert!(
+            staged.is_some() && clear,
+            "the first record copies and clears the atlas"
+        );
+        pending.recorded();
+        assert_eq!(
+            pending.to_record(),
+            (None, false),
+            "a redraw copies nothing"
+        );
+        pending.begin_repaint();
+        assert!(
+            pending.masks.get(&key).is_some(),
+            "the atlas has the mask: kept"
+        );
+        assert!(!pending.masks.fresh);
+    }
+
+    #[test]
+    fn a_repaint_that_was_never_recorded_makes_every_mask_again() {
+        let mut pending = Pending::new(64);
+        pending.recorded();
+        // Its draw failed (or the caller never recorded it): the next repaint starts over.
+        let key = paint_one_mask(&mut pending);
+        pending.begin_repaint();
+        assert!(pending.masks.get(&key).is_none());
+        assert!(
+            pending.masks.fresh,
+            "the atlas is cleared at the next mask pass"
+        );
+        assert_eq!(pending.staged, None);
+    }
+
+    #[test]
+    fn a_failed_repaint_forgets_its_masks() {
+        let mut pending = Pending::new(64);
+        pending.recorded();
+        // The masks went into the cache, then the upload (or an atlas resize) failed.
+        let key = paint_one_mask(&mut pending);
+        pending.repaint_failed();
+        assert!(pending.masks.get(&key).is_none());
+        assert_eq!(pending.to_record(), (None, true));
+    }
+
+    #[test]
+    fn a_lost_list_forgets_its_masks() {
+        let mut pending = Pending::new(64);
+        let key = paint_one_mask(&mut pending);
+        pending.recorded();
+        // The submission failed: it may or may not have run.
+        pending.list_lost();
+        assert!(pending.masks.get(&key).is_none());
+        assert_eq!(pending.to_record(), (None, true));
+        // The repaint that follows does not throw away what it makes itself.
+        let key = paint_one_mask(&mut pending);
+        assert!(pending.masks.get(&key).is_some());
     }
 }

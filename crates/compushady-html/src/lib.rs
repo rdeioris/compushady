@@ -7,6 +7,12 @@
 //! [`HtmlView::draw`] records the page into a compushady command list (or
 //! [`HtmlView::render_to`] draws it at once). A command list that `draw` recorded into must
 //! be submitted, in order, since it carries the buffer copies and mask draws of that repaint.
+//!
+//! At most three repaints may be pending on the GPU. A `draw` repaints when the page changed
+//! since the last one, and its list then copies from one of three staging buffers that the
+//! CPU rewrites in turn: before a draw that repaints, wait for the submission of the list
+//! drawn three repaints earlier. Draws without a change write nothing and do not count;
+//! `render_to` waits for its own list.
 
 mod dom;
 mod events;
