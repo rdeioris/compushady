@@ -1,0 +1,24 @@
+//! HTML/CSS for compushady, through [Blitz](https://github.com/DioxusLabs/blitz).
+//!
+//! [`Page`] is the headless part: it loads a document, changes it, takes input and reports
+//! events. It needs no GPU. No JavaScript runs and nothing is fetched from the network.
+
+mod dom;
+mod page;
+
+pub use dom::NodeHandle;
+pub use page::{Page, PageDesc};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid selector: {0}")]
+    Selector(String),
+    #[error("the node belongs to a document that was replaced")]
+    StaleNode,
+    #[error("the node is not an element")]
+    NotElement,
+    #[error("resource: {0}")]
+    Resource(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
