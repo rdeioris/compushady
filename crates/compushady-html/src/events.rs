@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use blitz_dom::{Document, EventDriver, EventHandler, LocalName, NodeId};
 use blitz_traits::events::{
-    BlitzKeyEvent, BlitzPointerEvent, KeyState, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent, DomEvent, DomEventData, EventState, MouseEventButton, MouseEventButtons, PointerCoords,
+    BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent, DomEvent,
+    DomEventData, EventState, KeyState, MouseEventButton, MouseEventButtons, PointerCoords,
     UiEvent, UiEventData,
 };
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
@@ -22,9 +23,16 @@ use crate::{NodeHandle, Page};
 pub enum HtmlEvent {
     /// A click. `id` is the `id` attribute of the clicked element or of its nearest ancestor
     /// that has one.
-    Click { node: NodeHandle, id: Option<String> },
+    Click {
+        node: NodeHandle,
+        id: Option<String>,
+    },
     /// A form control changed: the text of a text field, `"true"`/`"false"` for a checkbox.
-    Input { node: NodeHandle, id: Option<String>, value: String },
+    Input {
+        node: NodeHandle,
+        id: Option<String>,
+        value: String,
+    },
     /// A link was clicked or a form submitted. The page loads nothing: the host decides.
     Navigate { url: String, method: String },
     /// The pointer should look like this now (`None`: hidden).
@@ -42,7 +50,11 @@ pub(crate) struct EventQueue {
 
 impl EventQueue {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self { events: Mutex::new(Vec::new()), cursor: Mutex::new(Some(CursorIcon::Default)), redraw: AtomicBool::new(false) })
+        Arc::new(Self {
+            events: Mutex::new(Vec::new()),
+            cursor: Mutex::new(Some(CursorIcon::Default)),
+            redraw: AtomicBool::new(false),
+        })
     }
 
     fn push(&self, event: HtmlEvent) {
@@ -56,7 +68,10 @@ impl EventQueue {
     /// Drop the events of a replaced document. Cursor changes stay: the cursor memo says the
     /// host was told, and the pointer still looks that way until the new document says otherwise.
     pub(crate) fn clear_document_events(&self) {
-        self.events.lock().unwrap().retain(|e| matches!(e, HtmlEvent::Cursor(_)));
+        self.events
+            .lock()
+            .unwrap()
+            .retain(|e| matches!(e, HtmlEvent::Cursor(_)));
     }
 
     /// Whether a redraw was requested since the last `take_redraw`.
@@ -72,7 +87,10 @@ impl EventQueue {
 
 impl NavigationProvider for EventQueue {
     fn navigate_to(&self, options: NavigationOptions) {
-        self.push(HtmlEvent::Navigate { url: options.url.to_string(), method: options.method.to_string() });
+        self.push(HtmlEvent::Navigate {
+            url: options.url.to_string(),
+            method: options.method.to_string(),
+        });
     }
 }
 
@@ -97,16 +115,33 @@ struct Collector<'a> {
 }
 
 impl EventHandler for Collector<'_> {
-    fn handle_event(&mut self, chain: &[NodeId], event: &mut DomEvent, doc: &mut dyn Document, _state: &mut EventState) {
-        let node = NodeHandle { id: event.target, generation: self.generation };
+    fn handle_event(
+        &mut self,
+        chain: &[NodeId],
+        event: &mut DomEvent,
+        doc: &mut dyn Document,
+        _state: &mut EventState,
+    ) {
+        let node = NodeHandle {
+            id: event.target,
+            generation: self.generation,
+        };
         let id = || {
             let doc = doc.inner();
             // The chain is the target followed by its ancestors.
-            chain.iter().find_map(|n| doc.get_node(*n)?.attr(LocalName::from("id")).map(str::to_string))
+            chain.iter().find_map(|n| {
+                doc.get_node(*n)?
+                    .attr(LocalName::from("id"))
+                    .map(str::to_string)
+            })
         };
         match &event.data {
             DomEventData::Click(_) => self.queue.push(HtmlEvent::Click { node, id: id() }),
-            DomEventData::Input(input) => self.queue.push(HtmlEvent::Input { node, id: id(), value: input.value.clone() }),
+            DomEventData::Input(input) => self.queue.push(HtmlEvent::Input {
+                node,
+                id: id(),
+                value: input.value.clone(),
+            }),
             _ => {}
         }
     }
@@ -126,7 +161,14 @@ impl Page {
     /// View pixels to the CSS pixels Blitz works in.
     pub(crate) fn coords(&self, x: f32, y: f32) -> PointerCoords {
         let (x, y) = (x / self.desc.scale, y / self.desc.scale);
-        PointerCoords { page_x: x, page_y: y, screen_x: x, screen_y: y, client_x: x, client_y: y }
+        PointerCoords {
+            page_x: x,
+            page_y: y,
+            screen_x: x,
+            screen_y: y,
+            client_x: x,
+            client_y: y,
+        }
     }
 
     fn pointer(&self, x: f32, y: f32, button: MouseEventButton) -> BlitzPointerEvent {
@@ -147,7 +189,10 @@ impl Page {
     /// is queued by the pointer release). Blitz asks for a redraw when hover, focus, scrolling
     /// or a text field change what the page looks like; `update` reports that.
     pub(crate) fn dispatch(&mut self, data: UiEventData) {
-        let handler = Collector { queue: &self.queue, generation: self.generation };
+        let handler = Collector {
+            queue: &self.queue,
+            generation: self.generation,
+        };
         let mut driver = EventDriver::new(&mut self.doc, handler);
         driver.handle_ui_event(UiEvent::new(data, self.now));
         driver.flush_pending_events();
@@ -155,7 +200,10 @@ impl Page {
 
     /// Dispatch the events the document queued for itself.
     pub(crate) fn flush_events(&mut self) {
-        let handler = Collector { queue: &self.queue, generation: self.generation };
+        let handler = Collector {
+            queue: &self.queue,
+            generation: self.generation,
+        };
         EventDriver::new(&mut self.doc, handler).flush_pending_events();
     }
 
@@ -210,7 +258,13 @@ impl Page {
         self.dispatch(UiEventData::Wheel(event));
     }
 
-    fn key_event(key: Key, code: Code, pressed: bool, modifiers: Modifiers, text: Option<&str>) -> BlitzKeyEvent {
+    fn key_event(
+        key: Key,
+        code: Code,
+        pressed: bool,
+        modifiers: Modifiers,
+        text: Option<&str>,
+    ) -> BlitzKeyEvent {
         BlitzKeyEvent {
             key,
             code,
@@ -218,7 +272,11 @@ impl Page {
             location: Location::Standard,
             is_auto_repeating: false,
             is_composing: false,
-            state: if pressed { KeyState::Pressed } else { KeyState::Released },
+            state: if pressed {
+                KeyState::Pressed
+            } else {
+                KeyState::Released
+            },
             text: text.map(Into::into),
         }
     }
@@ -227,7 +285,11 @@ impl Page {
     /// Printable characters go through [`Page::text_input`].
     pub fn key(&mut self, key: Key, code: Code, pressed: bool, modifiers: Modifiers) {
         let event = Self::key_event(key, code, pressed, modifiers, None);
-        self.dispatch(if pressed { UiEventData::KeyDown(event) } else { UiEventData::KeyUp(event) });
+        self.dispatch(if pressed {
+            UiEventData::KeyDown(event)
+        } else {
+            UiEventData::KeyUp(event)
+        });
         // Not shown to ask for a redraw for everything a key can do, so always a change.
         self.dirty = true;
     }
@@ -235,7 +297,13 @@ impl Page {
     /// Typed text, for the focused element.
     pub fn text_input(&mut self, text: &str) {
         let key = Key::Character(text.into());
-        let down = Self::key_event(key.clone(), Code::Unidentified, true, Modifiers::empty(), Some(text));
+        let down = Self::key_event(
+            key.clone(),
+            Code::Unidentified,
+            true,
+            Modifiers::empty(),
+            Some(text),
+        );
         self.dispatch(UiEventData::KeyDown(down));
         let up = Self::key_event(key, Code::Unidentified, false, Modifiers::empty(), None);
         self.dispatch(UiEventData::KeyUp(up));

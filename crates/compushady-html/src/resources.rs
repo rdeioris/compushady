@@ -23,7 +23,11 @@ pub(crate) struct LocalNet {
 
 impl LocalNet {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self { base: Mutex::new(Url::parse(VIRTUAL_BASE).unwrap()), dir: Mutex::new(None), files: Mutex::new(HashMap::new()) })
+        Arc::new(Self {
+            base: Mutex::new(Url::parse(VIRTUAL_BASE).unwrap()),
+            dir: Mutex::new(None),
+            files: Mutex::new(HashMap::new()),
+        })
     }
 
     pub(crate) fn base_url(&self) -> String {
@@ -31,13 +35,20 @@ impl LocalNet {
     }
 
     pub(crate) fn register(&self, name: &str, bytes: Vec<u8>) {
-        self.files.lock().unwrap().insert(name.to_string(), Bytes::from(bytes));
+        self.files
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), Bytes::from(bytes));
     }
 
     pub(crate) fn set_base_dir(&self, dir: &Path) -> Result<()> {
-        let canonical = dir.canonicalize().map_err(|e| Error::Resource(format!("{}: {e}", dir.display())))?;
-        let absolute = std::path::absolute(dir).map_err(|e| Error::Resource(format!("{}: {e}", dir.display())))?;
-        let url = Url::from_directory_path(&absolute).map_err(|_| Error::Resource(format!("{}: not a directory path", dir.display())))?;
+        let canonical = dir
+            .canonicalize()
+            .map_err(|e| Error::Resource(format!("{}: {e}", dir.display())))?;
+        let absolute = std::path::absolute(dir)
+            .map_err(|e| Error::Resource(format!("{}: {e}", dir.display())))?;
+        let url = Url::from_directory_path(&absolute)
+            .map_err(|_| Error::Resource(format!("{}: not a directory path", dir.display())))?;
         *self.base.lock().unwrap() = url;
         *self.dir.lock().unwrap() = Some(canonical);
         Ok(())
@@ -51,22 +62,35 @@ impl LocalNet {
         }
         match url.scheme() {
             "data" => {
-                let data = data_url::DataUrl::process(url.as_str()).map_err(|e| format!("{e:?}"))?;
+                let data =
+                    data_url::DataUrl::process(url.as_str()).map_err(|e| format!("{e:?}"))?;
                 let (body, _) = data.decode_to_vec().map_err(|e| format!("{e:?}"))?;
                 Ok(Bytes::from(body))
             }
             "file" => {
                 // A host makes Windows open `\\host\share` over the network, even just to canonicalize.
-                if url.host_str().is_some_and(|h| !h.is_empty() && h != "localhost") {
+                if url
+                    .host_str()
+                    .is_some_and(|h| !h.is_empty() && h != "localhost")
+                {
                     return Err("file URLs with a host are not loaded".to_string());
                 }
-                let dir = self.dir.lock().unwrap().clone().ok_or("no base directory is set")?;
-                let path = url.to_file_path().map_err(|_| "not a file path".to_string())?;
+                let dir = self
+                    .dir
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or("no base directory is set")?;
+                let path = url
+                    .to_file_path()
+                    .map_err(|_| "not a file path".to_string())?;
                 let path = path.canonicalize().map_err(|e| e.to_string())?;
                 if !path.starts_with(&dir) {
                     return Err("outside the base directory".to_string());
                 }
-                std::fs::read(&path).map(Bytes::from).map_err(|e| e.to_string())
+                std::fs::read(&path)
+                    .map(Bytes::from)
+                    .map_err(|e| e.to_string())
             }
             other => Err(format!("{other}: URLs are not loaded")),
         }
@@ -92,7 +116,8 @@ pub(crate) fn font_context(fonts: &[Vec<u8>]) -> Option<FontContext> {
     let mut ctx = FontContext::default();
     for font in fonts {
         let decoded = blitz_dom::decode_font_bytes(font).into_owned();
-        ctx.collection.register_fonts(Blob::new(Arc::new(decoded) as _), None);
+        ctx.collection
+            .register_fonts(Blob::new(Arc::new(decoded) as _), None);
     }
     Some(ctx)
 }
@@ -139,7 +164,9 @@ mod tests {
         assert_eq!(net.load(&url).unwrap_err(), REFUSED);
 
         let base = net.base.lock().unwrap().clone();
-        let relative = base.join("//compushady-html-no-such-host.invalid/share/x.css").unwrap();
+        let relative = base
+            .join("//compushady-html-no-such-host.invalid/share/x.css")
+            .unwrap();
         assert_eq!(net.load(&relative).unwrap_err(), REFUSED);
     }
 }

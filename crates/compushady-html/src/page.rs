@@ -22,7 +22,11 @@ pub struct PageDesc {
 
 impl Default for PageDesc {
     fn default() -> Self {
-        Self { width: 1280, height: 720, scale: 1.0 }
+        Self {
+            width: 1280,
+            height: 720,
+            scale: 1.0,
+        }
     }
 }
 
@@ -44,14 +48,24 @@ pub struct Page {
 
 /// `scale`, or 1.0 when it is not finite and greater than zero (Blitz panics on those).
 fn sane_scale(scale: f32) -> f32 {
-    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 pub(crate) fn viewport(desc: &PageDesc) -> Viewport {
     Viewport::new(desc.width, desc.height, desc.scale, ColorScheme::Light)
 }
 
-pub(crate) fn make_doc(html: &str, desc: &PageDesc, net: &Arc<LocalNet>, fonts: &[Vec<u8>], queue: &Arc<EventQueue>) -> HtmlDocument {
+pub(crate) fn make_doc(
+    html: &str,
+    desc: &PageDesc,
+    net: &Arc<LocalNet>,
+    fonts: &[Vec<u8>],
+    queue: &Arc<EventQueue>,
+) -> HtmlDocument {
     HtmlDocument::from_html(
         html,
         DocumentConfig {
@@ -74,7 +88,10 @@ const MAX_EXTRA_STEPS: u32 = 3;
 impl Page {
     /// An empty page. A `desc.scale` that is not finite and greater than zero becomes 1.0.
     pub fn new(desc: PageDesc) -> Self {
-        let desc = PageDesc { scale: sane_scale(desc.scale), ..desc };
+        let desc = PageDesc {
+            scale: sane_scale(desc.scale),
+            ..desc
+        };
         let net = LocalNet::new();
         let queue = EventQueue::new();
         Self {
@@ -107,7 +124,11 @@ impl Page {
     /// Change the size in pixels and the scale. The document is kept and laid out again.
     /// A `scale` that is not finite and greater than zero becomes 1.0.
     pub fn resize(&mut self, width: u32, height: u32, scale: f32) {
-        self.desc = PageDesc { width, height, scale: sane_scale(scale) };
+        self.desc = PageDesc {
+            width,
+            height,
+            scale: sane_scale(scale),
+        };
         self.doc.set_viewport(viewport(&self.desc));
         self.dirty = true;
     }
@@ -163,7 +184,13 @@ mod tests {
         assert!(page.update(Duration::ZERO));
         assert!(!page.update(Duration::from_millis(16)));
         page.queue.request_redraw();
-        assert!(page.update(Duration::from_millis(32)), "Blitz asked for a redraw");
-        assert!(!page.update(Duration::from_millis(48)), "the request was consumed");
+        assert!(
+            page.update(Duration::from_millis(32)),
+            "Blitz asked for a redraw"
+        );
+        assert!(
+            !page.update(Duration::from_millis(48)),
+            "the request was consumed"
+        );
     }
 }

@@ -11,7 +11,10 @@ pub struct NodeHandle {
 
 impl Page {
     pub(crate) fn handle(&self, id: NodeId) -> NodeHandle {
-        NodeHandle { id, generation: self.generation }
+        NodeHandle {
+            id,
+            generation: self.generation,
+        }
     }
 
     pub(crate) fn check(&self, node: NodeHandle) -> Result<NodeId> {
@@ -23,20 +26,30 @@ impl Page {
 
     /// The first element matching a CSS selector.
     pub fn query(&self, selector: &str) -> Result<Option<NodeHandle>> {
-        let id = self.doc.query_selector(selector).map_err(|e| Error::Selector(format!("{selector}: {e:?}")))?;
+        let id = self
+            .doc
+            .query_selector(selector)
+            .map_err(|e| Error::Selector(format!("{selector}: {e:?}")))?;
         Ok(id.map(|id| self.handle(id)))
     }
 
     /// Every element matching a CSS selector, in document order.
     pub fn query_all(&self, selector: &str) -> Result<Vec<NodeHandle>> {
-        let ids = self.doc.query_selector_all(selector).map_err(|e| Error::Selector(format!("{selector}: {e:?}")))?;
+        let ids = self
+            .doc
+            .query_selector_all(selector)
+            .map_err(|e| Error::Selector(format!("{selector}: {e:?}")))?;
         Ok(ids.into_iter().map(|id| self.handle(id)).collect())
     }
 
     /// The text inside a node (`textContent`).
     pub fn text(&self, node: NodeHandle) -> Result<String> {
         let id = self.check(node)?;
-        Ok(self.doc.get_node(id).ok_or(Error::StaleNode)?.text_content())
+        Ok(self
+            .doc
+            .get_node(id)
+            .ok_or(Error::StaleNode)?
+            .text_content())
     }
 
     pub fn attribute(&self, node: NodeHandle, name: &str) -> Result<Option<String>> {
@@ -53,7 +66,14 @@ impl Page {
     pub fn bounds(&self, node: NodeHandle) -> Result<Option<[f32; 4]>> {
         let id = self.check(node)?;
         let s = self.desc.scale as f64;
-        Ok(self.doc.get_client_bounding_rect(id).map(|r| [(r.x * s) as f32, (r.y * s) as f32, (r.width * s) as f32, (r.height * s) as f32]))
+        Ok(self.doc.get_client_bounding_rect(id).map(|r| {
+            [
+                (r.x * s) as f32,
+                (r.y * s) as f32,
+                (r.width * s) as f32,
+                (r.height * s) as f32,
+            ]
+        }))
     }
 }
 
@@ -75,7 +95,11 @@ impl Page {
     pub fn set_text(&mut self, node: NodeHandle, text: &str) -> Result<()> {
         let id = self.check(node)?;
         let n = self.doc.get_node(id).ok_or(Error::StaleNode)?;
-        let is_text = |id: NodeId| self.doc.get_node(id).is_some_and(|n| matches!(n.data, NodeData::Text(_)));
+        let is_text = |id: NodeId| {
+            self.doc
+                .get_node(id)
+                .is_some_and(|n| matches!(n.data, NodeData::Text(_)))
+        };
         let target = if is_text(id) {
             Some(id)
         } else if n.children.len() == 1 && is_text(n.children[0]) {

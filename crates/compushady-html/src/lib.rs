@@ -10,12 +10,12 @@ mod page;
 mod reference;
 mod resources;
 
-pub use dom::NodeHandle;
-pub use page::{Page, PageDesc};
 pub use blitz_traits::events::MouseEventButton as PointerButton;
 pub use cursor_icon::CursorIcon;
-pub use keyboard_types::{Code, Key, Modifiers};
+pub use dom::NodeHandle;
 pub use events::HtmlEvent;
+pub use keyboard_types::{Code, Key, Modifiers};
+pub use page::{Page, PageDesc};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

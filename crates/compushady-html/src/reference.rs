@@ -13,7 +13,10 @@ impl Page {
         let mut buffer = vec![0u8; width as usize * height as usize * 4];
         let mut renderer = VelloCpuImageRenderer::new(width, height);
         let doc = &mut *self.doc;
-        renderer.render(|scene| blitz_paint::paint_scene(scene, doc, scale, width, height, 0, 0), &mut buffer);
+        renderer.render(
+            |scene| blitz_paint::paint_scene(scene, doc, scale, width, height, 0, 0),
+            &mut buffer,
+        );
         buffer
     }
 }

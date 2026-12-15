@@ -9,7 +9,11 @@ const HTML: &str = "<html><body style='margin:0'>\
 </body></html>";
 
 fn page(scale: f32) -> Page {
-    let mut page = Page::new(PageDesc { width: (800.0 * scale) as u32, height: (600.0 * scale) as u32, scale });
+    let mut page = Page::new(PageDesc {
+        width: (800.0 * scale) as u32,
+        height: (600.0 * scale) as u32,
+        scale,
+    });
     page.load_html(HTML);
     page.update(Duration::ZERO);
     page.poll_events();
@@ -24,14 +28,24 @@ fn click(page: &mut Page, x: f32, y: f32) -> Vec<HtmlEvent> {
 }
 
 fn clicked_ids(events: &[HtmlEvent]) -> Vec<Option<&str>> {
-    events.iter().filter_map(|e| match e { HtmlEvent::Click { id, .. } => Some(id.as_deref()), _ => None }).collect()
+    events
+        .iter()
+        .filter_map(|e| match e {
+            HtmlEvent::Click { id, .. } => Some(id.as_deref()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
 fn clicking_a_button_reports_its_id() {
     let mut page = page(1.0);
     let events = click(&mut page, 30.0, 30.0);
-    assert_eq!(clicked_ids(&events), [Some("go")], "the span inside the button resolves to the button's id");
+    assert_eq!(
+        clicked_ids(&events),
+        [Some("go")],
+        "the span inside the button resolves to the button's id"
+    );
 }
 
 #[test]
@@ -45,22 +59,41 @@ fn clicking_nothing_reports_no_id() {
 fn coordinates_are_view_pixels() {
     let mut page = page(2.0);
     assert_eq!(clicked_ids(&click(&mut page, 60.0, 60.0)), [Some("go")]);
-    assert_eq!(clicked_ids(&click(&mut page, 300.0, 60.0)), [None], "x=300 is 150 CSS px: right of the button");
+    assert_eq!(
+        clicked_ids(&click(&mut page, 300.0, 60.0)),
+        [None],
+        "x=300 is 150 CSS px: right of the button"
+    );
 }
 
 #[test]
 fn a_link_reports_navigation_and_loads_nothing() {
     let mut page = page(1.0);
     let events = click(&mut page, 20.0, 105.0);
-    assert!(events.contains(&HtmlEvent::Navigate { url: "https://example.com/x".into(), method: "GET".into() }), "{events:?}");
-    assert!(page.query("#go").unwrap().is_some(), "the document is still there");
+    assert!(
+        events.contains(&HtmlEvent::Navigate {
+            url: "https://example.com/x".into(),
+            method: "GET".into()
+        }),
+        "{events:?}"
+    );
+    assert!(
+        page.query("#go").unwrap().is_some(),
+        "the document is still there"
+    );
 }
 
 #[test]
 fn a_checkbox_reports_its_new_value() {
     let mut page = page(1.0);
     let events = click(&mut page, 15.0, 205.0);
-    let values: Vec<_> = events.iter().filter_map(|e| match e { HtmlEvent::Input { id, value, .. } => Some((id.as_deref(), value.as_str())), _ => None }).collect();
+    let values: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            HtmlEvent::Input { id, value, .. } => Some((id.as_deref(), value.as_str())),
+            _ => None,
+        })
+        .collect();
     assert_eq!(values, [(Some("chk"), "true")]);
 }
 
@@ -81,19 +114,40 @@ fn input_marks_the_page_changed() {
 
 #[test]
 fn typing_into_a_focused_field_reports_its_value() {
-    let mut page = Page::new(PageDesc { width: 800, height: 600, scale: 1.0 });
+    let mut page = Page::new(PageDesc {
+        width: 800,
+        height: 600,
+        scale: 1.0,
+    });
     page.load_html("<html><body style='margin:0'><input id='name' type='text' style='position:absolute;left:10px;top:10px;width:200px;height:30px'></body></html>");
     page.update(Duration::ZERO);
     click(&mut page, 50.0, 25.0);
     page.text_input("a");
     page.text_input("b");
-    let values: Vec<_> = page.poll_events().into_iter().filter_map(|e| match e { HtmlEvent::Input { id, value, .. } => Some((id, value)), _ => None }).collect();
-    assert_eq!(values, [(Some("name".to_string()), "a".to_string()), (Some("name".to_string()), "ab".to_string())]);
+    let values: Vec<_> = page
+        .poll_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            HtmlEvent::Input { id, value, .. } => Some((id, value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        values,
+        [
+            (Some("name".to_string()), "a".to_string()),
+            (Some("name".to_string()), "ab".to_string())
+        ]
+    );
 }
 
 #[test]
 fn the_wheel_scrolls_what_is_under_the_pointer() {
-    let mut page = Page::new(PageDesc { width: 800, height: 600, scale: 1.0 });
+    let mut page = Page::new(PageDesc {
+        width: 800,
+        height: 600,
+        scale: 1.0,
+    });
     page.load_html("<html><body style='margin:0'><div style='position:absolute;left:0;top:0;width:200px;height:100px;overflow:auto'>\
 <div id='inner' style='height:1000px'></div></div></body></html>");
     page.update(Duration::ZERO);
@@ -106,13 +160,20 @@ fn the_wheel_scrolls_what_is_under_the_pointer() {
     page.wheel(50.0, 50.0, 0.0, 120.0);
     page.update(Duration::from_millis(32));
     let back = page.bounds(inner).unwrap().unwrap()[1];
-    assert_ne!(before, scrolled, "a negative wheel delta scrolls the content");
+    assert_ne!(
+        before, scrolled,
+        "a negative wheel delta scrolls the content"
+    );
     assert_eq!(before, back, "the opposite delta scrolls it back");
 }
 
 #[test]
 fn the_wheel_moves_the_pointer_to_its_own_position() {
-    let mut page = Page::new(PageDesc { width: 800, height: 600, scale: 1.0 });
+    let mut page = Page::new(PageDesc {
+        width: 800,
+        height: 600,
+        scale: 1.0,
+    });
     page.load_html("<html><body style='margin:0'><div style='position:absolute;left:0;top:0;width:200px;height:100px;overflow:auto'>\
 <div id='inner' style='height:1000px'></div></div></body></html>");
     page.update(Duration::ZERO);
@@ -122,7 +183,10 @@ fn the_wheel_moves_the_pointer_to_its_own_position() {
     page.wheel(50.0, 50.0, 0.0, -120.0);
     page.update(Duration::from_millis(16));
     let after = page.bounds(inner).unwrap().unwrap()[1];
-    assert_ne!(before, after, "the wheel scrolls what is at its own position, not what was hovered");
+    assert_ne!(
+        before, after,
+        "the wheel scrolls what is at its own position, not what was hovered"
+    );
 }
 
 const STATES: &str = "<html><head><style>\
@@ -136,13 +200,20 @@ const STATES: &str = "<html><head><style>\
 
 /// A page with the pointer at `(x, y)` and nothing left to report.
 fn settled_at(x: f32, y: f32) -> Page {
-    let mut page = Page::new(PageDesc { width: 800, height: 600, scale: 1.0 });
+    let mut page = Page::new(PageDesc {
+        width: 800,
+        height: 600,
+        scale: 1.0,
+    });
     page.load_html(STATES);
     page.update(Duration::ZERO);
     page.pointer_move(x, y);
     page.update(Duration::from_millis(1));
     page.update(Duration::from_millis(2));
-    assert!(!page.update(Duration::from_millis(3)), "nothing changed since");
+    assert!(
+        !page.update(Duration::from_millis(3)),
+        "nothing changed since"
+    );
     page
 }
 
@@ -157,7 +228,10 @@ fn hovering_a_hover_styled_element_is_a_change() {
 fn a_pointer_move_that_changes_no_hover_is_no_change() {
     let mut page = settled_at(50.0, 25.0);
     page.pointer_move(60.0, 30.0);
-    assert!(!page.update(Duration::from_millis(16)), "still over the same element");
+    assert!(
+        !page.update(Duration::from_millis(16)),
+        "still over the same element"
+    );
 }
 
 #[test]
@@ -175,7 +249,10 @@ fn pressing_an_active_styled_button_again_is_a_change() {
     page.update(Duration::from_millis(16));
     page.update(Duration::from_millis(17));
     page.poll_events();
-    assert!(!page.update(Duration::from_millis(18)), "the button has the focus already");
+    assert!(
+        !page.update(Duration::from_millis(18)),
+        "the button has the focus already"
+    );
     page.pointer_down(50.0, 125.0, PointerButton::Main);
     assert!(page.update(Duration::from_millis(32)));
 }
@@ -237,5 +314,11 @@ fn loading_a_document_keeps_a_cursor_change_not_polled_yet() {
     page.pointer_move(20.0, 105.0);
     page.load_html(HTML);
     let events = page.poll_events();
-    assert_eq!(events, [HtmlEvent::Cursor(Some(compushady_html::CursorIcon::Pointer))], "over the link");
+    assert_eq!(
+        events,
+        [HtmlEvent::Cursor(Some(
+            compushady_html::CursorIcon::Pointer
+        ))],
+        "over the link"
+    );
 }

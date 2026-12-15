@@ -41,7 +41,8 @@ const UNSTYLED: f32 = 0.0;
 
 #[test]
 fn files_come_from_the_base_directory_only() {
-    let root = TempDir(std::env::temp_dir().join(format!("compushady-html-test-{}", std::process::id())));
+    let root =
+        TempDir(std::env::temp_dir().join(format!("compushady-html-test-{}", std::process::id())));
     let dir = root.0.join("ui");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("hud.css"), "#a { width: 77px }").unwrap();
@@ -54,15 +55,29 @@ fn files_come_from_the_base_directory_only() {
     page.load_html(LINKED);
     assert_eq!(width_of_a(&mut page), 77.0);
     page.load_html(&LINKED.replace("hud.css", "imports-hud.css"));
-    assert_eq!(width_of_a(&mut page), 77.0, "an import inside the base directory is served");
+    assert_eq!(
+        width_of_a(&mut page),
+        77.0,
+        "an import inside the base directory is served"
+    );
 
     page.load_html("<html><body style='margin:0'><div id='a' style='position:absolute;height:10px'></div></body></html>");
     assert_eq!(width_of_a(&mut page), UNSTYLED);
 
     let secret = url::Url::from_file_path(root.0.join("secret.css")).unwrap();
-    for href in ["../secret.css", "%2e%2e/secret.css", "..%2Fsecret.css", secret.as_str(), "imports-secret.css"] {
+    for href in [
+        "../secret.css",
+        "%2e%2e/secret.css",
+        "..%2Fsecret.css",
+        secret.as_str(),
+        "imports-secret.css",
+    ] {
         page.load_html(&LINKED.replace("hud.css", href));
-        assert_eq!(width_of_a(&mut page), UNSTYLED, "{href}: files outside the base directory are refused");
+        assert_eq!(
+            width_of_a(&mut page),
+            UNSTYLED,
+            "{href}: files outside the base directory are refused"
+        );
     }
 }
 

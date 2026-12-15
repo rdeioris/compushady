@@ -9,7 +9,11 @@ const HTML: &str = "<html><body style='margin:0'>\
 </body></html>";
 
 fn page(scale: f32) -> Page {
-    let mut page = Page::new(PageDesc { width: 800, height: 600, scale });
+    let mut page = Page::new(PageDesc {
+        width: 800,
+        height: 600,
+        scale,
+    });
     page.load_html(HTML);
     page.update(Duration::ZERO);
     page
@@ -34,12 +38,22 @@ fn bad_selector_is_an_error() {
 
 #[test]
 fn bounds_are_in_view_pixels() {
-    let b1 = { let p = page(1.0); p.bounds(p.query("#b").unwrap().unwrap()).unwrap().unwrap() };
+    let b1 = {
+        let p = page(1.0);
+        p.bounds(p.query("#b").unwrap().unwrap()).unwrap().unwrap()
+    };
     assert_eq!(b1, [10.0, 20.0, 100.0, 30.0]);
-    let mut p2 = Page::new(PageDesc { width: 1600, height: 1200, scale: 2.0 });
+    let mut p2 = Page::new(PageDesc {
+        width: 1600,
+        height: 1200,
+        scale: 2.0,
+    });
     p2.load_html(HTML);
     p2.update(Duration::ZERO);
-    let b2 = p2.bounds(p2.query("#b").unwrap().unwrap()).unwrap().unwrap();
+    let b2 = p2
+        .bounds(p2.query("#b").unwrap().unwrap())
+        .unwrap()
+        .unwrap();
     assert_eq!(b2, [20.0, 40.0, 200.0, 60.0]);
 }
 
@@ -48,7 +62,10 @@ fn update_reports_changes_once() {
     let mut page = Page::new(PageDesc::default());
     page.load_html(HTML);
     assert!(page.update(Duration::ZERO), "a new document is a change");
-    assert!(!page.update(Duration::from_millis(16)), "nothing changed since");
+    assert!(
+        !page.update(Duration::from_millis(16)),
+        "nothing changed since"
+    );
 }
 
 #[test]
@@ -115,7 +132,11 @@ fn mutating_a_stale_handle_fails() {
 
 #[test]
 fn resize_relayouts() {
-    let mut page = Page::new(PageDesc { width: 800, height: 600, scale: 1.0 });
+    let mut page = Page::new(PageDesc {
+        width: 800,
+        height: 600,
+        scale: 1.0,
+    });
     page.load_html("<html><body style='margin:0'><div id='half' style='width:50%;height:10px'></div></body></html>");
     page.update(Duration::ZERO);
     let half = page.query("#half").unwrap().unwrap();
@@ -123,16 +144,30 @@ fn resize_relayouts() {
     page.resize(1000, 600, 1.0);
     assert!(page.update(Duration::from_millis(16)));
     assert_eq!(page.bounds(half).unwrap().unwrap()[2], 500.0);
-    assert_eq!(page.desc(), PageDesc { width: 1000, height: 600, scale: 1.0 });
+    assert_eq!(
+        page.desc(),
+        PageDesc {
+            width: 1000,
+            height: 600,
+            scale: 1.0
+        }
+    );
     page.resize(1000, 600, 2.0);
     page.update(Duration::from_millis(32));
-    assert_eq!(page.bounds(half).unwrap().unwrap()[2], 500.0, "half of 1000 view pixels at any scale");
+    assert_eq!(
+        page.bounds(half).unwrap().unwrap()[2],
+        500.0,
+        "half of 1000 view pixels at any scale"
+    );
 }
 
 /// `page()` with nothing left to report.
 fn settled() -> Page {
     let mut page = page(1.0);
-    assert!(!page.update(Duration::from_millis(1)), "nothing changed since the load");
+    assert!(
+        !page.update(Duration::from_millis(1)),
+        "nothing changed since the load"
+    );
     page
 }
 
@@ -159,7 +194,10 @@ fn set_text_with_the_same_text_is_no_change() {
     let mut page = settled();
     let a = page.query("#a").unwrap().unwrap();
     page.set_text(a, "one").unwrap();
-    assert!(!page.update(Duration::from_millis(16)), "the text is what it was");
+    assert!(
+        !page.update(Duration::from_millis(16)),
+        "the text is what it was"
+    );
 }
 
 #[test]
@@ -197,7 +235,11 @@ fn remove_attribute_is_a_change() {
 #[test]
 fn a_scale_that_is_not_finite_and_positive_becomes_one() {
     for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-        let mut page = Page::new(PageDesc { width: 800, height: 600, scale });
+        let mut page = Page::new(PageDesc {
+            width: 800,
+            height: 600,
+            scale,
+        });
         assert_eq!(page.desc().scale, 1.0, "new with {scale}");
         page.load_html(HTML);
         page.update(Duration::ZERO);
@@ -206,7 +248,12 @@ fn a_scale_that_is_not_finite_and_positive_becomes_one() {
         page.resize(400, 300, scale);
         assert_eq!(page.desc().scale, 1.0, "resize with {scale}");
         page.update(Duration::from_millis(32));
-        assert_eq!(page.bounds(page.query("#b").unwrap().unwrap()).unwrap().unwrap(), [10.0, 20.0, 100.0, 30.0]);
+        assert_eq!(
+            page.bounds(page.query("#b").unwrap().unwrap())
+                .unwrap()
+                .unwrap(),
+            [10.0, 20.0, 100.0, 30.0]
+        );
     }
 }
 
