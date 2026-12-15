@@ -58,3 +58,57 @@ fn handles_of_a_replaced_document_are_stale() {
     page.load_html(HTML);
     assert!(matches!(page.text(a), Err(Error::StaleNode)));
 }
+
+#[test]
+fn set_text_replaces_the_content() {
+    let mut page = page(1.0);
+    let a = page.query("#a").unwrap().unwrap();
+    page.set_text(a, "two").unwrap();
+    assert!(page.update(Duration::from_millis(16)));
+    assert_eq!(page.text(a).unwrap(), "two");
+    assert!(!page.update(Duration::from_millis(32)));
+}
+
+#[test]
+fn set_text_on_an_element_with_children() {
+    let mut page = page(1.0);
+    let a = page.query("#a").unwrap().unwrap();
+    page.set_inner_html(a, "<b>x</b><i>y</i>").unwrap();
+    page.update(Duration::from_millis(16));
+    assert_eq!(page.text(a).unwrap(), "xy");
+    assert!(page.query("#a b").unwrap().is_some());
+    page.set_text(a, "plain").unwrap();
+    page.update(Duration::from_millis(32));
+    assert_eq!(page.text(a).unwrap(), "plain");
+    assert!(page.query("#a b").unwrap().is_none());
+}
+
+#[test]
+fn set_style_changes_layout() {
+    let mut page = page(1.0);
+    let b = page.query("#b").unwrap().unwrap();
+    page.set_style(b, "width", "250px").unwrap();
+    page.update(Duration::from_millis(16));
+    assert_eq!(page.bounds(b).unwrap().unwrap()[2], 250.0);
+}
+
+#[test]
+fn attributes_can_be_set_and_removed() {
+    let mut page = page(1.0);
+    let a = page.query("#a").unwrap().unwrap();
+    page.set_attribute(a, "class", "warn").unwrap();
+    page.update(Duration::from_millis(16));
+    assert_eq!(page.attribute(a, "class").unwrap().as_deref(), Some("warn"));
+    assert!(page.query(".warn").unwrap().is_some());
+    page.remove_attribute(a, "class").unwrap();
+    page.update(Duration::from_millis(32));
+    assert_eq!(page.attribute(a, "class").unwrap(), None);
+}
+
+#[test]
+fn mutating_a_stale_handle_fails() {
+    let mut page = page(1.0);
+    let a = page.query("#a").unwrap().unwrap();
+    page.load_html(HTML);
+    assert!(matches!(page.set_text(a, "x"), Err(Error::StaleNode)));
+}
