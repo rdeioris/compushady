@@ -52,6 +52,12 @@ impl EventQueue {
         std::mem::take(&mut *self.events.lock().unwrap())
     }
 
+    /// Drop the events of a replaced document. Cursor changes stay: the cursor memo says the
+    /// host was told, and the pointer still looks that way until the new document says otherwise.
+    pub(crate) fn clear_document_events(&self) {
+        self.events.lock().unwrap().retain(|e| matches!(e, HtmlEvent::Cursor(_)));
+    }
+
     /// Whether a redraw was requested since the last `take_redraw`.
     pub(crate) fn redraw_requested(&self) -> bool {
         self.redraw.load(Ordering::Acquire)

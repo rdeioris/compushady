@@ -94,8 +94,10 @@ impl Page {
         self.desc
     }
 
-    /// Replace the document. Node handles of the previous one become stale.
+    /// Replace the document. Node handles of the previous one become stale, and its events
+    /// not polled yet are dropped (except cursor changes).
     pub fn load_html(&mut self, html: &str) {
+        self.queue.clear_document_events();
         self.doc = make_doc(html, &self.desc, &self.net, &self.fonts, &self.queue);
         self.generation += 1;
         self.buttons = MouseEventButtons::None;

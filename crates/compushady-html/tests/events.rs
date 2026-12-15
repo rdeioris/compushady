@@ -218,3 +218,24 @@ fn wheel_scrolling_is_a_change() {
     page.wheel(50.0, 350.0, 0.0, -120.0);
     assert!(page.update(Duration::from_millis(16)));
 }
+
+#[test]
+fn loading_a_document_drops_the_events_of_the_old_one() {
+    let mut page = page(1.0);
+    page.pointer_move(30.0, 30.0);
+    page.pointer_down(30.0, 30.0, PointerButton::Main);
+    page.pointer_up(30.0, 30.0, PointerButton::Main);
+    page.load_html(HTML);
+    page.update(Duration::ZERO);
+    let events = page.poll_events();
+    assert!(clicked_ids(&events).is_empty(), "{events:?}");
+}
+
+#[test]
+fn loading_a_document_keeps_a_cursor_change_not_polled_yet() {
+    let mut page = page(1.0);
+    page.pointer_move(20.0, 105.0);
+    page.load_html(HTML);
+    let events = page.poll_events();
+    assert_eq!(events, [HtmlEvent::Cursor(Some(compushady_html::CursorIcon::Pointer))], "over the link");
+}
