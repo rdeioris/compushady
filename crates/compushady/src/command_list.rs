@@ -2056,6 +2056,27 @@ impl CommandList {
         Ok(())
     }
 
+    /// The range of the depth bounds test for the following draws of the open render pass
+    /// (pipelines with [`RasterizerDesc::depth_bounds`](crate::RasterizerDesc::depth_bounds)):
+    /// `0 <= min <= max <= 1`. Every pass opens at `0..=1`. `Error::Unsupported` without
+    /// [`Capabilities::depth_bounds`](crate::Capabilities::depth_bounds).
+    pub fn set_depth_bounds(&mut self, min: f32, max: f32) -> Result<()> {
+        let result = self.set_depth_bounds_now(min, max);
+        self.logged(result, || LoggedOp::SetDepthBounds(min, max))
+    }
+
+    fn set_depth_bounds_now(&mut self, min: f32, max: f32) -> Result<()> {
+        self.usable()?;
+        if !self.device.capabilities().depth_bounds {
+            return Err(Error::Unsupported(format!("the depth bounds test on this {} device", self.device.backend().name())));
+        }
+        if !(0.0 <= min && min <= max && max <= 1.0) {
+            return Err(Error::Value(format!("depth bounds {min}..={max}: 0 <= min <= max <= 1")));
+        }
+        self.open_pass("set_depth_bounds")?.commands.push(PassCommand::SetDepthBounds(min, max));
+        Ok(())
+    }
+
     /// Shade the following draws of the open render pass at `rate`: one pixel shader invocation
     /// per block of pixels (until the pass ends or the next `set_shading_rate`; every pass
     /// starts at `R1x1`). `Error::Unsupported` without

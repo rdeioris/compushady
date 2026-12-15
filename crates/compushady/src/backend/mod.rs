@@ -618,6 +618,9 @@ pub enum Op<'a> {
     SetViewport(Viewport),
     SetScissor(Rect),
     SetBlendConstant([f32; 4]),
+    /// The range of the depth bounds test of the following draws (the core checked the
+    /// capability and that 0 <= min <= max <= 1); every pass opens at 0..=1.
+    SetDepthBounds(f32, f32),
     /// The shading rate of the following draws of this pass (the core checked that the device
     /// supports the rate, and that the pass has no shading rate image).
     SetShadingRate(crate::ShadingRate),

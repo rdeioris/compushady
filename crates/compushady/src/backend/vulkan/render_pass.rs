@@ -92,6 +92,9 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
         None => begin_fallback(logical, cmd, t, area)?,
     }
     set_defaults(&logical.device, cmd, t.width, t.height);
+    if logical.features.depth_bounds != 0 {
+        unsafe { logical.device.cmd_set_depth_bounds(cmd, 0.0, 1.0) };
+    }
     // Every graphics pipeline has the rate as dynamic state: 1x1, or the image's rate.
     set_shading_rate(logical, cmd, crate::ShadingRate::R1x1, t.shading_rate.is_some());
     Ok(())

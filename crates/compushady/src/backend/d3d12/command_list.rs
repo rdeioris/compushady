@@ -513,6 +513,11 @@ impl D3d12CommandList {
             list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: pass.width as f32, Height: pass.height as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
             list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: pass.width as i32, bottom: pass.height as i32 }]);
             list.OMSetBlendFactor(Some(&[0.0; 4]));
+            if self.logical.depth_bounds {
+                if let Ok(list1) = list.cast::<ID3D12GraphicsCommandList1>() {
+                    list1.OMSetDepthBounds(0.0, 1.0);
+                }
+            }
         }
         self.pass_rate_image = false;
         if let Some(image) = pass.shading_rate {
@@ -1397,6 +1402,10 @@ impl CommandListImpl for D3d12CommandList {
                 self.list()?.RSSetScissorRects(&[RECT { left: r.x as i32, top: r.y as i32, right: (r.x + r.width) as i32, bottom: (r.y + r.height) as i32 }]);
             },
             Op::SetBlendConstant(c) => unsafe { self.list()?.OMSetBlendFactor(Some(&c)) },
+            Op::SetDepthBounds(min, max) => {
+                let list1: ID3D12GraphicsCommandList1 = self.list()?.cast().map_err(|_| Error::Unsupported("the depth bounds test (ID3D12GraphicsCommandList1)".into()))?;
+                unsafe { list1.OMSetDepthBounds(min, max) };
+            }
             Op::SetShadingRate(rate) => self.set_shading_rate(rate)?,
             Op::SetIndexBuffer { buffer, offset, format } => {
                 let r = resource(buffer)?;

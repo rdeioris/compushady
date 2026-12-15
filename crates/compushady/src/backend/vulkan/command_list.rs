@@ -704,6 +704,10 @@ impl CommandListImpl for VulkanCommandList {
                 let rect = vk::Rect2D { offset: vk::Offset2D { x: r.x as i32, y: r.y as i32 }, extent: vk::Extent2D { width: r.width, height: r.height } };
                 unsafe { d.cmd_set_scissor(cmd, 0, &[rect]) };
             }
+            Op::SetDepthBounds(min, max) => {
+                let logical = self.logical.clone();
+                unsafe { logical.device.cmd_set_depth_bounds(cmd, min, max) };
+            }
             Op::SetBlendConstant(c) => {
                 let logical = self.logical.clone();
                 let d = &logical.device;

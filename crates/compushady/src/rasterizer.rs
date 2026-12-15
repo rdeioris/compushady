@@ -157,6 +157,12 @@ pub struct RasterizerDesc<'a> {
     /// or 1, instead of clipped (shadow maps: casters behind the light's near plane still cast).
     /// Only with [`Capabilities::depth_clamp`](crate::Capabilities::depth_clamp).
     pub depth_clamp: bool,
+    /// The depth bounds test: a fragment is dropped when the depth already in the depth target
+    /// at its pixel (not the fragment's own) is outside the range of
+    /// [`CommandList::set_depth_bounds`](crate::CommandList::set_depth_bounds), which is the
+    /// whole `0..=1` when a pass opens. Light volumes skip the pixels they cannot reach. Needs a
+    /// depth target and [`Capabilities::depth_bounds`](crate::Capabilities::depth_bounds).
+    pub depth_bounds: bool,
     /// The vertex buffers the vertex shader's `@location` inputs read, by slot (empty: none, the
     /// shader reads its vertices itself). Only with
     /// [`Capabilities::vertex_buffers`](crate::Capabilities::vertex_buffers) (`Error::Unsupported`
@@ -522,6 +528,14 @@ impl Device {
             }
         }
         state.views = desc.views.max(1);
+        if desc.depth_bounds {
+            if !self.capabilities().depth_bounds {
+                return Err(Error::Unsupported(format!("the depth bounds test on this {} device", self.backend().name())));
+            }
+            if state.dsv_format.is_none() {
+                return Err(Error::Value("the depth bounds test needs a depth target".into()));
+            }
+        }
         if desc.depth_clamp && !self.capabilities().depth_clamp {
             return Err(Error::Unsupported(format!("depth clamp on this {} device", self.backend().name())));
         }

@@ -780,7 +780,8 @@ impl VulkanCompute {
             let depth = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(has_depth)
                 .depth_write_enable(has_depth && state.depth.write)
-                .depth_compare_op(rp::compare_op(state.depth.compare));
+                .depth_compare_op(rp::compare_op(state.depth.compare))
+                .depth_bounds_test_enable(state.depth_bounds);
             let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = state
                 .blend
                 .iter()
@@ -801,6 +802,10 @@ impl VulkanCompute {
             // Set by every pass when it opens (`render_pass::begin`) and by `Op::SetShadingRate`.
             if logical.shading_rate.is_some() {
                 dynamic_states.push(vk::DynamicState::FRAGMENT_SHADING_RATE_KHR);
+            }
+            // On every pipeline, so that one without the test leaves the pass's range alone.
+            if logical.features.depth_bounds != 0 {
+                dynamic_states.push(vk::DynamicState::DEPTH_BOUNDS);
             }
             let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
             let mut rendering = vk::PipelineRenderingCreateInfo::default()

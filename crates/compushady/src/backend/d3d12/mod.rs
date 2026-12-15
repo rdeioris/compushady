@@ -351,6 +351,8 @@ pub(crate) struct Logical {
     pub shading_rates: Option<crate::ShadingRateLimits>,
     /// View instancing (OPTIONS3, any tier; pipeline state streams need ID3D12Device2).
     pub view_instancing: bool,
+    /// `DepthBoundsTestSupported`, with the pipeline state streams that carry it.
+    pub depth_bounds: bool,
     pub tiled_resources: bool,
     pub bindless: bool,
     /// `D3D12_FEATURE_DATA_D3D12_OPTIONS::ResourceBindingTier` (1, 2 or 3).
@@ -1307,6 +1309,12 @@ impl D3d12Device {
                 mesh_shader,
                 shading_rates,
                 view_instancing: options3.ViewInstancingTier.0 > D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED.0 && device.cast::<ID3D12Device2>().is_ok(),
+                depth_bounds: {
+                    let mut options2 = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+                    device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &mut options2 as *mut _ as *mut _, std::mem::size_of_val(&options2) as u32).is_ok()
+                        && options2.DepthBoundsTestSupported.as_bool()
+                        && device.cast::<ID3D12Device2>().is_ok()
+                },
                 unrestricted_copy_offsets,
                 shader_16bit,
                 int64_ops,
@@ -1376,6 +1384,7 @@ impl DeviceImpl for D3d12Device {
             shading_rate_image: l.as_ref().is_some_and(|l| l.shading_rates.is_some_and(|s| s.image)),
             max_views: if l.as_ref().is_some_and(|l| l.view_instancing) { D3D12_MAX_VIEW_INSTANCE_COUNT } else { 0 },
             depth_clamp: true,
+            depth_bounds: l.as_ref().is_some_and(|l| l.depth_bounds),
         }
     }
     fn int64_ops(&self) -> bool {

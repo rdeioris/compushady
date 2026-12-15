@@ -701,3 +701,51 @@ fn depth_clamp_draws_what_clipping_drops() {
         debug_common::clean(&device);
     }
 }
+
+/// The depth bounds test: draws land only where the depth already in the target is inside the
+/// range of `set_depth_bounds`, and every pass opens at the whole range.
+#[test]
+fn depth_bounds_keep_pixels_by_stored_depth() {
+    for device in devices() {
+        let backend = device.backend();
+        let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
+        let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
+        let depth_state = DepthState { compare: CompareOp::Always, write: false, ..Default::default() };
+        let desc = RasterizerDesc { rtv_formats: &[RGBA], dsv_format: Some(D32), depth: depth_state, cull: CullMode::None, push_size: 32, depth_bounds: true, ..Default::default() };
+        let (target, depth) = (texture(&device, RGBA, 1), texture(&device, D32, 1));
+        let mut list = device.create_command_list().unwrap();
+        if !device.capabilities().depth_bounds {
+            assert!(unsupported(device.create_rasterizer(&vs, &ps, desc)), "{backend:?}");
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget::new(&target, Load::Clear(BLACK), true)], depth: None }).unwrap();
+            assert!(unsupported(list.set_depth_bounds(0.0, 1.0)), "{backend:?}");
+            continue;
+        }
+        assert!(value(device.create_rasterizer(&vs, &ps, RasterizerDesc { dsv_format: None, ..desc })), "{backend:?}: no depth target");
+        let r = device.create_rasterizer(&vs, &ps, desc).unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+        let half = SIZE / 2;
+        let depth_target = Some(DepthTarget::new(&depth, Load::Clear(0.5), true));
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget::new(&target, Load::Clear(BLACK), true)], depth: depth_target }).unwrap();
+        assert!(value(list.set_depth_bounds(0.5, 0.25)), "{backend:?}: min above max");
+        assert!(value(list.set_depth_bounds(0.0, 1.5)), "{backend:?}: max above 1");
+        list.set_scissor(Rect { x: half, y: 0, width: half, height: SIZE }).unwrap();
+        list.set_depth_bounds(0.25, 0.75).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &push(GREEN, 0.0, true)).unwrap();
+        list.set_scissor(Rect { x: 0, y: 0, width: half, height: SIZE }).unwrap();
+        list.set_depth_bounds(0.0, 0.25).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &push(RED, 0.0, true)).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        for (i, p) in pixels(&device, &target).iter().enumerate() {
+            let expected = if (i as u32 % SIZE) < half { [0, 0, 0, 255] } else { [0, 255, 0, 255] };
+            assert_eq!(*p, expected, "{backend:?}: pixel {i}");
+        }
+        // The next pass is back at 0..=1, whatever the last one ended with.
+        let mut list = device.create_command_list().unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget::new(&target, Load::Load, true)], depth: depth_target }).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &push(BLUE, 0.0, true)).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert!(pixels(&device, &target).iter().all(|p| *p == [0, 0, 255, 255]), "{backend:?}: second pass");
+        debug_common::clean(&device);
+    }
+}

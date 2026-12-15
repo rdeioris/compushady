@@ -278,6 +278,7 @@ impl CommandListImpl for FakeList {
                 "SetShadingRate"
             }
             Op::EndRender => "EndRender",
+            Op::SetDepthBounds(..) => "SetDepthBounds",
             Op::Draw { .. } => "Draw",
             Op::DrawIndexed { .. } => "DrawIndexed",
             Op::SetIndexBuffer { .. } => "SetIndexBuffer",
@@ -610,6 +611,7 @@ impl DeviceImpl for FakeDevice {
             shading_rate_image: log.shading_rates.is_some_and(|l| l.image),
             max_views: 0,
             depth_clamp: true,
+            depth_bounds: true,
             ..Default::default()
         }
     }

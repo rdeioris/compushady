@@ -208,6 +208,10 @@ pub struct Capabilities {
     /// ([`RasterizerDesc::depth_clamp`](crate::RasterizerDesc::depth_clamp)): D3D12, and Vulkan
     /// with `depthClamp`.
     pub depth_clamp: bool,
+    /// The depth bounds test ([`RasterizerDesc::depth_bounds`](crate::RasterizerDesc::depth_bounds)
+    /// and [`CommandList::set_depth_bounds`](crate::CommandList::set_depth_bounds)): D3D12 with
+    /// `DepthBoundsTestSupported`, Vulkan with `depthBounds`.
+    pub depth_bounds: bool,
 }
 
 /// Most dynamic constant buffers a pipeline can have (`dynamic_cbv` of the pipeline

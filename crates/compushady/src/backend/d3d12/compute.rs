@@ -960,6 +960,20 @@ impl D3d12Compute {
             FrontFace: stencil_op,
             BackFace: stencil_op,
         };
+        // The depth bounds test exists only in the second depth-stencil description, which only
+        // pipeline state streams take.
+        let depth_bounds = state.depth_bounds;
+        let depth_stencil1 = D3D12_DEPTH_STENCIL_DESC1 {
+            DepthEnable: depth_stencil.DepthEnable,
+            DepthWriteMask: depth_stencil.DepthWriteMask,
+            DepthFunc: depth_stencil.DepthFunc,
+            StencilEnable: depth_stencil.StencilEnable,
+            StencilReadMask: depth_stencil.StencilReadMask,
+            StencilWriteMask: depth_stencil.StencilWriteMask,
+            FrontFace: depth_stencil.FrontFace,
+            BackFace: depth_stencil.BackFace,
+            DepthBoundsTestEnable: depth_bounds.into(),
+        };
         let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
         formats[..rtv_formats.len()].copy_from_slice(&rtv_formats);
         let target_count = rtv_formats.len() as u32;
@@ -987,7 +1001,7 @@ impl D3d12Compute {
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend);
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, &u32::MAX);
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, &rasterizer);
-                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, &depth_stencil);
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, &depth_stencil1);
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &D3D12_RT_FORMAT_ARRAY { RTFormats: formats, NumRenderTargets: target_count });
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, &dsv_format);
@@ -1005,7 +1019,7 @@ impl D3d12Compute {
                     return pipeline.map(Pipeline::State).map_err(|e| Error::Value(format!("Unable to create Mesh Pipeline State: {e}")));
                 }
             };
-            if views > 1 {
+            if views > 1 || depth_bounds {
                 // View instancing exists only in pipeline state streams: view `i` goes to slice
                 // `i` of the targets, through the one viewport.
                 let device2: ID3D12Device2 = d.cast().map_err(|_| Error::Unsupported("view instancing (ID3D12Device2)".into()))?;
@@ -1017,15 +1031,17 @@ impl D3d12Compute {
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend);
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, &u32::MAX);
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, &rasterizer);
-                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, &depth_stencil);
+                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, &depth_stencil1);
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &topology_type);
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &D3D12_RT_FORMAT_ARRAY { RTFormats: formats, NumRenderTargets: target_count });
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, &dsv_format);
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, &DXGI_SAMPLE_DESC { Count: samples, Quality: 0 });
-                stream.push(
-                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
-                    &D3D12_VIEW_INSTANCING_DESC { ViewInstanceCount: views, pViewInstanceLocations: locations.as_ptr(), Flags: D3D12_VIEW_INSTANCING_FLAG_NONE },
-                );
+                if views > 1 {
+                    stream.push(
+                        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
+                        &D3D12_VIEW_INSTANCING_DESC { ViewInstanceCount: views, pViewInstanceLocations: locations.as_ptr(), Flags: D3D12_VIEW_INSTANCING_FLAG_NONE },
+                    );
+                }
                 let words = stream.words();
                 let stream_desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: words.as_ptr() as *mut _ };
                 let pipeline = library_logical.pipeline_state(
