@@ -679,7 +679,7 @@ pub(crate) fn reached(states: &[EncoderState], seqs: &[(u32, u32)]) -> (Option<u
 /// per encoder compushady opened), and the list it belongs to; and whether an encoder faulted.
 /// A fault inside an encoder is attributed to the groups open at that encoder's start.
 pub(crate) fn failure_info(e: &objc2_foundation::NSError, seqs: &[(u32, u32)], list_id: u64) -> (super::LostInfo, bool) {
-    use objc2_foundation::NSArray;
+    use objc2_foundation::{NSArray, NSString};
     let mut states = Vec::new();
     let mut details = String::new();
     if let Some(list) = e.userInfo().objectForKey(unsafe { MTLCommandBufferEncoderInfoErrorKey }) {
@@ -693,8 +693,12 @@ pub(crate) fn failure_info(e: &objc2_foundation::NSError, seqs: &[(u32, u32)], l
                 MTLCommandEncoderErrorState::Faulted => EncoderState::Faulted,
                 _ => EncoderState::Unknown,
             };
-            let signposts: Vec<String> = info.debugSignposts().iter().map(|s| s.to_string()).collect();
-            details.push_str(&format!("encoder {i} '{}': {state:?} {signposts:?}\n", info.label()));
+            // Either may be NULL, whatever Metal's headers say (objc2's own methods panic then,
+            // inside the completion handler: an abort).
+            let (signposts, label): (Option<Retained<NSArray<NSString>>>, Option<Retained<NSString>>) = unsafe { (objc2::msg_send![&*info, debugSignposts], objc2::msg_send![&*info, label]) };
+            let signposts: Vec<String> = signposts.map(|l| l.iter().map(|s| s.to_string()).collect()).unwrap_or_default();
+            let label = label.map(|l| l.to_string()).unwrap_or_default();
+            details.push_str(&format!("encoder {i} '{label}': {state:?} {signposts:?}\n"));
             states.push(state);
         }
     }
