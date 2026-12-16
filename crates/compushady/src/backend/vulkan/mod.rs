@@ -17,6 +17,7 @@ mod resource;
 mod swapchain;
 mod timeline;
 mod video;
+mod video_decode;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
@@ -712,6 +713,8 @@ pub(crate) struct Logical {
     /// The video encode queue (H.264), with `BackendOptions::video`, where the device has one
     /// in a family of its own.
     pub(crate) video: Option<video::VideoQueue>,
+    /// The video decode queue (H.264), with `BackendOptions::video`; not on adopted devices.
+    pub(crate) video_decode: Option<video_decode::DecodeQueue>,
     /// The device's name (VkPhysicalDeviceProperties::deviceName), for error messages.
     pub name: String,
     /// An NVIDIA device: shaders get `compute::patch_object_ray_direction`.
@@ -1068,6 +1071,9 @@ macro_rules! chosen {
             pub fault: bool,
             /// The video encode family (adopters: from the exported queues).
             pub video_family: Option<u32>,
+            /// The video decode family, and whether it answers result status queries (creator
+            /// only).
+            pub decode_family: Option<(u32, bool)>,
         }
 
         impl Chosen {
@@ -1212,7 +1218,7 @@ pub struct VulkanDevice {
     /// `BackendOptions::breadcrumbs`: the logical device records buffer markers or checkpoints
     /// and enables VK_EXT_device_fault where the driver has them.
     breadcrumbs: bool,
-    /// `BackendOptions::video`: the logical device opens the video encode queue.
+    /// `BackendOptions::video`: the logical device opens the video queues.
     video: bool,
     /// `BackendOptions::pipeline_cache`: the logical device keeps its `VkPipelineCache` on disk.
     pipeline_cache: bool,
@@ -1538,12 +1544,16 @@ impl VulkanDevice {
             } else {
                 None
             };
-            if video_family.is_some() {
-                for name in video::EXTENSIONS {
+            // Decoding likewise; on the encode family's queue where one family does both.
+            let decode_family = if self.video && vulkan12 && video_decode::EXTENSIONS.iter().all(|n| has(n)) && has(ash::khr::synchronization2::NAME) {
+                video_decode::decode_family(i, self.physical).filter(|(f, _)| !self.plan.families().contains(f))
+            } else {
+                None
+            };
+            let names = |wanted: bool, names: [&'static CStr; 3]| names.into_iter().chain([ash::khr::synchronization2::NAME]).filter(move |_| wanted);
+            for name in names(video_family.is_some(), video::EXTENSIONS).chain(names(decode_family.is_some(), video_decode::EXTENSIONS)) {
+                if !extensions.contains(&name) {
                     extensions.push(name);
-                }
-                if !extensions.contains(&ash::khr::synchronization2::NAME) {
-                    extensions.push(ash::khr::synchronization2::NAME);
                 }
             }
             debug_assert_eq!(self.plan.queues[0], (family, 0));
@@ -1715,6 +1725,7 @@ impl VulkanDevice {
                 markers,
                 fault,
                 video_family,
+                decode_family,
             })
         }
     }
@@ -1732,6 +1743,9 @@ impl VulkanDevice {
             let mut queues: Vec<vk::DeviceQueueCreateInfo> =
                 in_use.iter().zip(&counts).map(|(f, n)| vk::DeviceQueueCreateInfo::default().queue_family_index(*f).queue_priorities(&priorities[..*n as usize])).collect();
             if let Some(f) = c.video_family {
+                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&priorities[..1]));
+            }
+            if let Some((f, _)) = c.decode_family.filter(|(f, _)| Some(*f) != c.video_family) {
                 queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&priorities[..1]));
             }
             let mut mutable_features = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
@@ -2062,16 +2076,26 @@ impl VulkanDevice {
             let video = chosen.video_family.filter(|_| chosen.video).map(|f| video::VideoQueue {
                 queue: device.get_device_queue(f, 0),
                 family: f,
-                lock: Mutex::new(()),
+                lock: Default::default(),
                 instance_fns: ash::khr::video_queue::Instance::new(&self.instance.entry, i),
                 fns: ash::khr::video_queue::Device::new(i, &device),
                 encode_fns: ash::khr::video_encode_queue::Device::new(i, &device),
+            });
+            let video_decode = chosen.decode_family.map(|(f, status)| video_decode::DecodeQueue {
+                queue: device.get_device_queue(f, 0),
+                family: f,
+                lock: video.as_ref().filter(|v| v.family == f).map(|v| v.lock.clone()).unwrap_or_default(),
+                status,
+                instance_fns: ash::khr::video_queue::Instance::new(&self.instance.entry, i),
+                fns: ash::khr::video_queue::Device::new(i, &device),
+                decode_fns: ash::khr::video_decode_queue::Device::new(i, &device),
             });
             // Not on another copy's device: that copy keeps the file.
             let (pipeline_cache, pipeline_cache_file) = if self.pipeline_cache && owned { open_pipeline_cache(i, self.physical, &device) } else { (vk::PipelineCache::null(), None) };
             let markers_alloc = matches!(markers, Some(Markers::Amd { .. }));
             Ok(Logical {
                 video,
+                video_decode,
                 pipeline_cache,
                 pipeline_cache_file,
                 device,
@@ -3690,6 +3714,9 @@ impl DeviceImpl for VulkanDevice {
     fn create_video_encoder(&self, desc: &crate::VideoEncoderDesc) -> Result<Arc<dyn super::VideoEncoderImpl>> {
         Ok(Arc::new(video::VulkanVideoEncoder::new(self.logical()?, desc)?))
     }
+    fn create_video_decoder(&self, desc: &crate::VideoDecoderDesc) -> Result<Arc<dyn super::VideoDecoderImpl>> {
+        Ok(Arc::new(video_decode::VulkanVideoDecoder::new(self.logical()?, desc)?))
+    }
     unsafe fn create_swapchain(
         &self,
         display: raw_window_handle::RawDisplayHandle,
@@ -3965,6 +3992,7 @@ mod queue_lock_tests {
             ("resource.rs", include_str!("resource.rs")),
             ("swapchain.rs", include_str!("swapchain.rs")),
             ("video.rs", include_str!("video.rs")),
+            ("video_decode.rs", include_str!("video_decode.rs")),
         ] {
             let lines: Vec<&str> = src.lines().collect();
             for (i, l) in lines.iter().enumerate() {

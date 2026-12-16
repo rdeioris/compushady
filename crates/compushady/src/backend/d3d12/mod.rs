@@ -10,6 +10,7 @@ mod resource;
 mod swapchain;
 mod timeline;
 mod video;
+mod video_decode;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1747,6 +1748,9 @@ impl DeviceImpl for D3d12Device {
     fn create_video_encoder(&self, desc: &crate::VideoEncoderDesc) -> Result<Arc<dyn super::VideoEncoderImpl>> {
         Ok(Arc::new(video::D3d12VideoEncoder::new(self.logical()?, desc)?))
     }
+    fn create_video_decoder(&self, desc: &crate::VideoDecoderDesc) -> Result<Arc<dyn super::VideoDecoderImpl>> {
+        Ok(Arc::new(video_decode::D3d12VideoDecoder::new(self.logical()?, desc)?))
+    }
 
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
         let l = self.logical()?;
@@ -1991,6 +1995,7 @@ mod queue_lock_tests {
             ("resource.rs", include_str!("resource.rs")),
             ("command_list.rs", include_str!("command_list.rs")),
             ("video.rs", include_str!("video.rs")),
+            ("video_decode.rs", include_str!("video_decode.rs")),
             ("swapchain.rs", include_str!("swapchain.rs")),
         ] {
             let lines: Vec<&str> = src.lines().collect();

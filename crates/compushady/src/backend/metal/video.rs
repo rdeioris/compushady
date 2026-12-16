@@ -42,7 +42,7 @@ unsafe extern "C-unwind" fn output(refcon: *mut c_void, _frame: *mut c_void, sta
 /// A pixel buffer plane as a Metal texture (the CoreVideo wrapper keeps it valid).
 type PlaneTexture = (CFRetained<CVMetalTexture>, Retained<ProtocolObject<dyn MTLTexture>>);
 
-fn vt_error(what: &str, status: i32) -> Error {
+pub(super) fn vt_error(what: &str, status: i32) -> Error {
     Error::Backend(format!("{what} (VideoToolbox status {status})"))
 }
 

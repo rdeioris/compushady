@@ -997,11 +997,56 @@ impl Default for HdrMetadata {
     }
 }
 
-/// A video codec ([`VideoEncoderDesc::codec`]).
+/// A video codec ([`VideoEncoderDesc::codec`], [`VideoDecoderDesc::codec`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodec {
-    /// H.264 (AVC), High profile, 8-bit 4:2:0, I and P frames.
+    /// H.264 (AVC), High profile, 8-bit 4:2:0. Encoded with I and P frames; decoded with any
+    /// (B frames and long-term references included), but not interlaced.
     H264,
+}
+
+/// What a video stream's headers say ([`VideoCodec::info`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoInfo {
+    /// Size of the pictures shown (the part of the coded ones the stream does not crop).
+    pub width: u32,
+    pub height: u32,
+    /// Pictures a picture can refer to.
+    pub max_references: u32,
+    /// Pictures that can be decoded before one that is shown before them: 0 when the pictures
+    /// are shown in the order they are decoded. See [`VideoPicture::order`].
+    pub max_reorder: u32,
+    /// Luma from 0 to 255 (the usual range is 16 to 235).
+    pub full_range: bool,
+}
+
+/// Options of a video decoder ([`crate::Device::create_video_decoder`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoDecoderDesc {
+    pub codec: VideoCodec,
+    /// Size of the pictures shown; pictures decode into NV12 textures of this size.
+    pub width: u32,
+    pub height: u32,
+    /// The most references a stream's picture may have (1 to 16): the decoder keeps as many
+    /// pictures, plus one.
+    pub max_references: u32,
+}
+
+impl Default for VideoDecoderDesc {
+    fn default() -> Self {
+        Self { codec: VideoCodec::H264, width: 0, height: 0, max_references: 16 }
+    }
+}
+
+/// A decoded picture ([`crate::VideoDecoder::decode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoPicture {
+    /// The picture's place among those shown: it grows over the whole stream, not by one. A
+    /// stream with B frames gives its pictures out of order; once
+    /// [`VideoInfo::max_reorder`] + 1 of them wait, the one of the lowest order is next.
+    pub order: i64,
+    /// Decoding can start at this picture.
+    pub key: bool,
 }
 
 /// Options of a video encoder ([`crate::Device::create_video_encoder`]).

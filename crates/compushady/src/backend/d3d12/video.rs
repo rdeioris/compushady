@@ -46,7 +46,7 @@ unsafe fn check<T>(video: &ID3D12VideoDevice3, feature: D3D12_FEATURE_VIDEO, dat
 
 /// A buffer of `size` bytes in system memory the CPU reads back through a cached mapping
 /// (`WRITE_BACK`, `L0`), in COMMON: unlike a readback heap, the encoder may write it.
-fn readable_buffer(logical: &Logical, size: u64) -> Result<ID3D12Resource> {
+pub(super) fn readable_buffer(logical: &Logical, size: u64) -> Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
@@ -63,7 +63,7 @@ fn readable_buffer(logical: &Logical, size: u64) -> Result<ID3D12Resource> {
     r.ok_or_else(|| Error::Backend("Unable to create a video bitstream buffer".into()))
 }
 
-fn transition(resource: &ID3D12Resource, sub: u32, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+pub(super) fn transition(resource: &ID3D12Resource, sub: u32, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,

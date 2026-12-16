@@ -23,7 +23,7 @@ pub(crate) struct VideoQueue {
     pub queue: vk::Queue,
     pub family: u32,
     /// Guards the queue (external synchronization).
-    pub lock: Mutex<()>,
+    pub lock: Arc<Mutex<()>>,
     pub instance_fns: ash::khr::video_queue::Instance,
     pub fns: ash::khr::video_queue::Device,
     pub encode_fns: ash::khr::video_encode_queue::Device,
@@ -45,7 +45,7 @@ pub(crate) unsafe fn encode_family(i: &ash::Instance, physical: vk::PhysicalDevi
     }
 }
 
-const NV12: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+pub(super) const NV12: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
 const DPB_SLOTS: u32 = 2;
 /// log2(MaxFrameNum) of the SPS.
 const LOG2_MAX_FRAME_NUM: u32 = 16;
@@ -64,7 +64,7 @@ fn h264_profile() -> vk::VideoEncodeH264ProfileInfoKHR<'static> {
     vk::VideoEncodeH264ProfileInfoKHR::default().std_profile_idc(std_video::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH)
 }
 
-fn align(v: u64, a: u64) -> u64 {
+pub(super) fn align(v: u64, a: u64) -> u64 {
     if a <= 1 { v } else { v.div_ceil(a) * a }
 }
 
@@ -134,11 +134,11 @@ fn video(logical: &Logical) -> Result<&VideoQueue> {
 }
 
 /// A failed Vulkan call, named.
-fn at(what: &'static str) -> impl Fn(vk::Result) -> Error {
+pub(super) fn at(what: &'static str) -> impl Fn(vk::Result) -> Error {
     move |e| Error::Backend(format!("{what}: {e}"))
 }
 
-unsafe fn allocate(logical: &Logical, req: vk::MemoryRequirements, heap_type: HeapType) -> Result<vk::DeviceMemory> {
+pub(super) unsafe fn allocate(logical: &Logical, req: vk::MemoryRequirements, heap_type: HeapType) -> Result<vk::DeviceMemory> {
     let index = logical.memory_type(req.memory_type_bits, heap_type)?;
     logical.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index)).map_err(vkerr)
 }
@@ -412,7 +412,7 @@ impl VulkanVideoEncoder {
     }
 }
 
-fn image_barrier(image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout, layers: u32) -> vk::ImageMemoryBarrier<'static> {
+pub(super) fn image_barrier(image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout, layers: u32) -> vk::ImageMemoryBarrier<'static> {
     vk::ImageMemoryBarrier::default()
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)

@@ -41,6 +41,8 @@ mod queue;
 mod groups;
 #[cfg(any(test, all(windows, feature = "d3d12")))]
 mod h264;
+#[allow(dead_code)] // each backend reads a part of it
+mod h264_decode;
 pub mod format;
 mod raster_state;
 mod rasterizer;
@@ -1320,6 +1322,104 @@ impl VideoEncoder {
         let out = self.device.lost.observe(self.inner.encode(picture.inner.as_ref(), idr))?;
         frames.0 = if idr { 1 } else { frames.0 + 1 };
         frames.1 = false;
+        Ok(out)
+    }
+}
+
+impl VideoCodec {
+    /// What the headers in `data` say of the stream: the size and the references to create a
+    /// decoder for. `data` is a part of the stream holding them, such as its first access unit
+    /// (H.264: an Annex B stream with an SPS).
+    pub fn info(self, data: &[u8]) -> Result<VideoInfo> {
+        let VideoCodec::H264 = self;
+        h264_decode::stream_info(data)
+    }
+
+    /// The access units of a whole stream, each of which [`VideoDecoder::decode`] takes (H.264:
+    /// an Annex B stream).
+    pub fn access_units(self, stream: &[u8]) -> Vec<&[u8]> {
+        let VideoCodec::H264 = self;
+        h264_decode::access_units(stream)
+    }
+}
+
+impl Device {
+    /// Create a hardware video decoder: Vulkan Video on the Vulkan backend (open the device with
+    /// `BackendOptions::video`), D3D12 Video Decode on the D3D12 backend, the VideoToolbox
+    /// hardware decoder on the Metal backend. [`VideoCodec::info`] gives a stream's size and
+    /// number of references.
+    pub fn create_video_decoder(&self, desc: VideoDecoderDesc) -> Result<VideoDecoder> {
+        self.alive()?;
+        if desc.width == 0 || desc.height == 0 || desc.width % 2 != 0 || desc.height % 2 != 0 {
+            return Err(Error::Value("video decoder size must be even and non zero".into()));
+        }
+        if !(1..=h264_decode::MAX_REFERENCES as u32).contains(&desc.max_references) {
+            return Err(Error::Value("a video decoder keeps from 1 to 16 references".into()));
+        }
+        let inner = self.observe(self.inner.create_video_decoder(&desc))?;
+        Ok(VideoDecoder { inner, device: self.clone(), desc, stream: Default::default() })
+    }
+}
+
+/// Decodes a video bitstream into NV12 textures.
+pub struct VideoDecoder {
+    inner: Arc<dyn backend::VideoDecoderImpl>,
+    device: Device,
+    desc: VideoDecoderDesc,
+    stream: std::sync::Mutex<h264_decode::Stream>,
+}
+
+impl VideoDecoder {
+    pub fn desc(&self) -> &VideoDecoderDesc {
+        &self.desc
+    }
+
+    /// Decode one access unit (H.264: Annex B, as [`VideoEncoder::encode`] returns it or
+    /// [`VideoCodec::access_units`] splits it) into `picture`, an NV12 texture of the decoder's
+    /// size, after the work submitted so far that uses it; the picture is there on return.
+    /// Access units go in their stream's order from a key frame on, and pictures come in the
+    /// order they are decoded, which [`VideoPicture::order`] turns into the one they are shown
+    /// in. One picture at a time: calls from several threads take turns.
+    ///
+    /// After an error the picture counts as never given: the next one may miss a reference, so
+    /// go on from a key frame. A stream that changes its size needs another decoder.
+    pub fn decode(&self, access_unit: &[u8], picture: &Resource) -> Result<VideoPicture> {
+        let ok = picture.info().texture.is_some_and(|t| {
+            t.dimension == TextureDimension::D2 && t.format == Format::NV12 && t.width == self.desc.width && t.height == self.desc.height
+        });
+        if !ok {
+            return Err(Error::Value(format!("Expected an NV12 Texture2D of {}x{}", self.desc.width, self.desc.height)));
+        }
+        let mut stream = self.stream.lock().unwrap();
+        let coded = stream.picture(access_unit)?;
+        let info = coded.sps.info();
+        if (info.width, info.height) != (self.desc.width, self.desc.height) {
+            return Err(Error::Value(format!("the video is {}x{} and its decoder {}x{}", info.width, info.height, self.desc.width, self.desc.height)));
+        }
+        if info.max_references > self.desc.max_references {
+            return Err(Error::Value(format!("the video uses {} references and its decoder keeps {}", info.max_references, self.desc.max_references)));
+        }
+        // As VideoEncoder::encode: the decoder writes the texture with submissions of its own.
+        let key = tracked_key(&picture.inner);
+        let mut list = self.device.create_command_list()?;
+        list.full_barrier()?;
+        self.device.submit_with(
+            list,
+            |state, list| {
+                for (sub, from) in state.states_of(key) {
+                    let holder = state.holder_of(key, sub);
+                    list.settle(picture, sub, from, holder)?;
+                }
+                Ok(())
+            },
+            |state, value| {
+                state.set_common(key);
+                state.record_write(key, stamps::MAIN, value);
+            },
+        )?;
+        self.device.lost.observe(self.inner.decode(&stream, &coded, picture.inner.as_ref()))?;
+        let out = VideoPicture { order: coded.order, key: coded.idr };
+        stream.decoded(coded);
         Ok(out)
     }
 }

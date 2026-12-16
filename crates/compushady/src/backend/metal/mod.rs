@@ -19,6 +19,7 @@ mod swapchain;
 mod timeline;
 mod timestamps;
 mod video;
+mod video_decode;
 
 pub use swapchain::create_metal_layer;
 
@@ -921,6 +922,9 @@ impl DeviceImpl for MetalDevice {
     fn create_video_encoder(&self, desc: &crate::VideoEncoderDesc) -> Result<Arc<dyn super::VideoEncoderImpl>> {
         Ok(Arc::new(video::MetalVideoEncoder::new(self.gpu.clone(), desc)?))
     }
+    fn create_video_decoder(&self, desc: &crate::VideoDecoderDesc) -> Result<Arc<dyn super::VideoDecoderImpl>> {
+        Ok(Arc::new(video_decode::MetalVideoDecoder::new(self.gpu.clone(), desc)?))
+    }
 
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
         let store = self.gpu.device.newBufferWithLength_options(8 * count as usize, MTLResourceOptions::StorageModePrivate).ok_or_else(|| Error::Backend("unable to create the Metal timestamp store".into()))?;
@@ -1277,6 +1281,7 @@ mod queue_lock_tests {
             ("swapchain.rs", include_str!("swapchain.rs")),
             ("resource.rs", include_str!("resource.rs")),
             ("video.rs", include_str!("video.rs")),
+            ("video_decode.rs", include_str!("video_decode.rs")),
             ("timestamps.rs", include_str!("timestamps.rs")),
         ] {
             let lines: Vec<&str> = src.lines().collect();

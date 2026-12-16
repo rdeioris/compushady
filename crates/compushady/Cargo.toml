@@ -116,11 +116,11 @@ objc2-foundation = { workspace = true, optional = true }
 objc2-metal = { workspace = true, optional = true, features = ["objc2-io-surface"] }
 objc2-core-graphics = { workspace = true, optional = true }
 objc2-quartz-core = { workspace = true, optional = true }
-# H.264 encoding through VideoToolbox.
+# H.264 encoding and decoding through VideoToolbox.
 objc2-core-foundation = { workspace = true, optional = true }
 objc2-core-media = { workspace = true, optional = true, features = ["std", "objc2", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "CMAttachment"] }
 objc2-core-video = { workspace = true, optional = true, features = ["std", "objc2", "objc2-metal", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn", "CVMetalTexture", "CVMetalTextureCache"] }
-objc2-video-toolbox = { workspace = true, optional = true, features = ["std", "objc2", "objc2-core-media", "objc2-core-video", "VTBase", "VTCompressionSession", "VTCompressionProperties", "VTSession", "VTErrors"] }
+objc2-video-toolbox = { workspace = true, optional = true, features = ["std", "objc2", "objc2-core-media", "objc2-core-video", "VTBase", "VTCompressionSession", "VTCompressionProperties", "VTDecompressionSession", "VTDecompressionProperties", "VTSession", "VTErrors"] }
 block2 = { workspace = true, optional = true }
 # Textures shared as IOSurfaces.
 objc2-io-surface = { workspace = true, optional = true }

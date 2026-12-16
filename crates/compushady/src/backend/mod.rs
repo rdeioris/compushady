@@ -160,9 +160,9 @@ pub struct BackendOptions {
     /// adapter: while another device on the same adapter is alive in the process, a new one is
     /// that device, without DRED.
     pub breadcrumbs: bool,
-    /// Open the hardware video encoder's queue with the device, for
-    /// [`crate::Device::create_video_encoder`] (Vulkan only: D3D12 makes its encode queue with
-    /// each encoder). Off by default; `COMPUSHADY_VIDEO=1`
+    /// Open the hardware video queues with the device, for
+    /// [`crate::Device::create_video_encoder`] and [`crate::Device::create_video_decoder`]
+    /// (Vulkan only: D3D12 makes a queue with each encoder and decoder). Off by default; `COMPUSHADY_VIDEO=1`
     /// also enables it. Off because the NVIDIA driver (595) can deadlock when several devices
     /// with a video encode queue work at once in one process.
     pub video: bool,
@@ -349,6 +349,11 @@ pub trait DeviceImpl: Send + Sync {
     fn create_video_encoder(&self, desc: &crate::VideoEncoderDesc) -> Result<Arc<dyn VideoEncoderImpl>> {
         let _ = desc;
         Err(crate::Error::Unsupported(format!("video encoding on the {} backend", self.backend().name())))
+    }
+    /// A hardware video decoder (the core checks the size and the number of references).
+    fn create_video_decoder(&self, desc: &crate::VideoDecoderDesc) -> Result<Arc<dyn VideoDecoderImpl>> {
+        let _ = desc;
+        Err(crate::Error::Unsupported(format!("video decoding on the {} backend", self.backend().name())))
     }
     /// Hold physical queue `q` until the result drops: the submits of a recorded list's body
     /// and its settle tail run inside it (spec 2026-12-08-native-adopt, ruling R3), so the
@@ -1136,6 +1141,14 @@ pub trait VideoEncoderImpl: Send + Sync {
     /// nothing in flight writes it), as an IDR frame when `idr`; returns the frame's bitstream
     /// (H.264: Annex B, with the SPS and PPS before IDR frames).
     fn encode(&self, picture: &dyn ResourceImpl, idr: bool) -> Result<Vec<u8>>;
+}
+
+pub trait VideoDecoderImpl: Send + Sync {
+    /// Decode `picture`, the next of `stream`, and copy the part it shows into `target` (an NV12
+    /// texture of the decoder's size, settled by the core) on the main queue; done on return.
+    /// The picture stays in its slot for the next ones. The core checked its size and number of
+    /// references.
+    fn decode(&self, stream: &crate::h264_decode::Stream, picture: &crate::h264_decode::Picture, target: &dyn ResourceImpl) -> Result<()>;
 }
 
 /// What a resource is, as seen by the core (bounds checks, Python properties).
