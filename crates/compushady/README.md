@@ -2351,12 +2351,15 @@ compushady = { version = "1.0.0-alpha.3", default-features = false, features = [
 | `COMPUSHADY_PIPELINE_CACHE` | `1` keeps the driver pipeline caches on disk for every device |
 | `COMPUSHADY_D3D12_SDK` | folder with the [Agility SDK](#shader-execution-reordering-on-d3d12)'s `D3D12Core.dll` (and optionally WARP's `d3d10warp.dll`): every D3D12 device is created on that runtime (Shader Model 6.9) |
 | `COMPUSHADY_D3D12_WARP` | `1` makes D3D12 list only WARP, the software adapter (no GPU is probed or opened) |
+| `COMPUSHADY_HTML_FLAT` | `1` makes the `html` page shader take its instances as flat varyings, `0` makes it load them from the buffer, on any device (by default flat on Adreno only); for measuring and testing either shader |
 
 ## Examples
 
 The [examples](https://github.com/rdeioris/compushady/tree/main/crates/compushady/examples) run
 from a clone of the repository with `cargo run -p compushady --example <name>`. They include
-`devices`, `mandelbrot`, `triangle`, `indirect`, `meshlets`, `shading_rate`, `red_screen`, `raytracer` and `rtx_cube`. There is also an
+`devices`, `mandelbrot`, `triangle`, `indirect`, `meshlets`, `shading_rate`, `red_screen`, `raytracer` and `rtx_cube`.
+`html_hud` draws an HTML and CSS HUD over a moving scene (`--features html,utils-window`) and
+`html_hud_bench` measures what a HUD frame costs (`--features html`). There is also an
 [Android example](https://github.com/rdeioris/compushady/tree/main/examples/android-mandelbrot).
 
 ## License

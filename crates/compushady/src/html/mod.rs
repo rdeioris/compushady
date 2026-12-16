@@ -13,7 +13,8 @@
 //! The `html` feature needs Rust 1.96 (Blitz does) and is not for wasm32. It turns on
 //! compushady's `naga`, `dxc` and `spirv-cross` features: the painter's WGSL goes through
 //! naga on every backend, DXC on D3D12 and SPIRV-Cross on Metal. SPIRV-Cross is C++, built from
-//! source, so a C++ compiler is needed even where Metal is not used.
+//! source, so a C++ compiler is needed even where Metal is not used. On D3D12 the painter has
+//! been tested on the software adapter (WARP) only, not on a GPU.
 //!
 //! # Repaints
 //!
@@ -43,9 +44,10 @@
 //! unpaced: with nothing changed `update` and `draw` take 0.00-0.11 ms of CPU each and the GPU
 //! 0.07-0.38 ms (the page is composited again); with 3 or 33 changed values `update` takes
 //! 0.02-0.62 ms, `draw` 0.12-0.65 ms and the GPU 0.13-0.51 ms. Paced at 90 Hz, as by an
-//! application that waits for the display, the CPU times were 5 to 7 times higher (cause not
-//! measured). Quest 2 (asleep, low GPU clocks): the GPU takes 1.92-6.22 ms with nothing
-//! changed and 3.00-7.98 ms with changes; `update` 0.23-1.15 ms and `draw` 0.74-0.84 ms.
+//! application that waits for the display, the CPU times were about 3 to 8 times higher when
+//! the page changed (cause not measured; some Metal rows of one session did not rise). Quest 2
+//! (asleep, low GPU clocks): the GPU takes 1.92-6.22 ms with nothing changed and 3.00-7.98 ms
+//! with changes; `update` 0.23-1.15 ms and `draw` 0.74-0.84 ms.
 //! `update` may be called at a lower rate than `draw`: a `draw` with nothing changed since the
 //! last `update` only records.
 //!

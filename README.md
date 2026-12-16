@@ -2481,7 +2481,8 @@ compilers (`dxc`, `naga`, `spirv-cross`). All of them are on by default, as is `
 (`cargo run -p compushady-red-screen --bin glfw` / `--bin sdl`, see
 [examples/red-screen](https://github.com/rdeioris/compushady/tree/main/examples/red-screen)). The examples in
 [crates/compushady/examples](https://github.com/rdeioris/compushady/tree/main/crates/compushady/examples) run with
-`cargo run -p compushady --example mandelbrot`. `html_hud` (with `--features html,utils-window`) draws an HTML and CSS HUD over a moving scene. There is also an Android example in
+`cargo run -p compushady --example mandelbrot`. `html_hud` (with `--features html,utils-window`) draws an HTML
+and CSS HUD over a moving scene. There is also an Android example in
 [examples/android-mandelbrot](https://github.com/rdeioris/compushady/tree/main/examples/android-mandelbrot).
 
 ## JavaScript / WebAssembly
@@ -2602,6 +2603,7 @@ the buffer otherwise (vertices, indices, indirect arguments, copies) stays allow
 | `COMPUSHADY_D3D12_SDK` | folder with the [Agility SDK](#shader-execution-reordering-on-d3d12)'s `D3D12Core.dll` (and optionally WARP's `d3d10warp.dll`): every D3D12 device is created on that runtime (Shader Model 6.9) |
 | `COMPUSHADY_D3D12_WARP` | `1` makes D3D12 list only WARP, the software adapter (no GPU is probed or opened) |
 | `COMPUSHADY_TEST_BACKEND` | (Rust tests) the only backend the tests open (`d3d12`, `vulkan`, `metal`, `wgpu`); with `d3d12`, `COMPUSHADY_D3D12_WARP=1` keeps them on the CPU |
+| `COMPUSHADY_HTML_FLAT` | (Rust, `html` feature) `1` makes the HTML page shader take its instances as flat varyings, `0` makes it load them from the buffer, on any device (by default flat on Adreno only); for measuring and testing either shader |
 | `COMPUSHADY_TEST_DEBUG` | (Rust tests) `1` runs the tests on debug devices, with the validation layers (on Vulkan, synchronization validation included) |
 
 ## Building from source

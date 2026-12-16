@@ -184,14 +184,17 @@ and day):
 | RX 6650 XT, Vulkan and wgpu | both | 3840 x 2160 | 0.34 | 0.40 |
 
 (Two runs each where two figures are given; one Vulkan run of the flat shader at 4K gave 0.15,
-every other 0.40.) On the Quest at 72 Hz the flat varyings make the page pass 40 % faster at
-both sizes with nothing changed, and 36 % (1920 x 1080) and 23 % (3840 x 2160) with 3 and 33
-values; unpaced at 1920 x 1080 only 1.2 to 9 %. Metal is 45-50 % slower with them, Vulkan
-and wgpu on the RX 6650 XT about 18-20 %, so neither shader is right for all. The two draw the
-same pixels: the fidelity and view tests give the same numbers with both on the Quest, Linux,
-the Mac and WARP. Nine inter-stage locations fit every backend (wgpu allows 16 by default,
-Vulkan at least 64 components, D3D12 32 `vec4`). Only the Adreno 650 was measured; the vendor
-id matches every Adreno, and other mobile GPUs keep the storage loads.
+every other 0.40.) The Mac's 1920 x 1080 row at 0 values (0.29 with the storage loads) is slower
+than the same size with 3 values (0.13 to 0.14) and as slow as 3840 x 2160: it does not measure
+the page pass alone. Every pair on the Mac was slower with the flat varyings all the same.
+On the Quest at 72 Hz the flat varyings make the page pass 40 % faster at both sizes with
+nothing changed, and 36 % (1920 x 1080) and 23 % (3840 x 2160) with 3 and 33 values; unpaced
+at 1920 x 1080 only 1.2 to 9 %. Metal is 45-50 % slower with them, Vulkan and wgpu on the
+RX 6650 XT about 18-20 %, so neither shader is right for all. The two draw the same pixels:
+the fidelity and view tests give the same numbers with both on the Quest, Linux, the Mac and
+WARP. Nine inter-stage locations fit every backend (wgpu allows 16 by default, Vulkan at least
+64 components, D3D12 32 `vec4`). Only the Adreno 650 was measured; the vendor id matches every
+Adreno, and other mobile GPUs keep the storage loads.
 
 ### What the pixel shader evaluates
 
@@ -267,7 +270,11 @@ at every paint, with new pixels (a new id) each time, so it is uploaded at every
   variation coordinates, at most 64 (past that all are dropped), also when the atlas is
   emptied. On the HUD with one changed value, draw and wait (`render_to` in the `the_hud`
   test, release) went from 2.25 to 3.30 ms down to 0.69 to 1.22 ms on Linux (Vulkan, wgpu) and
-  the Mac (Metal, Vulkan, wgpu); a frame without a change and `update` did not move.
+  the Mac (Metal, Vulkan, wgpu). `update` with one changed value took 145 us before and 75 to
+  80 us after on Linux Vulkan (not explained), 22 to 78 us before and 24 to 78 us after on the
+  other backends. Without a change, `update` took 8 to 30 us and draw and wait 0.19 to 0.66 ms
+  (0.20 to 0.65 before), except the Mac's second run, where draw and wait took about 0.8 ms
+  (0.78 to 0.81) on all three backends.
 
 ### Clips and layers
 
@@ -444,9 +451,10 @@ with node handles as integers and events as a polled array. The Python module is
   around the draw. *wait*: from the submission to the end of the GPU's work, as the CPU sees
   it. Unpaced (the next frame starts when the GPU is done), first of two runs; the second is
   within 0.05 ms in almost every median (the largest: Linux Vulkan 3840 x 2160 / 0 values,
-  `update` and `draw` 0.06 against 0.09, `wait` 0.73 against 0.78; Linux wgpu 1920 x 1080 / 3,
-  `draw` 0.49 against 0.40). `-`: no timestamps (MoltenVK has them turned off by compushady,
-  wgpu on Metal lacks the feature).
+  `update` and `draw` 0.06 against 0.09, `wait` 0.73 against 0.78; Linux Vulkan 3840 x 2160 /
+  3, `wait` 0.71 against 0.77; Linux wgpu 1920 x 1080 / 3, `draw` 0.49 against 0.40; Linux wgpu
+  3840 x 2160 / 3, `draw` 0.48 against 0.55). `-`: no timestamps (MoltenVK has them turned off
+  by compushady, wgpu on Metal lacks the feature).
 
   | machine | backend | size | values | update | draw | gpu | wait |
   |---|---|---|---|---|---|---|---|
@@ -485,21 +493,27 @@ with node handles as integers and events as a polled array. The Python module is
   target's size. `update` grows with the number of values; `draw` and the GPU do not (Linux wgpu
   `draw` a little). On Linux Vulkan at 1920 x 1080, `wait` rises 0.32 ms from 0 to 3 values
   while `gpu` rises 0.04 ms: about half of that is a delay of the first work after the queue
-  was idle (measured), the rest is not explained. Metal's GPU times moved between sessions for a reason not found
-  (the same binaries gave the same figures within a session): unpaced at 0 values, 1920 x 1080
-  gave 0.12, 0.09 and 0.29 ms in three sessions.
+  was idle (measured), the rest is not explained. At 3840 x 2160 with 0 values `wait` is open
+  too (0.73 against `gpu` 0.34). Metal's GPU times moved between sessions for a reason not
+  found: unpaced at 0 values, 1920 x 1080 gave 0.12 ms in one session, and 0.29 and 0.09 ms in
+  two runs of another, with another job on the machine during the first of these. The check
+  that repeated exactly (two builds run in turn, the same figures in all four runs) was paced.
 
   Paced at 90 Hz (`--hz 90`, a frame started at that rate, as by an application that waits for
-  the display), the CPU times on the desktops were 5 to 7 times higher: Linux Vulkan, 33 values,
-  `update` 0.54 -> 2.94 ms and `draw` 0.26 -> 1.33 ms; Mac Vulkan `draw` 0.12 -> 0.87, Mac wgpu
-  0.27 -> 1.27. That is what such an application may see; the cause was not measured. The GPU
-  times did not change on Linux; on Metal, paced, they were 0.13 to 0.39 ms at 1920 x 1080 and
-  0.37 to 1.23 ms at 3840 x 2160, depending on the session.
+  the display), the CPU times on the desktops were about 3 to 8 times higher when the page
+  changed: from 3.3 to 3.7 times (Linux wgpu `draw`, 33 values, 0.55 -> 2.06 and 0.63 -> 2.05
+  ms) to 7.8 to 8.0 times (Mac Vulkan and wgpu `update`, 33 values, 0.15 -> 1.17 to 1.20 ms);
+  Linux Vulkan, 33 values, `update` 0.54 -> 2.94 ms and `draw` 0.26 -> 1.34 ms; Mac Vulkan
+  `draw` 0.12 -> 0.87, Mac wgpu 0.27 -> 1.27. In one session some Metal rows did not rise
+  (1920 x 1080 with 33 values in both runs, 3840 x 2160 with 3 values in one: `update` and
+  `draw` 0.03 to 0.17 ms, as unpaced). That is what such an application may see; the cause was
+  not measured. The GPU times did not change on Linux; on Metal, paced, they were 0.13 to 0.39
+  ms at 1920 x 1080 and 0.37 to 1.23 ms at 3840 x 2160, depending on the session.
 
   Quest 2 (Adreno 650, Vulkan; `--backend vulkan`, `--hz 72` for paced). The headset was
-  asleep, nobody wearing it, so its GPU clocks were low (305 MHz when idle): the times are an
-  upper bound for a running VR application. With the default shader (flat varyings, see
-  Instances), `gpu` median:
+  asleep, nobody wearing it, so its GPU clocks were low (305 MHz when idle). A running VR
+  application has other clocks and shares the GPU with its scene and the compositor: not
+  measured. With the default shader (flat varyings, see Instances), `gpu` median:
 
   | size | pacing | 0 values | 3 values | 33 values |
   |---|---|---|---|---|
@@ -536,8 +550,10 @@ with node handles as integers and events as a polled array. The Python module is
   button yields `Click` with its id, link yields `Navigate`, checkbox yields `Change`.
 - **The window example** (`html_hud`, features `html` and `utils-window`): the HUD over a
   moving horizon, values changed 30 times a second, input forwarded to the page. Run on the Mac
-  (Metal, Vulkan, wgpu, 300 frames each, no validation message) and its picture checked by eye;
-  built only on Linux. Resizing and input were read in the code, not exercised.
+  (Metal, Vulkan, wgpu, 300 frames each, no validation message) at 31 to 37 frames per second
+  on a 60 Hz display; an existing two-window example without html (`utils_windows`) made 24 to
+  27 there, so html is not shown to be the cause. Its picture was checked by eye for Metal only.
+  Built only on Linux. Resizing and input were read in the code, not exercised.
 - GPU tests run on the Linux and macOS test machines and on the Quest 2 (Android, Vulkan); not
   on the Windows development machine's GPU. D3D12 ran on the software adapter (WARP) only:
   `html_view` and `html_fidelity` pass, and the debug layer reports 68 warnings that a render
