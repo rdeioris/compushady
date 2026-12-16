@@ -922,12 +922,17 @@ impl VulkanCompute {
             group_count = groups.len() as u32;
             // Traversal honours the opacity micromaps of the BLASes it meets.
             let flags = if logical.micromap.is_some() { vk::PipelineCreateFlags::RAY_TRACING_OPACITY_MICROMAP_EXT } else { vk::PipelineCreateFlags::empty() };
-            let info = vk::RayTracingPipelineCreateInfoKHR::default()
+            // And cluster BLASes.
+            let clusters = super::clusters::Switch::pipeline();
+            let mut info = vk::RayTracingPipelineCreateInfoKHR::default()
                 .flags(flags)
                 .stages(&stage_infos)
                 .groups(&groups)
                 .max_pipeline_ray_recursion_depth(desc.max_recursion)
                 .layout(layout);
+            if logical.clusters.is_some() {
+                info.p_next = std::ptr::from_ref(&clusters).cast();
+            }
             unsafe { rt.create_ray_tracing_pipelines(vk::DeferredOperationKHR::null(), pipeline_cache, &[info], None) }
                 .map(|p| p[0])
                 .map_err(|(_, e)| Error::Value(format!("Unable to create Ray Tracing Pipeline: {e}")))

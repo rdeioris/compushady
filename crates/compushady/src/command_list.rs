@@ -6,7 +6,7 @@ use std::any::Any;
 use std::sync::{Arc, MutexGuard};
 
 use crate::accel::{AccelList, Built};
-use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, CommandListImplDesc, ComputeImpl, CrossQueue, DepthTargetImpl, FenceImpl, GroupCmd, Op, QueueIndex, RayTracerImpl, RecordedBindings, RecordedImpl, RenderPassImpl, ResourceImpl, SamplerImpl, Wait};
+use crate::backend::{BarrierImpl, ClusterInputImpl, ClusterRefsImpl, ColorTargetImpl, CommandListImpl, CommandListImplDesc, ComputeImpl, CrossQueue, DepthTargetImpl, FenceImpl, GroupCmd, Op, QueueIndex, RayTracerImpl, RecordedBindings, RecordedImpl, RenderPassImpl, ResourceImpl, SamplerImpl, Wait};
 use crate::bindings::{BindingTable, Bindings, Snapshot};
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
@@ -18,7 +18,7 @@ use crate::stamps::MAIN;
 use crate::timestamps::Slot;
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, QueueOracle, ResourceKey, Stages, State, Sub, Transition, Use, subresource, view_subs};
 use crate::{
-    BackendKind, BindingClass, Blas, BlasGeometry, Buffer, BuildMode, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapAccess, HeapType, IndexFormat, Load, Plane, QueueKind, Rasterizer,
+    BackendKind, BindingClass, Blas, BlasGeometry, Buffer, BuildMode, Cluster, ClusterInput, ClusterRefs, Clusters, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapAccess, HeapType, IndexFormat, Load, Plane, QueueKind, Rasterizer,
     RayTracer, Rect, RenderPassDesc, Resource, Result, ShadingRate, Texture, TextureDimension, Tlas, TlasInstance, TlasInstances, Viewport, resource_key,
 };
 
@@ -2645,6 +2645,9 @@ impl CommandList {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }
         blas.state.check_not_adopted("BLAS")?;
+        if blas.clusters.is_some() {
+            return Err(Error::Value("a BLAS of clusters is built by build_cluster_blas".into()));
+        }
         let inputs: Vec<_> = geometry.iter().map(|g| g.input_shape()).collect();
         let built = Built::Blas(crate::accel::check_inputs(blas.descs(), &inputs)?);
         if self.device.backend() == BackendKind::Metal {
@@ -2668,13 +2671,7 @@ impl CommandList {
         if mode == BuildMode::Update {
             self.accel.check_update(&blas.state, &built, None)?;
         }
-        if self.accel.order_after_from(resource_key(&blas.inner)) {
-            // A build from instances earlier in the list may read this BLAS without having been
-            // recorded as reading it: a read first orders this write after it.
-            let mut read = Vec::new();
-            self.touch(&mut read, &blas.inner, Access::AccelRead, Stages::ACCEL_BUILD);
-            self.run_with(&read, false, |_| Ok(()))?;
-        }
+        self.read_before_write(&blas.inner)?;
         let mut uses = Vec::new();
         // An update reads the BLAS too (in place, spec §3.4): the write covers it.
         self.touch(&mut uses, &blas.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
@@ -2698,6 +2695,108 @@ impl CommandList {
         }
         self.run(&uses, false, Op::BuildBlas { blas: blas.inner.as_ref(), geometry: &list, mode })?;
         self.accel.record(&blas.state, built);
+        Ok(())
+    }
+
+    /// Build `clusters` into slots `first..` of `set`, from the vertices and indices of `input`
+    /// (buffers in GPU memory). A slot can be built again; the BLASes that use it must be built
+    /// again after it.
+    pub fn build_clusters(&mut self, set: &Clusters, first: u32, input: &ClusterInput<'_>, clusters: &[Cluster]) -> Result<()> {
+        let result = self.build_clusters_now(set, first, input, clusters);
+        self.logged(result, || LoggedOp::build_clusters(set, first, input, clusters))
+    }
+
+    fn build_clusters_now(&mut self, set: &Clusters, first: u32, input: &ClusterInput<'_>, clusters: &[Cluster]) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("build_clusters")?;
+        self.kind_allows("build_clusters", true, false)?;
+        self.check_device(&set.device)?;
+        for b in [input.vertices, input.indices] {
+            self.build_input(b, "build_clusters")?;
+        }
+        let (vertex, index) = ((input.vertex_offset, input.vertex_stride), (input.index_offset, input.index_format));
+        crate::clusters::check_clusters(&set.desc, first, clusters, vertex, index, (input.vertices.size(), input.indices.size()))?;
+        self.read_before_write(&set.inner)?;
+        let mut uses = Vec::new();
+        self.touch(&mut uses, &set.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
+        self.resource_use(&mut uses, input.vertices, Access::ShaderRead, Stages::ACCEL_BUILD)?;
+        self.resource_use(&mut uses, input.indices, Access::ShaderRead, Stages::ACCEL_BUILD)?;
+        self.accel.wrote_blas(resource_key(&set.inner), self.tracker.ops());
+        let native = ClusterInputImpl {
+            vertices: input.vertices.inner.as_ref(),
+            vertex_offset: input.vertex_offset,
+            vertex_stride: input.vertex_stride,
+            indices: input.indices.inner.as_ref(),
+            index_offset: input.index_offset,
+            index_format: input.index_format,
+        };
+        self.run(&uses, false, Op::BuildClusters { clusters: set.inner.as_ref(), first, input: native, list: clusters })?;
+        set.mark_built(first, clusters.len());
+        Ok(())
+    }
+
+    /// Build `blas` ([`Device::create_cluster_blas`](crate::Device::create_cluster_blas)) from
+    /// `refs`. Cheap next to a build from triangles: the clusters are already built.
+    pub fn build_cluster_blas(&mut self, blas: &Blas, refs: ClusterRefs<'_>) -> Result<()> {
+        let result = self.build_cluster_blas_now(blas, refs);
+        self.logged(result, || LoggedOp::build_cluster_blas(blas, refs))
+    }
+
+    fn build_cluster_blas_now(&mut self, blas: &Blas, refs: ClusterRefs<'_>) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("build_cluster_blas")?;
+        self.kind_allows("build_cluster_blas", true, false)?;
+        self.check_device(&blas.device)?;
+        let Some((set, max)) = &blas.clusters else {
+            return Err(Error::Value("not a BLAS of clusters (Device::create_cluster_blas)".into()));
+        };
+        let (count, native, buffer) = match refs {
+            ClusterRefs::Slots(slots) => {
+                set.check_slots(slots)?;
+                (slots.len() as u64, ClusterRefsImpl::Slots(slots), None)
+            }
+            ClusterRefs::Addresses { buffer, offset, count } => {
+                self.build_input(buffer, "build_cluster_blas")?;
+                if offset % 8 != 0 || offset.checked_add(count as u64 * 8).is_none_or(|end| end > buffer.size()) {
+                    return Err(Error::Value(format!("{count} cluster addresses from {offset}: a multiple of 8, inside the buffer's {} bytes", buffer.size())));
+                }
+                (count as u64, ClusterRefsImpl::Addresses { buffer: buffer.inner.as_ref(), offset, count }, Some(buffer))
+            }
+        };
+        if count == 0 || count > *max as u64 {
+            return Err(Error::Value(format!("a BLAS of {count} clusters: this one takes 1 to {max}")));
+        }
+        self.read_before_write(&blas.inner)?;
+        let mut uses = Vec::new();
+        self.touch(&mut uses, &blas.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
+        self.touch(&mut uses, &set.inner, Access::AccelRead, Stages::ACCEL_BUILD);
+        if let Some(buffer) = buffer {
+            self.resource_use(&mut uses, buffer, Access::ShaderRead, Stages::ACCEL_BUILD)?;
+        }
+        self.accel.wrote_blas(resource_key(&blas.inner), self.tracker.ops());
+        self.run(&uses, false, Op::BuildClusterBlas { blas: blas.inner.as_ref(), refs: native })?;
+        self.accel.record(&blas.state, Built::Blas(Vec::new()));
+        Ok(())
+    }
+
+    /// Refuse a build input that is not a whole buffer of this device.
+    fn build_input(&self, b: &Buffer, what: &str) -> Result<()> {
+        self.check_device(&b.device)?;
+        crate::not_a_buffer_view(b, what)?;
+        if !b.info().is_buffer() || b.inner.is_acceleration_structure() {
+            return Err(Error::Value(format!("{what} reads from Buffers")));
+        }
+        Ok(())
+    }
+
+    /// A build of `blas` comes next. One from instances earlier in the list may read it without
+    /// having been recorded as reading it: a read first orders the write after it.
+    fn read_before_write(&mut self, blas: &Arc<dyn ResourceImpl>) -> Result<()> {
+        if self.accel.order_after_from(resource_key(blas)) {
+            let mut read = Vec::new();
+            self.touch(&mut read, blas, Access::AccelRead, Stages::ACCEL_BUILD);
+            self.run_with(&read, false, |_| Ok(()))?;
+        }
         Ok(())
     }
 

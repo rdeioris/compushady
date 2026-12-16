@@ -147,7 +147,7 @@ impl RawHandles {
     }
 }
 
-fn as_buffer<'a>(r: &'a dyn ResourceImpl, what: &str) -> Result<&'a VulkanResource> {
+pub(crate) fn as_buffer<'a>(r: &'a dyn ResourceImpl, what: &str) -> Result<&'a VulkanResource> {
     let b = r.as_any().downcast_ref::<VulkanResource>().ok_or_else(|| Error::Value(format!("{what}: expected a vulkan Buffer")))?;
     b.buffer().ok_or_else(|| Error::Value(format!("{what}: expected a Buffer")))?;
     Ok(b)
@@ -211,7 +211,7 @@ pub(crate) fn record_builds(logical: &Logical, cmd: vk::CommandBuffer, builds: &
 /// The geometry of a BLAS build, its build ranges and its primitive counts.
 type BlasInputs = (Vec<vk::AccelerationStructureGeometryKHR<'static>>, Vec<vk::AccelerationStructureBuildRangeInfoKHR>, Vec<u32>);
 
-fn vertex_format(f: VertexFormat) -> vk::Format {
+pub(crate) fn vertex_format(f: VertexFormat) -> vk::Format {
     match f {
         VertexFormat::F32x3 => vk::Format::R32G32B32_SFLOAT,
         VertexFormat::F16x4 => vk::Format::R16G16B16A16_SFLOAT,
@@ -736,12 +736,12 @@ impl VulkanAccelerationStructure {
 
 /// The native instance of `inst`.
 fn instance_desc(inst: &TlasInstanceImpl<'_>) -> Result<vk::AccelerationStructureInstanceKHR> {
-    let blas = inst
-        .blas
-        .as_any()
-        .downcast_ref::<VulkanAccelerationStructure>()
-        .filter(|b| b.tlas.is_none())
-        .ok_or_else(|| Error::Value("TLAS instances must reference vulkan BLASes".into()))?;
+    let blas = inst.blas.as_any();
+    let address = match blas.downcast_ref::<VulkanAccelerationStructure>() {
+        Some(b) if b.tlas.is_none() => Some(b.address),
+        _ => blas.downcast_ref::<super::clusters::VulkanClusterBlas>().map(|b| b.address),
+    }
+    .ok_or_else(|| Error::Value("TLAS instances must reference vulkan BLASes".into()))?;
     let mut matrix = [0f32; 12];
     for r in 0..3 {
         matrix[r * 4..r * 4 + 4].copy_from_slice(&inst.transform[r]);
@@ -751,7 +751,7 @@ fn instance_desc(inst: &TlasInstanceImpl<'_>) -> Result<vk::AccelerationStructur
         transform: vk::TransformMatrixKHR { matrix },
         instance_custom_index_and_mask: vk::Packed24_8::new(inst.id & 0x00ff_ffff, inst.mask),
         instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(inst.hit_group & 0x00ff_ffff, flags.as_raw() as u8),
-        acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: blas.address },
+        acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: address },
     })
 }
 
@@ -832,7 +832,7 @@ fn instances_geometry(address: u64) -> vk::AccelerationStructureGeometryKHR<'sta
     })
 }
 
-fn info(size: u64) -> ResourceInfo {
+pub(crate) fn info(size: u64) -> ResourceInfo {
     ResourceInfo { texture: None, buffer: None::<BufferDesc>, size, heap_size: size, row_pitch: 0, heap_type: HeapType::Default }
 }
 

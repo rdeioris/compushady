@@ -10,9 +10,15 @@ use crate::backend::{ComputeImpl, RasterizerImpl, RayTracerImpl, SamplerImpl};
 use crate::bindings::Snapshot;
 use crate::raster_state::RasterState;
 use crate::{
-    Blas, BlasGeometry, Buffer, BuildMode, CommandList, Compute, CopyRegion, DepthTarget, DescriptorHeap, DispatchMeshIndirect, DrawIndirect, HeapAccess, IndexFormat, InstanceFlags, Load, Rasterizer, RayTracer, Rect,
+    Blas, BlasGeometry, Buffer, BuildMode, Cluster, ClusterIndexFormat, ClusterInput, ClusterRefs, Clusters, CommandList, Compute, CopyRegion, DepthTarget, DescriptorHeap, DispatchMeshIndirect, DrawIndirect, HeapAccess, IndexFormat, InstanceFlags, Load, Rasterizer, RayTracer, Rect,
     RenderPassDesc, Resource, Result, Texture, TimestampQueries, Tlas, TlasInstance, TlasInstances, Viewport,
 };
+
+/// An owned [`ClusterRefs`].
+pub(crate) enum LoggedRefs {
+    Slots(Vec<u32>),
+    Addresses { buffer: Buffer, offset: u64, count: u32 },
+}
 
 /// What recording reads of a pipeline, borrowed from the pipeline or from a log entry.
 pub(crate) struct PipeRef<'a, T: ?Sized> {
@@ -234,6 +240,8 @@ pub(crate) enum LoggedOp {
     Copy { src: Resource, dst: Resource, region: CopyRegion },
     Resolve { src: Resource, dst: Resource },
     BuildBlas { blas: Blas, geometry: Vec<LoggedGeometry>, mode: BuildMode },
+    BuildClusters { set: Clusters, first: u32, vertices: Buffer, vertex: (u64, u32), indices: Buffer, index: (u64, ClusterIndexFormat), clusters: Vec<Cluster> },
+    BuildClusterBlas { blas: Blas, refs: LoggedRefs },
     BuildMicromap { micromap: crate::Micromap, data: Buffer, data_offset: u64, triangles: Buffer, triangles_offset: u64 },
     BuildTlas { tlas: Tlas, instances: Vec<LoggedInstance>, mode: BuildMode },
     /// The instances object, not what it holds: a replay builds from what it holds then.
@@ -301,6 +309,26 @@ impl LoggedOp {
         Self::Clear { raster: r.logged(), color }
     }
 
+    pub fn build_clusters(set: &Clusters, first: u32, input: &ClusterInput<'_>, clusters: &[Cluster]) -> Self {
+        Self::BuildClusters {
+            set: set.clone(),
+            first,
+            vertices: input.vertices.clone(),
+            vertex: (input.vertex_offset, input.vertex_stride),
+            indices: input.indices.clone(),
+            index: (input.index_offset, input.index_format),
+            clusters: clusters.to_vec(),
+        }
+    }
+
+    pub fn build_cluster_blas(blas: &Blas, refs: ClusterRefs<'_>) -> Self {
+        let refs = match refs {
+            ClusterRefs::Slots(slots) => LoggedRefs::Slots(slots.to_vec()),
+            ClusterRefs::Addresses { buffer, offset, count } => LoggedRefs::Addresses { buffer: buffer.clone(), offset, count },
+        };
+        Self::BuildClusterBlas { blas: blas.clone(), refs }
+    }
+
     pub fn build_blas(blas: &Blas, geometry: &[BlasGeometry<'_>], mode: BuildMode) -> Self {
         Self::BuildBlas { blas: blas.clone(), geometry: geometry.iter().map(LoggedGeometry::of).collect(), mode }
     }
@@ -364,6 +392,17 @@ pub(crate) fn replay(list: &mut CommandList, log: &[LoggedOp]) -> Result<()> {
             LoggedOp::BuildBlas { blas, geometry, mode } => {
                 let geometry: Vec<BlasGeometry<'_>> = geometry.iter().map(LoggedGeometry::as_geometry).collect();
                 list.build_blas(blas, &geometry, *mode)?
+            }
+            LoggedOp::BuildClusters { set, first, vertices, vertex, indices, index, clusters } => {
+                let input = ClusterInput { vertices, vertex_offset: vertex.0, vertex_stride: vertex.1, indices, index_offset: index.0, index_format: index.1 };
+                list.build_clusters(set, *first, &input, clusters)?
+            }
+            LoggedOp::BuildClusterBlas { blas, refs } => {
+                let refs = match refs {
+                    LoggedRefs::Slots(slots) => ClusterRefs::Slots(slots),
+                    LoggedRefs::Addresses { buffer, offset, count } => ClusterRefs::Addresses { buffer, offset: *offset, count: *count },
+                };
+                list.build_cluster_blas(blas, refs)?
             }
             LoggedOp::BuildMicromap { micromap, data, data_offset, triangles, triangles_offset } => list.build_micromap(micromap, data, *data_offset, triangles, *triangles_offset)?,
             LoggedOp::BuildTlas { tlas, instances, mode } => {

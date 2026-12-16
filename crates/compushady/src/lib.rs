@@ -20,6 +20,7 @@ struct ReadmeDoctests;
 
 pub mod backend;
 mod bindings;
+mod clusters;
 mod command_list;
 mod copy;
 mod error;
@@ -66,6 +67,7 @@ use std::sync::{Arc, Mutex, Weak};
 pub use accel::{AccelFlags, Blas, BlasDesc, BlasGeometry, BuildMode, BuildPreference, GeometryDesc, GeometryFlags, InstanceFlags, Tlas, TlasDesc, TlasInstance, TlasInstances, VertexFormat};
 pub use backend::{AdapterSelector, BackendKind, BackendOptions, ResourceInfo, TileInfo};
 use bindings::{BindingTable, Bindings};
+pub use clusters::{Cluster, ClusterIndexFormat, ClusterInput, ClusterLimits, ClusterRefs, Clusters, ClustersDesc};
 pub use command_list::CommandList;
 use tracker::DeviceState;
 use backend::{ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl, SwapchainImpl};

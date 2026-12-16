@@ -1348,6 +1348,7 @@ impl CommandListImpl for D3d12CommandList {
                 // from COMMON is error 527). After a transform write it is in that state already.
                 self.instance_states.insert(instances_key(i), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
+            Op::BuildClusters { .. } | Op::BuildClusterBlas { .. } => return Err(Error::Unsupported("cluster acceleration structures on this backend".into())),
             Op::BuildMicromap { micromap, data, data_offset, triangles, triangles_offset } => {
                 self.bound = Bound::default();
                 let m = acceleration_structure(micromap)?;

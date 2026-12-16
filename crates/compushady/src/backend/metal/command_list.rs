@@ -1077,6 +1077,7 @@ impl MetalCommandList {
                 self.tlas_builds.push(pending);
                 Ok(())
             }
+            Op::BuildClusters { .. } | Op::BuildClusterBlas { .. } => return Err(Error::Unsupported("cluster acceleration structures on this backend".into())),
             Op::BuildMicromap { .. } => return Err(Error::Unsupported("opacity micromaps on this backend".into())),
             Op::WriteTlasTransforms { instances, src, offset, first, count } => {
                 let n = native_instances(instances)?;

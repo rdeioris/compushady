@@ -302,6 +302,17 @@ pub trait DeviceImpl: Send + Sync {
     fn create_blas_with_micromaps(&self, _desc: &crate::BlasDesc<'_>, _micromaps: &[Option<BlasMicromapImpl<'_>>]) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported(format!("opacity micromaps on the {} backend", self.backend().name())))
     }
+    fn cluster_limits(&self) -> Option<crate::ClusterLimits> {
+        None
+    }
+    /// Cluster slots (checked), none built, with the address of slot 0 and the bytes of one.
+    fn create_clusters(&self, _desc: &crate::ClustersDesc) -> Result<(Arc<dyn ResourceImpl>, u64, u64)> {
+        Err(crate::Error::Unsupported(format!("cluster acceleration structures on the {} backend", self.backend().name())))
+    }
+    /// An unbuilt BLAS of at most `max` clusters of the set `clusters`, which it keeps alive.
+    fn create_cluster_blas(&self, _clusters: &Arc<dyn ResourceImpl>, _max: u32) -> Result<Arc<dyn ResourceImpl>> {
+        Err(crate::Error::Unsupported(format!("cluster acceleration structures on the {} backend", self.backend().name())))
+    }
     fn create_tlas(&self, _desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
     }
@@ -632,6 +643,10 @@ pub enum Op<'a> {
     /// offsets multiples of 256, checked). The backend orders it after all earlier work and all
     /// later work after it.
     BuildMicromap { micromap: &'a dyn ResourceImpl, data: &'a dyn ResourceImpl, data_offset: u64, triangles: &'a dyn ResourceImpl, triangles_offset: u64 },
+    /// Build `list` into slots `first..` of `clusters` (ranges and limits checked).
+    BuildClusters { clusters: &'a dyn ResourceImpl, first: u32, input: ClusterInputImpl<'a>, list: &'a [crate::Cluster] },
+    /// Build `blas` (`DeviceImpl::create_cluster_blas`) from `refs`.
+    BuildClusterBlas { blas: &'a dyn ResourceImpl, refs: ClusterRefsImpl<'a> },
     InitTexture { texture: &'a dyn ResourceImpl },
     /// Opens a pass: the backend sets the viewport and scissor to the whole target, the blend
     /// constant to [0; 4] and the shading rate to 1x1 (or to the pass's image). Until `EndRender`, Draw/DrawIndirect/DispatchMesh*/DrawIndexed*
@@ -1000,6 +1015,22 @@ pub struct BlasMicromapImpl<'a> {
     pub base_triangle: u32,
 }
 
+/// [`crate::ClusterInput`], checked.
+pub struct ClusterInputImpl<'a> {
+    pub vertices: &'a dyn ResourceImpl,
+    pub vertex_offset: u64,
+    pub vertex_stride: u32,
+    pub indices: &'a dyn ResourceImpl,
+    pub index_offset: u64,
+    pub index_format: crate::ClusterIndexFormat,
+}
+
+/// [`crate::ClusterRefs`], checked.
+pub enum ClusterRefsImpl<'a> {
+    Slots(&'a [u32]),
+    Addresses { buffer: &'a dyn ResourceImpl, offset: u64, count: u32 },
+}
+
 /// One instance of a TLAS build.
 pub struct TlasInstanceImpl<'a> {
     pub blas: &'a Arc<dyn ResourceImpl>,
@@ -1291,6 +1322,10 @@ pub trait ResourceImpl: Any + Send + Sync {
     }
     fn is_acceleration_structure(&self) -> bool {
         false
+    }
+    /// What rays that meet this BLAS read besides it: the set of a cluster BLAS.
+    fn traced_with(&self) -> Option<&Arc<dyn ResourceImpl>> {
+        None
     }
     /// A TLAS references `blases` from now on (a submitted `Op::BuildTlasFrom`, in submission
     /// order): it keeps them alive until it is built again. Ignored by other resources.

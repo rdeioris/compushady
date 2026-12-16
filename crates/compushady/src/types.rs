@@ -107,6 +107,9 @@ pub struct Capabilities {
     /// Opacity micromaps ([`Micromap`](crate::Micromap): `VK_EXT_opacity_micromap`, or DXR 1.2
     /// on D3D12).
     pub opacity_micromap: bool,
+    /// Cluster acceleration structures ([`Clusters`](crate::Clusters):
+    /// `VK_NV_cluster_acceleration_structure`).
+    pub cluster_acceleration: bool,
     /// Shader Execution Reordering: `dx::MaybeReorderThread(hint, bits)` in a ray generation
     /// shader regroups threads by `hint` (VK_EXT_ray_tracing_invocation_reorder or its NV
     /// twin). Every backend compiles the call; without this it does nothing.

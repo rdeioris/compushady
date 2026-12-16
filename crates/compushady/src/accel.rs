@@ -299,10 +299,11 @@ pub(crate) struct AccelList {
 /// Resources by tracker key.
 pub(crate) type Resources = KeyMap<ResourceKey, Arc<dyn ResourceImpl>>;
 
-/// The unique BLASes of `instances`' BLAS resources.
+/// The unique BLASes of `instances`' BLAS resources, with the clusters of those made of them:
+/// rays read both.
 pub(crate) fn blas_set<'a>(blases: impl Iterator<Item = &'a Arc<dyn ResourceImpl>>) -> TlasBlases {
     let mut seen = KeySet::default();
-    blases.filter(|b| seen.insert(crate::resource_key(b))).map(|b| (crate::resource_key(b), b.clone())).collect::<Vec<_>>().into()
+    blases.flat_map(|b| std::iter::once(b).chain(b.traced_with())).filter(|b| seen.insert(crate::resource_key(b))).map(|b| (crate::resource_key(b), b.clone())).collect::<Vec<_>>().into()
 }
 
 /// What a list's submit-time checks resolved, held from the checks to the end of the backend
@@ -857,13 +858,20 @@ pub struct Blas {
     pub(crate) state: Arc<AccelState>,
     /// The opacity micromap of each geometry (empty: none), read by every build.
     pub(crate) micromaps: Arc<[Option<crate::micromap::MicromapLink>]>,
+    /// A BLAS of clusters: their set, and how many it has room for.
+    pub(crate) clusters: Option<(crate::Clusters, u32)>,
     _tracked: Arc<TrackGuard>,
 }
 
 impl Blas {
     pub(crate) fn new(device: &Device, inner: Arc<dyn ResourceImpl>, desc: &BlasDesc<'_>, micromaps: Arc<[Option<crate::micromap::MicromapLink>]>) -> Self {
         let tracked = device.track(&inner);
-        Blas { inner, device: device.clone(), state: Arc::new(AccelState::new(AccelKind::Blas(desc.geometry.to_vec()), desc.flags)), micromaps, _tracked: tracked }
+        Blas { inner, device: device.clone(), state: Arc::new(AccelState::new(AccelKind::Blas(desc.geometry.to_vec()), desc.flags)), micromaps, clusters: None, _tracked: tracked }
+    }
+
+    pub(crate) fn of_clusters(device: &Device, inner: Arc<dyn ResourceImpl>, clusters: &crate::Clusters, max: u32) -> Self {
+        let blas = Self::new(device, inner, &BlasDesc { geometry: &[], flags: AccelFlags::default() }, Arc::new([]));
+        Blas { clusters: Some((clusters.clone(), max)), ..blas }
     }
 
     /// Name the object for capture tools and validation messages (spec §4).
@@ -1266,7 +1274,7 @@ impl Device {
         let inner = self.observe(unsafe { self.inner.adopt_accel(native, None) })?;
         let tracked = self.track(&inner);
         let state = Arc::new(AccelState::adopted(AccelKind::Blas(Vec::new()), Built::Blas(Vec::new())));
-        Ok(Blas { inner, device: self.clone(), state, micromaps: Arc::new([]), _tracked: tracked })
+        Ok(Blas { inner, device: self.clone(), state, micromaps: Arc::new([]), clusters: None, _tracked: tracked })
     }
 
     /// A TLAS of room for `max_instances` exported by the other copy sharing this device

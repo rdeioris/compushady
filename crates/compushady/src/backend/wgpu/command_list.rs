@@ -354,7 +354,7 @@ impl CommandListImpl for WgpuCommandList {
                 drop(self.encoder()?.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &[Some(attachment)], ..Default::default() }));
             }
             Op::DispatchMesh { .. } | Op::DispatchMeshIndirect { .. } => return Err(Error::Unsupported("mesh shaders on wgpu".into())),
-            Op::DispatchRays { .. } | Op::DispatchRaysIndirect { .. } | Op::BuildTlas { .. } | Op::BuildTlasFrom { .. } | Op::WriteTlasTransforms { .. } | Op::BuildBlas { .. } | Op::BuildMicromap { .. } => {
+            Op::DispatchRays { .. } | Op::DispatchRaysIndirect { .. } | Op::BuildTlas { .. } | Op::BuildTlasFrom { .. } | Op::WriteTlasTransforms { .. } | Op::BuildBlas { .. } | Op::BuildMicromap { .. } | Op::BuildClusters { .. } | Op::BuildClusterBlas { .. } => {
                 return Err(Error::Unsupported("ray tracing on wgpu".into()));
             }
             // Never issued: wgpu zero-fills new textures itself (`needs_texture_init` is false).

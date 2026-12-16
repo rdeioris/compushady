@@ -110,6 +110,15 @@ impl VulkanCommandList {
         Ok(address)
     }
 
+    /// Record a build of clusters, or of a BLAS of them, and keep what the GPU reads for it.
+    fn build_clusters(&mut self, build: super::clusters::ClusterBuild) -> Result<()> {
+        let scratch = self.scratch_region(build.scratch_size)?;
+        let cmd = self.cmd()?;
+        build.record(&self.logical, cmd, scratch)?;
+        self.keep.push(build.arguments);
+        Ok(())
+    }
+
     /// Bind `c` with its binding version `bindings` and the operation's dynamic offsets (unless the command buffer already has
     /// them), which the list stamps at submit.
     fn bind(&mut self, c: &VulkanCompute, cmd: vk::CommandBuffer, bindings: &RecordedBindings, offsets: &[u32]) -> Result<()> {
@@ -682,6 +691,14 @@ impl CommandListImpl for VulkanCommandList {
                 let a = acceleration_structure(blas)?;
                 let scratch = self.scratch_region(a.scratch_size(mode))?;
                 self.pending.push(a.prepare_build_blas(geometry, scratch, mode)?);
+            }
+            Op::BuildClusters { clusters, first, input, list } => {
+                let c = clusters.as_any().downcast_ref::<super::clusters::VulkanClusters>().ok_or_else(|| Error::Value("expected vulkan Clusters".into()))?;
+                self.build_clusters(c.prepare(first, &input, list)?)?;
+            }
+            Op::BuildClusterBlas { blas, refs } => {
+                let b = blas.as_any().downcast_ref::<super::clusters::VulkanClusterBlas>().ok_or_else(|| Error::Value("expected a vulkan BLAS of clusters".into()))?;
+                self.build_clusters(b.prepare(&refs)?)?;
             }
             Op::BuildMicromap { micromap, data, data_offset, triangles, triangles_offset } => {
                 let logical = self.logical.clone();

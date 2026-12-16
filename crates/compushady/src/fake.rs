@@ -302,6 +302,8 @@ impl CommandListImpl for FakeList {
             Op::BuildTlasFrom { .. } => "BuildTlasFrom",
             Op::BuildBlas { .. } => "BuildBlas",
             Op::BuildMicromap { .. } => "BuildMicromap",
+            Op::BuildClusters { .. } => "BuildClusters",
+            Op::BuildClusterBlas { .. } => "BuildClusterBlas",
             Op::WriteTlasTransforms { offset, first, count, .. } => {
                 log.transform_writes.push((offset, first, count));
                 "WriteTlasTransforms"

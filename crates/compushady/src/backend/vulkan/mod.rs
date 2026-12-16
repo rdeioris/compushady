@@ -3,6 +3,7 @@
 //! GPU work is recorded in command lists (`command_list.rs`); only the swapchain and KMS
 //! present paths keep submissions of their own.
 
+mod clusters;
 mod command_list;
 mod compute;
 mod format;
@@ -672,6 +673,8 @@ pub(crate) struct Logical {
     /// Opacity micromaps (VK_EXT_opacity_micromap), with the deepest subdivision levels of the
     /// two-state and four-state formats (off with `COMPUSHADY_VULKAN_NO_MICROMAP=1`).
     pub micromap: Option<(ash::ext::opacity_micromap::Device, u32, u32)>,
+    /// Cluster acceleration structures (VK_NV_cluster_acceleration_structure).
+    pub clusters: Option<clusters::ClusterApi>,
     /// Indirect draws with a GPU draw count (VK_KHR_draw_indirect_count).
     pub draw_indirect_count: Option<ash::khr::draw_indirect_count::Device>,
     pub scratch_alignment: u64,
@@ -1133,6 +1136,7 @@ chosen!(
     // (appended: the bits above are NATIVE_VULKAN_* positions, a public contract)
     reorder_ext,
     reorder_nv,
+    clusters,
 );
 
 /// What VK_KHR_fragment_shading_rate (present on `physical`) offers: `None` without
@@ -1457,6 +1461,15 @@ impl VulkanDevice {
             if reorder_nv {
                 extensions.push(ash::nv::ray_tracing_invocation_reorder::NAME);
             }
+            let clusters = raytracing && has(clusters::NAME) && {
+                let mut c = clusters::Switch::features(false);
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut c);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                c.is_on()
+            };
+            if clusters {
+                extensions.push(clusters::NAME);
+            }
             // Opacity micromaps: they need synchronization2, an extension at Vulkan 1.2.
             let micromap = raytracing
                 && std::env::var_os("COMPUSHADY_VULKAN_NO_MICROMAP").is_none()
@@ -1669,6 +1682,7 @@ impl VulkanDevice {
                 rt_pipeline,
                 reorder_ext,
                 reorder_nv,
+                clusters,
                 micromap,
                 mesh,
                 dynamic_rendering,
@@ -1808,6 +1822,10 @@ impl VulkanDevice {
             }
             if c.micromap {
                 features2 = features2.push_next(&mut micromap_features);
+            }
+            let mut cluster_features = clusters::Switch::features(true);
+            if c.clusters {
+                features2 = features2.push_next(&mut cluster_features);
             }
             if c.reorder_ext || c.reorder_nv {
                 features2 = features2.push_next(&mut reorder_features);
@@ -1996,6 +2014,7 @@ impl VulkanDevice {
             let accel = chosen.raytracing.then(|| ash::khr::acceleration_structure::Device::new(i, &device));
             let mutable_types = if chosen.bindless { mutable_types(&device, chosen.accel_update_after_bind) } else { BASE_MUTABLE_TYPES.to_vec() };
             let rt_pipeline = chosen.rt_pipeline.then(|| ash::khr::ray_tracing_pipeline::Device::new(i, &device));
+            let clusters = if chosen.clusters { clusters::ClusterApi::load(i, self.physical, &device) } else { None };
             let micromap = chosen.micromap.then(|| (ash::ext::opacity_micromap::Device::new(i, &device), micromap_levels.0, micromap_levels.1));
             // VK_RAY_TRACING_INVOCATION_REORDER_MODE_REORDER (1): the hint is acted on.
             let reorders = (chosen.reorder_ext || chosen.reorder_nv) && {
@@ -2091,6 +2110,7 @@ impl VulkanDevice {
                 rt_pipeline,
                 rt_handle,
                 micromap,
+                clusters,
                 draw_indirect_count,
                 scratch_alignment,
                 mesh,
@@ -3155,6 +3175,7 @@ impl DeviceImpl for VulkanDevice {
             raytracing: l.as_ref().is_some_and(|l| l.raytracing),
             raytracing_pipeline: l.as_ref().is_some_and(|l| l.rt_pipeline.is_some()),
             opacity_micromap: l.as_ref().is_some_and(|l| l.micromap.is_some()),
+            cluster_acceleration: l.as_ref().is_some_and(|l| l.clusters.is_some()),
             shader_execution_reordering: l.as_ref().is_some_and(|l| l.reorders),
             rasterizer: true,
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh.is_some()),
@@ -3633,6 +3654,17 @@ impl DeviceImpl for VulkanDevice {
     fn create_blas_with_micromaps(&self, desc: &crate::BlasDesc<'_>, micromaps: &[Option<crate::backend::BlasMicromapImpl<'_>>]) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;
         Ok(Arc::new(raytracing::VulkanAccelerationStructure::new_blas_with_micromaps(logical, desc, micromaps)?))
+    }
+    fn cluster_limits(&self) -> Option<crate::ClusterLimits> {
+        self.logical().ok()?.clusters.as_ref().map(|c| c.limits())
+    }
+    fn create_clusters(&self, desc: &crate::ClustersDesc) -> Result<(Arc<dyn ResourceImpl>, u64, u64)> {
+        let set = clusters::VulkanClusters::new(self.logical()?, desc)?;
+        let (address, slot_size) = (set.address, set.slot_size);
+        Ok((Arc::new(set), address, slot_size))
+    }
+    fn create_cluster_blas(&self, set: &Arc<dyn ResourceImpl>, max: u32) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(clusters::VulkanClusterBlas::new(self.logical()?, set, max)?))
     }
     fn create_blas(&self, desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;
