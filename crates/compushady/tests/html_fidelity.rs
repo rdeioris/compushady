@@ -179,9 +179,8 @@ fn clips() {
 #[test]
 fn paths() {
     // The CSS triangle, an ellipse and dashes: none is a rectangle or a round-cornered box.
-    // Blitz clips each dashed side to its corner trapezoid, a path clip this stage does not
-    // draw, so each box is dashed on two opposite sides only (horizontal dashes on one,
-    // vertical on the other): with no adjacent side borders those clips are rectangles.
+    // Each dashed side is clipped to its corner trapezoid; here the dashes are on two opposite
+    // sides only, so those clips are rectangles (`nested_and_path_clips` has the full border).
     compare(
         "paths",
         "<div style='left:20px;top:20px;width:0;height:0;border-left:50px solid transparent;border-right:50px solid transparent;border-bottom:80px solid #e04040'></div>\
@@ -192,6 +191,24 @@ fn paths() {
         48,
         0.3,
         0,
+    );
+}
+
+#[test]
+fn nested_and_path_clips() {
+    compare(
+        "nested clips",
+        "<div style='left:10px;top:10px;width:100px;height:100px;overflow:hidden;border-radius:24px;background:#203040'>\
+           <div style='left:10px;top:30px;width:120px;height:60px;overflow:hidden;border-radius:16px'>\
+             <div style='left:0;top:0;width:120px;height:60px;background:#40c0ff'></div></div></div>\
+         <div style='left:130px;top:10px;width:100px;height:80px;background:#e04040;clip-path:polygon(50% 0, 100% 100%, 0 100%)'></div>\
+         <div style='left:150px;top:110px;width:60px;height:60px;overflow:hidden;transform:rotate(30deg)'>\
+           <div style='left:-20px;top:-20px;width:120px;height:120px;background:#40c060'></div></div>\
+         <div style='left:10px;top:125px;width:110px;height:50px;border:4px dashed #ffd040'></div>",
+        1.0,
+        56,
+        0.2,
+        60,
     );
 }
 

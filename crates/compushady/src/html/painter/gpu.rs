@@ -9,7 +9,7 @@ use crate::{
     RenderPassDesc, Shader, Texture, TextureDesc,
 };
 
-use super::INSTANCE_FLOATS;
+use super::{INSTANCE_FLOATS, Scene};
 use super::masks::SEGMENT_FLOATS;
 
 /// The CPU writes a staging buffer that an earlier, still running frame may be copying from:
@@ -80,7 +80,9 @@ struct Push {
     // 1.0 when the target wants linear values (sRGB and float formats).
     linear: f32,
     white: f32,
-    pad: vec2<f32>,
+    // The first instance of this draw, and where the records start, in vec4s.
+    base: u32,
+    records: u32,
 }
 var<immediate> push: Push;
 
@@ -93,13 +95,30 @@ struct Instance {
     misc: vec4<f32>,
     color: vec4<f32>,
     clip: vec4<f32>,
-    rclip: vec4<f32>,
-    rclip_radii: vec4<f32>,
     // Atlas x, y, even-odd.
     mask: vec4<f32>,
+    // Records: paint, innermost clip, extra.
+    refs: vec4<f32>,
 }
-@group(0) @binding(0) var<storage, read> instances: array<Instance>;
+// Instances of eight vec4s, then the records.
+@group(0) @binding(0) var<storage, read> data: array<vec4<f32>>;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
+
+fn instance_at(index: u32) -> Instance {
+    let at = index * 8u;
+    return Instance(data[at], data[at + 1u], data[at + 2u], data[at + 3u],
+        data[at + 4u], data[at + 5u], data[at + 6u], data[at + 7u]);
+}
+
+fn record(i: u32) -> vec4<f32> {
+    return data[push.records + i];
+}
+
+fn mask_coverage(texel: vec2<i32>, even_odd: f32) -> f32 {
+    let acc = textureLoad(atlas, texel, 0).r;
+    if (even_odd > 0.5) { return abs(acc - 2.0 * round(acc * 0.5)); }
+    return min(abs(acc), 1.0);
+}
 
 struct Varyings {
     @builtin(position) position: vec4<f32>,
@@ -117,7 +136,8 @@ fn vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0));
-    let i = instances[instance];
+    let index = push.base + instance;
+    let i = instance_at(index);
     // Room for the stroke and for one pixel of anti-aliasing; masks are exact.
     var grow = i.misc.z * 0.5 + 1.0 / max(scale_of(i), 0.000001);
     if (i.misc.w > 1.5) { grow = 0.0; }
@@ -127,7 +147,7 @@ fn vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32
     var out: Varyings;
     out.position = vec4<f32>(2.0 * p.x / push.target_size.x - 1.0, 1.0 - 2.0 * p.y / push.target_size.y, 0.0, 1.0);
     out.local = local;
-    out.index = instance;
+    out.index = index;
     return out;
 }
 
@@ -147,16 +167,36 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(high, low, c <= vec3<f32>(0.04045));
 }
 
+// The product of every clip of the chain: rounded rectangles and masks.
+fn clip_chain(first: u32, page: vec2<f32>) -> f32 {
+    var coverage = 1.0;
+    var at = first;
+    while (at != 0u) {
+        let head = record(at);
+        let rect = record(at + 1u);
+        let more = record(at + 2u);
+        if (head.x < 0.5) {
+            let centre = (rect.xy + rect.zw) * 0.5;
+            let half_size = (rect.zw - rect.xy) * 0.5;
+            coverage = coverage * clamp(0.5 - rounded(page - centre, half_size, more), 0.0, 1.0);
+        } else if (page.x < rect.x || page.y < rect.y || page.x >= rect.z || page.y >= rect.w) {
+            coverage = 0.0;
+        } else {
+            coverage = coverage * mask_coverage(vec2<i32>(floor(page - rect.xy) + head.zw), more.x);
+        }
+        at = u32(head.y);
+    }
+    return coverage;
+}
+
 @fragment
 fn ps(in: Varyings) -> @location(0) vec4<f32> {
-    let i = instances[in.index];
+    let i = instance_at(in.index);
     let page = in.position.xy - push.origin;
     var coverage = 1.0;
     if (i.misc.w > 1.5) {
         let texel = vec2<i32>(floor(page - i.rect.xy) + i.mask.xy);
-        let acc = textureLoad(atlas, texel, 0).r;
-        coverage = min(abs(acc), 1.0);
-        if (i.mask.z > 0.5) { coverage = abs(acc - 2.0 * round(acc * 0.5)); }
+        coverage = mask_coverage(texel, i.mask.z);
     } else {
         let s = scale_of(i);
         let centre = (i.rect.xy + i.rect.zw) * 0.5;
@@ -176,11 +216,7 @@ fn ps(in: Varyings) -> @location(0) vec4<f32> {
     // The clip rectangle, by the area of the pixel inside it.
     let inside = clamp(min(page + vec2<f32>(0.5), i.clip.zw) - max(page - vec2<f32>(0.5), i.clip.xy), vec2<f32>(0.0), vec2<f32>(1.0));
     coverage = coverage * inside.x * inside.y;
-    if (i.rclip.z > i.rclip.x) {
-        let centre = (i.rclip.xy + i.rclip.zw) * 0.5;
-        let half_size = (i.rclip.zw - i.rclip.xy) * 0.5;
-        coverage = coverage * clamp(0.5 - rounded(page - centre, half_size, i.rclip_radii), 0.0, 1.0);
-    }
+    if (coverage > 0.0) { coverage = coverage * clip_chain(u32(i.refs.y), page); }
     var color = i.color * coverage;
     if (push.linear > 0.5 && color.a > 0.0) {
         color = vec4<f32>(to_linear(color.rgb / color.a) * push.white * color.a, color.a);
@@ -198,9 +234,11 @@ pub(crate) struct Gpu {
     shaders: [Shader; 4],
     mask_pipeline: Rasterizer,
     page_pipelines: HashMap<Format, Rasterizer>,
-    instances: Buffer,
-    instance_staging: Vec<Buffer>,
-    instance_capacity: usize,
+    data: Buffer,
+    data_staging: Vec<Buffer>,
+    data_capacity: usize,
+    /// Where the records start in `data`, in vec4s, as of the last upload.
+    records: u32,
     segments: Buffer,
     segment_staging: Vec<Buffer>,
     segment_capacity: usize,
@@ -308,7 +346,8 @@ impl Gpu {
         let max_atlas_size = device.limits().max_texture_2d.min(ATLAS_CAP);
         let atlas_size = atlas_size.clamp(1, max_atlas_size);
         let atlas = device.create_texture(TextureDesc::d2(atlas_size, atlas_size, mask_format))?;
-        let (instances, instance_staging) = buffers(device, INSTANCE_FLOATS, 256)?;
+        let capacity = 256 * INSTANCE_FLOATS / 4;
+        let (data, data_staging) = buffers(device, 4, capacity)?;
         let (segments, segment_staging) = buffers(device, SEGMENT_FLOATS, 4096)?;
         let shaders = make_shaders();
         let mask_pipeline = mask_pipeline(device, &shaders, mask_format, &segments)?;
@@ -321,9 +360,10 @@ impl Gpu {
             shaders,
             mask_pipeline,
             page_pipelines: HashMap::new(),
-            instances,
-            instance_staging,
-            instance_capacity: 256,
+            data,
+            data_staging,
+            data_capacity: capacity,
+            records: 0,
             segments,
             segment_staging,
             segment_capacity: 4096,
@@ -356,14 +396,14 @@ impl Gpu {
         Ok(())
     }
 
-    /// Stages the instances and the new segments of a repaint. Larger buffers (and the mask
+    /// Stages the scene and the new segments of a repaint. Larger buffers (and the mask
     /// pipeline that binds the segments) are made first and replace the old ones only once all
     /// of them exist: on an error the old buffers, capacities and pipelines stay as they were.
-    pub(crate) fn upload(&mut self, instances: &[f32], segments: &[f32]) -> crate::Result<()> {
-        let needed = instances.len() / INSTANCE_FLOATS;
-        let grown_instances = if needed > self.instance_capacity {
+    pub(crate) fn upload(&mut self, scene: &Scene, segments: &[f32]) -> crate::Result<()> {
+        let needed = (scene.instances.len() + scene.records.len()) / 4;
+        let grown_data = if needed > self.data_capacity {
             let capacity = needed.next_power_of_two();
-            let (gpu, staging) = buffers(&self.device, INSTANCE_FLOATS, capacity)?;
+            let (gpu, staging) = buffers(&self.device, 4, capacity)?;
             Some((capacity, gpu, staging))
         } else {
             None
@@ -377,11 +417,11 @@ impl Gpu {
         } else {
             None
         };
-        if let Some((capacity, gpu, staging)) = grown_instances {
-            self.instance_capacity = capacity;
-            self.instances = gpu;
-            self.instance_staging = staging;
-            // They bind the old instance buffer.
+        if let Some((capacity, gpu, staging)) = grown_data {
+            self.data_capacity = capacity;
+            self.data = gpu;
+            self.data_staging = staging;
+            // They bind the old buffer.
             self.page_pipelines.clear();
         }
         if let Some((capacity, gpu, staging, pipeline)) = grown_segments {
@@ -391,9 +431,15 @@ impl Gpu {
             self.mask_pipeline = pipeline;
         }
         self.ring = (self.ring + 1) % RING;
-        if !instances.is_empty() {
-            self.instance_staging[self.ring].upload(bytemuck::cast_slice(instances), 0)?;
+        let staging = &self.data_staging[self.ring];
+        if !scene.instances.is_empty() {
+            staging.upload(bytemuck::cast_slice(&scene.instances), 0)?;
         }
+        if !scene.records.is_empty() {
+            let offset = (scene.instances.len() * 4) as u64;
+            staging.upload(bytemuck::cast_slice(&scene.records), offset)?;
+        }
+        self.records = (scene.instances.len() / 4) as u32;
         if !segments.is_empty() {
             self.segment_staging[self.ring].upload(bytemuck::cast_slice(segments), 0)?;
         }
@@ -413,7 +459,7 @@ impl Gpu {
                 &self.shaders[3],
                 RasterizerDesc {
                     rtv_formats: &[format],
-                    srv: &[&self.instances, &self.atlas],
+                    srv: &[&self.data, &self.atlas],
                     push_size: 32,
                     blend: &[BlendState {
                         color: over,
@@ -430,7 +476,7 @@ impl Gpu {
     }
 
     /// Records one frame. `staged` is what `upload` staged and has not been copied yet:
-    /// `(instance floats, segment floats)`; `clear_atlas` empties the atlas before its pass;
+    /// `(data floats, segment floats)`, the data being the instances and the records; `clear_atlas` empties the atlas before its pass;
     /// `white_scale` multiplies the linear colour (sRGB and float targets).
     /// Nothing is recorded when the target is refused.
     #[allow(clippy::too_many_arguments)]
@@ -458,13 +504,13 @@ impl Gpu {
         self.ensure_page_pipeline(format)?;
 
         let mut segment_count = 0u32;
-        if let Some((instance_floats, segment_floats)) = staged {
-            if instance_floats > 0 {
+        if let Some((data_floats, segment_floats)) = staged {
+            if data_floats > 0 {
                 list.copy(
-                    &self.instance_staging[self.ring],
-                    &self.instances,
+                    &self.data_staging[self.ring],
+                    &self.data,
                     &CopyRegion {
-                        size: (instance_floats * 4) as u64,
+                        size: (data_floats * 4) as u64,
                         ..Default::default()
                     },
                 )?;
@@ -524,8 +570,8 @@ impl Gpu {
                 origin[1] as f32,
                 if linear { 1.0 } else { 0.0 },
                 white_scale,
-                0.0,
-                0.0,
+                f32::from_bits(0),
+                f32::from_bits(self.records),
             ];
             list.draw(
                 pipeline,

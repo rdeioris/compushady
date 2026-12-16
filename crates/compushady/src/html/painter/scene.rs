@@ -9,10 +9,10 @@ use anyrender::{
 };
 use kurbo::{Affine, BezPath, Join, Rect, Shape, Stroke, StrokeOpts, Vec2};
 use peniko::color::Srgb;
-use peniko::{BlendMode, Color, Fill, FontData, StyleRef};
+use peniko::{BlendMode, Color, Compose, Fill, FontData, StyleRef};
 
 use super::masks::{self, Entry, Key, MaskCache};
-use super::{Instance, KIND_FILL, KIND_MASK, KIND_STROKE, Unsupported, Warned};
+use super::{Instance, KIND_FILL, KIND_MASK, KIND_STROKE, Scene, Unsupported, Warned};
 use crate::html::Page;
 
 /// Masks wider or taller than this are not made (they would not fit any atlas).
@@ -20,39 +20,33 @@ const MAX_MASK: i32 = 4096;
 
 #[derive(Clone, Copy)]
 struct Clip {
+    /// The bounding rectangle of the clip, in page pixels.
     rect: [f32; 4],
-    rounded: Option<([f32; 4], [f32; 4])>,
+    /// The innermost of its clip records (see `Scene::record`), 0 for none.
+    chain: f32,
 }
 
 struct SceneBuilder<'a> {
     masks: &'a mut MaskCache,
     warned: &'a mut Warned,
-    out: &'a mut Vec<f32>,
-    count: u32,
+    scene: &'a mut Scene,
     clips: Vec<Clip>,
 }
 
-/// Paints `page` into `out`; returns the number of instances.
-pub(crate) fn build(
-    page: &mut Page,
-    masks: &mut MaskCache,
-    warned: &mut Warned,
-    out: &mut Vec<f32>,
-) -> u32 {
+/// Paints `page` into `scene`.
+pub(crate) fn build(page: &mut Page, masks: &mut MaskCache, warned: &mut Warned, scene: &mut Scene) {
     let desc = page.desc();
     let whole = Clip {
         rect: [0.0, 0.0, desc.width as f32, desc.height as f32],
-        rounded: None,
+        chain: 0.0,
     };
     let mut builder = SceneBuilder {
         masks,
         warned,
-        out,
-        count: 0,
+        scene,
         clips: vec![whole],
     };
     page.paint(&mut builder);
-    builder.count
 }
 
 fn coeffs(transform: Affine) -> [f32; 6] {
@@ -218,15 +212,8 @@ impl SceneBuilder<'_> {
             return;
         }
         instance.clip = clip.rect;
-        match clip.rounded {
-            Some((rect, radii)) => {
-                instance.rounded_clip = rect;
-                instance.rounded_clip_radii = radii;
-            }
-            None => instance.rounded_clip = [0.0, 0.0, -1.0, -1.0],
-        }
-        instance.write(self.out);
-        self.count += 1;
+        instance.clips = clip.chain;
+        instance.write(&mut self.scene.instances);
     }
 
     fn rounded_rect(
@@ -249,9 +236,10 @@ impl SceneBuilder<'_> {
             },
             color,
             clip: [0.0; 4],
-            rounded_clip: [0.0; 4],
-            rounded_clip_radii: [0.0; 4],
-            mask: [0.0; 3],
+            mask: [0.0; 4],
+            paint: 0.0,
+            clips: 0.0,
+            extra: 0.0,
         });
     }
 
@@ -268,14 +256,42 @@ impl SceneBuilder<'_> {
             kind: KIND_MASK,
             color,
             clip: [0.0; 4],
-            rounded_clip: [0.0; 4],
-            rounded_clip_radii: [0.0; 4],
             mask: [
                 entry.x as f32,
                 entry.y as f32,
                 if even_odd { 1.0 } else { 0.0 },
+                0.0,
             ],
+            paint: 0.0,
+            clips: 0.0,
+            extra: 0.0,
         });
+    }
+
+    /// The mask of `polygons`: where it is in the atlas, and its rectangle in page pixels.
+    /// `None` when there is nothing to cover, it is too large, or the atlas is full.
+    fn path_mask(
+        &mut self,
+        polygons: &[Vec<[f32; 2]>],
+        even_odd: bool,
+    ) -> Option<(Entry, [i32; 4])> {
+        let bounds = masks::bounds(polygons)?;
+        let (width, height) = (bounds[2] - bounds[0], bounds[3] - bounds[1]);
+        if width > MAX_MASK || height > MAX_MASK {
+            self.warned.once(Unsupported::HugeMask);
+            return None;
+        }
+        let key = Key::Path {
+            hash: masks::path_hash(polygons, [bounds[0], bounds[1]]),
+            width: width as u32,
+            height: height as u32,
+            even_odd,
+        };
+        let entry = match self.masks.get(&key) {
+            Some(entry) => entry,
+            None => self.masks.insert(key, polygons, bounds, [0, 0])?,
+        };
+        Some((entry, bounds))
     }
 
     /// Fills a path given in page pixels.
@@ -296,30 +312,15 @@ impl SceneBuilder<'_> {
         {
             return;
         }
-        let (width, height) = (bounds[2] - bounds[0], bounds[3] - bounds[1]);
-        if width > MAX_MASK || height > MAX_MASK {
-            self.warned.once(Unsupported::HugeMask);
-            return;
-        }
         let even_odd = fill == Fill::EvenOdd;
-        let key = Key::Path {
-            hash: masks::path_hash(&polygons, [bounds[0], bounds[1]]),
-            width: width as u32,
-            height: height as u32,
-            even_odd,
-        };
-        let entry = match self.masks.get(&key) {
-            Some(entry) => entry,
-            None => match self.masks.insert(key, &polygons, bounds, [0, 0]) {
-                Some(entry) => entry,
-                None => return,
-            },
+        let Some((entry, bounds)) = self.path_mask(&polygons, even_odd) else {
+            return;
         };
         self.mask(entry, bounds[0], bounds[1], even_odd, color);
     }
 
     /// Narrows the clip by `shape` under `transform`.
-    fn push_clip(&mut self, transform: Affine, shape: &impl Shape) {
+    fn push_clip(&mut self, fill: Fill, transform: Affine, shape: &impl Shape) {
         let mut clip = self.clip();
         let t = coeffs(transform);
         let to_page = |r: [f32; 4]| {
@@ -330,33 +331,52 @@ impl SceneBuilder<'_> {
                 r[3] * t[3] + t[5],
             ]
         };
-        if !axis_aligned(&t) {
-            self.warned.once(Unsupported::TransformedClip);
-            let b = transform.transform_rect_bbox(shape.bounding_box());
-            clip.rect = intersect(clip.rect, rect_of(b));
-        } else if let Some(rect) = shape.as_rect() {
-            clip.rect = intersect(clip.rect, to_page(rect_of(rect)));
-        } else if let Some(rounded) = shape.as_rounded_rect() {
-            let rect = to_page(rect_of(rounded.rect()));
-            let radii = radii_of(&rounded).map(|r| r * t[0]);
+        if axis_aligned(&t) {
+            if let Some(rect) = shape.as_rect() {
+                clip.rect = intersect(clip.rect, to_page(rect_of(rect)));
+                self.clips.push(clip);
+                return;
+            }
+            // Round corners stay circles only under a uniform scale.
+            if let Some(rounded) = shape.as_rounded_rect().filter(|_| t[0] == t[3]) {
+                let rect = to_page(rect_of(rounded.rect()));
+                let radii = radii_of(&rounded).map(|r| r * t[0]);
+                clip.rect = intersect(clip.rect, rect);
+                let mut record = vec![0.0, clip.chain, 0.0, 0.0];
+                record.extend_from_slice(&rect);
+                record.extend_from_slice(&radii);
+                clip.chain = self.scene.record(&record);
+                self.clips.push(clip);
+                return;
+            }
+        }
+        let polygons = masks::polygons(&(transform * shape.to_path(tolerance(transform))));
+        let even_odd = fill == Fill::EvenOdd;
+        if let Some(rect) = masks::as_rect(&polygons) {
             clip.rect = intersect(clip.rect, rect);
-            if radii.iter().any(|r| *r > 0.0) {
-                if clip.rounded.is_some() {
-                    self.warned.once(Unsupported::NestedRoundedClip);
-                } else {
-                    clip.rounded = Some((rect, radii));
-                }
+        } else if let Some(b) = masks::bounds(&polygons) {
+            let rect = b.map(|v| v as f32);
+            clip.rect = intersect(clip.rect, rect);
+            // Too large for a mask: its bounding box clips (logged by `path_mask`).
+            if let Some((entry, _)) = self.path_mask(&polygons, even_odd) {
+                let mut record = vec![1.0, clip.chain, entry.x as f32, entry.y as f32];
+                record.extend_from_slice(&rect);
+                record.extend_from_slice(&[if even_odd { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
+                clip.chain = self.scene.record(&record);
             }
         } else {
-            // A path may still be a rectangle (the clip of a dashed border side whose
-            // neighbours have no width); anything else is clipped by its bounding box.
-            let path = transform * shape.to_path(tolerance(transform));
-            if masks::as_rect(&masks::polygons(&path)).is_none() {
-                self.warned.once(Unsupported::PathClip);
-            }
-            clip.rect = intersect(clip.rect, to_page(rect_of(shape.bounding_box())));
+            // No area: nothing shows.
+            clip.rect = [0.0; 4];
         }
         self.clips.push(clip);
+    }
+
+    /// Starts a layer whose contents are not drawn.
+    fn hide(&mut self) {
+        self.clips.push(Clip {
+            rect: [0.0; 4],
+            chain: 0.0,
+        });
     }
 }
 
@@ -364,14 +384,13 @@ impl RenderContext for SceneBuilder<'_> {}
 
 impl PaintScene for SceneBuilder<'_> {
     fn reset(&mut self) {
-        self.out.clear();
-        self.count = 0;
+        self.scene.clear();
         self.clips.truncate(1);
     }
 
     fn push_layer(
         &mut self,
-        _fill: Fill,
+        fill: Fill,
         blend: impl Into<BlendMode>,
         alpha: f32,
         transform: Affine,
@@ -379,17 +398,22 @@ impl PaintScene for SceneBuilder<'_> {
         filter: Option<Arc<Filter>>,
         backdrop_filter: Option<Arc<Filter>>,
     ) {
-        if alpha < 1.0 - f32::EPSILON || blend.into() != BlendMode::default() {
+        let blend: BlendMode = blend.into();
+        if alpha < 1.0 - f32::EPSILON || blend != BlendMode::default() {
             self.warned.once(Unsupported::Layer);
         }
         if filter.is_some() || backdrop_filter.is_some() {
             self.warned.once(Unsupported::Filter);
         }
-        self.push_clip(transform, clip);
+        if blend.compose != Compose::SrcOver {
+            self.hide();
+        } else {
+            self.push_clip(fill, transform, clip);
+        }
     }
 
-    fn push_clip_layer(&mut self, _fill: Fill, transform: Affine, clip: &impl Shape) {
-        self.push_clip(transform, clip);
+    fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl Shape) {
+        self.push_clip(fill, transform, clip);
     }
 
     fn push_mask_layer(
@@ -400,8 +424,7 @@ impl PaintScene for SceneBuilder<'_> {
         _clip: &impl Shape,
     ) {
         self.warned.once(Unsupported::MaskLayer);
-        let clip = self.clip();
-        self.clips.push(clip);
+        self.hide();
     }
 
     fn pop_layer(&mut self) {
@@ -602,7 +625,7 @@ mod tests {
     use crate::html::PageDesc;
     use crate::html::painter::INSTANCE_FLOATS;
 
-    fn paint(html: &str) -> (Vec<Instance>, MaskCache) {
+    fn paint(html: &str) -> (Vec<Instance>, MaskCache, Scene) {
         let mut page = Page::new(PageDesc {
             width: 400,
             height: 300,
@@ -611,15 +634,19 @@ mod tests {
         page.load_html(html);
         page.update(Duration::ZERO);
         let mut masks = MaskCache::new(1024);
-        let (mut warned, mut out) = (Warned::default(), Vec::new());
+        let (mut warned, mut scene) = (Warned::default(), Scene::default());
         masks.begin_frame();
-        let count = build(&mut page, &mut masks, &mut warned, &mut out);
-        assert_eq!(out.len(), count as usize * INSTANCE_FLOATS);
+        build(&mut page, &mut masks, &mut warned, &mut scene);
+        assert_eq!(
+            scene.instances.len(),
+            scene.count() as usize * INSTANCE_FLOATS
+        );
         (
-            (0..count as usize)
-                .map(|i| Instance::read(&out, i))
+            (0..scene.count() as usize)
+                .map(|i| Instance::read(&scene.instances, i))
                 .collect(),
             masks,
+            scene,
         )
     }
 
@@ -638,7 +665,7 @@ mod tests {
 
     #[test]
     fn a_coloured_box_is_one_fill_instance() {
-        let (instances, _) = paint(&format!(
+        let (instances, _, _) = paint(&format!(
             "{BASE}<div style='left:10px;top:20px;width:100px;height:50px;background:#f00'></div>"
         ));
         let red: Vec<_> = instances
@@ -650,15 +677,12 @@ mod tests {
         assert_eq!(page_rect(red[0]), [10.0, 20.0, 110.0, 70.0]);
         assert_eq!(red[0].radii, [0.0; 4]);
         assert_eq!(red[0].clip, [0.0, 0.0, 400.0, 300.0]);
-        assert!(
-            red[0].rounded_clip[2] < red[0].rounded_clip[0],
-            "no rounded clip"
-        );
+        assert_eq!(red[0].clips, 0.0, "no clip records");
     }
 
     #[test]
     fn colours_are_premultiplied() {
-        let (instances, _) = paint(&format!(
+        let (instances, _, _) = paint(&format!(
             "{BASE}<div style='width:10px;height:10px;background:rgba(0,0,255,0.5)'></div>"
         ));
         assert!(instances.iter().any(|i| i.color == [0.0, 0.0, 0.5, 0.5]));
@@ -666,7 +690,7 @@ mod tests {
 
     #[test]
     fn border_radius_reaches_the_instance() {
-        let (instances, _) = paint(&format!(
+        let (instances, _, _) = paint(&format!(
             "{BASE}<div style='width:100px;height:50px;background:#0f0;border-radius:8px 0 16px 0'></div>"
         ));
         let green = instances
@@ -678,7 +702,7 @@ mod tests {
 
     #[test]
     fn a_uniform_border_is_one_stroke_instance() {
-        let (instances, _) = paint(&format!(
+        let (instances, _, _) = paint(&format!(
             "{BASE}<div style='left:10px;top:10px;width:100px;height:50px;border:4px solid #00f'></div>"
         ));
         let blue: Vec<_> = instances
@@ -694,7 +718,7 @@ mod tests {
 
     #[test]
     fn a_single_side_border_is_a_plain_rectangle() {
-        let (instances, masks) = paint(&format!(
+        let (instances, masks, _) = paint(&format!(
             "{BASE}<div style='left:0;top:0;width:100px;height:50px;border-bottom:3px solid #f00'></div>"
         ));
         let red: Vec<_> = instances
@@ -709,7 +733,7 @@ mod tests {
 
     #[test]
     fn overflow_hidden_clips_the_children() {
-        let (instances, _) = paint(&format!(
+        let (instances, _, scene) = paint(&format!(
             "{BASE}<div style='left:20px;top:20px;width:100px;height:100px;overflow:hidden;border-radius:10px'>\
              <div style='left:0;top:0;width:300px;height:300px;background:#f00'></div></div>"
         ));
@@ -718,13 +742,17 @@ mod tests {
             .find(|i| i.color == [1.0, 0.0, 0.0, 1.0])
             .unwrap();
         assert_eq!(red.clip, [20.0, 20.0, 120.0, 120.0]);
-        assert_eq!(red.rounded_clip, [20.0, 20.0, 120.0, 120.0]);
-        assert_eq!(red.rounded_clip_radii, [10.0; 4]);
+        let at = red.clips as usize;
+        assert_eq!(scene.records[at * 4], 0.0, "a rounded rectangle");
+        assert_eq!(
+            scene.records[at * 4 + 4..at * 4 + 12],
+            [20.0, 20.0, 120.0, 120.0, 10.0, 10.0, 10.0, 10.0]
+        );
     }
 
     #[test]
     fn what_is_outside_the_clip_is_not_emitted() {
-        let (instances, masks) = paint(&format!(
+        let (instances, masks, _) = paint(&format!(
             "{BASE}<div style='left:0;top:0;width:50px;height:50px;overflow:hidden'>\
              <div style='left:10px;top:10px;width:10px;height:10px;background:#0f0'></div>\
              <div style='left:100px;top:100px;width:30px;height:30px;background:#f00'></div>\
@@ -748,16 +776,15 @@ mod tests {
     #[test]
     fn the_builder_culls_what_is_entirely_outside_the_clip() {
         let mut masks = MaskCache::new(1024);
-        let (mut warned, mut out) = (Warned::default(), Vec::new());
+        let (mut warned, mut scene) = (Warned::default(), Scene::default());
         masks.begin_frame();
         let mut builder = SceneBuilder {
             masks: &mut masks,
             warned: &mut warned,
-            out: &mut out,
-            count: 0,
+            scene: &mut scene,
             clips: vec![Clip {
                 rect: [0.0, 0.0, 400.0, 300.0],
-                rounded: None,
+                chain: 0.0,
             }],
         };
         builder.push_clip_layer(
@@ -785,7 +812,7 @@ mod tests {
             aa,
         );
         builder.fill(Fill::NonZero, Affine::IDENTITY, red, None, &ellipse, aa);
-        assert_eq!(builder.count, 0);
+        assert_eq!(builder.scene.count(), 0);
         // Inside it, and a stroke whose outer half reaches in, are kept.
         builder.fill(
             Fill::NonZero,
@@ -803,39 +830,100 @@ mod tests {
             &Rect::new(51.0, 10.0, 80.0, 20.0),
             aa,
         );
-        assert_eq!(builder.count, 2);
+        assert_eq!(builder.scene.count(), 2);
         assert!(masks.segments.is_empty(), "the ellipse made no mask");
     }
 
     #[test]
-    fn a_path_clip_that_is_a_rectangle_is_not_reported() {
-        let paint_warned = |html: &str| {
-            let mut page = Page::new(PageDesc {
-                width: 400,
-                height: 300,
-                scale: 1.0,
-            });
-            page.load_html(html);
-            page.update(Duration::ZERO);
-            let mut masks = MaskCache::new(1024);
-            let (mut warned, mut out) = (Warned::default(), Vec::new());
-            masks.begin_frame();
-            build(&mut page, &mut masks, &mut warned, &mut out);
-            warned.0 & (1 << Unsupported::PathClip as u32) != 0
+    fn a_path_clip_that_is_a_rectangle_needs_no_record() {
+        let clipped = |html: &str| {
+            let (instances, _, scene) = paint(html);
+            assert_eq!(scene.records.is_empty(), instances.iter().all(|i| i.clips == 0.0));
+            !scene.records.is_empty()
         };
         // Each dashed side is clipped to its trapezoid: a rectangle when the sides next to it
-        // have no width, a true trapezoid when they have.
-        assert!(!paint_warned(&format!(
+        // have no width, a true trapezoid (a mask) when they have.
+        assert!(!clipped(&format!(
             "{BASE}<div style='left:10px;top:10px;width:100px;height:40px;border-top:3px dashed #fff'></div>"
         )));
-        assert!(paint_warned(&format!(
+        assert!(clipped(&format!(
             "{BASE}<div style='left:10px;top:10px;width:100px;height:40px;border:3px dashed #fff'></div>"
         )));
     }
 
+    /// The clip records an instance points to: `(type, rect)` from the innermost outwards.
+    fn chain(scene: &Scene, i: &Instance) -> Vec<(f32, [f32; 4])> {
+        let mut out = Vec::new();
+        let mut at = i.clips as usize;
+        while at != 0 {
+            let r = &scene.records[at * 4..at * 4 + 12];
+            out.push((r[0], [r[4], r[5], r[6], r[7]]));
+            at = r[1] as usize;
+        }
+        out
+    }
+
+    #[test]
+    fn nested_rounded_clips_are_both_kept() {
+        let (i, _, scene) = paint(&format!(
+            "{BASE}<div style='left:10px;top:10px;width:100px;height:100px;overflow:hidden;border-radius:20px'>\
+             <div style='left:20px;top:20px;width:60px;height:60px;overflow:hidden;border-radius:10px'>\
+             <div style='left:0;top:0;width:60px;height:60px;background:#f00'></div></div></div>"
+        ));
+        let red = i.iter().find(|i| i.color == [1.0, 0.0, 0.0, 1.0]).unwrap();
+        assert_eq!(
+            chain(&scene, red),
+            [
+                (0.0, [30.0, 30.0, 90.0, 90.0]),
+                (0.0, [10.0, 10.0, 110.0, 110.0])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_path_clip_becomes_a_mask_record() {
+        let (i, masks, scene) = paint(&format!(
+            "{BASE}<div style='left:10px;top:10px;width:100px;height:80px;background:#f00;clip-path:polygon(50% 0, 100% 100%, 0 100%)'></div>"
+        ));
+        let red = i.iter().find(|i| i.color == [1.0, 0.0, 0.0, 1.0]).unwrap();
+        // The mask is one pixel wider than the path on every side (`masks::bounds`).
+        assert_eq!(chain(&scene, red), [(1.0, [9.0, 9.0, 111.0, 91.0])]);
+        assert_eq!(masks.counts().1, 1, "the clip path is one path mask");
+    }
+
+    #[test]
+    fn a_rotated_clip_is_a_mask_not_its_bounding_box() {
+        let (i, _, scene) = paint(&format!(
+            "{BASE}<div style='left:100px;top:100px;width:80px;height:80px;overflow:hidden;transform:rotate(45deg)'>\
+             <div style='left:-50px;top:-50px;width:200px;height:200px;background:#f00'></div></div>"
+        ));
+        let red = i.iter().find(|i| i.color == [1.0, 0.0, 0.0, 1.0]).unwrap();
+        assert_eq!(chain(&scene, red)[0].0, 1.0);
+    }
+
+    #[test]
+    fn what_a_mask_is_made_of_is_not_drawn() {
+        for style in [
+            "background:#f00;mask-image:linear-gradient(#000,#000)",
+            "background:#f00;background-clip:text;color:#0f0;font-size:30px",
+        ] {
+            let (i, _, _) = paint(&format!(
+                "{BASE}<div style='left:10px;top:10px;width:100px;height:80px;{style}'>A</div>"
+            ));
+            let fills = i.iter().filter(|i| i.kind == KIND_FILL);
+            assert!(fills.clone().count() == 1, "{style}");
+            assert!(
+                fills.into_iter().all(|i| i.color == [1.0, 0.0, 0.0, 1.0]),
+                "{style}: the box, unmasked"
+            );
+            let glyphs = i.iter().filter(|i| i.kind == KIND_MASK).count();
+            assert_eq!(glyphs, 1, "{style}: the text once, not again as a mask");
+        }
+    }
+
     #[test]
     fn a_glyph_that_can_never_fit_is_dropped_without_overflow() {
-        let (instances, masks) = paint(&format!(
+        let (instances, masks, _) = paint(&format!(
             "{BASE}<div style='left:0;top:0;color:#fff;font-size:7000px'>H</div>"
         ));
         assert!(instances.iter().all(|i| i.kind != KIND_MASK));
@@ -855,11 +943,12 @@ mod tests {
             ));
             page.update(Duration::ZERO);
             let mut masks = MaskCache::new(1024);
-            let (mut warned, mut out) = (Warned::default(), Vec::new());
+            let (mut warned, mut scene) = (Warned::default(), Scene::default());
             masks.begin_frame();
-            let count = build(&mut page, &mut masks, &mut warned, &mut out);
+            build(&mut page, &mut masks, &mut warned, &mut scene);
+            let count = scene.count();
             (0..count as usize)
-                .map(|i| Instance::read(&out, i))
+                .map(|i| Instance::read(&scene.instances, i))
                 .filter(|i| i.kind == KIND_MASK)
                 .collect::<Vec<_>>()
         };
@@ -955,12 +1044,13 @@ mod tests {
         page.load_html(&html);
         page.update(Duration::ZERO);
         let mut masks = MaskCache::new(1024);
-        let (mut warned, mut out) = (Warned::default(), Vec::new());
+        let (mut warned, mut scene) = (Warned::default(), Scene::default());
 
         masks.begin_frame();
-        let count = build(&mut page, &mut masks, &mut warned, &mut out);
+        build(&mut page, &mut masks, &mut warned, &mut scene);
+        let count = scene.count();
         let glyphs: Vec<_> = (0..count as usize)
-            .map(|i| Instance::read(&out, i))
+            .map(|i| Instance::read(&scene.instances, i))
             .filter(|i| i.kind == KIND_MASK)
             .collect();
         // Four letters; the space has no outline.
@@ -1027,8 +1117,9 @@ mod tests {
 
         // A second paint of the same page makes no new mask.
         masks.begin_frame();
-        out.clear();
-        let again = build(&mut page, &mut masks, &mut warned, &mut out);
+        scene.clear();
+        build(&mut page, &mut masks, &mut warned, &mut scene);
+        let again = scene.count();
         assert_eq!(again, count);
         assert!(masks.segments.is_empty());
     }
@@ -1045,11 +1136,12 @@ mod tests {
         ));
         page.update(Duration::ZERO);
         let mut masks = MaskCache::new(1024);
-        let (mut warned, mut out) = (Warned::default(), Vec::new());
+        let (mut warned, mut scene) = (Warned::default(), Scene::default());
         masks.begin_frame();
-        let count = build(&mut page, &mut masks, &mut warned, &mut out);
+        build(&mut page, &mut masks, &mut warned, &mut scene);
+        let count = scene.count();
         let red = (0..count as usize)
-            .map(|i| Instance::read(&out, i))
+            .map(|i| Instance::read(&scene.instances, i))
             .find(|i| i.color == [1.0, 0.0, 0.0, 1.0])
             .unwrap();
         assert_eq!(page_rect(&red), [20.0, 40.0, 220.0, 140.0]);
@@ -1079,12 +1171,13 @@ mod tests {
         assert!(!page.has_pending_changes());
 
         let mut masks = MaskCache::new(2048);
-        let (mut warned, mut out) = (Warned::default(), Vec::new());
+        let (mut warned, mut scene) = (Warned::default(), Scene::default());
         masks.begin_frame();
-        let count = build(&mut page, &mut masks, &mut warned, &mut out);
+        build(&mut page, &mut masks, &mut warned, &mut scene);
+        let count = scene.count();
         assert!(!masks.overflow);
         let instances: Vec<_> = (0..count as usize)
-            .map(|i| Instance::read(&out, i))
+            .map(|i| Instance::read(&scene.instances, i))
             .collect();
         let mask_instances = instances.iter().filter(|i| i.kind == KIND_MASK).count();
         let (glyph_masks, path_masks) = masks.counts();
@@ -1096,17 +1189,14 @@ mod tests {
         // Measured: 454 instances, 413 of them glyph mask instances, no path mask; 91 glyph
         // masks on Windows, 78 on Linux, 75 on macOS (the machines' fonts).
         assert!(count > 300 && mask_instances > 250, "the HUD is mostly text");
-        assert_eq!(out.len(), count as usize * INSTANCE_FLOATS);
+        assert_eq!(scene.instances.len(), count as usize * INSTANCE_FLOATS);
         assert_eq!(path_masks, 0, "no path masks other than glyphs");
-        // What this stage knowingly leaves out: the opacity of `.label` and `.unit` (layers),
-        // the bars' linear gradients (their first stop), and the rounded clip a gradient
-        // background is painted under, inside the bar's own rounded `overflow: hidden` clip
-        // (only the outer applies; both have the same radius). Synthetic bold depends on the
+        // What this stage knowingly leaves out: the opacity of `.label` and `.unit` (layers)
+        // and the bars' linear gradients (their first stop). Synthetic bold depends on the
         // machine's fonts: `.big` and `.warn` are bold.
         let skipped = [
             Unsupported::Layer,
             Unsupported::Gradient,
-            Unsupported::NestedRoundedClip,
             Unsupported::Embolden,
         ];
         let kinds = warned.kinds();
@@ -1147,9 +1237,10 @@ mod tests {
         page.update(Duration::ZERO);
         fn count(page: &mut Page) -> u32 {
             let mut masks = MaskCache::new(1024);
-            let (mut warned, mut out) = (Warned::default(), Vec::new());
+            let (mut warned, mut scene) = (Warned::default(), Scene::default());
             masks.begin_frame();
-            let count = build(page, &mut masks, &mut warned, &mut out);
+            build(page, &mut masks, &mut warned, &mut scene);
+            let count = scene.count();
             assert!(warned.kinds().is_empty(), "{:?}", warned.kinds());
             count
         }
@@ -1190,10 +1281,7 @@ mod tests {
         fn composite(instances: &[Instance], atlas: &[f32], size: usize) -> Vec<u8> {
             let mut buffer = vec![[0.0f32; 4]; W * H];
             for i in instances {
-                assert!(
-                    i.rounded_clip[2] < i.rounded_clip[0],
-                    "rounded clips are not composited here"
-                );
+                assert_eq!(i.clips, 0.0, "clips are not composited here");
                 let upright = i.transform[1] == 0.0 && i.transform[2] == 0.0;
                 match i.kind {
                     KIND_FILL => {
@@ -1273,11 +1361,12 @@ mod tests {
             );
             page.update(Duration::ZERO);
             let mut masks = MaskCache::new(1024);
-            let (mut warned, mut out) = (Warned::default(), Vec::new());
+            let (mut warned, mut scene) = (Warned::default(), Scene::default());
             masks.begin_frame();
-            let count = build(&mut page, &mut masks, &mut warned, &mut out);
+            build(&mut page, &mut masks, &mut warned, &mut scene);
+            let count = scene.count();
             let instances: Vec<_> = (0..count as usize)
-                .map(|i| Instance::read(&out, i))
+                .map(|i| Instance::read(&scene.instances, i))
                 .collect();
             assert!(instances.iter().filter(|i| i.kind == KIND_MASK).count() > 30);
             let atlas = accumulate_segments(&masks.segments, 1024);

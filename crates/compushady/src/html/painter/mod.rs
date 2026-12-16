@@ -5,8 +5,8 @@ pub(crate) mod gpu;
 pub(crate) mod masks;
 pub(crate) mod scene;
 
-/// Floats per instance in the instance buffer (nine `vec4<f32>` in the shader).
-pub(crate) const INSTANCE_FLOATS: usize = 36;
+/// Floats per instance (eight `vec4<f32>` in the shader).
+pub(crate) const INSTANCE_FLOATS: usize = 32;
 
 /// A filled rounded rectangle.
 pub(crate) const KIND_FILL: f32 = 0.0;
@@ -31,11 +31,13 @@ pub(crate) struct Instance {
     pub color: [f32; 4],
     /// `x0, y0, x1, y1` in page pixels.
     pub clip: [f32; 4],
-    /// A rounded clip in page pixels; off when `x1 < x0`.
-    pub rounded_clip: [f32; 4],
-    pub rounded_clip_radii: [f32; 4],
-    /// Top left of the mask in the atlas, and 1.0 for the even-odd rule.
-    pub mask: [f32; 3],
+    /// Top left of the mask in the atlas, 1.0 for the even-odd rule, and unused.
+    pub mask: [f32; 4],
+    /// Records (see `Scene::record`), 0 for none: what colours the instance (`color` then
+    /// multiplies it), its innermost clip, and what its kind needs.
+    pub paint: f32,
+    pub clips: f32,
+    pub extra: f32,
 }
 
 impl Instance {
@@ -46,9 +48,8 @@ impl Instance {
         out.extend_from_slice(&[self.transform[4], self.transform[5], self.stroke, self.kind]);
         out.extend_from_slice(&self.color);
         out.extend_from_slice(&self.clip);
-        out.extend_from_slice(&self.rounded_clip);
-        out.extend_from_slice(&self.rounded_clip_radii);
-        out.extend_from_slice(&[self.mask[0], self.mask[1], self.mask[2], 0.0]);
+        out.extend_from_slice(&self.mask);
+        out.extend_from_slice(&[self.paint, self.clips, self.extra, 0.0]);
     }
 
     /// The instance stored at `index` of a buffer written by `write` (tests).
@@ -64,10 +65,42 @@ impl Instance {
             kind: f[15],
             color: four(16),
             clip: four(20),
-            rounded_clip: four(24),
-            rounded_clip_radii: four(28),
-            mask: [f[32], f[33], f[34]],
+            mask: four(24),
+            paint: f[28],
+            clips: f[29],
+            extra: f[30],
         }
+    }
+}
+
+/// A painted page: what goes to the GPU buffer, the instances first and then the records
+/// they point to.
+#[derive(Default)]
+pub(crate) struct Scene {
+    pub instances: Vec<f32>,
+    pub records: Vec<f32>,
+}
+
+impl Scene {
+    pub(crate) fn clear(&mut self) {
+        self.instances.clear();
+        self.records.clear();
+    }
+
+    pub(crate) fn count(&self) -> u32 {
+        (self.instances.len() / INSTANCE_FLOATS) as u32
+    }
+
+    /// Appends a record of whole `vec4`s; returns where it starts, in `vec4`s. Never 0: that
+    /// means "none".
+    pub(crate) fn record(&mut self, floats: &[f32]) -> f32 {
+        debug_assert!(!floats.is_empty() && floats.len() % 4 == 0);
+        if self.records.is_empty() {
+            self.records.extend_from_slice(&[0.0; 4]);
+        }
+        let at = self.records.len() / 4;
+        self.records.extend_from_slice(floats);
+        at as f32
     }
 }
 
@@ -80,9 +113,6 @@ pub(crate) enum Unsupported {
     Shadow,
     Filter,
     MaskLayer,
-    NestedRoundedClip,
-    TransformedClip,
-    PathClip,
     GlyphStroke,
     HugeMask,
     /// Synthetic bold: the glyphs are drawn regular.
@@ -91,16 +121,13 @@ pub(crate) enum Unsupported {
 
 impl Unsupported {
     #[cfg(test)]
-    pub(crate) const ALL: [Unsupported; 12] = [
+    pub(crate) const ALL: [Unsupported; 9] = [
         Unsupported::Layer,
         Unsupported::Gradient,
         Unsupported::Image,
         Unsupported::Shadow,
         Unsupported::Filter,
         Unsupported::MaskLayer,
-        Unsupported::NestedRoundedClip,
-        Unsupported::TransformedClip,
-        Unsupported::PathClip,
         Unsupported::GlyphStroke,
         Unsupported::HugeMask,
         Unsupported::Embolden,

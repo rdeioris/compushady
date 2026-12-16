@@ -47,9 +47,6 @@
 //! - opacity and blend modes (layers): ignored, so a panel with `opacity: 0.5` is drawn
 //!   opaque (translucent colours such as `rgba()` are drawn translucent);
 //! - box shadows, images, CSS filters and backdrop filters, mask layers: not drawn;
-//! - a clip by a path that is not a rectangle (for example the corner trapezoids of dashed
-//!   borders), or by a rotated or skewed box: its bounding box clips instead;
-//! - nested rounded clips: only the outermost applies;
 //! - stroked text: filled;
 //! - synthetic bold (a bold weight the font does not have): drawn regular.
 

@@ -6,7 +6,7 @@ use crate::{CommandList, Device, Texture};
 
 use crate::html::painter::gpu::Gpu;
 use crate::html::painter::masks::MaskCache;
-use crate::html::painter::{Warned, scene};
+use crate::html::painter::{Scene, Warned, scene};
 use crate::html::{Page, PageDesc, Result};
 
 /// What an `HtmlView` is made with.
@@ -166,8 +166,7 @@ impl Pending {
 /// A page drawn by the GPU. It derefs to [`Page`] for the document, input and events.
 ///
 /// This version leaves some CSS out (gradients are drawn in their first stop's colour,
-/// `opacity` is ignored, shadows, images, filters and mask layers are not drawn, path clips
-/// clip by their bounding box, only the outermost of nested rounded clips applies, stroked
+/// `opacity` is ignored, shadows, images, filters and mask layers are not drawn, stroked
 /// text is filled, synthetic bold is regular); each kind is logged once with `log::warn!`.
 /// The [module documentation](crate::html) has the details, and the colour behaviour of
 /// each target format.
@@ -176,7 +175,7 @@ pub struct HtmlView {
     gpu: Gpu,
     pending: Pending,
     warned: Warned,
-    instances: Vec<f32>,
+    scene: Scene,
 }
 
 impl HtmlView {
@@ -193,7 +192,7 @@ impl HtmlView {
             pending: Pending::new(gpu.atlas_size()),
             gpu,
             warned: Warned::default(),
-            instances: Vec::new(),
+            scene: Scene::default(),
         })
     }
 
@@ -204,7 +203,7 @@ impl HtmlView {
         if result.is_err() {
             // Nothing staged: draw nothing until a repaint succeeds.
             self.pending.repaint_failed();
-            self.instances.clear();
+            self.scene.clear();
         }
         result
     }
@@ -213,10 +212,11 @@ impl HtmlView {
         let masks = &mut self.pending.masks;
         let mut just_reset = false;
         let mut count;
+        masks.begin_frame();
         loop {
-            masks.begin_frame();
-            self.instances.clear();
-            count = scene::build(&mut self.page, masks, &mut self.warned, &mut self.instances);
+            self.scene.clear();
+            scene::build(&mut self.page, masks, &mut self.warned, &mut self.scene);
+            count = self.scene.count();
             if !masks.overflow {
                 break;
             }
@@ -238,8 +238,9 @@ impl HtmlView {
             masks.reset(size);
             just_reset = true;
         }
-        self.gpu.upload(&self.instances, &masks.segments)?;
-        self.pending.staged = Some((self.instances.len(), masks.segments.len()));
+        self.gpu.upload(&self.scene, &masks.segments)?;
+        let data = self.scene.instances.len() + self.scene.records.len();
+        self.pending.staged = Some((data, masks.segments.len()));
         self.pending.repainted(self.page.revision(), count);
         Ok(())
     }
@@ -299,7 +300,7 @@ impl HtmlView {
     /// until the `update` that lays them out.
     pub fn invalidate(&mut self) {
         self.pending.invalidate();
-        self.instances.clear();
+        self.scene.clear();
     }
 
     /// Draws into `target` now: its own command list, submitted and waited for. When the
@@ -358,7 +359,7 @@ mod tests {
             .masks
             .insert(key.clone(), &polygons, bounds, [0, 0])
             .unwrap();
-        pending.staged = Some((36, pending.masks.segments.len()));
+        pending.staged = Some((32, pending.masks.segments.len()));
         key
     }
 
