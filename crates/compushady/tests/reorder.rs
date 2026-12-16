@@ -72,10 +72,10 @@ fn reordered_threads_keep_their_results() {
         device.submit(list).unwrap().wait().unwrap();
 
         let out = device.create_buffer(BufferDesc { size: RAYS as u64 * 16, stride: 16, ..Default::default() }).unwrap();
-        // lib_6_3 everywhere: below Shader Model 6.9 the call compiles on every backend.
+        // lib_6_5 (ray queries) everywhere: below Shader Model 6.9 the call compiles on every backend.
         let rt = device
             .create_raytracer(
-                &shaders::hlsl(RAYGEN, "", "lib_6_3"),
+                &shaders::hlsl(RAYGEN, "", "lib_6_5"),
                 RayTracerDesc {
                     raygen: "raygen",
                     miss: &["miss"],
