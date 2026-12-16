@@ -8,8 +8,9 @@
 //! starts when the GPU has finished the last one.
 //!
 //! Times are milliseconds per frame, median and 95th percentile. *update*: setting the values,
-//! style and layout. *draw*: `HtmlView::draw`, which paints and uploads when the page changed
-//! and records the command list; with 0 values it only records. *gpu*: between two timestamps
+//! style and layout. *draw*: making the command list and `HtmlView::draw`, which paints and
+//! uploads when the page changed and records the draw; with 0 values it only records. With
+//! timestamps, *draw* includes writing and resolving them. *gpu*: between two timestamps
 //! around the draw. *wait*: from the submission to the end of the GPU's work, as the CPU sees it.
 
 #[path = "html_hud/hud.rs"]
@@ -24,10 +25,6 @@ use hud::Hud;
 
 /// Frames run before measuring: they make the masks and grow the atlases.
 const WARM_UP: u64 = 60;
-
-fn arg(name: &str) -> Option<String> {
-    std::env::args().skip_while(|a| a != name).nth(1)
-}
 
 /// Median and 95th percentile.
 fn summary(samples: &mut [f64]) -> Option<(f64, f64)> {
@@ -48,9 +45,10 @@ fn ms(since: Instant) -> f64 {
 }
 
 fn main() -> std::result::Result<(), Box<dyn Error>> {
-    let backend = arg("--backend").and_then(|b| BackendKind::from_name(&b)).unwrap_or_else(BackendKind::platform_default);
-    let frames: u64 = arg("--frames").map_or(Ok(300), |n| n.parse())?;
-    let hz: f64 = arg("--hz").map_or(Ok(0.0), |n| n.parse())?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let backend = hud::backend(&args)?;
+    let frames = hud::frames(&args, 300)?;
+    let hz = hud::hz(&args)?;
     let period = (hz > 0.0).then(|| Duration::from_secs_f64(1.0 / hz));
     let device = Device::best(backend)?;
     println!("{} on {}, {} frames, {}", backend.name(), device.info().name, frames, if hz > 0.0 { format!("{hz} Hz") } else { "unpaced".into() });
@@ -74,7 +72,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
             for i in 0..WARM_UP + frames {
                 if let Some(period) = period {
                     std::thread::sleep(next.saturating_duration_since(Instant::now()));
-                    next += period;
+                    next = (next + period).max(Instant::now());
                 }
                 frame += 1;
                 let start = Instant::now();

@@ -5,9 +5,53 @@
 use std::time::Duration;
 
 use compushady::html::{NodeHandle, Page, Result};
+use compushady::BackendKind;
 
 const PAGE: &str = include_str!("../../tests/fixtures/html/hud.html");
 const ROWS: usize = 24;
+
+/// The value of `--name value`: `None` when the flag is absent, an error when its value is
+/// missing (the end of the arguments, or another flag).
+pub fn flag<'a>(args: &'a [String], name: &str) -> std::result::Result<Option<&'a str>, String> {
+    let Some(at) = args.iter().position(|a| a == name) else { return Ok(None) };
+    match args.get(at + 1) {
+        Some(value) if !value.starts_with("--") => Ok(Some(value)),
+        _ => Err(format!("{name} needs a value")),
+    }
+}
+
+/// `--backend`: the platform's default when the flag is absent, an error when its name is
+/// unknown.
+pub fn backend(args: &[String]) -> std::result::Result<BackendKind, String> {
+    match flag(args, "--backend")? {
+        None => Ok(BackendKind::platform_default()),
+        Some(name) => BackendKind::from_name(name).ok_or_else(|| {
+            format!("--backend {name:?} is not a backend; use vulkan, d3d12, metal or wgpu")
+        }),
+    }
+}
+
+/// `--frames`: `default` when absent, else a number of at least 1.
+pub fn frames(args: &[String], default: u64) -> std::result::Result<u64, String> {
+    match flag(args, "--frames")? {
+        None => Ok(default),
+        Some(n) => match n.parse::<u64>() {
+            Ok(n) if n >= 1 => Ok(n),
+            _ => Err(format!("--frames {n:?} is not a number of frames of at least 1")),
+        },
+    }
+}
+
+/// `--hz`: 0 (not paced) when absent, else a finite rate of at least 1.
+pub fn hz(args: &[String]) -> std::result::Result<f64, String> {
+    match flag(args, "--hz")? {
+        None => Ok(0.0),
+        Some(n) => match n.parse::<f64>() {
+            Ok(n) if n.is_finite() && n >= 1.0 => Ok(n),
+            _ => Err(format!("--hz {n:?} is not a finite rate of at least 1")),
+        },
+    }
+}
 
 /// The nodes whose content changes, looked up once.
 pub struct Hud {
@@ -99,16 +143,48 @@ mod tests {
     fn as_many_values_change_as_asked() {
         let mut page = Page::new(PageDesc { width: 1920, height: 1080, ..Default::default() });
         let hud = Hud::load(&mut page).unwrap();
-        for values in [0, 3, 7, Hud::VALUES] {
-            hud.set(&mut page, Hud::VALUES, 10).unwrap();
-            page.update(Duration::ZERO);
-            let before = state(&hud, &page);
-            assert_eq!(before.len(), Hud::VALUES);
-            hud.set(&mut page, values, 11).unwrap();
-            assert_eq!(page.update(Duration::ZERO), values > 0);
-            let after = state(&hud, &page);
-            let changed = before.iter().zip(&after).filter(|(a, b)| a != b).count();
-            assert_eq!(changed, values);
+        // Pairs of frames: across the wraps of the values (heading 360, speed 800, load factor
+        // 60, the bars 101) and elsewhere.
+        for (a, b) in [(10, 11), (359, 360), (799, 800), (100, 101), (59, 60)] {
+            for values in [0, 3, 7, Hud::VALUES] {
+                hud.set(&mut page, Hud::VALUES, a).unwrap();
+                page.update(Duration::ZERO);
+                let before = state(&hud, &page);
+                assert_eq!(before.len(), Hud::VALUES);
+                hud.set(&mut page, values, b).unwrap();
+                assert_eq!(page.update(Duration::ZERO), values > 0, "frames {a}, {b}, values {values}");
+                let after = state(&hud, &page);
+                let changed = before.iter().zip(&after).filter(|(x, y)| x != y).count();
+                assert_eq!(changed, values, "frames {a}, {b}, values {values}");
+            }
+        }
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_arguments() {
+        assert_eq!(backend(&args(&["--backend", "metal"])).unwrap(), BackendKind::Metal);
+        assert_eq!(backend(&args(&[])).unwrap(), BackendKind::platform_default());
+        for bad in [args(&["--backend", "metl"]), args(&["--backend"]), args(&["--backend", "--frames", "3"])] {
+            let error = backend(&bad).unwrap_err();
+            assert!(error.contains("--backend"), "{error}");
+        }
+        assert!(backend(&args(&["--backend", "metl"])).unwrap_err().contains("\"metl\""));
+        assert!(backend(&args(&["--backend", "metl"])).unwrap_err().contains("vulkan"));
+
+        assert_eq!(frames(&args(&["--frames", "20"]), 300).unwrap(), 20);
+        assert_eq!(frames(&args(&[]), 300).unwrap(), 300);
+        for bad in [&["--frames"][..], &["--frames", "x"], &["--frames", "-1"], &["--frames", "0"], &["--frames", "2.5"]] {
+            assert!(frames(&args(bad), 300).unwrap_err().contains("--frames"), "{bad:?}");
+        }
+
+        assert_eq!(hz(&args(&["--hz", "90"])).unwrap(), 90.0);
+        assert_eq!(hz(&args(&["--backend", "wgpu"])).unwrap(), 0.0);
+        for bad in [&["--hz"][..], &["--hz", "0"], &["--hz", "0.5"], &["--hz", "-3"], &["--hz", "nan"], &["--hz", "inf"], &["--hz", "fast"]] {
+            assert!(hz(&args(bad)).unwrap_err().contains("--hz"), "{bad:?}");
         }
     }
 }
