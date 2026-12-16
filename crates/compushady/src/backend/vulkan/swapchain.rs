@@ -146,8 +146,8 @@ struct State {
     acquired: Option<u32>,
     /// A present or acquire said the images no longer fit the surface.
     stale: bool,
-    /// The id of the last present to this swapchain object (they start at 1), with a frame
-    /// latency.
+    /// The id of the last present to this swapchain object (they start at 1), on devices with
+    /// `present_wait`.
     presented: u64,
 }
 
@@ -347,13 +347,13 @@ impl VulkanSwapchain {
 }
 
 impl VulkanSwapchain {
-    /// Present image `index` after `waits`, with the next present id when the swapchain paces
-    /// frames. (The callers hold the queue lock over their submission and this: it nests.)
+    /// Present image `index` after `waits`, with the next present id on devices that can
+    /// wait for it. (The callers hold the queue lock over their submission and this: it nests.)
     unsafe fn queue_present(&self, state: &mut State, queue: vk::Queue, waits: &[vk::Semaphore], index: u32) -> ash::prelude::VkResult<bool> {
         let (swapchains, indices, ids) = ([state.swapchain], [index], [state.presented + 1]);
         let mut id = vk::PresentIdKHR::default().present_ids(&ids);
         let mut present = vk::PresentInfoKHR::default().wait_semaphores(waits).swapchains(&swapchains).image_indices(&indices);
-        if self.desc.frame_latency.is_some() {
+        if self.logical.present_wait.is_some() {
             present = present.push_next(&mut id);
         }
         let _q = self.logical.queue_lock.hold();
@@ -469,6 +469,16 @@ impl VulkanSwapchain {
 
 impl Drop for VulkanSwapchain {
     fn drop(&mut self) {
+        // NVIDIA (621.47, Windows): when a vsync swapchain goes before its last present was
+        // waited for, the first present of the next immediate or mailbox one may never return
+        // (idle queues don't help: presents are not queue work). Not for long: a window that
+        // shows nothing may never finish it.
+        if let Some(wait) = &self.logical.present_wait {
+            let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+            if state.presented > 0 && state.swapchain != vk::SwapchainKHR::null() {
+                let _ = unsafe { wait.wait_for_present(state.swapchain, state.presented, 200_000_000) };
+            }
+        }
         let d = &self.logical.device;
         let mut state = self.state.lock().unwrap();
         unsafe {
