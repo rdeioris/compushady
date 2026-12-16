@@ -238,7 +238,7 @@ pub struct Capabilities {
     /// GPUs have variable rate shading instead (`shading_rate_image`).
     pub density_map: bool,
     /// Swapchains can pace frames ([`SwapchainDesc::frame_latency`](crate::SwapchainDesc::frame_latency)):
-    /// D3D12 (waitable swapchains), and Vulkan with `VK_KHR_present_wait`.
+    /// D3D12 (waitable swapchains), Vulkan with `VK_KHR_present_wait`, and Metal.
     pub frame_pacing: bool,
 }
 

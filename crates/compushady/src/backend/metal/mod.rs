@@ -907,7 +907,7 @@ impl DeviceImpl for MetalDevice {
             // Multiview is vertex amplification: as many views as the device amplifies to.
             max_views: (2..=MAX_VIEWS).take_while(|n| self.gpu.device.supportsVertexAmplificationCount(*n as usize)).last().unwrap_or(0),
             // Every GPU of the Metal 3 baseline has both.
-            depth_clamp: true, depth_bounds: false, occlusion_queries: true, pipeline_statistics: false, tessellation: false, density_map: false, frame_pacing: false }
+            depth_clamp: true, depth_bounds: false, occlusion_queries: true, pipeline_statistics: false, tessellation: false, density_map: false, frame_pacing: swapchain::frame_pacing() }
     }
     fn timestamp_period_ns(&self) -> f64 {
         if self.gpu.timestamp_set.is_none() {

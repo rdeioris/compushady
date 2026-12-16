@@ -2188,8 +2188,8 @@ pub unsafe extern "C" fn compushady_swapchain_wait_frame(swapchain: *const Compu
     })
 }
 
-/// 1 when swapchains can pace frames (`Capabilities::frame_pacing`): D3D12, and Vulkan with
-/// `VK_KHR_present_wait`.
+/// 1 when swapchains can pace frames (`Capabilities::frame_pacing`): D3D12, Vulkan with
+/// `VK_KHR_present_wait`, and Metal.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_has_frame_pacing(device: *const CompushadyDevice) -> u32 {
     unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().frame_pacing) as u32

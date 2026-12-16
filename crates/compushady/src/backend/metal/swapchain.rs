@@ -3,8 +3,11 @@
 //! `present_acquired` presents. The window handle can be an `NSView` (a layer is attached to it) or,
 //! as the legacy Python module passed it, a `CAMetalLayer` itself.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::ptr::NonNull;
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{msg_send, ClassType};
@@ -35,6 +38,55 @@ pub struct MetalSwapchain {
     /// `COMPUSHADY_METAL_SHOT`: a copy of the last presented drawable (testing aid).
     shot: Mutex<Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u32, u32)>>,
     drawables: Mutex<Drawables>,
+    /// With a frame latency.
+    pacing: Option<(u64, Arc<Pacing>)>,
+}
+
+/// Counts the frames presented and those the display is done with.
+#[derive(Default)]
+struct Pacing {
+    /// The number of the last frame presented, and of the last one shown (or dropped).
+    frames: Mutex<(u64, u64)>,
+    shown: Condvar,
+}
+
+impl Pacing {
+    /// Number the drawable about to be presented, and hear of it when it has been shown. By
+    /// number: a frame Metal never reports is settled by the next one it does.
+    fn presenting(self: &Arc<Self>, drawable: &ProtocolObject<dyn CAMetalDrawable>) {
+        let number = {
+            let mut f = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+            f.0 += 1;
+            f.0
+        };
+        let pacing = self.clone();
+        let block = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+            let mut f = pacing.frames.lock().unwrap_or_else(|e| e.into_inner());
+            f.1 = f.1.max(number);
+            pacing.shown.notify_all();
+        });
+        // SAFETY: a valid block, which Metal copies.
+        unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&block)) };
+    }
+
+    /// Wait until fewer than `latency` frames are on their way.
+    fn wait(&self, latency: u64, timeout: Duration) -> bool {
+        let end = Instant::now().checked_add(timeout);
+        let mut f = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        while f.0 - f.1 >= latency {
+            let left = end.map_or(Duration::from_secs(3600), |end| end.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                return false;
+            }
+            f = self.shown.wait_timeout(f, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+}
+
+/// Drawables tell when they were shown (`-[MTLDrawable addPresentedHandler:]`).
+pub fn frame_pacing() -> bool {
+    objc2::available!(macos = 10.15.4, ios = 10.3, tvos = 10.2, visionos = 1.0)
 }
 
 /// What `acquire` gave.
@@ -232,7 +284,7 @@ impl MetalSwapchain {
         if desc.present_mode == PresentMode::Immediate {
             let _: () = unsafe { msg_send![&*layer, setDisplaySyncEnabled: false] };
         }
-        Ok(Self { gpu, layer, format, named, color_space, present_mode: desc.present_mode, target, appkit, lock: Mutex::new(()), convert: Mutex::new(None), shot: Mutex::new(None), drawables: Mutex::default() })
+        Ok(Self { gpu, layer, format, named, color_space, present_mode: desc.present_mode, target, appkit, lock: Mutex::new(()), convert: Mutex::new(None), shot: Mutex::new(None), drawables: Mutex::default(), pacing: desc.frame_latency.map(|n| (n as u64, Arc::default())) })
     }
 }
 
@@ -326,6 +378,13 @@ impl SwapchainImpl for MetalSwapchain {
         }
     }
 
+    fn wait_frame(&self, timeout: Duration) -> Result<bool> {
+        match &self.pacing {
+            Some((latency, p)) => Ok(p.wait(*latency, timeout)),
+            None => Err(Error::Value("the swapchain was created without SwapchainDesc::frame_latency".into())),
+        }
+    }
+
     fn acquire(&self) -> Result<AcquiredImage> {
         let mut d = self.drawables.lock().unwrap();
         let drawable: Retained<ProtocolObject<dyn CAMetalDrawable>> =
@@ -357,6 +416,9 @@ impl SwapchainImpl for MetalSwapchain {
         let drawable = self.drawables.lock().unwrap().acquired.take().ok_or_else(|| Error::Value("no drawable is acquired".into()))?;
         // A command buffer of its own, after the lists that drew it on the same queue.
         self.gpu.submit(|cb| {
+            if let Some((_, p)) = &self.pacing {
+                p.presenting(&drawable);
+            }
             cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
             Ok(())
         })
@@ -451,6 +513,9 @@ impl SwapchainImpl for MetalSwapchain {
                     }
                     blit.endEncoding();
                 }
+            }
+            if let Some((_, p)) = &self.pacing {
+                p.presenting(&drawable);
             }
             cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
             Ok(())

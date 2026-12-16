@@ -2189,8 +2189,8 @@ class Device(_Handle):
 
     @property
     def has_frame_pacing(self):
-        """Swapchains with a ``frame_latency`` (``Capabilities::frame_pacing``): D3D12, and
-        Vulkan with ``VK_KHR_present_wait``."""
+        """Swapchains with a ``frame_latency`` (``Capabilities::frame_pacing``): D3D12,
+        Vulkan with ``VK_KHR_present_wait``, and Metal."""
         return bool(_lib.compushady_device_has_frame_pacing(self))
 
     def create_density_map(self, width, height, slices=1):
