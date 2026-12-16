@@ -131,9 +131,8 @@ impl D3d12VideoEncoder {
 
     pub fn new(logical: Arc<Logical>, desc: &VideoEncoderDesc) -> Result<Self> {
         let VideoCodec::H264 = desc.codec;
-        // E_NOINTERFACE before Windows 11, and (NVIDIA 610) once another D3D12CreateDevice
-        // shared this device after it was created, as wgpu's on the same adapter does.
-        let video: ID3D12VideoDevice3 = logical.device.cast().map_err(|e| unsupported(&format!("video encoding on this device (needs Windows 11): {e}")))?;
+        // E_NOINTERFACE before Windows 11.
+        let video: ID3D12VideoDevice3 = super::video_device(&logical.device).map_err(|e| unsupported(&format!("video encoding on this device (needs Windows 11): {e}")))?;
         let device4: ID3D12Device4 = logical.device.cast().map_err(|_| unsupported("ID3D12Device4"))?;
         let profile = D3D12_VIDEO_ENCODER_PROFILE_H264_HIGH;
         let profile_desc = profile_desc(&profile);

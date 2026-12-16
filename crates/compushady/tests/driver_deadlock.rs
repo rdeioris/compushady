@@ -18,30 +18,18 @@ const RUN: Duration = Duration::from_secs(20);
 /// No device created on any thread for this long is a deadlock (a creation takes under 2 s).
 const STALL: Duration = Duration::from_secs(25);
 
-#[test]
-#[ignore = "a 20 second stress test of a driver deadlock"]
-fn vulkan_devices_created_while_d3d12_devices_warm_up() {
-    let available = BackendKind::available();
-    if !available.contains(&BackendKind::Vulkan) || !available.contains(&BackendKind::D3D12) {
-        println!("skipped: needs Vulkan and D3D12");
-        return;
-    }
-    let (created, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+/// Run `round(thread index)` on `2 * THREADS` threads for [`RUN`], and fail when none of them
+/// finishes one for [`STALL`].
+fn stress(round: impl Fn(usize) + Send + Sync + 'static) {
+    let round = Arc::new(round);
+    let (finished, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
     let threads: Vec<_> = (0..2 * THREADS)
         .map(|i| {
-            let (created, stop) = (created.clone(), stop.clone());
+            let (round, finished, stop) = (round.clone(), finished.clone(), stop.clone());
             std::thread::spawn(move || {
                 while !stop.load(Relaxed) {
-                    if i % 2 == 0 {
-                        // `capabilities` creates the logical device (vkCreateDevice).
-                        let device = Device::best(BackendKind::Vulkan).unwrap();
-                        let _ = device.capabilities();
-                    } else {
-                        // The first command list warms its pair up with a TLAS build.
-                        let device = Device::best(BackendKind::D3D12).unwrap();
-                        let _ = device.create_command_list().unwrap();
-                    }
-                    created.fetch_add(1, Relaxed);
+                    round(i);
+                    finished.fetch_add(1, Relaxed);
                 }
             })
         })
@@ -50,15 +38,15 @@ fn vulkan_devices_created_while_d3d12_devices_warm_up() {
     let (mut seen, mut moved) = (0, Instant::now());
     while start.elapsed() < RUN {
         std::thread::sleep(Duration::from_millis(250));
-        let now = created.load(Relaxed);
+        let now = finished.load(Relaxed);
         if now != seen {
             (seen, moved) = (now, Instant::now());
         }
         // The stuck threads never return: failing ends the process with them.
-        assert!(moved.elapsed() < STALL, "no device created for {STALL:?} after {seen}: the drivers deadlocked");
+        assert!(moved.elapsed() < STALL, "nothing finished for {STALL:?} after {seen} rounds: the drivers deadlocked");
     }
     stop.store(true, Relaxed);
-    // A creation in progress may still deadlock: the joins are watched too.
+    // A round in progress may still deadlock: the joins are watched too.
     let joined = Arc::new(AtomicBool::new(false));
     let done = joined.clone();
     let joiner = std::thread::spawn(move || {
@@ -71,5 +59,58 @@ fn vulkan_devices_created_while_d3d12_devices_warm_up() {
         std::thread::sleep(Duration::from_millis(50));
     }
     joiner.join().unwrap();
-    println!("{} devices created", created.load(Relaxed));
+    println!("{} rounds", finished.load(Relaxed));
+}
+
+fn has(backends: &[BackendKind]) -> bool {
+    let available = BackendKind::available();
+    let all = backends.iter().all(|b| available.contains(b));
+    if !all {
+        println!("skipped: needs {backends:?}");
+    }
+    all
+}
+
+#[test]
+#[ignore = "a 20 second stress test of a driver deadlock"]
+fn vulkan_devices_created_while_d3d12_devices_warm_up() {
+    if !has(&[BackendKind::Vulkan, BackendKind::D3D12]) {
+        return;
+    }
+    stress(|i| {
+        if i % 2 == 0 {
+            // `capabilities` creates the logical device (vkCreateDevice).
+            let device = Device::best(BackendKind::Vulkan).unwrap();
+            let _ = device.capabilities();
+        } else {
+            // The first command list warms its pair up with a TLAS build.
+            let device = Device::best(BackendKind::D3D12).unwrap();
+            let _ = device.create_command_list().unwrap();
+        }
+    });
+}
+
+/// NVIDIA's D3D12 driver deadlocks with itself (621.47): a D3D12 device released on one thread
+/// (here the adapters wgpu's discovery makes a device for) while another creates a pipeline.
+#[test]
+#[ignore = "a 20 second stress test of a driver deadlock"]
+fn d3d12_devices_released_while_pipelines_are_created() {
+    if !has(&[BackendKind::Wgpu, BackendKind::D3D12]) {
+        return;
+    }
+    let next = AtomicU64::new(std::process::id() as u64 * 10_000);
+    stress(move |i| {
+        if i % 2 == 0 {
+            let _ = Device::best(BackendKind::Wgpu).unwrap();
+        } else {
+            let device = Device::best(BackendKind::D3D12).unwrap();
+            let out = device.create_buffer(BufferDesc { size: 256, ..Default::default() }).unwrap();
+            for _ in 0..4 {
+                // Another shader each time, or the driver's cache answers.
+                let n = next.fetch_add(1, Relaxed) as u32;
+                let code = format!("RWByteAddressBuffer o : register(u0);\n[numthreads(1, 1, 1)] void main(uint3 t : SV_DispatchThreadID) {{ uint v = t.x; [loop] for (uint i = 0; i < 64; i++) v = v * {n}u + i; o.Store(t.x * 4, v); }}");
+                device.create_compute(&shaders::hlsl(&code, "main", "cs_6_0"), ComputeDesc { uav: &[&out], ..Default::default() }).unwrap();
+            }
+        }
+    });
 }

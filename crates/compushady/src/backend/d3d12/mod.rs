@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Media::MediaFoundation::ID3D12VideoDevice3;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::System::Threading::CreateEventW;
@@ -208,7 +209,67 @@ pub(crate) fn luid_bytes(luid: windows::Win32::Foundation::LUID) -> [u8; 8] {
     b
 }
 
+/// A device the process keeps ([`keep_device`]).
+struct Kept {
+    device: ID3D12Device,
+    /// Asked for when the device was made: NVIDIA's driver (610) refuses it once a later
+    /// D3D12CreateDevice shared the device.
+    video: Option<ID3D12VideoDevice3>,
+}
+
+// D3D12 devices are free-threaded.
+unsafe impl Send for Kept {}
+
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+/// Keep `device` until the process ends, or the device is removed. D3D12 has one device per
+/// adapter and process, which every D3D12CreateDevice shares (wgpu's too), and NVIDIA's driver
+/// (621.47) deadlocks in its last release while another thread compiles a pipeline: the one
+/// creating it, or one of D3D12's own background threads, which no lock of ours can stop. So
+/// that release never comes while the device works. Under the driver lock.
+pub(crate) fn keep_device(device: &ID3D12Device) {
+    forget_removed();
+    let luid = |d: &ID3D12Device| luid_bytes(unsafe { d.GetAdapterLuid() });
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if !kept.iter().any(|k| luid(&k.device) == luid(device)) {
+        kept.push(Kept { device: device.clone(), video: device.cast().ok() });
+    }
+}
+
+/// [`keep_device`] for the device of an adapter of wgpu's, while wgpu holds it.
+#[cfg(feature = "wgpu")]
+pub(crate) fn keep_adapter_device(adapter: &IDXGIAdapter1) {
+    let mut device: Option<ID3D12Device> = None;
+    if unsafe { D3D12CreateDevice(adapter, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut device) }.is_ok()
+        && let Some(device) = device
+    {
+        keep_device(&device);
+    }
+}
+
+/// Let go of the removed devices, so that the device that replaces one is kept in its place
+/// (Microsoft also asks for every reference to be gone before a new one is made; Windows 11
+/// 26300 gives one all the same). Under the driver lock.
+pub(crate) fn forget_removed() {
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let (removed, working): (Vec<_>, Vec<_>) = std::mem::take(&mut *kept).into_iter().partition(|k| unsafe { k.device.GetDeviceRemovedReason() }.is_err());
+    *kept = working;
+    drop(kept);
+    drop(removed);
+}
+
+/// The video interface of `device`: its own, or the one kept since it was made.
+pub(crate) fn video_device(device: &ID3D12Device) -> windows::core::Result<ID3D12VideoDevice3> {
+    device.cast().or_else(|e| {
+        let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        // One device per adapter, unless it was removed (and then nothing works on it).
+        let luid = luid_bytes(unsafe { device.GetAdapterLuid() });
+        kept.iter().find(|k| luid_bytes(unsafe { k.device.GetAdapterLuid() }) == luid).and_then(|k| k.video.clone()).ok_or(e)
+    })
+}
+
 pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
+    forget_removed();
     let debug = *DEBUG.get_or_init(|| {
         if options.debug {
             let mut d: Option<ID3D12Debug> = None;
@@ -1149,6 +1210,7 @@ impl Drop for Logical {
         // The COM objects (any of which may hold the last device reference) are released
         // after this, with the driver lock held until `_driver_release`.
         super::driver_lock_for_fields();
+        forget_removed();
         unsafe {
             let _ = CloseHandle(self.event);
         }
@@ -1179,9 +1241,11 @@ impl D3d12Device {
     unsafe fn create_logical(&self) -> std::result::Result<Logical, String> {
         let _driver = crate::backend::driver_lock();
         unsafe {
+            forget_removed();
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&self.adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|e| format!("Unable to create ID3D12Device: {e}"))?;
             let device = device.ok_or("Unable to create ID3D12Device")?;
+            keep_device(&device);
             // DIRECT, so swapchains can present from the same queue; then the extra queues at
             // their physical indices (`COMPUTE`, `COPY`).
             let main = Queue::new(&device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;

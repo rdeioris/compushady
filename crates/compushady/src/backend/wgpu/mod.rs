@@ -126,7 +126,19 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _setup = crate::backend::driver_lock();
+        #[cfg(all(windows, feature = "d3d12"))]
+        crate::backend::d3d12::forget_removed();
         let mut adapters = block_on(instance(options).enumerate_adapters(wgpu::Backends::all()));
+        // Each DX12 adapter made a device, which would go with it.
+        #[cfg(all(windows, feature = "d3d12"))]
+        for a in &adapters {
+            // SAFETY: only the DXGI adapter is used, while wgpu's lives.
+            if let Some(a) = unsafe { a.as_hal::<wgpu::hal::api::Dx12>() }
+                && let Ok(adapter) = windows::core::Interface::cast(&**a.raw_adapter())
+            {
+                crate::backend::d3d12::keep_adapter_device(&adapter);
+            }
+        }
         // wgpu has no lookup: every adapter is enumerated, the one asked for kept.
         match options.adapter {
             None => {}
