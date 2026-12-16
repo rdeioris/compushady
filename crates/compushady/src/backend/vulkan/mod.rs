@@ -743,9 +743,9 @@ pub(crate) struct Logical {
     /// copy of the crate (spec 2026-12-08-native-adopt), which owns it.
     pub owned: bool,
     /// `BackendOptions::pipeline_cache`: what every pipeline is created with (null without the
-    /// option), and the file it is saved to with the SHA-256 of what it started from.
+    /// option), and the file it is saved to with what it started from.
     pub pipeline_cache: vk::PipelineCache,
-    pipeline_cache_file: Option<(std::path::PathBuf, [u8; 32])>,
+    pipeline_cache_file: Option<(std::path::PathBuf, CacheContents)>,
     /// Held around every queue call (spec §4.1, D2, D3): this device's own, or the exporter's.
     pub queue_lock: QueueLock,
     /// What the device was created with (exported as `NativeDevice::features`).
@@ -3150,7 +3150,7 @@ impl Drop for Logical {
             if self.pipeline_cache != vk::PipelineCache::null() {
                 // Written only when a pipeline added something to what was loaded.
                 if let (Some((path, loaded)), Ok(data)) = (&self.pipeline_cache_file, self.device.get_pipeline_cache_data(self.pipeline_cache)) {
-                    if crate::shaders::cache::digest(&data) != *loaded {
+                    if CacheContents::of(&data) != *loaded {
                         crate::shaders::cache::write_file(path, &data);
                     }
                 }
@@ -3163,10 +3163,29 @@ impl Drop for Logical {
     }
 }
 
+/// What a `VkPipelineCache`'s data holds, whatever the order of its bytes: a driver may write
+/// the same entries in another order each time (RADV does, from a hash table), and a cache only
+/// grows, so the same length and the same bytes mean no pipeline added anything.
+#[derive(PartialEq, Eq)]
+struct CacheContents {
+    len: usize,
+    counts: Box<[u64; 256]>,
+}
+
+impl CacheContents {
+    fn of(data: &[u8]) -> Self {
+        let mut counts = Box::new([0u64; 256]);
+        for b in data {
+            counts[*b as usize] += 1;
+        }
+        Self { len: data.len(), counts }
+    }
+}
+
 /// `BackendOptions::pipeline_cache`: the device's `VkPipelineCache`, started from the file kept
 /// for this adapter and driver when it has one the driver would take, with the file to save it
-/// to and the SHA-256 of what it started from. Null when the shader cache is off.
-unsafe fn open_pipeline_cache(instance: &ash::Instance, physical: vk::PhysicalDevice, device: &ash::Device) -> (vk::PipelineCache, Option<(std::path::PathBuf, [u8; 32])>) {
+/// to and what it started from. Null when the shader cache is off.
+unsafe fn open_pipeline_cache(instance: &ash::Instance, physical: vk::PhysicalDevice, device: &ash::Device) -> (vk::PipelineCache, Option<(std::path::PathBuf, CacheContents)>) {
     use crate::shaders::cache;
     let props = unsafe { instance.get_physical_device_properties(physical) };
     let name = props.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -3184,7 +3203,7 @@ unsafe fn open_pipeline_cache(instance: &ash::Instance, physical: vk::PhysicalDe
     let create = |data: &[u8]| unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(data), None) };
     // Data the driver refuses all the same: an empty cache.
     match create(&initial).or_else(|_| create(&[])) {
-        Ok(handle) => (handle, Some((path, cache::digest(&initial)))),
+        Ok(handle) => (handle, Some((path, CacheContents::of(&initial)))),
         Err(_) => (vk::PipelineCache::null(), None),
     }
 }
