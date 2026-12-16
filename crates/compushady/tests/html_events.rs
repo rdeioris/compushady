@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use compushady::html::{HtmlEvent, Page, PageDesc, PointerButton};
+use compushady::html::{Code, HtmlEvent, Key, Modifiers, NamedKey, Page, PageDesc, PointerButton};
 
 const HTML: &str = "<html><body style='margin:0'>\
 <button id='go' style='position:absolute;left:10px;top:10px;width:100px;height:40px'><span>Go</span></button>\
@@ -320,5 +320,34 @@ fn loading_a_document_keeps_a_cursor_change_not_polled_yet() {
             compushady::html::CursorIcon::Pointer
         ))],
         "over the link"
+    );
+}
+
+#[test]
+fn tab_moves_the_focus_and_backspace_edits() {
+    let mut page = Page::new(PageDesc::default());
+    page.load_html("<input id=a value='one'><input id=b value='two'>");
+    page.update(Duration::ZERO);
+    let press = |page: &mut Page, key: NamedKey, code: Code| {
+        page.key(Key::Named(key), code, true, Modifiers::empty());
+        page.key(Key::Named(key), code, false, Modifiers::empty());
+    };
+    press(&mut page, NamedKey::Tab, Code::Tab);
+    page.text_input("x");
+    let ids: Vec<_> = page
+        .poll_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            HtmlEvent::Input { id, .. } => id,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["a"]);
+    press(&mut page, NamedKey::Tab, Code::Tab);
+    press(&mut page, NamedKey::Backspace, Code::Backspace);
+    assert!(
+        page.poll_events()
+            .iter()
+            .any(|e| matches!(e, HtmlEvent::Input { id: Some(id), .. } if id == "b"))
     );
 }

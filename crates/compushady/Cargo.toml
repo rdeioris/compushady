@@ -220,3 +220,7 @@ required-features = ["utils-window"]
 [[example]]
 name = "html_hud_bench"
 required-features = ["html"]
+
+[[example]]
+name = "html_hud"
+required-features = ["html", "utils-window"]

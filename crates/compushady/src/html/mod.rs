@@ -87,7 +87,7 @@ pub use blitz_traits::events::MouseEventButton as PointerButton;
 pub use cursor_icon::CursorIcon;
 pub use dom::NodeHandle;
 pub use events::HtmlEvent;
-pub use keyboard_types::{Code, Key, Modifiers};
+pub use keyboard_types::{Code, Key, Modifiers, NamedKey};
 pub use page::{Page, PageDesc};
 pub use view::{DrawDesc, HtmlDesc, HtmlView};
 
