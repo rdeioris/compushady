@@ -34,6 +34,8 @@ use compushady::shaders::IncludeResolver;
 use compushady::{BackendKind, BackendOptions};
 
 mod dlpack;
+#[cfg(feature = "html")]
+mod html;
 mod utils;
 #[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "gamepad")))]
 mod utils_gamepad;

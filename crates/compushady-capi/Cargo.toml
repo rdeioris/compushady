@@ -17,6 +17,8 @@ crate-type = ["cdylib"]
 [features]
 # Gamepads on Linux: they need libudev (headers to build, libudev.so.1 to run). Windows and macOS always have them.
 gamepad = ["compushady/utils-gamepad"]
+# HTML pages (compushady::html): the library of the compushady-html package. Needs Rust 1.96.
+html = ["compushady/html"]
 
 [dependencies]
 compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "wgpu", "kms", "naga", "dxc", "spirv-cross"] }

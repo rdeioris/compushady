@@ -633,6 +633,7 @@ dependencies = [
  "data-url",
  "drm",
  "flate2",
+ "fontique",
  "gilrs",
  "hidapi",
  "jpeg-encoder",

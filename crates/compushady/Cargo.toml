@@ -45,7 +45,7 @@ utils-gamepad = ["dep:gilrs"]
 utils-hid = ["dep:hidapi"]
 # compushady::html: HTML and CSS pages (Blitz) drawn into textures. Needs Rust 1.96 (Blitz); not on wasm32.
 # The painter's WGSL goes through naga on every backend, DXC on D3D12 and SPIRV-Cross on Metal.
-html = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:blitz-paint", "dep:anyrender", "dep:peniko", "dep:kurbo", "dep:skrifa", "dep:bytemuck", "dep:parley", "dep:keyboard-types", "dep:cursor-icon", "dep:url", "dep:bytes", "dep:data-url", "naga", "dxc", "spirv-cross"]
+html = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:blitz-paint", "dep:anyrender", "dep:peniko", "dep:kurbo", "dep:skrifa", "dep:bytemuck", "dep:parley", "dep:keyboard-types", "dep:cursor-icon", "dep:url", "dep:bytes", "dep:data-url", "dep:fontique", "naga", "dxc", "spirv-cross"]
 # The CPU renderer (vello_cpu) that the html tests compare the GPU painter against. Not for run time.
 html-reference = ["html", "dep:anyrender_vello_cpu"]
 
@@ -106,6 +106,8 @@ winit = { workspace = true, optional = true, features = ["android-native-activit
 wgpu = { workspace = true, optional = true, features = ["fragile-send-sync-non-atomic-wasm"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# For its feature alone: the system's fontconfig is loaded at run time, not linked.
+fontique = { version = "0.14", optional = true, default-features = false, features = ["fontconfig-dlopen"] }
 hidapi = { workspace = true, optional = true, features = ["linux-native-basic-udev"] }
 drm = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }

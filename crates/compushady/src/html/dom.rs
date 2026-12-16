@@ -9,6 +9,19 @@ pub struct NodeHandle {
     pub(crate) generation: u32,
 }
 
+impl NodeHandle {
+    /// The handle as two numbers (the node, then its document), for handing it through another
+    /// language. Not for storing: they mean nothing to another view.
+    pub fn to_raw(self) -> (u64, u32) {
+        (self.id.as_u64(), self.generation)
+    }
+
+    /// The handle [`to_raw`](Self::to_raw) gave. Other numbers make a stale handle.
+    pub fn from_raw(node: u64, document: u32) -> Self {
+        Self { id: NodeId::from_u64(node), generation: document }
+    }
+}
+
 impl Page {
     pub(crate) fn handle(&self, id: NodeId) -> NodeHandle {
         NodeHandle {
