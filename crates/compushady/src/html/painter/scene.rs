@@ -762,6 +762,9 @@ impl PaintScene for SceneBuilder<'_> {
                 bin,
                 hint,
             };
+            if self.caches.masks.is_empty_glyph(&key) {
+                continue;
+            }
             let entry = match self.caches.masks.get(&key) {
                 Some(entry) => Some(entry),
                 None => {
@@ -771,7 +774,10 @@ impl PaintScene for SceneBuilder<'_> {
                         (font_size, linear)
                     };
                     let fraction = Affine::translate((offset[0] as f64, offset[1] as f64));
-                    let path = masks::glyph_path(font, glyph.id, size, normalized_coords, hint)
+                    let path = self
+                        .caches
+                        .masks
+                        .glyph_path(font, glyph.id, size, normalized_coords, coords, hint)
                         .map(|p| {
                             fraction * outline_transform * glyph_transform.unwrap_or_default() * p
                         });
@@ -782,6 +788,7 @@ impl PaintScene for SceneBuilder<'_> {
                                 || bounds[3] - bounds[1] > MAX_MASK =>
                         {
                             self.warned.once(Unsupported::HugeMask);
+                            self.caches.masks.insert_empty(key);
                             None
                         }
                         Some(bounds) => {
@@ -789,8 +796,11 @@ impl PaintScene for SceneBuilder<'_> {
                                 .masks
                                 .insert(key, &polygons, bounds, [bounds[0], bounds[1]])
                         }
-                        // A glyph without an outline (a space): nothing to draw, nothing to cache.
-                        None => None,
+                        // A glyph without an outline (a space): nothing to draw.
+                        None => {
+                            self.caches.masks.insert_empty(key);
+                            None
+                        }
                     }
                 }
             };
@@ -1638,6 +1648,44 @@ mod tests {
         assert!(caches.masks.segments.is_empty());
     }
 
+    /// A space has no outline: that too is remembered, so a repaint of the same text extracts
+    /// nothing. Hinting instances are made once for a font and size.
+    #[test]
+    fn a_repaint_of_the_same_text_extracts_no_outline() {
+        let html = format!(
+            "{BASE}<div style='left:10px;top:10px;color:#fff;font-size:20px'>A B C D A</div>\
+             <div style='left:10px;top:60px;color:#fff;font-size:30px'>A B</div>"
+        );
+        let mut page = Page::new(PageDesc {
+            width: 400,
+            height: 300,
+            scale: 1.0,
+        });
+        page.load_html(&html);
+        page.update(Duration::ZERO);
+        let mut caches = Caches::new(1024, 8192);
+        let (mut warned, mut scene) = (Warned::default(), Scene::default());
+        caches.masks.begin_frame();
+        build(&mut page, &mut caches, &mut warned, &mut scene);
+        let (outlines, hinters) = caches.masks.made;
+        assert!(outlines > 0);
+        assert!(hinters <= 2, "one per font and size, not per glyph: {hinters}");
+        let first = scene.instances.clone();
+
+        caches.masks.begin_frame();
+        scene.clear();
+        build(&mut page, &mut caches, &mut warned, &mut scene);
+        assert_eq!(caches.masks.made, (outlines, hinters), "all from the cache");
+        assert_eq!(scene.instances, first);
+
+        // An emptied atlas needs the masks again, but not the hinting instances.
+        caches.masks.reset(1024);
+        scene.clear();
+        build(&mut page, &mut caches, &mut warned, &mut scene);
+        assert!(caches.masks.made.0 > outlines);
+        assert_eq!(caches.masks.made.1, hinters);
+    }
+
     #[test]
     fn scale_two_doubles_everything() {
         let mut page = Page::new(PageDesc {
@@ -1724,6 +1772,13 @@ mod tests {
             depths.contains(&1) && depths.iter().all(|d| *d <= 1),
             "{depths:?}"
         );
+
+        // A repaint with nothing new takes every glyph from the cache, the spaces included.
+        let made = caches.masks.made;
+        caches.masks.begin_frame();
+        scene.clear();
+        build(&mut page, &mut caches, &mut warned, &mut scene);
+        assert_eq!(caches.masks.made, made);
     }
 
     /// The document of `repaints_into_caller_lists_and_growth` (tests/html_fidelity.rs), with

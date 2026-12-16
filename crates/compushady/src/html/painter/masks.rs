@@ -1,7 +1,7 @@
 //! Glyph and path masks. The CPU turns outlines into line segments; the GPU accumulates, per
 //! pixel, the signed area each segment covers (see `contribution`, mirrored by the mask shader).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use kurbo::{BezPath, PathEl};
@@ -188,37 +188,6 @@ const HINTING: HintingOptions = HintingOptions {
     },
 };
 
-/// A glyph's outline at `size` pixels per em: y down, origin at the pen position.
-pub(crate) fn glyph_path(
-    font: &peniko::FontData,
-    glyph: u32,
-    size: f32,
-    coords: &[i16],
-    hint: bool,
-) -> Option<BezPath> {
-    let font_ref = FontRef::from_index(font.data.data(), font.index).ok()?;
-    let outlines = font_ref.outline_glyphs();
-    let outline = outlines.get(GlyphId::new(glyph))?;
-    let coords: Vec<NormalizedCoord> = coords
-        .iter()
-        .map(|c| NormalizedCoord::from_bits(*c))
-        .collect();
-    let location = LocationRef::new(&coords);
-    let mut pen = PathPen(BezPath::new());
-    let hinted = hint
-        .then(|| HintingInstance::new(&outlines, Size::new(size), location, HINTING).ok())
-        .flatten();
-    match &hinted {
-        Some(instance) => outline
-            .draw(DrawSettings::hinted(instance, false), &mut pen)
-            .ok()?,
-        None => outline
-            .draw(DrawSettings::unhinted(Size::new(size), location), &mut pen)
-            .ok()?,
-    };
-    Some(pen.0)
-}
-
 /// What the segment `p0 -> p1` adds to the pixel whose top left corner is `(px, py)`: the height
 /// of the part of the segment inside the pixel's row, times the share of the pixel to the right
 /// of it, signed by the segment's direction. Summed over a closed outline this is the winding
@@ -367,10 +336,25 @@ pub(crate) struct Entry {
     pub off_y: i32,
 }
 
+/// What a hinting instance was made for: the font (its blob's id and its index), the bits of
+/// the size and the hash of the variation coordinates.
+type HinterKey = (u64, u32, u32, u64);
+
+/// Hinting instances kept at most; a page has a few fonts and sizes. Past it all are dropped
+/// (a page that animates its font size makes a new one at every step).
+const MAX_HINTERS: usize = 64;
+
 /// The CPU side of the mask atlas: which masks exist, and the segments of the new ones.
 pub(crate) struct MaskCache {
     shelves: Shelves,
     map: HashMap<Key, Entry>,
+    /// Glyphs looked up before that have no mask: no outline (a space), or one that is too large.
+    empty: HashSet<Key>,
+    /// `None` where the font cannot be hinted. Kept when the atlas is emptied.
+    hinters: HashMap<HinterKey, Option<HintingInstance>>,
+    /// Outlines extracted and hinting instances made so far.
+    #[cfg(test)]
+    pub(crate) made: (usize, usize),
     /// Segments of the masks added since `begin_frame`, in atlas pixels.
     pub(crate) segments: Vec<f32>,
     /// A mask did not fit since `begin_frame`.
@@ -384,6 +368,10 @@ impl MaskCache {
         Self {
             shelves: Shelves::new(size),
             map: HashMap::new(),
+            empty: HashSet::new(),
+            hinters: HashMap::new(),
+            #[cfg(test)]
+            made: (0, 0),
             segments: Vec::new(),
             overflow: false,
             fresh: true,
@@ -404,6 +392,7 @@ impl MaskCache {
     pub(crate) fn reset(&mut self, size: u32) {
         self.shelves.reset(size);
         self.map.clear();
+        self.empty.clear();
         self.segments.clear();
         self.overflow = false;
         self.fresh = true;
@@ -411,6 +400,69 @@ impl MaskCache {
 
     pub(crate) fn get(&self, key: &Key) -> Option<Entry> {
         self.map.get(key).copied()
+    }
+
+    /// Whether the glyph was found to have no mask.
+    pub(crate) fn is_empty_glyph(&self, key: &Key) -> bool {
+        self.empty.contains(key)
+    }
+
+    /// Remembers that the glyph has no mask.
+    pub(crate) fn insert_empty(&mut self, key: Key) {
+        self.empty.insert(key);
+    }
+
+    /// A glyph's outline at `size` pixels per em: y down, origin at the pen position.
+    /// `coords_hash` is the hash of `coords` that the glyph's key has.
+    pub(crate) fn glyph_path(
+        &mut self,
+        font: &peniko::FontData,
+        glyph: u32,
+        size: f32,
+        coords: &[i16],
+        coords_hash: u64,
+        hint: bool,
+    ) -> Option<BezPath> {
+        #[cfg(test)]
+        {
+            self.made.0 += 1;
+        }
+        let font_ref = FontRef::from_index(font.data.data(), font.index).ok()?;
+        let outlines = font_ref.outline_glyphs();
+        let outline = outlines.get(GlyphId::new(glyph))?;
+        let coords: Vec<NormalizedCoord> = coords
+            .iter()
+            .map(|c| NormalizedCoord::from_bits(*c))
+            .collect();
+        let location = LocationRef::new(&coords);
+        let mut pen = PathPen(BezPath::new());
+        let hinted = if hint {
+            let key = (font.data.id(), font.index, size.to_bits(), coords_hash);
+            if !self.hinters.contains_key(&key) {
+                if self.hinters.len() >= MAX_HINTERS {
+                    self.hinters.clear();
+                }
+                #[cfg(test)]
+                {
+                    self.made.1 += 1;
+                }
+                // It runs the font's own programs: far dearer than one glyph's outline.
+                let made = HintingInstance::new(&outlines, Size::new(size), location, HINTING);
+                self.hinters.insert(key, made.ok());
+            }
+            self.hinters[&key].as_ref()
+        } else {
+            None
+        };
+        match hinted {
+            Some(instance) => outline
+                .draw(DrawSettings::hinted(instance, false), &mut pen)
+                .ok()?,
+            None => outline
+                .draw(DrawSettings::unhinted(Size::new(size), location), &mut pen)
+                .ok()?,
+        };
+        Some(pen.0)
     }
 
     /// How many glyph masks and path masks the cache holds (tests).
@@ -650,5 +702,27 @@ mod tests {
         assert!(cache.overflow);
         cache.reset(64);
         assert!(cache.fresh && cache.get(&key).is_none() && cache.size() == 64);
+    }
+
+    #[test]
+    fn the_cache_remembers_glyphs_without_a_mask() {
+        let mut cache = MaskCache::new(32);
+        let key = Key::Glyph {
+            font: 1,
+            index: 0,
+            glyph: 3,
+            size: 20f32.to_bits(),
+            coords: 0,
+            shape: [0; 10],
+            bin: [0, 0],
+            hint: true,
+        };
+        assert!(!cache.is_empty_glyph(&key));
+        cache.insert_empty(key.clone());
+        assert!(cache.is_empty_glyph(&key));
+        assert_eq!(cache.get(&key), None);
+        assert!(cache.segments.is_empty() && !cache.overflow);
+        cache.reset(32);
+        assert!(!cache.is_empty_glyph(&key), "a reset forgets everything");
     }
 }
