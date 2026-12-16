@@ -109,6 +109,12 @@ fn compare_with(
             "fidelity: {backend:?} {name}: max {} mean {:.3} far {} worst at {:?}",
             d.max, d.mean, d.far, d.worst
         );
+        let at = ((d.worst.1 * SIZE.0 + d.worst.0) * 4) as usize;
+        println!(
+            "fidelity: {backend:?} {name}: worst pixel gpu {:?} reference {:?}",
+            &gpu[at..at + 4],
+            &reference[at..at + 4]
+        );
         clean(&device);
         assert!(
             d.max <= max && d.mean <= mean && d.far <= far,

@@ -22,8 +22,13 @@ pub(crate) struct ImageUpload {
 
 pub(crate) struct ImageCache {
     shelves: Shelves,
-    /// By the id of the pixels (unique in the process) and the size.
-    map: HashMap<(u64, u32, u32), ImageEntry>,
+    /// By the id of the pixels (unique in the process), the size, the format and the alpha
+    /// type; with the frame that last used the image.
+    map: HashMap<(u64, u32, u32, u8, u8), (ImageEntry, u32)>,
+    /// Advanced by `begin_frame`.
+    frame: u32,
+    /// The largest side of an image: the largest atlas.
+    max_size: u32,
     /// Images added since `begin_frame`.
     pub(crate) uploads: Vec<ImageUpload>,
     /// An image did not fit and a larger atlas may take it.
@@ -31,16 +36,21 @@ pub(crate) struct ImageCache {
     /// The atlas is as large as the device takes and was just emptied: what does not fit is
     /// not drawn.
     pub(crate) full: bool,
+    /// An image was refused for being wider or taller than `max_size`.
+    pub(crate) huge: bool,
 }
 
 impl ImageCache {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(max_size: u32) -> Self {
         Self {
             shelves: Shelves::new(1),
             map: HashMap::new(),
+            frame: 0,
+            max_size,
             uploads: Vec::new(),
             overflow: false,
             full: false,
+            huge: false,
         }
     }
 
@@ -49,9 +59,16 @@ impl ImageCache {
     }
 
     pub(crate) fn begin_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
         self.uploads.clear();
         self.overflow = false;
         self.full = false;
+        self.huge = false;
+    }
+
+    /// Whether the atlas holds an image that this repaint has not used (yet).
+    pub(crate) fn has_stale(&self) -> bool {
+        self.map.values().any(|(_, frame)| *frame != self.frame)
     }
 
     /// Forgets every image: those still used are uploaded again.
@@ -63,9 +80,20 @@ impl ImageCache {
     }
 
     pub(crate) fn get_or_insert(&mut self, image: &ImageData) -> Option<ImageEntry> {
-        let key = (image.data.id(), image.width, image.height);
-        if let Some(entry) = self.map.get(&key) {
+        let key = (
+            image.data.id(),
+            image.width,
+            image.height,
+            image.format as u8,
+            image.alpha_type as u8,
+        );
+        if let Some((entry, frame)) = self.map.get_mut(&key) {
+            *frame = self.frame;
             return Some(*entry);
+        }
+        if image.width > self.max_size || image.height > self.max_size {
+            self.huge = true;
+            return None;
         }
         let bytes = image.format.size_in_bytes(image.width, image.height)?;
         let source = image.data.data().get(..bytes)?;
@@ -94,7 +122,7 @@ impl ImageCache {
             width: image.width,
             height: image.height,
         };
-        self.map.insert(key, entry);
+        self.map.insert(key, (entry, self.frame));
         self.uploads.push(ImageUpload { entry, pixels });
         Some(entry)
     }
@@ -120,7 +148,7 @@ mod tests {
 
     #[test]
     fn an_image_is_uploaded_once_premultiplied() {
-        let mut cache = ImageCache::new();
+        let mut cache = ImageCache::new(64);
         cache.reset(64);
         let i = image(2, 2, [100, 150, 200, 128]);
         let entry = cache.get_or_insert(&i).unwrap();
@@ -134,7 +162,7 @@ mod tests {
 
     #[test]
     fn an_image_that_does_not_fit_overflows_until_the_atlas_is_full_size() {
-        let mut cache = ImageCache::new();
+        let mut cache = ImageCache::new(64);
         let i = image(40, 40, [255; 4]);
         assert!(cache.get_or_insert(&i).is_none() && cache.overflow);
         cache.reset(32);
@@ -145,7 +173,7 @@ mod tests {
 
     #[test]
     fn two_images_and_a_reset_in_one_frame() {
-        let mut cache = ImageCache::new();
+        let mut cache = ImageCache::new(64);
         cache.reset(64);
         let (a, b) = (image(8, 8, [1, 2, 3, 255]), image(8, 8, [4, 5, 6, 255]));
         let (ea, eb) = (cache.get_or_insert(&a).unwrap(), cache.get_or_insert(&b).unwrap());
@@ -162,7 +190,7 @@ mod tests {
 
     #[test]
     fn short_data_is_refused() {
-        let mut cache = ImageCache::new();
+        let mut cache = ImageCache::new(64);
         cache.reset(64);
         let mut i = image(4, 4, [255; 4]);
         i.height = 5;

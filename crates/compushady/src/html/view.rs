@@ -5,6 +5,7 @@ use std::ops::{Deref, DerefMut};
 use crate::{CommandList, Device, Texture};
 
 use crate::html::painter::gpu::Gpu;
+use crate::html::painter::images::ImageCache;
 use crate::html::painter::{Caches, Scene, Warned, scene};
 use crate::html::{Page, PageDesc, Result};
 
@@ -82,9 +83,9 @@ struct Pending {
 }
 
 impl Pending {
-    fn new(atlas_size: u32) -> Self {
+    fn new(atlas_size: u32, max_size: u32) -> Self {
         Self {
-            caches: Caches::new(atlas_size),
+            caches: Caches::new(atlas_size, max_size),
             staged: None,
             uncommitted: false,
             painted: None,
@@ -191,7 +192,7 @@ impl HtmlView {
         let gpu = Gpu::new(device, desc.atlas_size)?;
         Ok(Self {
             page,
-            pending: Pending::new(gpu.atlas_size()),
+            pending: Pending::new(gpu.atlas_size(), gpu.max_texture_size()),
             gpu,
             warned: Warned::default(),
             scene: Scene::default(),
@@ -215,7 +216,7 @@ impl HtmlView {
         let caches = &mut self.pending.caches;
         caches.masks.begin_frame();
         caches.images.begin_frame();
-        let (mut masks_reset, mut images_reset) = (false, false);
+        let mut masks_reset = false;
         let mut count;
         loop {
             self.scene.clear();
@@ -241,19 +242,15 @@ impl HtmlView {
             }
             if caches.images.overflow {
                 let old = caches.images.size();
-                match next_size(old, max, images_reset) {
+                match image_plan(&caches.images, max) {
                     Some(size) => {
                         if size != old {
                             self.gpu.resize_images(size)?;
                         }
                         caches.images.reset(size);
                     }
-                    None => {
-                        caches.images.reset(old);
-                        caches.images.full = true;
-                    }
+                    None => caches.images.full = true,
                 }
-                images_reset = true;
             }
         }
         self.gpu
@@ -353,6 +350,14 @@ fn next_size(size: u32, max: u32, was_reset: bool) -> Option<u32> {
     }
 }
 
+/// What an image that did not fit asks of the atlas: `Some(size)` to empty it at that size
+/// (the same while it holds images this repaint did not use, else larger), `None` when it is as
+/// large as it gets and holds nothing to drop: what does not fit is not drawn, and what fitted
+/// stays.
+fn image_plan(images: &ImageCache, max: u32) -> Option<u32> {
+    next_size(images.size(), max, !images.has_stale())
+}
+
 impl Deref for HtmlView {
     type Target = Page;
 
@@ -397,7 +402,7 @@ mod tests {
 
     #[test]
     fn a_recorded_repaint_keeps_its_masks() {
-        let mut pending = Pending::new(64);
+        let mut pending = Pending::new(64, 1024);
         let key = paint_one_mask(&mut pending);
         let (staged, clear) = pending.to_record();
         assert!(
@@ -420,7 +425,7 @@ mod tests {
 
     #[test]
     fn a_repaint_that_was_never_recorded_makes_every_mask_again() {
-        let mut pending = Pending::new(64);
+        let mut pending = Pending::new(64, 1024);
         pending.recorded();
         // Its draw failed (or the caller never recorded it): the next repaint starts over.
         let key = paint_one_mask(&mut pending);
@@ -435,7 +440,7 @@ mod tests {
 
     #[test]
     fn a_failed_repaint_forgets_its_masks() {
-        let mut pending = Pending::new(64);
+        let mut pending = Pending::new(64, 1024);
         pending.recorded();
         // The masks went into the cache, then the upload (or an atlas resize) failed.
         let key = paint_one_mask(&mut pending);
@@ -446,7 +451,7 @@ mod tests {
 
     #[test]
     fn a_lost_list_forgets_its_masks() {
-        let mut pending = Pending::new(64);
+        let mut pending = Pending::new(64, 1024);
         let key = paint_one_mask(&mut pending);
         pending.recorded();
         let pixels = peniko::ImageData {
@@ -472,7 +477,7 @@ mod tests {
 
     #[test]
     fn invalidate_forgets_the_masks_and_paints_again() {
-        let mut pending = Pending::new(64);
+        let mut pending = Pending::new(64, 1024);
         let key = paint_one_mask(&mut pending);
         pending.repainted(1, 3);
         pending.recorded();
@@ -491,7 +496,7 @@ mod tests {
 
     #[test]
     fn a_page_with_changes_not_laid_out_is_not_repainted() {
-        let mut pending = Pending::new(64);
+        let mut pending = Pending::new(64, 1024);
         assert!(!pending.needs_repaint(0, true), "nothing laid out yet");
         assert!(pending.needs_repaint(1, true));
         assert!(!pending.needs_repaint(1, false));
@@ -505,7 +510,7 @@ mod tests {
 
     #[test]
     fn a_failed_repaint_draws_nothing() {
-        let mut pending = Pending::new(64);
+        let mut pending = Pending::new(64, 1024);
         pending.repainted(1, 5);
         pending.recorded();
         pending.begin_repaint();
@@ -520,6 +525,71 @@ mod tests {
         assert_eq!(next_size(1024, 8192, true), Some(2048));
         assert_eq!(next_size(1, 8192, false), Some(256), "nothing to start over");
         assert_eq!(next_size(8192, 8192, true), None);
+    }
+
+    /// What a repaint does to the image cache: the loop of `paint_and_upload`, for `pages`.
+    fn repaint_images(cache: &mut ImageCache, max: u32, page: &[&peniko::ImageData]) {
+        cache.begin_frame();
+        loop {
+            for image in page {
+                cache.get_or_insert(image);
+            }
+            if !cache.overflow {
+                break;
+            }
+            match image_plan(cache, max) {
+                Some(size) => cache.reset(size),
+                None => cache.full = true,
+            }
+        }
+    }
+
+    fn square(side: u32, value: u8) -> peniko::ImageData {
+        peniko::ImageData {
+            data: peniko::Blob::new(std::sync::Arc::new(vec![value; (side * side * 4) as usize])),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: peniko::ImageAlphaType::Alpha,
+            width: side,
+            height: side,
+        }
+    }
+
+    #[test]
+    fn an_image_over_the_maximum_is_refused_and_the_others_stay() {
+        let mut cache = ImageCache::new(64);
+        let (small, huge) = (square(8, 1), square(65, 2));
+        repaint_images(&mut cache, 64, &[&small, &huge]);
+        assert_eq!(cache.uploads.len(), 1);
+        assert!(cache.huge && !cache.overflow);
+        let size = cache.size();
+        repaint_images(&mut cache, 64, &[&small, &huge]);
+        assert_eq!((cache.size(), cache.uploads.len()), (size, 0), "nothing again");
+    }
+
+    #[test]
+    fn a_working_set_larger_than_the_atlas_is_uploaded_once() {
+        let mut cache = ImageCache::new(64);
+        let images: Vec<_> = (0..3).map(|i| square(40, i)).collect();
+        let page: Vec<_> = images.iter().collect();
+        repaint_images(&mut cache, 64, &page);
+        assert_eq!((cache.size(), cache.uploads.len()), (64, 1), "one fits");
+        let entry = cache.get_or_insert(&images[0]).unwrap();
+        repaint_images(&mut cache, 64, &page);
+        assert_eq!(cache.size(), 64);
+        assert!(cache.uploads.is_empty(), "the second repaint uploads nothing");
+        assert_eq!(cache.get_or_insert(&images[0]), Some(entry), "and keeps its entry");
+    }
+
+    #[test]
+    fn the_images_of_an_earlier_page_are_dropped_when_the_atlas_is_full() {
+        let mut cache = ImageCache::new(64);
+        let old: Vec<_> = (0..2).map(|i| square(40, i)).collect();
+        repaint_images(&mut cache, 64, &[&old[0]]);
+        let new = square(40, 9);
+        repaint_images(&mut cache, 64, &[&new]);
+        assert!(cache.get_or_insert(&new).is_some());
+        assert_eq!(cache.uploads.len(), 1, "the new image fits");
+        assert!(!cache.full);
     }
 
     #[test]

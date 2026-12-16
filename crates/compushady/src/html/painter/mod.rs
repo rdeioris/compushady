@@ -119,10 +119,11 @@ pub(crate) struct Caches {
 }
 
 impl Caches {
-    pub(crate) fn new(atlas_size: u32) -> Self {
+    /// `max_size`: the largest side of an atlas the device takes.
+    pub(crate) fn new(atlas_size: u32, max_size: u32) -> Self {
         Self {
             masks: MaskCache::new(atlas_size),
-            images: ImageCache::new(),
+            images: ImageCache::new(max_size),
         }
     }
 }

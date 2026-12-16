@@ -17,8 +17,8 @@ use super::{INSTANCE_FLOATS, Scene};
 /// the staging buffers rotate, so that takes more frames in flight than there are buffers.
 const RING: usize = 3;
 
-/// The atlas never grows past this side, whatever the device takes (8192 x 8192 x 2 bytes is
-/// already 128 MiB).
+/// An atlas never grows past this side, whatever the device takes (8192 x 8192 x 2 bytes is
+/// 128 MiB for the masks, and 256 MiB for the images at 4 bytes).
 const ATLAS_CAP: u32 = 8192;
 
 const MASK_WGSL: &str = r#"

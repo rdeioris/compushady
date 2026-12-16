@@ -460,6 +460,9 @@ fn images_stay_in_the_atlas_and_survive_invalidate() {
         // Image pixel (2, 0) is opaque [255, 64, 32]; it covers page pixels 20..26, 8..14.
         assert!(near(pixel(&shots[0], 64, 22, 10), [255, 64, 32, 255], 1));
         assert_eq!(shots[0], shots[1], "a redraw");
+        // Alone this proves little about the re-upload: the atlas texture is not cleared, so the
+        // old pixels are still there. `a_lost_list_forgets_its_masks` in view.rs proves that the
+        // image is uploaded again.
         assert_eq!(shots[0], shots[2], "painted again");
         clean(&device);
     }

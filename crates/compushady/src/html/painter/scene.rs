@@ -199,7 +199,7 @@ impl SceneBuilder<'_> {
             },
             PaintRef::Image(brush) => {
                 let Some(entry) = self.caches.images.get_or_insert(brush.image) else {
-                    if self.caches.images.full {
+                    if self.caches.images.full || self.caches.images.huge {
                         self.warned.once(Unsupported::HugeImage);
                     }
                     return None;
@@ -263,6 +263,28 @@ impl SceneBuilder<'_> {
         painted: Painted,
         stroke: Option<f32>,
     ) {
+        // A plain rectangle without rotation or skew goes in page pixels: its coverage is then
+        // exact, not scaled by the square root of the determinant.
+        let (rect, transform) = if stroke.is_none()
+            && radii == [0.0; 4]
+            && transform[1] == 0.0
+            && transform[2] == 0.0
+        {
+            let (x0, x1) = (
+                rect[0] * transform[0] + transform[4],
+                rect[2] * transform[0] + transform[4],
+            );
+            let (y0, y1) = (
+                rect[1] * transform[3] + transform[5],
+                rect[3] * transform[3] + transform[5],
+            );
+            (
+                [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)],
+                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            )
+        } else {
+            (rect, transform)
+        };
         self.push(Instance {
             rect,
             radii,
@@ -695,7 +717,7 @@ mod tests {
         });
         page.load_html(html);
         page.update(Duration::ZERO);
-        let mut caches = Caches::new(1024);
+        let mut caches = Caches::new(1024, 8192);
         let (mut warned, mut scene) = (Warned::default(), Scene::default());
         caches.masks.begin_frame();
         build(&mut page, &mut caches, &mut warned, &mut scene);
@@ -739,7 +761,7 @@ mod tests {
              style='position:absolute;left:10px;top:20px;width:64px;height:32px'>"
         ));
         page.update(Duration::ZERO);
-        let mut caches = Caches::new(1024);
+        let mut caches = Caches::new(1024, 8192);
         caches.images.reset(64);
         let (mut warned, mut scene) = (Warned::default(), Scene::default());
         build(&mut page, &mut caches, &mut warned, &mut scene);
@@ -753,6 +775,43 @@ mod tests {
         assert_eq!([r[0] * 74.0 + r[4], r[3] * 52.0 + r[5]], [8.0, 8.0]);
         assert_eq!(&r[6..12], &[4.0, 0.0, 0.0, 0.0, 8.0, 8.0]);
         assert!(warned.kinds().is_empty());
+    }
+
+    #[test]
+    fn a_stretched_image_is_a_rectangle_in_page_pixels() {
+        let mut page = Page::new(PageDesc {
+            width: 400,
+            height: 300,
+            scale: 1.0,
+        });
+        let png = include_bytes!("../../../tests/fixtures/html/checker.png");
+        page.add_resource("checker.png", png.to_vec());
+        page.load_html(&format!(
+            "{BASE}<img src='checker.png' \
+             style='position:absolute;left:130px;top:10px;width:80px;height:60px'>"
+        ));
+        page.update(Duration::ZERO);
+        let mut caches = Caches::new(1024, 8192);
+        caches.images.reset(64);
+        let (mut warned, mut scene) = (Warned::default(), Scene::default());
+        build(&mut page, &mut caches, &mut warned, &mut scene);
+        let i = (0..scene.count() as usize)
+            .map(|i| Instance::read(&scene.instances, i))
+            .find(|i| i.paint != 0.0)
+            .unwrap();
+        assert_eq!(i.transform, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(i.rect, [130.0, 10.0, 210.0, 70.0]);
+    }
+
+    #[test]
+    fn a_scaled_rectangle_is_written_in_page_pixels() {
+        let (instances, _, _) = paint(&format!(
+            "{BASE}<div style='left:10px;top:20px;width:40px;height:20px;background:#e04040;\
+             transform-origin:0 0;transform:scale(3, 0.5)'></div>"
+        ));
+        let i = instances.iter().find(|i| i.kind == KIND_FILL).unwrap();
+        assert_eq!(i.transform, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(i.rect, [10.0, 20.0, 130.0, 30.0]);
     }
 
     #[test]
@@ -883,7 +942,7 @@ mod tests {
     /// is tested with commands sent straight to it.
     #[test]
     fn the_builder_culls_what_is_entirely_outside_the_clip() {
-        let mut caches = Caches::new(1024);
+        let mut caches = Caches::new(1024, 8192);
         let (mut warned, mut scene) = (Warned::default(), Scene::default());
         caches.masks.begin_frame();
         let mut builder = SceneBuilder {
@@ -1053,7 +1112,7 @@ mod tests {
                 "{BASE}<div style='left:10px;top:10px;color:#fff;font-size:20px'>Hi Hi</div>"
             ));
             page.update(Duration::ZERO);
-            let mut caches = Caches::new(1024);
+            let mut caches = Caches::new(1024, 8192);
             let (mut warned, mut scene) = (Warned::default(), Scene::default());
             caches.masks.begin_frame();
             build(&mut page, &mut caches, &mut warned, &mut scene);
@@ -1154,7 +1213,7 @@ mod tests {
         });
         page.load_html(&html);
         page.update(Duration::ZERO);
-        let mut caches = Caches::new(1024);
+        let mut caches = Caches::new(1024, 8192);
         let (mut warned, mut scene) = (Warned::default(), Scene::default());
 
         caches.masks.begin_frame();
@@ -1246,7 +1305,7 @@ mod tests {
             "{BASE}<div style='left:10px;top:20px;width:100px;height:50px;background:#f00'></div>"
         ));
         page.update(Duration::ZERO);
-        let mut caches = Caches::new(1024);
+        let mut caches = Caches::new(1024, 8192);
         let (mut warned, mut scene) = (Warned::default(), Scene::default());
         caches.masks.begin_frame();
         build(&mut page, &mut caches, &mut warned, &mut scene);
@@ -1281,7 +1340,7 @@ mod tests {
         assert!(page.update(Duration::from_millis(16)));
         assert!(!page.has_pending_changes());
 
-        let mut caches = Caches::new(2048);
+        let mut caches = Caches::new(2048, 8192);
         let (mut warned, mut scene) = (Warned::default(), Scene::default());
         caches.masks.begin_frame();
         build(&mut page, &mut caches, &mut warned, &mut scene);
@@ -1345,7 +1404,7 @@ mod tests {
         ));
         page.update(Duration::ZERO);
         fn count(page: &mut Page) -> u32 {
-            let mut caches = Caches::new(1024);
+            let mut caches = Caches::new(1024, 8192);
             let (mut warned, mut scene) = (Warned::default(), Scene::default());
             caches.masks.begin_frame();
             build(page, &mut caches, &mut warned, &mut scene);
@@ -1469,7 +1528,7 @@ mod tests {
                  <div style='top:66px;font-size:11px;font-weight:bold'>ALT 10400 ft</div>",
             );
             page.update(Duration::ZERO);
-            let mut caches = Caches::new(1024);
+            let mut caches = Caches::new(1024, 8192);
             let (mut warned, mut scene) = (Warned::default(), Scene::default());
             caches.masks.begin_frame();
             build(&mut page, &mut caches, &mut warned, &mut scene);
