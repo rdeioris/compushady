@@ -925,6 +925,7 @@ _sig("compushady_device_has_timestamps", [_vp], _u32)
 _sig("compushady_device_has_int64_atomics", [_vp], _u32)
 _sig("compushady_device_has_int64_atomics_shared", [_vp], _u32)
 _sig("compushady_device_has_int64_atomics_min_max", [_vp], _u32)
+_sig("compushady_device_has_shader_execution_reordering", [_vp], _u32)
 _sig("compushady_command_list_set_label", [_vp, _cstr])
 _sig("compushady_command_list_push_group", [_vp, _cstr])
 _sig("compushady_command_list_pop_group", [_vp])
@@ -1955,6 +1956,14 @@ class Device(_Handle):
         """Unsigned 64-bit atomic min and max on storage buffers, their original value unread
         (``Capabilities::int64_atomics_min_max``: also on Metal from M2 GPUs)."""
         return bool(_lib.compushady_device_has_int64_atomics_min_max(self))
+
+    @property
+    def has_shader_execution_reordering(self):
+        """``dx::MaybeReorderThread(hint, bits)`` in a ray generation shader regroups threads by
+        ``hint`` (``Capabilities::shader_execution_reordering``: Vulkan with
+        VK_EXT_ray_tracing_invocation_reorder or its NV twin). Every device compiles the call;
+        elsewhere it does nothing."""
+        return bool(_lib.compushady_device_has_shader_execution_reordering(self))
 
     @property
     def has_dynamic_constant_buffers(self):

@@ -63,6 +63,10 @@ pub fn to_msl(spirv: &[u8]) -> Result<(String, String, [u32; 3])> {
 ///
 /// Answered from the shader cache (`shaders::cache`) when it has this conversion.
 pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, [u32; 3])> {
+    // Metal has no reordering: `dx::MaybeReorderThread` goes (see `shaders::reorder`).
+    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let stripped: Option<Vec<u8>> = super::reorder::patch(&words, super::reorder::Reorder::None).map(|w| w.iter().flat_map(|x| x.to_le_bytes()).collect());
+    let spirv: &[u8] = stripped.as_deref().unwrap_or(spirv);
     let key = cache::key("spirv-cross msl", |k| {
         k.u32(raw_user_ids as u32).bytes(spirv);
     });

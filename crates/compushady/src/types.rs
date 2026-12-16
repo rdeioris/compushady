@@ -107,6 +107,10 @@ pub struct Capabilities {
     /// Opacity micromaps ([`Micromap`](crate::Micromap): `VK_EXT_opacity_micromap`, or DXR 1.2
     /// on D3D12).
     pub opacity_micromap: bool,
+    /// Shader Execution Reordering: `dx::MaybeReorderThread(hint, bits)` in a ray generation
+    /// shader regroups threads by `hint` (VK_EXT_ray_tracing_invocation_reorder or its NV
+    /// twin). Every backend compiles the call; without this it does nothing.
+    pub shader_execution_reordering: bool,
     /// Graphics pipelines ([`Rasterizer`](crate::Rasterizer)).
     pub rasterizer: bool,
     /// Mesh pipelines ([`Device::create_mesh_rasterizer`](crate::Device::create_mesh_rasterizer)):

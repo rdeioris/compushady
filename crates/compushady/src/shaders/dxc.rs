@@ -500,8 +500,28 @@ pub(crate) fn compile_recording(source: &str, entry_point: &str, target: &str, o
 }
 
 /// [`compile_recording`] without the cache: the output, and what DXC asked the include handler
-/// for (over every attempt).
+/// for (over every attempt). A ray tracing library calling `dx::MaybeReorderThread` gets
+/// `reorder`'s prelude where DXC cannot compile the call itself; when only an include calls
+/// it, that shows once DXC has loaded the include, so a failed compile is tried again with it.
 fn compile_uncached(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], options: &CompileOptions) -> (Result<Vec<u8>>, Asked) {
+    let Some(prelude) = super::reorder::prelude(target, output != DxcOutput::Dxil) else {
+        return compile_plain(source, entry_point, target, output, extra_args, options);
+    };
+    if super::reorder::uses_reorder(source) {
+        return compile_plain(&format!("{prelude}{source}"), entry_point, target, output, extra_args, options);
+    }
+    let (result, asked) = compile_plain(source, entry_point, target, output, extra_args, options);
+    if result.is_err() && asked.loaded.iter().any(|(_, text)| super::reorder::uses_reorder(text)) {
+        let (result, again) = compile_plain(&format!("{prelude}{source}"), entry_point, target, output, extra_args, options);
+        let mut all = again;
+        all.merge(asked);
+        return (result, all);
+    }
+    (result, asked)
+}
+
+/// [`compile_uncached`] without the reordering prelude.
+fn compile_plain(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], options: &CompileOptions) -> (Result<Vec<u8>>, Asked) {
     // Newer-DXC flags: an older DXC that reports one as unknown gets it dropped and the
     // compile retried (the features they enable are then not available).
     let mut optional: Vec<&[&str]> = Vec::new();

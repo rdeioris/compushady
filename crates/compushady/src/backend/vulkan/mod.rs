@@ -711,6 +711,10 @@ pub(crate) struct Logical {
     pub name: String,
     /// An NVIDIA device: shaders get `compute::patch_object_ray_direction`.
     pub nvidia: bool,
+    /// What shaders' `OpReorderThreadWithHintEXT` becomes (`shaders::reorder::patch`).
+    pub(crate) reorder: crate::shaders::reorder::Reorder,
+    /// The device really reorders (its reordering hint is not NONE).
+    pub(crate) reorders: bool,
     /// Without dynamic rendering: render passes (they live as long as the device) and
     /// framebuffers (until one of their views is destroyed, see `forget_view`).
     pub(crate) render_passes: Mutex<HashMap<render_pass::RenderPassKey, vk::RenderPass>>,
@@ -760,6 +764,12 @@ pub(crate) struct BlockMemory {
 pub(crate) const MARKER_SLOTS: u32 = 256;
 
 /// Why a list whose fence signaled did not reach its end marker.
+/// VK_EXT_ray_tracing_invocation_reorder, newer than ash 0.38 (its structs are the NV ones
+/// under these sTypes).
+const REORDER_EXT_NAME: &CStr = c"VK_EXT_ray_tracing_invocation_reorder";
+const REORDER_EXT_FEATURES: i32 = 1_000_581_000;
+const REORDER_EXT_PROPERTIES: i32 = 1_000_581_001;
+
 const RESET_REASON: &str = "VK_ERROR_DEVICE_LOST (not reported by the driver: the GPU queue was reset before the list reached its end marker)";
 
 /// The breadcrumbs a logical device records (spec §6.2).
@@ -1089,6 +1099,8 @@ chosen!(
     raytracing,
     accel_update_after_bind,
     rt_pipeline,
+    reorder_ext,
+    reorder_nv,
     micromap,
     mesh,
     dynamic_rendering,
@@ -1422,6 +1434,25 @@ impl VulkanDevice {
             if rt_pipeline {
                 extensions.push(ash::khr::ray_tracing_pipeline::NAME);
             }
+            // Shader Execution Reordering (`dx::MaybeReorderThread` in ray generation shaders):
+            // the EXT extension, else NVIDIA's original (shaders::reorder rewrites the hint).
+            let reorder_feature = |name: &CStr, s_type: i32| {
+                rt_pipeline && has(name) && {
+                    // The EXT feature struct is the NV one under another sType (ash 0.38 predates it).
+                    let mut r = vk::PhysicalDeviceRayTracingInvocationReorderFeaturesNV { s_type: vk::StructureType::from_raw(s_type), ..Default::default() };
+                    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut r);
+                    i.get_physical_device_features2(self.physical, &mut f2);
+                    r.ray_tracing_invocation_reorder != 0
+                }
+            };
+            let reorder_ext = reorder_feature(REORDER_EXT_NAME, REORDER_EXT_FEATURES);
+            let reorder_nv = !reorder_ext && reorder_feature(ash::nv::ray_tracing_invocation_reorder::NAME, vk::StructureType::PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV.as_raw());
+            if reorder_ext {
+                extensions.push(REORDER_EXT_NAME);
+            }
+            if reorder_nv {
+                extensions.push(ash::nv::ray_tracing_invocation_reorder::NAME);
+            }
             // Opacity micromaps: they need synchronization2, an extension at Vulkan 1.2.
             let micromap = raytracing
                 && std::env::var_os("COMPUSHADY_VULKAN_NO_MICROMAP").is_none()
@@ -1620,6 +1651,8 @@ impl VulkanDevice {
                 raytracing,
                 accel_update_after_bind,
                 rt_pipeline,
+                reorder_ext,
+                reorder_nv,
                 micromap,
                 mesh,
                 dynamic_rendering,
@@ -1711,6 +1744,10 @@ impl VulkanDevice {
             let mut address_features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
             let mut rt_pipeline_features = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true).ray_tracing_pipeline_trace_rays_indirect(true);
             let mut micromap_features = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default().micromap(true);
+            let mut reorder_features = vk::PhysicalDeviceRayTracingInvocationReorderFeaturesNV::default().ray_tracing_invocation_reorder(true);
+            if c.reorder_ext {
+                reorder_features.s_type = vk::StructureType::from_raw(REORDER_EXT_FEATURES);
+            }
             let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true).task_shader(true);
             let mut rendering_features = vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
             let mut astc_hdr_features = vk::PhysicalDeviceTextureCompressionASTCHDRFeaturesEXT::default().texture_compression_astc_hdr(true);
@@ -1749,6 +1786,9 @@ impl VulkanDevice {
             }
             if c.micromap {
                 features2 = features2.push_next(&mut micromap_features);
+            }
+            if c.reorder_ext || c.reorder_nv {
+                features2 = features2.push_next(&mut reorder_features);
             }
             if c.mesh {
                 features2 = features2.push_next(&mut mesh_features);
@@ -1935,6 +1975,16 @@ impl VulkanDevice {
             let mutable_types = if chosen.bindless { mutable_types(&device, chosen.accel_update_after_bind) } else { BASE_MUTABLE_TYPES.to_vec() };
             let rt_pipeline = chosen.rt_pipeline.then(|| ash::khr::ray_tracing_pipeline::Device::new(i, &device));
             let micromap = chosen.micromap.then(|| (ash::ext::opacity_micromap::Device::new(i, &device), micromap_levels.0, micromap_levels.1));
+            // VK_RAY_TRACING_INVOCATION_REORDER_MODE_REORDER (1): the hint is acted on.
+            let reorders = (chosen.reorder_ext || chosen.reorder_nv) && {
+                let mut p = vk::PhysicalDeviceRayTracingInvocationReorderPropertiesNV::default();
+                if chosen.reorder_ext {
+                    p.s_type = vk::StructureType::from_raw(REORDER_EXT_PROPERTIES);
+                }
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p);
+                i.get_physical_device_properties2(self.physical, &mut p2);
+                p.ray_tracing_invocation_reorder_reordering_hint.as_raw() == 1
+            };
             let draw_indirect_count = chosen.draw_indirect_count.then(|| ash::khr::draw_indirect_count::Device::new(i, &device));
             let mesh = mesh_limits.map(|l| (ash::ext::mesh_shader::Device::new(i, &device), l));
             let dynamic_rendering = chosen.dynamic_rendering.then(|| ash::khr::dynamic_rendering::Device::new(i, &device));
@@ -2033,6 +2083,14 @@ impl VulkanDevice {
                 input_output16: chosen.input_output16,
                 name: self.info.name.clone(),
                 nvidia: self.info.vendor_id == 0x10de,
+                reorder: if chosen.reorder_ext {
+                    crate::shaders::reorder::Reorder::Ext
+                } else if chosen.reorder_nv {
+                    crate::shaders::reorder::Reorder::Nv
+                } else {
+                    crate::shaders::reorder::Reorder::None
+                },
+                reorders,
                 render_passes: Mutex::new(HashMap::new()),
                 framebuffers: Mutex::new(HashMap::new()),
                 debug_utils,
@@ -3073,6 +3131,7 @@ impl DeviceImpl for VulkanDevice {
             raytracing: l.as_ref().is_some_and(|l| l.raytracing),
             raytracing_pipeline: l.as_ref().is_some_and(|l| l.rt_pipeline.is_some()),
             opacity_micromap: l.as_ref().is_some_and(|l| l.micromap.is_some()),
+            shader_execution_reordering: l.as_ref().is_some_and(|l| l.reorders),
             rasterizer: true,
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh.is_some()),
             // Every supported feature is enabled at device creation, dualSrcBlend included.

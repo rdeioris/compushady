@@ -1153,6 +1153,11 @@ impl VulkanCompute {
                 }
             }
         }
+        for (words, _, _) in sources.iter_mut() {
+            if let Some(patched) = crate::shaders::reorder::patch(words, logical.reorder) {
+                *words = patched;
+            }
+        }
 
         for (words, _, _) in &sources {
             crate::shaders::check_spirv_16bit_features(words.iter().copied(), logical.push_constant16, logical.input_output16, &logical.name)?;

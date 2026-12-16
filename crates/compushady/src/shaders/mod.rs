@@ -60,6 +60,8 @@ pub(crate) mod msl_user_ids;
 pub(crate) mod msl_view_index;
 #[cfg(feature = "spirv-cross")]
 pub mod spirv_cross_compile;
+/// Shader Execution Reordering's hint (`dx::MaybeReorderThread`) on every backend.
+pub(crate) mod reorder;
 #[cfg(all(feature = "dxc", feature = "spirv-cross"))]
 pub(crate) mod rt_emulation;
 

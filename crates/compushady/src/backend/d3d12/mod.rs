@@ -1382,6 +1382,9 @@ impl DeviceImpl for D3d12Device {
             raytracing: l.as_ref().is_some_and(|l| l.raytracing),
             raytracing_pipeline: l.as_ref().is_some_and(|l| l.raytracing),
             opacity_micromap: l.as_ref().is_some_and(|l| l.opacity_micromap),
+            // Needs Shader Model 6.9, which no D3D12 runtime compushady loads has yet (the
+            // call compiles to nothing below lib_6_9, see shaders::reorder).
+            shader_execution_reordering: false,
             rasterizer: true,
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh_shader),
             // Every D3D12 device blends with a second pixel shader output (on target 0).
