@@ -2,6 +2,7 @@
 //! COMPUTE and a COPY queue per device (spec 2026-12-02-async-queues §6.1); GPU work is recorded
 //! in command lists (`command_list.rs`) whose resource states come from the core tracker.
 
+mod agility;
 mod command_list;
 mod compute;
 mod heap;
@@ -16,7 +17,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Media::MediaFoundation::ID3D12VideoDevice3;
 use windows::Win32::Graphics::Dxgi::*;
@@ -230,9 +230,10 @@ static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 /// that release never comes while the device works. Under the driver lock.
 pub(crate) fn keep_device(device: &ID3D12Device) {
     forget_removed();
-    let luid = |d: &ID3D12Device| luid_bytes(unsafe { d.GetAdapterLuid() });
+    // The same device, not the same adapter: with the Agility SDK (agility.rs) an adapter has
+    // one device on its runtime and another on Windows' (wgpu's), and each is kept.
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    if !kept.iter().any(|k| luid(&k.device) == luid(device)) {
+    if !kept.iter().any(|k| k.device.as_raw() == device.as_raw()) {
         kept.push(Kept { device: device.clone(), video: device.cast().ok() });
     }
 }
@@ -271,12 +272,11 @@ pub(crate) fn video_device(device: &ID3D12Device) -> windows::core::Result<ID3D1
 
 pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     forget_removed();
+    // COMPUSHADY_D3D12_SDK set and unusable is an error, not Windows' runtime in its place.
+    agility::sdk().map_err(Error::Backend)?;
     let debug = *DEBUG.get_or_init(|| {
         if options.debug {
-            let mut d: Option<ID3D12Debug> = None;
-            if unsafe { D3D12GetDebugInterface(&mut d) }.is_ok()
-                && let Some(d) = d
-            {
+            if let Some(d) = agility::debug_interface::<ID3D12Debug>(&CLSID_D3D12Debug) {
                 unsafe { d.EnableDebugLayer() };
                 // GPU-based validation checks resource states as shaders use them, at a
                 // large cost: only on request.
@@ -293,10 +293,7 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     if options.breadcrumbs {
         // Process-wide, for devices created from now on (Q19): logical devices are created on
         // first use, after this.
-        let mut s: Option<ID3D12DeviceRemovedExtendedDataSettings1> = None;
-        if unsafe { D3D12GetDebugInterface(&mut s) }.is_ok()
-            && let Some(s) = s
-        {
+        if let Some(s) = agility::debug_interface::<ID3D12DeviceRemovedExtendedDataSettings1>(&CLSID_D3D12DeviceRemovedExtendedData) {
             unsafe {
                 s.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 s.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
@@ -308,6 +305,11 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     let mut devices: Vec<Arc<dyn DeviceImpl>> = Vec::new();
     // One adapter only: looked up, the others neither probed nor opened.
     let only: Option<IDXGIAdapter1> = match options.adapter {
+        // WARP alone (tests on a machine whose GPU must stay untouched; CI without a GPU).
+        None if std::env::var("COMPUSHADY_D3D12_WARP").is_ok_and(|v| v == "1") => {
+            let factory4: IDXGIFactory4 = factory.cast().map_err(hr("unable to look WARP up (IDXGIFactory4)"))?;
+            Some(unsafe { factory4.EnumWarpAdapter::<IDXGIAdapter1>() }.map_err(hr("no WARP adapter"))?)
+        }
         None => None,
         Some(super::AdapterSelector::Index(i)) => match unsafe { factory.EnumAdapters1(i) } {
             Ok(a) => Some(a),
@@ -330,7 +332,7 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
         i += 1;
         let Some(info) = adapter_info(&adapter) else { continue };
         // Skip adapters that cannot do D3D12 at all.
-        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, std::ptr::null_mut::<Option<ID3D12Device>>()) }.is_err() {
+        if unsafe { agility::create_device(&adapter, None) }.is_err() {
             continue;
         }
         devices.push(Arc::new(D3d12Device { adapter, info, debug, breadcrumbs: options.breadcrumbs, pipeline_cache: options.pipeline_cache, adopted: false, logical: OnceLock::new() }));
@@ -426,6 +428,8 @@ pub(crate) struct Logical {
     pub raytracing: bool,
     /// DXR 1.2 opacity micromaps (ray tracing tier 1.2).
     pub opacity_micromap: bool,
+    /// Shader Model 6.9 and a device that reorders (`Capabilities::shader_execution_reordering`).
+    pub shader_execution_reordering: bool,
     /// Whether the runtime takes the flags that let pre-Shader Model 6.9 ray queries honour
     /// micromaps, for pipeline states and for state objects (`with_ray_query_omm_flag`):
     /// 0 untried, 1 yes, 2 no.
@@ -1244,7 +1248,7 @@ impl D3d12Device {
         unsafe {
             forget_removed();
             let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&self.adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|e| format!("Unable to create ID3D12Device: {e}"))?;
+            agility::create_device(&self.adapter, Some(&mut device)).map_err(|e| format!("Unable to create ID3D12Device: {e}"))?;
             let device = device.ok_or("Unable to create ID3D12Device")?;
             keep_device(&device);
             // DIRECT, so swapchains can present from the same queue; then the extra queues at
@@ -1283,6 +1287,14 @@ impl D3d12Device {
                 .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &mut shader_model as *mut _ as *mut _, std::mem::size_of_val(&shader_model) as u32)
                 .is_ok();
             let sm66 = sm_ok && shader_model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+            // Shader Model 6.9 (newer than these headers): asked apart, since a runtime that
+            // does not know 6.9 refuses the question instead of answering lower.
+            let mut shader_model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL(0x69) };
+            let sm69 = sm66
+                && device
+                    .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &mut shader_model as *mut _ as *mut _, std::mem::size_of_val(&shader_model) as u32)
+                    .is_ok()
+                && shader_model.HighestShaderModel.0 >= 0x69;
             let mut options7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
             let mesh_shader = sm_ok
                 && shader_model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_5.0
@@ -1335,6 +1347,23 @@ impl D3d12Device {
             }
             // D3D12_RAYTRACING_TIER_1_2 (DXR 1.2: opacity micromaps), newer than these headers.
             let opacity_micromap = raytracing && options5.RaytracingTier.0 >= 12;
+            // Shader Execution Reordering: Shader Model 6.9, and a device whose
+            // `dx::MaybeReorderThread` reorders (D3D12_FEATURE_D3D12_OPTIONS22, newer than
+            // these headers; elsewhere the call is valid and does nothing).
+            #[repr(C)]
+            #[derive(Default)]
+            struct Options22 {
+                shader_execution_reordering_actually_reorders: windows::core::BOOL,
+                create_byte_offset_views_supported: windows::core::BOOL,
+                max_1d_dispatch_size: u32,
+                max_1d_dispatch_mesh_size: u32,
+            }
+            let mut options22 = Options22::default();
+            let shader_execution_reordering = raytracing
+                && sm69
+                && options5.RaytracingTier.0 >= 12
+                && device.CheckFeatureSupport(D3D12_FEATURE(65), &mut options22 as *mut _ as *mut _, std::mem::size_of_val(&options22) as u32).is_ok()
+                && options22.shader_execution_reordering_actually_reorders.as_bool();
             let mut options13 = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();
             let unrestricted_copy_offsets = device
                 .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &mut options13 as *mut _ as *mut _, std::mem::size_of_val(&options13) as u32)
@@ -1392,6 +1421,7 @@ impl D3d12Device {
                 tiled_resources: options.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_1.0,
                 raytracing,
                 opacity_micromap,
+                shader_execution_reordering,
                 ray_query_omm_flags: Default::default(),
                 bindless: sm66 && options.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0,
                 binding_tier: options.ResourceBindingTier.0,
@@ -1447,10 +1477,9 @@ impl DeviceImpl for D3d12Device {
             raytracing: l.as_ref().is_some_and(|l| l.raytracing),
             raytracing_pipeline: l.as_ref().is_some_and(|l| l.raytracing),
             opacity_micromap: l.as_ref().is_some_and(|l| l.opacity_micromap),
-            // Needs Shader Model 6.9, which no D3D12 runtime compushady loads has yet (the
-            // call compiles to nothing below lib_6_9, see shaders::reorder).
             cluster_acceleration: false,
-            shader_execution_reordering: false,
+            // Shader Model 6.9: the Agility SDK (`COMPUSHADY_D3D12_SDK`, see agility.rs).
+            shader_execution_reordering: l.as_ref().is_some_and(|l| l.shader_execution_reordering),
             rasterizer: true,
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh_shader),
             // Every D3D12 device blends with a second pixel shader output (on target 0).

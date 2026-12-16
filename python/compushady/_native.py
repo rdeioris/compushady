@@ -2085,8 +2085,9 @@ class Device(_Handle):
     def has_shader_execution_reordering(self):
         """``dx::MaybeReorderThread(hint, bits)`` in a ray generation shader regroups threads by
         ``hint`` (``Capabilities::shader_execution_reordering``: Vulkan with
-        VK_EXT_ray_tracing_invocation_reorder or its NV twin). Every device compiles the call;
-        elsewhere it does nothing."""
+        VK_EXT_ray_tracing_invocation_reorder or its NV twin; D3D12 with Shader Model 6.9 through
+        the Agility SDK, ``COMPUSHADY_D3D12_SDK``). Every device compiles the call; elsewhere it
+        does nothing."""
         return bool(_lib.compushady_device_has_shader_execution_reordering(self))
 
     @property

@@ -11,7 +11,10 @@
 //! - Metal's ray tracing pipelines (`shaders::rt_emulation`, one compute shader): its prelude
 //!   makes the call do nothing, since DXC allows it only in ray tracing stages.
 //! - DXIL below 6.9: an empty function. Reordering only changes which threads run together,
-//!   never a result, so doing nothing is always correct.
+//!   never a result, so doing nothing is always correct. A D3D12 device that reorders (Shader
+//!   Model 6.9 through the Agility SDK, `COMPUSHADY_D3D12_SDK`) compiles such a library as
+//!   lib_6_9 instead ([`raised_profile`]), when the call is in the library's own source, with
+//!   payload access qualifiers off as below 6.7.
 //!
 //! The hit object forms (`dx::HitObject`) are left to DXC: D3D12 Shader Model 6.9 only.
 
@@ -21,6 +24,13 @@ const RENAMED: &str = "compushady_MaybeReorderThread";
 /// HLSL text calling `MaybeReorderThread`.
 pub(crate) fn uses_reorder(text: &str) -> bool {
     text.contains("MaybeReorderThread")
+}
+
+/// lib_6_9 for a ray tracing library `target` below it whose `text` calls
+/// `MaybeReorderThread` (D3D12 devices that reorder compile it so; see
+/// `ShaderSource::reorder_dxil`).
+pub(crate) fn raised_profile(target: &str, text: &str) -> Option<String> {
+    (target.starts_with("lib_") && shader_model(target).is_some_and(|sm| sm < (6, 9)) && uses_reorder(text)).then(|| "lib_6_9".to_string())
 }
 
 /// Shader model of a DXC profile (`lib_6_9` -> (6, 9)).

@@ -173,6 +173,12 @@ impl Device {
             // Metal: no ray tracing stages in MSL from SPIR-V; the library becomes a compute
             // shader tracing with inline ray queries.
             Self::emulated_library(library, &desc_impl)?
+        } else if self.backend() == crate::BackendKind::D3D12
+            && self.capabilities().shader_execution_reordering
+            && let Some(raised) = library.reorder_dxil()
+        {
+            // Shader Model 6.9: the reordering hint reaches the driver.
+            self.pipeline_blob(&*raised?)?
         } else {
             self.pipeline_blob(library)?
         };

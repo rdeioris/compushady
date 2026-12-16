@@ -92,6 +92,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
 | [H.264 video encoding and decoding](#video-encoding-and-decoding) | ✅ | ✅ (`COMPUSHADY_VIDEO=1`) | ✅ | ❌ |
 | [Cluster acceleration structures](#cluster-acceleration-structures) (`device.has_cluster_acceleration`) | ❌ | ✅ (`VK_NV_cluster_acceleration_structure`) | ❌ | ❌ |
+| [Shader Execution Reordering](#shader-execution-reordering-on-d3d12) (`device.has_shader_execution_reordering`) | ✅ (SM 6.9: the Agility SDK) | ✅ (`VK_EXT_ray_tracing_invocation_reorder`, or the NV one) | ❌ (the call does nothing) | ❌ |
 | Per-pipeline bindless | ✅ | ✅ | ✅ | ❌ |
 | `DescriptorHeap` (SM 6.6) | ✅ (binding tier 3) | ✅ (`VK_EXT_mutable_descriptor_type`) | ✅ (tier 2 argument buffers) | ❌ |
 | 16-bit shader types | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | ✅ | ✅ (`SHADER_F16`) |
@@ -1632,6 +1633,23 @@ lst.submit().wait()
 
 See [examples/raytracer.py](https://github.com/rdeioris/compushady/blob/main/examples/raytracer.py) and [examples/raytracer_cubes_callable.py](https://github.com/rdeioris/compushady/blob/main/examples/raytracer_cubes_callable.py).
 
+### Shader Execution Reordering on D3D12
+
+`dx::MaybeReorderThread(hint, bits)` in a ray generation shader lets the GPU regroup threads by
+`hint` before they shade, so threads with the same material run together. Every backend compiles
+the call, and where the device cannot reorder it does nothing (reordering never changes a
+result). On D3D12 it needs Shader Model 6.9, which Windows' own D3D12 runtime does not have yet:
+it comes with Microsoft's [Agility SDK](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12)
+(1.619 or later). Unpack the package and point `COMPUSHADY_D3D12_SDK` at its
+`build/native/bin/x64` folder (the one holding `D3D12Core.dll`): compushady then creates every
+D3D12 device on that runtime. On a device that reorders (NVIDIA today), a ray tracing library
+whose own source calls `MaybeReorderThread` is compiled as `lib_6_9` whatever its target, with
+payload access qualifiers off as below Shader Model 6.7, so the same library still runs
+everywhere. A `d3d10warp.dll` in the same folder (the
+[WARP package](https://www.nuget.org/packages/Microsoft.Direct3D.WARP)'s) replaces Windows' WARP,
+the software adapter: WARP 1.0.23 has Shader Model 6.9 and reorders, which is how the tests run
+it without a GPU (`COMPUSHADY_D3D12_WARP=1` opens WARP alone).
+
 ### Bindless
 
 **Per pipeline:** `Compute(..., bindless=True, max_bindless=N)` (and the same on `Rasterizer`)
@@ -2563,6 +2581,8 @@ the buffer otherwise (vertices, indices, indirect arguments, copies) stays allow
 | `COMPUSHADY_CACHE_DIR` | the shader cache's directory instead of the platform's cache directory |
 | `COMPUSHADY_CACHE_MAX_MB` | the shader cache's size cap in MB (256 by default) |
 | `COMPUSHADY_PIPELINE_CACHE` | `1` keeps the driver pipeline caches (Vulkan, D3D12) on disk for every device |
+| `COMPUSHADY_D3D12_SDK` | folder with the [Agility SDK](#shader-execution-reordering-on-d3d12)'s `D3D12Core.dll` (and optionally WARP's `d3d10warp.dll`): every D3D12 device is created on that runtime (Shader Model 6.9) |
+| `COMPUSHADY_D3D12_WARP` | `1` makes D3D12 list only WARP, the software adapter (no GPU is probed or opened) |
 | `COMPUSHADY_TEST_DEBUG` | (Rust tests) `1` runs the tests on debug devices, with the validation layers (on Vulkan, synchronization validation included) |
 
 ## Building from source

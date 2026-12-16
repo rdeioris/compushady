@@ -96,6 +96,8 @@ enum Source {
 pub struct Shader {
     source: Arc<Source>,
     cache: Arc<Mutex<HashMap<ShaderBinaryType, Arc<ShaderBlob>>>>,
+    /// The library's DXIL as lib_6_9, for D3D12 devices that reorder (made once).
+    reorder: Arc<std::sync::OnceLock<Option<Result<Arc<ShaderBlob>>>>>,
     reflection: Arc<Mutex<Option<Arc<Reflection>>>>,
     /// Every resource declared, used or not (names given for unused ones are ignored).
     declared: Arc<Mutex<Option<Arc<Reflection>>>>,
@@ -121,7 +123,7 @@ impl std::fmt::Debug for Shader {
 
 impl Shader {
     fn new(source: Source) -> Self {
-        Self { source: Arc::new(source), cache: Arc::default(), reflection: Arc::default(), declared: Arc::default(), info: Arc::default(), msl_numbered: Arc::default(), compiles: Arc::default() }
+        Self { source: Arc::new(source), cache: Arc::default(), reorder: Arc::default(), reflection: Arc::default(), declared: Arc::default(), info: Arc::default(), msl_numbered: Arc::default(), compiles: Arc::default() }
     }
 
     /// How many times this shader was compiled (once per binary type it was needed for).
@@ -307,11 +309,42 @@ pub trait ShaderSource {
     fn hlsl_spirv(&self) -> Option<Result<Arc<ShaderBlob>>> {
         None
     }
+    /// An HLSL ray tracing library whose source calls `dx::MaybeReorderThread` with a target
+    /// below lib_6_9: its DXIL compiled as lib_6_9, where the call reaches the driver instead of
+    /// doing nothing (D3D12 devices with `shader_execution_reordering`).
+    #[doc(hidden)]
+    fn reorder_dxil(&self) -> Option<Result<Arc<ShaderBlob>>> {
+        None
+    }
 }
 
 impl ShaderSource for Shader {
     fn blob_for(&self, target: ShaderBinaryType) -> Result<Arc<ShaderBlob>> {
         self.compile(target)
+    }
+    fn reorder_dxil(&self) -> Option<Result<Arc<ShaderBlob>>> {
+        self.reorder
+            .get_or_init(|| {
+                let Source::Hlsl { source, entry_point, profile, options } = &*self.source else {
+                    return None;
+                };
+                let raised = reorder::raised_profile(profile, source)?;
+                #[cfg(feature = "dxc")]
+                {
+                    // Below Shader Model 6.7 payloads need no access qualifiers, and the source
+                    // was written for that: DXC is told to keep to it.
+                    self.compiles.fetch_add(1, Ordering::Relaxed);
+                    Some(dxc::compile_with_options(source, entry_point, &raised, dxc::DxcOutput::Dxil, &["-disable-payload-qualifiers"], options).map(|code| {
+                        Arc::new(ShaderBlob { binary_type: ShaderBinaryType::Dxil, code, entry_point: None, workgroup_size: [0; 3] })
+                    }))
+                }
+                #[cfg(not(feature = "dxc"))]
+                {
+                    let _ = (raised, entry_point, options);
+                    None
+                }
+            })
+            .clone()
     }
     fn reflection(&self) -> Result<Arc<Reflection>> {
         self.reflect()

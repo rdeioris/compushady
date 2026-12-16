@@ -45,6 +45,17 @@ void closest(inout Payload p, BuiltInTriangleIntersectionAttributes a) { p.t = R
 
 const RAYS: u32 = 4096;
 
+/// (kind, major, minor) of a DXIL container's program: its DXIL part's first word.
+fn dxil_program_version(code: &[u8]) -> Option<(u32, u32, u32)> {
+    let word = |at: usize| code.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let parts = word(28)? as usize;
+    (0..parts).find_map(|i| {
+        let offset = word(32 + i * 4)? as usize;
+        (code.get(offset..offset + 4)? == b"DXIL").then(|| word(offset + 8)).flatten()
+    })
+    .map(|v| (v >> 16, (v >> 4) & 15, v & 15))
+}
+
 #[test]
 fn reordered_threads_keep_their_results() {
     for device in rt_devices() {
@@ -73,9 +84,10 @@ fn reordered_threads_keep_their_results() {
 
         let out = device.create_buffer(BufferDesc { size: RAYS as u64 * 16, stride: 16, ..Default::default() }).unwrap();
         // lib_6_5 (ray queries) everywhere: below Shader Model 6.9 the call compiles on every backend.
+        let library = shaders::hlsl(RAYGEN, "", "lib_6_5");
         let rt = device
             .create_raytracer(
-                &shaders::hlsl(RAYGEN, "", "lib_6_5"),
+                &library,
                 RayTracerDesc {
                     raygen: "raygen",
                     miss: &["miss"],
@@ -87,6 +99,12 @@ fn reordered_threads_keep_their_results() {
                 },
             )
             .unwrap();
+        // A D3D12 device that reorders got the library as lib_6_9, where the call reaches the
+        // driver (payloads without access qualifiers, as written for lib_6_5).
+        if device.backend() == BackendKind::D3D12 && device.capabilities().shader_execution_reordering {
+            let dxil = library.reorder_dxil().expect("raised to lib_6_9").unwrap();
+            assert_eq!(dxil_program_version(&dxil.code), Some((6, 6, 9)), "a library (kind 6) of Shader Model 6.9");
+        }
         rt.dispatch_rays(RAYS, 1, 1, &[]).unwrap();
         let r = floats_of(&device, &out);
         for i in 0..RAYS as usize {

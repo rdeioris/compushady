@@ -112,7 +112,8 @@ pub struct Capabilities {
     pub cluster_acceleration: bool,
     /// Shader Execution Reordering: `dx::MaybeReorderThread(hint, bits)` in a ray generation
     /// shader regroups threads by `hint` (VK_EXT_ray_tracing_invocation_reorder or its NV
-    /// twin). Every backend compiles the call; without this it does nothing.
+    /// twin; on D3D12 Shader Model 6.9, through the Agility SDK: `COMPUSHADY_D3D12_SDK`). Every
+    /// backend compiles the call; without this it does nothing.
     pub shader_execution_reordering: bool,
     /// Graphics pipelines ([`Rasterizer`](crate::Rasterizer)).
     pub rasterizer: bool,

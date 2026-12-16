@@ -25,6 +25,8 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Threading",
+    # The Agility SDK's D3D12Core.dll (its D3D12SDKVersion) and WARP.
+    "Win32_System_LibraryLoader",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
