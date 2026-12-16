@@ -100,6 +100,11 @@ class DensityMapTests(unittest.TestCase):
             density_map.upload_densities([(1.0, 1.0)] * (width * height + 1))
         density_map.upload_densities([(1.0, 0.25)] * (width * height))
         density_map.upload_densities((0.5, 0.5))
+        pair = DensityMap(width, height, slices=2)
+        pair.upload_densities([(1.0, 1.0)] * (width * height) + [(0.25, 0.25)] * (width * height))
+        pair.upload_densities((0.5, 0.5))
+        with self.assertRaises(ValueError):
+            pair.upload_densities([(1.0, 1.0)] * (width * height))
         target = Texture2D(SIZE, SIZE, R8G8B8A8_UNORM, subsampled=not limits.plain_targets)
         with_map, without = raster(density_map=True), raster()
         cl = CommandList()

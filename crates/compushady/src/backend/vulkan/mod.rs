@@ -684,6 +684,8 @@ pub(crate) struct Logical {
     /// Fragment density maps (VK_EXT_fragment_density_map): the attachment of a render pass,
     /// with or without dynamic rendering.
     pub density_map: Option<crate::DensityMapLimits>,
+    /// VK_KHR_present_wait (with VK_KHR_present_id): swapchains with a frame latency.
+    pub present_wait: Option<ash::khr::present_wait::Device>,
     /// Render passes without render pass objects (VK_KHR_dynamic_rendering; off with
     /// `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1`).
     pub dynamic_rendering: Option<ash::khr::dynamic_rendering::Device>,
@@ -1127,6 +1129,7 @@ chosen!(
     external_semaphore,
     density_map,
     density_map_plain,
+    present_wait,
     // (appended: the bits above are NATIVE_VULKAN_* positions, a public contract)
     reorder_ext,
     reorder_nv,
@@ -1586,6 +1589,18 @@ impl VulkanDevice {
             if density_map {
                 extensions.push(ash::ext::fragment_density_map::NAME);
             }
+            // Frame pacing: VK_KHR_present_id and VK_KHR_present_wait.
+            let present_wait = swapchain && vulkan11 && has(ash::khr::present_id::NAME) && has(ash::khr::present_wait::NAME) && {
+                let mut id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+                let mut wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut id).push_next(&mut wait);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                id.present_id != 0 && wait.present_wait != 0
+            };
+            if present_wait {
+                extensions.push(ash::khr::present_id::NAME);
+                extensions.push(ash::khr::present_wait::NAME);
+            }
             // Portability devices (MoltenVK): views with other components or bit sizes than their
             // image (NV12's R8 and R8G8 plane views) need imageViewFormatReinterpretation, enabled
             // when the device has it. Without the extension there is no such restriction.
@@ -1662,6 +1677,7 @@ impl VulkanDevice {
                 multiview,
                 density_map,
                 density_map_plain,
+                present_wait,
                 view_reinterpretation,
                 shader_16bit,
                 push_constant16,
@@ -1770,6 +1786,11 @@ impl VulkanDevice {
             if c.density_map {
                 features2 = features2.push_next(&mut density_map_features);
             }
+            let mut present_id_features = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+            let mut present_wait_features = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+            if c.present_wait {
+                features2 = features2.push_next(&mut present_id_features).push_next(&mut present_wait_features);
+            }
             if c.shading_rate {
                 features2 = features2.push_next(&mut shading_rate_features);
             }
@@ -1822,7 +1843,7 @@ impl VulkanDevice {
             }
             let extensions: Vec<*const std::ffi::c_char> = c.extensions.iter().map(|e| e.as_ptr()).collect();
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if c.bindless || c.timeline || c.raytracing || c.mesh || c.dynamic_rendering || c.astc_hdr || c.ycbcr || c.multiview || reinterpretation_on || c.shader_16bit || c.fault || c.int64_atomics || c.shading_rate || c.density_map {
+            if c.bindless || c.timeline || c.raytracing || c.mesh || c.dynamic_rendering || c.astc_hdr || c.ycbcr || c.multiview || reinterpretation_on || c.shader_16bit || c.fault || c.int64_atomics || c.shading_rate || c.density_map || c.present_wait {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -1997,6 +2018,7 @@ impl VulkanDevice {
                 }
                 (ash::khr::fragment_shading_rate::Device::new(i, &device), l)
             });
+            let present_wait = chosen.present_wait.then(|| ash::khr::present_wait::Device::new(i, &device));
             let density_map = chosen.density_map.then(|| {
                 let mut p = vk::PhysicalDeviceFragmentDensityMapPropertiesEXT::default();
                 let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p);
@@ -2074,6 +2096,7 @@ impl VulkanDevice {
                 mesh,
                 shading_rate,
                 density_map,
+                present_wait,
                 dynamic_rendering,
                 shader_16bit: chosen.shader_16bit,
                 timestamps,
@@ -3163,6 +3186,7 @@ impl DeviceImpl for VulkanDevice {
             depth_clamp: l.as_ref().is_some_and(|l| l.features.depth_clamp != 0),
             depth_bounds: l.as_ref().is_some_and(|l| l.features.depth_bounds != 0),
             density_map: l.as_ref().is_some_and(|l| l.density_map.is_some()),
+            frame_pacing: l.as_ref().is_some_and(|l| l.swapchain && l.present_wait.is_some()),
             tessellation: l.as_ref().is_some_and(|l| l.features.tessellation_shader != 0),
             occlusion_queries: l.is_some(),
             pipeline_statistics: l.as_ref().is_some_and(|l| l.features.pipeline_statistics_query != 0),
@@ -3955,5 +3979,6 @@ mod queue_lock_tests {
         assert_eq!(only(crate::NATIVE_VULKAN_DYNAMIC_RENDERING), super::Chosen { dynamic_rendering: true, ..Default::default() });
         assert_eq!(only(crate::NATIVE_VULKAN_MULTIVIEW), super::Chosen { multiview: true, ..Default::default() });
         assert_eq!(only(crate::NATIVE_VULKAN_FRAGMENT_DENSITY_MAP), super::Chosen { density_map: true, ..Default::default() });
+        assert_eq!(only(crate::NATIVE_VULKAN_PRESENT_WAIT), super::Chosen { present_wait: true, ..Default::default() });
     }
 }

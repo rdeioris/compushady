@@ -28,6 +28,8 @@ pub struct WindowDesc {
     pub color_space: Option<ColorSpace>,
     /// The swapchain's present mode, as `SwapchainDesc::present_mode`.
     pub present_mode: PresentMode,
+    /// Frame pacing, as `SwapchainDesc::frame_latency` (`Swapchain::wait_frame`).
+    pub frame_latency: Option<u32>,
     pub num_buffers: u32,
     /// Close the window when the user asks (title bar, Alt+F4). When false, CLOSE_REQUESTED
     /// is still reported and the caller decides.
@@ -39,7 +41,7 @@ pub struct WindowDesc {
 
 impl Default for WindowDesc {
     fn default() -> Self {
-        Self { title: "compushady".into(), width: 1024, height: 768, resizable: true, visible: true, format: Format::B8G8R8A8_UNORM, color_space: None, present_mode: PresentMode::Vsync, num_buffers: 3, close_on_request: true, theme: None }
+        Self { title: "compushady".into(), width: 1024, height: 768, resizable: true, visible: true, format: Format::B8G8R8A8_UNORM, color_space: None, present_mode: PresentMode::Vsync, frame_latency: None, num_buffers: 3, close_on_request: true, theme: None }
     }
 }
 
@@ -108,7 +110,7 @@ impl Window {
         self.swapchain = None;
         let display = self.window.display_handle().map_err(handle_err)?.as_raw();
         let handle = self.window.window_handle().map_err(handle_err)?.as_raw();
-        let desc = SwapchainDesc { format: self.desc.format, num_buffers: self.desc.num_buffers, width: self.size.0, height: self.size.1, color_space: self.desc.color_space, present_mode: self.desc.present_mode };
+        let desc = SwapchainDesc { format: self.desc.format, num_buffers: self.desc.num_buffers, width: self.size.0, height: self.size.1, color_space: self.desc.color_space, present_mode: self.desc.present_mode, frame_latency: self.desc.frame_latency };
         // SAFETY: the swapchain is dropped before the native window: it is declared first, and
         // `suspended` drops it while the native window still exists.
         self.swapchain = Some(unsafe { self.device.create_swapchain(display, handle, desc)? });

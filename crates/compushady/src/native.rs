@@ -35,10 +35,9 @@ pub const NATIVE_STATE_DENSITY_MAP: u32 = 3;
 pub const NATIVE_VULKAN_TIMELINE_SEMAPHORE: u64 = 1 << 1;
 /// As [`NATIVE_VULKAN_TIMELINE_SEMAPHORE`]: a device of Vulkan 1.2 or later with
 /// `VK_KHR_dynamic_rendering` and its `dynamicRendering` feature. Without it render passes use
-/// render pass and framebuffer objects, and there is no multiview.
+/// render pass and framebuffer objects.
 pub const NATIVE_VULKAN_DYNAMIC_RENDERING: u64 = 1 << 7;
-/// As [`NATIVE_VULKAN_TIMELINE_SEMAPHORE`]: the `multiview` feature (Vulkan 1.1), which counts
-/// only with [`NATIVE_VULKAN_DYNAMIC_RENDERING`].
+/// As [`NATIVE_VULKAN_TIMELINE_SEMAPHORE`]: the `multiview` feature (Vulkan 1.1).
 pub const NATIVE_VULKAN_MULTIVIEW: u64 = 1 << 29;
 /// As [`NATIVE_VULKAN_TIMELINE_SEMAPHORE`]: `VK_EXT_fragment_density_map` and its
 /// `fragmentDensityMap` feature.
@@ -46,6 +45,9 @@ pub const NATIVE_VULKAN_FRAGMENT_DENSITY_MAP: u64 = 1 << 31;
 /// As [`NATIVE_VULKAN_TIMELINE_SEMAPHORE`]: the `fragmentDensityMapNonSubsampledImages` feature
 /// (with [`NATIVE_VULKAN_FRAGMENT_DENSITY_MAP`]).
 pub const NATIVE_VULKAN_FRAGMENT_DENSITY_MAP_PLAIN_TARGETS: u64 = 1 << 32;
+/// As [`NATIVE_VULKAN_TIMELINE_SEMAPHORE`]: `VK_KHR_present_id` and `VK_KHR_present_wait` with
+/// their features ([`SwapchainDesc::frame_latency`](crate::SwapchainDesc::frame_latency)).
+pub const NATIVE_VULKAN_PRESENT_WAIT: u64 = 1 << 33;
 
 /// The queue lock of a device, shared by every copy that uses the device: whoever calls a queue
 /// (submit, sparse bind, present, wait idle) holds it for the call. `lock`/`unlock` are never

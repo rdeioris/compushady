@@ -140,6 +140,22 @@ _PRESENT_MODES = {None: 0, "vsync": 0, "immediate": 1, "mailbox": 2}
 _PRESENT_MODE_NAMES = {0: "vsync", 1: "immediate", 2: "mailbox"}
 
 
+def _frame_latency(frame_latency):
+    """``frame_latency`` for the C API, where 0 is none."""
+    if frame_latency is None:
+        return 0
+    if not 1 <= frame_latency <= 16:
+        raise ValueError("frame_latency must be None or 1 to 16, not {0!r}".format(frame_latency))
+    return frame_latency
+
+
+def _wait_frame(timeout, call):
+    """``call(timeout_ns, ready)`` for ``wait_frame``: True when the next frame is wanted."""
+    ready = ctypes.c_uint32()
+    call(min(max(int(timeout * 1e9), 0), 2 ** 64 - 1), ctypes.byref(ready))
+    return bool(ready.value)
+
+
 def _present_mode(present_mode):
     if present_mode not in _PRESENT_MODES:
         raise ValueError("present_mode must be None, 'vsync', 'immediate' or 'mailbox', not {0!r}".format(present_mode))
@@ -714,6 +730,9 @@ _sig("compushady_shader_free", [_vp], None)
 _sig("compushady_device_create_swapchain", [_vp, _u32, _usize, _usize, _u32, _u32, _u32, _u32, _out])
 _sig("compushady_device_create_swapchain2", [_vp, _u32, _usize, _usize, _u32, _u32, _u32, _u32, _u32, _out])
 _sig("compushady_device_create_swapchain3", [_vp, _u32, _usize, _usize, _u32, _u32, _u32, _u32, _u32, _u32, _out])
+_sig("compushady_device_create_swapchain4", [_vp, _u32, _usize, _usize, _u32, _u32, _u32, _u32, _u32, _u32, _u32, _out])
+_sig("compushady_swapchain_wait_frame", [_vp, ctypes.c_uint64, ctypes.POINTER(_u32)])
+_sig("compushady_device_has_frame_pacing", [_vp], _u32)
 _sig("compushady_device_surface_formats", [_vp, _u32, _usize, _usize, _vp, _usize, ctypes.POINTER(_usize)])
 _sig("compushady_device_surface_present_modes", [_vp, _u32, _usize, _usize, _vp, _usize, ctypes.POINTER(_usize)])
 _sig("compushady_swapchain_present_mode", [_vp, ctypes.POINTER(_u32)])
@@ -790,6 +809,8 @@ _sig("compushady_command_list_resolve_queries", [_vp, _vp, _u32, _u32, _vp, _u64
 _sig("compushady_device_has_density_map", [_vp], _u32)
 _sig("compushady_device_density_map_limits", [_vp, _vp])
 _sig("compushady_device_create_density_map", [_vp, _u32, _u32, _out])
+_sig("compushady_device_create_density_map_array", [_vp, _u32, _u32, _u32, _out])
+_sig("compushady_device_adopt_density_map_array", [_vp, ctypes.POINTER(_NativeResource), _u32, _u32, _u32, _out])
 _sig("compushady_device_adopt_density_map", [_vp, ctypes.POINTER(_NativeResource), _u32, _u32, _out])
 _sig("compushady_device_upload_densities", [_vp, _vp, ctypes.POINTER(ctypes.c_float), _usize])
 _sig("compushady_command_list_set_density_map", [_vp, _vp])
@@ -2055,7 +2076,7 @@ class Device(_Handle):
 
     @property
     def has_occlusion_queries(self):
-        """Occlusion queries (``Capabilities::occlusion_queries``): D3D12 and Vulkan."""
+        """Occlusion queries (``Capabilities::occlusion_queries``): D3D12, Vulkan and Metal."""
         return bool(_lib.compushady_device_has_occlusion_queries(self))
 
     @property
@@ -2084,13 +2105,19 @@ class Device(_Handle):
             return None
         return DensityMapLimits((limits.min_texel_width, limits.min_texel_height), (limits.max_texel_width, limits.max_texel_height), bool(limits.plain_targets))
 
-    def create_density_map(self, width, height):
-        return Resource(_create(_lib.compushady_device_create_density_map, self, width, height), None)
+    @property
+    def has_frame_pacing(self):
+        """Swapchains with a ``frame_latency`` (``Capabilities::frame_pacing``): D3D12, and
+        Vulkan with ``VK_KHR_present_wait``."""
+        return bool(_lib.compushady_device_has_frame_pacing(self))
 
-    def adopt_density_map(self, image, width, height, owner=None):
+    def create_density_map(self, width, height, slices=1):
+        return Resource(_create(_lib.compushady_device_create_density_map_array, self, width, height, slices), None)
+
+    def adopt_density_map(self, image, width, height, owner=None, slices=1):
         # version 1, the VkImage alone, NATIVE_STATE_DENSITY_MAP
         native = _NativeResource(1, (ctypes.c_uint64 * 2)(image, 0), 0, 3)
-        resource = Resource(_create(_lib.compushady_device_adopt_density_map, self, ctypes.byref(native), width, height), None)
+        resource = Resource(_create(_lib.compushady_device_adopt_density_map_array, self, ctypes.byref(native), width, height, slices), None)
         resource._owner = owner
         return resource
 
@@ -2271,17 +2298,18 @@ class Device(_Handle):
             display &= (1 << (8 * ctypes.sizeof(ctypes.c_size_t))) - 1
         return kind, display, window or 0
 
-    def create_swapchain(self, window_handle, format, num_buffers=3, width=0, height=0, color_space=None, present_mode=None):
+    def create_swapchain(self, window_handle, format, num_buffers=3, width=0, height=0, color_space=None, present_mode=None, frame_latency=None):
         """``window_handle`` as the legacy module took it: an HWND (int) on Windows, a
         ``(display, window)`` X11 tuple on Linux, or an explicit ``(kind, display, window)``
         tuple with kind in "win32", "xlib", "xcb", "wayland", "android", "drm" (for "drm":
         ``display`` is a DRM card fd or -1 for the first connected display, ``window`` the
         plane, 0 for the primary one). ``color_space``: None, "srgb", "scrgb" or "hdr10".
-        ``present_mode``: None, "vsync", "immediate" or "mailbox"."""
+        ``present_mode``: None, "vsync", "immediate" or "mailbox". ``frame_latency``: None, or
+        1 to 16 for ``Swapchain.wait_frame``."""
         kind, display, window = self._window(window_handle)
         handle = _create(
-            _lib.compushady_device_create_swapchain3, self, kind, display, window, format, num_buffers, width, height, _color_space(color_space),
-            _present_mode(present_mode)
+            _lib.compushady_device_create_swapchain4, self, kind, display, window, format, num_buffers, width, height, _color_space(color_space),
+            _present_mode(present_mode), _frame_latency(frame_latency)
         )
         return Swapchain(handle)
 
@@ -2975,6 +3003,9 @@ class Swapchain(_Handle):
         mode = _u32()
         _check(_lib.compushady_swapchain_present_mode(self, ctypes.byref(mode)))
         return _PRESENT_MODE_NAMES[mode.value]
+
+    def wait_frame(self, timeout):
+        return _wait_frame(timeout, lambda ns, ready: _check(_lib.compushady_swapchain_wait_frame(self, ns, ready)))
 
     def display_info(self):
         info = _DisplayInfo()

@@ -940,10 +940,24 @@ pub unsafe extern "C" fn compushady_device_adopt_density_map(
     height: u32,
     resource: *mut *mut CompushadyResource,
 ) -> i32 {
+    unsafe { compushady_device_adopt_density_map_array(device, native, width, height, 1, resource) }
+}
+
+/// `compushady_device_adopt_density_map` for an image of `slices` layers, one per view of the
+/// multiview passes that take it (what an OpenXR runtime gives for a stereo swapchain).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_adopt_density_map_array(
+    device: *const CompushadyDevice,
+    native: *const cs::NativeResource,
+    width: u32,
+    height: u32,
+    slices: u32,
+    resource: *mut *mut CompushadyResource,
+) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
         let n = unsafe { native.as_ref() }.ok_or_else(|| value_error("NULL native resource".into()))?;
-        let r = unsafe { d.0.adopt_density_map(n, width, height) }.check()?;
+        let r = unsafe { d.0.adopt_density_map_array(n, width, height, slices) }.check()?;
         unsafe { out(resource, CompushadyResource(r)) }
     })
 }
@@ -2129,14 +2143,56 @@ pub unsafe extern "C" fn compushady_device_create_swapchain3(
     present_mode: u32,
     swapchain: *mut *mut CompushadySwapchain,
 ) -> i32 {
+    unsafe { compushady_device_create_swapchain4(device, kind, display, window, format, num_buffers, width, height, color_space, present_mode, 0, swapchain) }
+}
+
+/// `compushady_device_create_swapchain3` with frame pacing: `frame_latency` 1 to 16 is how many
+/// presented frames may still be on their way to the display when
+/// `compushady_swapchain_wait_frame` returns; 0 is no pacing. COMPUSHADY_ERROR_UNSUPPORTED
+/// without `compushady_device_has_frame_pacing`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_swapchain4(
+    device: *const CompushadyDevice,
+    kind: u32,
+    display: usize,
+    window: usize,
+    format: u32,
+    num_buffers: u32,
+    width: u32,
+    height: u32,
+    color_space: u32,
+    present_mode: u32,
+    frame_latency: u32,
+    swapchain: *mut *mut CompushadySwapchain,
+) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
         let (display, window) = window_handles(kind, display, window)?;
-        let desc = cs::SwapchainDesc { format: cs::Format(format), num_buffers, width, height, color_space: color_space_arg(color_space)?, present_mode: present_mode_arg(present_mode)? };
+        let desc = cs::SwapchainDesc { format: cs::Format(format), num_buffers, width, height, color_space: color_space_arg(color_space)?, present_mode: present_mode_arg(present_mode)?, frame_latency: (frame_latency != 0).then_some(frame_latency) };
         // SAFETY: the caller guarantees the handles outlive the swapchain.
         let s = unsafe { d.0.create_swapchain(display, window, desc) }.check()?;
         unsafe { out(swapchain, CompushadySwapchain(s)) }
     })
+}
+
+/// Wait, for at most `timeout_ns` nanoseconds, until the swapchain wants the next frame: call it
+/// once a frame, before reading the input. `*ready` is 0 when the time passed first.
+/// COMPUSHADY_ERROR_VALUE for a swapchain created without a frame latency.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_swapchain_wait_frame(swapchain: *const CompushadySwapchain, timeout_ns: u64, ready: *mut u32) -> i32 {
+    guard(|| {
+        let s = unsafe { obj(swapchain)? };
+        let ready = unsafe { ready.as_mut() }.ok_or_else(|| value_error("unexpected NULL output pointer".into()))?;
+        *ready = s.0.wait_frame(std::time::Duration::from_nanos(timeout_ns)).check()? as u32;
+        Ok(())
+    })
+}
+
+/// 1 when swapchains can pace frames (`Capabilities::frame_pacing`): D3D12, and Vulkan with
+/// `VK_KHR_present_wait`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_frame_pacing(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().frame_pacing) as u32
 }
 
 /// Writes `modes` (which may be NULL) as present mode codes, at most `capacity` of them, and
@@ -4418,7 +4474,7 @@ fn query_kind(kind: u32) -> Result<cs::QueryKind, i32> {
     }
 }
 
-/// 1 when the device has occlusion queries (`Capabilities::occlusion_queries`): D3D12 and Vulkan.
+/// 1 when the device has occlusion queries (`Capabilities::occlusion_queries`): D3D12, Vulkan and Metal.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_has_occlusion_queries(device: *const CompushadyDevice) -> u32 {
     unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().occlusion_queries) as u32
@@ -4542,16 +4598,23 @@ pub unsafe extern "C" fn compushady_device_density_map_limits(device: *const Com
 /// with `compushady_command_list_set_density_map`. It starts undefined.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_create_density_map(device: *const CompushadyDevice, width: u32, height: u32, resource: *mut *mut CompushadyResource) -> i32 {
+    unsafe { compushady_device_create_density_map_array(device, width, height, 1, resource) }
+}
+
+/// `compushady_device_create_density_map` with `slices` layers: each view of a multiview pass
+/// has the densities of its layer (a map of one layer gives them to every view).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_density_map_array(device: *const CompushadyDevice, width: u32, height: u32, slices: u32, resource: *mut *mut CompushadyResource) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
-        let r = d.0.create_density_map(width, height).check()?;
+        let r = d.0.create_density_map_array(width, height, slices).check()?;
         unsafe { out(resource, CompushadyResource(r)) }
     })
 }
 
 /// Write `count` densities into a density map and wait: `densities` holds `count` pairs of
 /// floats (across, down), one per texel, row by row from the top left, each from just above 0
-/// (coarsest) to 1 (every pixel).
+/// (coarsest) to 1 (every pixel); the layers of a map with several follow one another.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_upload_densities(device: *const CompushadyDevice, map: *const CompushadyResource, densities: *const f32, count: usize) -> i32 {
     guard(|| {
@@ -7370,6 +7433,8 @@ float4 ps() : SV_Target0 { return 1; }
             let backend = d.0.backend();
             let caps = d.0.capabilities();
             assert_eq!(unsafe { compushady_device_has_occlusion_queries(&d) }, caps.occlusion_queries as u32);
+            assert_eq!(unsafe { compushady_device_has_frame_pacing(&d) }, caps.frame_pacing as u32);
+            assert_eq!(unsafe { compushady_swapchain_wait_frame(ptr::null(), 0, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
             assert_eq!(unsafe { compushady_device_has_pipeline_statistics(&d) }, caps.pipeline_statistics as u32);
             let mut q = ptr::null_mut();
             assert_eq!(unsafe { compushady_device_create_queries(&d, 2, 1, &mut q) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: kind");
@@ -7410,6 +7475,7 @@ float4 ps() : SV_Target0 { return 1; }
                 assert_eq!(unsafe { compushady_device_density_map_limits(&d, &mut limits) }, COMPUSHADY_OK);
                 assert!(limits.min_texel_width >= 1 && limits.max_texel_width >= limits.min_texel_width, "{backend:?}");
                 assert_eq!(unsafe { compushady_device_create_density_map(&d, 0, 4, &mut map) }, COMPUSHADY_ERROR_VALUE);
+                assert_eq!(unsafe { compushady_device_create_density_map_array(&d, 4, 4, 0, &mut map) }, COMPUSHADY_ERROR_VALUE);
                 assert_eq!(unsafe { compushady_device_create_density_map(&d, 4, 4, &mut map) }, COMPUSHADY_OK, "{backend:?}: {}", last_error());
                 let densities = [1.0f32; 32];
                 assert_eq!(unsafe { compushady_device_upload_densities(&d, map, densities.as_ptr(), 15) }, COMPUSHADY_ERROR_VALUE);

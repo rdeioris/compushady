@@ -1048,7 +1048,7 @@ class VideoEncoder(object):
 class Swapchain:
     def __init__(
         self, window_handle, format, num_buffers=3, device=None, width=0, height=0, color_space=None,
-        present_mode=None
+        present_mode=None, frame_latency=None
     ):
         """``color_space``: "srgb", "scrgb" (linear values in R16G16B16A16_FLOAT, 1.0 is SDR
         white) or "hdr10" (PQ-encoded BT.2020 values in R10G10B10A2_UNORM): exactly that
@@ -1063,10 +1063,14 @@ class Swapchain:
         frame per refresh), "immediate" (no wait, the picture may tear) or "mailbox" (no
         wait, the display shows the newest frame at each refresh). It is fixed for the life
         of the swapchain; a mode ``Device.surface_present_modes`` does not list for the
-        window is a NotImplementedError."""
+        window is a NotImplementedError.
+
+        ``frame_latency``: 1 to 16, how many presented frames may still be on their way to the
+        display when ``wait_frame`` returns (None: no frame pacing, and no ``wait_frame``).
+        NotImplementedError without ``device.has_frame_pacing``."""
         self.device = device if device else get_current_device()
         self.handle = self.device.create_swapchain(
-            window_handle, format, num_buffers, width, height, color_space, present_mode
+            window_handle, format, num_buffers, width, height, color_space, present_mode, frame_latency
         )
         self._images = []
 
@@ -1084,6 +1088,14 @@ class Swapchain:
     def present_mode(self):
         """"vsync", "immediate" or "mailbox": what the swapchain was created with."""
         return self.handle.present_mode
+
+    def wait_frame(self, timeout=1.0):
+        """Wait until the swapchain wants the next frame: until fewer than ``frame_latency``
+        presented frames are still on their way to the display. Call it once a frame, before
+        reading the input and recording. False when ``timeout`` seconds passed first (a
+        minimized window may show nothing for long). ValueError for a swapchain created
+        without a ``frame_latency``."""
+        return self.handle.wait_frame(timeout)
 
     def display_info(self):
         """The display the window is on now: a ``DisplayInfo`` with ``hdr`` and, where the
@@ -1635,38 +1647,44 @@ class DensityMap(Texture2D):
     create the pipelines of the pass with ``Rasterizer(density_map=True)`` and give the map to
     the pass with ``CommandList.set_density_map``. The device reads the map when the pass is
     recorded: its contents must be there by then, and it is not written again while lists that
-    use it wait to be submitted. Densities are a hint: a device rounds them to what it can do."""
+    use it wait to be submitted. Densities are a hint: a device rounds them to what it can do.
 
-    def __init__(self, width, height, device=None):
+    With ``slices`` layers each view of a multiview pass has the densities of its own layer
+    (each eye its own centre); a map of one layer gives them to every view."""
+
+    def __init__(self, width, height, device=None, slices=1):
         self.device = device if device else get_current_device()
         self.heap = None
         self.format = DENSITY_MAP_FORMAT
-        self.handle = self.device.create_density_map(width, height)
+        self.handle = self.device.create_density_map(width, height, slices)
+        self._slices = slices
 
     @classmethod
-    def adopt(cls, image, width, height, device=None, owner=None):
+    def adopt(cls, image, width, height, device=None, owner=None, slices=1):
         """The density map someone else made and owns: ``image`` is the ``VkImage`` handle (an
         int) of ``width`` x ``height`` texels an OpenXR runtime hands out for a foveated
         swapchain (``XrSwapchainImageFoveationVulkanFB``), in
         ``VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT``, where it stays. A pass takes it
         with ``CommandList.set_density_map`` like any other map; it is never written or copied
         here (``upload_densities`` raises ValueError), and it must outlive this object and the
-        lists that use it. ``owner`` is kept referenced. NotImplementedError without
+        lists that use it. ``owner`` is kept referenced. ``slices``: the layers
+        of the image, one per view of a multiview pass. NotImplementedError without
         ``device.has_density_map``."""
         self = cls.__new__(cls)
         self.device = device if device else get_current_device()
         self.heap = None
         self.format = DENSITY_MAP_FORMAT
-        self.handle = self.device.adopt_density_map(image, width, height, owner)
+        self.handle = self.device.adopt_density_map(image, width, height, owner, slices)
+        self._slices = slices
         return self
 
     def upload_densities(self, densities):
         """Write one ``(across, down)`` pair per texel, row by row from the top left
-        (``width * height`` of them), or a single pair for every texel: each from just above 0
+        (``width * height`` of them, layer after layer), or a single pair for every texel: each from just above 0
         (coarsest) to 1 (every pixel). Waits."""
         densities = list(densities)
         if len(densities) == 2 and all(_number(d) for d in densities):
-            densities = [densities] * (self.width * self.height)
+            densities = [densities] * (self.width * self.height * self._slices)
         self.device.upload_densities(self.handle, densities)
 
 

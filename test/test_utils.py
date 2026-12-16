@@ -504,6 +504,50 @@ for mode in ("immediate", "mailbox"):
 print("present modes ok", modes, " ".join("{0}={1:.0f}/s".format(m, r) for m, r in sorted(rates.items())))
 """
 
+    _PACING_SCRIPT = """
+import compushady, time
+from compushady import Texture2D, formats
+from compushady.utils import App
+
+def raises(exception, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exception:
+        return
+    raise AssertionError("{0} not raised".format(exception.__name__))
+
+app = App()
+raises(ValueError, app.create_window, frame_latency=0)
+raises(ValueError, app.create_window, frame_latency=17)
+texture = Texture2D(64, 64, formats.B8G8R8A8_UNORM)
+plain = app.create_window(title="plain", width=128, height=96)
+assert app.poll()
+raises(ValueError, plain.wait_frame, 0)
+plain.present(texture)
+plain.close()
+if compushady.get_current_device().has_frame_pacing:
+    window = app.create_window(title="paced", width=128, height=96, frame_latency=1)
+    late = 0
+    for _ in range(30):
+        assert app.poll()
+        late += not window.wait_frame(1.0)
+        window.present(texture)
+    assert late < 8, late
+    window.close()
+else:
+    raises(NotImplementedError, app.create_window, frame_latency=1)
+print("frame pacing ok", compushady.get_current_device().has_frame_pacing)
+"""
+
+    @unittest.skipUnless(os.environ.get("COMPUSHADY_TEST_WINDOWS") == "1", "needs a display: COMPUSHADY_TEST_WINDOWS=1")
+    def test_window_frame_pacing(self):
+        import subprocess
+        import sys
+
+        out = subprocess.check_output([sys.executable, "-c", self._PACING_SCRIPT], universal_newlines=True)
+        self.assertIn("frame pacing ok", out)
+        print(out.strip())
+
     @unittest.skipUnless(os.environ.get("COMPUSHADY_TEST_WINDOWS") == "1", "needs a display: COMPUSHADY_TEST_WINDOWS=1")
     def test_window_present_modes(self):
         # One App per process: run in a fresh interpreter.

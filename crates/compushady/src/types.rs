@@ -233,6 +233,9 @@ pub struct Capabilities {
     /// `VK_EXT_fragment_density_map` (Quest headsets, most Adreno and Mali devices); desktop
     /// GPUs have variable rate shading instead (`shading_rate_image`).
     pub density_map: bool,
+    /// Swapchains can pace frames ([`SwapchainDesc::frame_latency`](crate::SwapchainDesc::frame_latency)):
+    /// D3D12 (waitable swapchains), and Vulkan with `VK_KHR_present_wait`.
+    pub frame_pacing: bool,
 }
 
 /// Most dynamic constant buffers a pipeline can have (`dynamic_cbv` of the pipeline
@@ -858,11 +861,18 @@ pub struct SwapchainDesc {
     /// does not list (`Device::surface_present_modes`) is `Error::Unsupported`, never replaced
     /// by another.
     pub present_mode: PresentMode,
+    /// `Some(n)`: frame pacing. [`Swapchain::wait_frame`](crate::Swapchain::wait_frame) waits
+    /// until fewer than `n` presented frames are still on their way to the display (1 to 16).
+    /// Wait at the top of the loop, then read the input: the frame shows it at most `n`
+    /// refreshes later, where a plain vsync loop queues a frame in every buffer. 1 has the
+    /// least latency and leaves the GPU idle while the CPU works; 2 lets them overlap. Needs
+    /// [`Capabilities::frame_pacing`](crate::Capabilities::frame_pacing).
+    pub frame_latency: Option<u32>,
 }
 
 impl Default for SwapchainDesc {
     fn default() -> Self {
-        Self { format: Format::B8G8R8A8_UNORM, num_buffers: 3, width: 0, height: 0, color_space: None, present_mode: PresentMode::Vsync }
+        Self { format: Format::B8G8R8A8_UNORM, num_buffers: 3, width: 0, height: 0, color_space: None, present_mode: PresentMode::Vsync, frame_latency: None }
     }
 }
 

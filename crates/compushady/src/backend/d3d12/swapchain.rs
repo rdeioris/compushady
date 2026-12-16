@@ -5,10 +5,11 @@
 use std::sync::{Arc, Mutex, Weak};
 
 use raw_window_handle::RawWindowHandle;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::Interface;
 
@@ -38,7 +39,23 @@ pub struct D3d12Swapchain {
     wanted: Format,
     color_space: ColorSpace,
     present_mode: PresentMode,
+    /// The frame latency waitable object (`SwapchainDesc::frame_latency`): a semaphore the
+    /// display releases once per frame it shows. With whether the next frame already took its
+    /// turn (`wait_frame` returned true since the last present).
+    pacing: Option<(HANDLE, Mutex<bool>)>,
     state: Mutex<State>,
+}
+
+/// The flags of the swapchain, at creation and at each resize (they must be the same).
+fn flags(desc_mode: PresentMode, paced: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut flags = 0;
+    if desc_mode == PresentMode::Immediate {
+        flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
+    }
+    if paced {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+    }
+    DXGI_SWAP_CHAIN_FLAG(flags)
 }
 
 unsafe impl Send for D3d12Swapchain {}
@@ -157,7 +174,7 @@ impl D3d12Swapchain {
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: if desc.present_mode == PresentMode::Immediate { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 },
+            Flags: flags(desc.present_mode, desc.frame_latency.is_some()).0 as u32,
         };
         let swapchain: IDXGISwapChain1 =
             unsafe { factory.CreateSwapChainForHwnd(&logical.main().queue, hwnd, &sc_desc, None, None) }.map_err(hr("unable to create Swapchain"))?;
@@ -175,7 +192,18 @@ impl D3d12Swapchain {
         if color_space.is_hdr() {
             unsafe { swapchain.SetColorSpace1(dxgi_color_space(color_space)) }.map_err(hr("unable to set ColorSpace on Swapchain"))?;
         }
-        let sc = Self { logical, swapchain, hwnd, format, wanted: desc.format, color_space, present_mode: desc.present_mode, state: Mutex::new(State { backbuffers: Vec::new(), width, height, textures: Vec::new(), generation: 0 }) };
+        let pacing = match desc.frame_latency {
+            Some(n) => {
+                unsafe { swapchain.SetMaximumFrameLatency(n) }.map_err(hr("unable to set the Swapchain's frame latency"))?;
+                let handle = unsafe { swapchain.GetFrameLatencyWaitableObject() };
+                if handle.is_invalid() {
+                    return Err(Error::Backend("the Swapchain has no frame latency waitable object".into()));
+                }
+                Some((handle, Mutex::new(false)))
+            }
+            None => None,
+        };
+        let sc = Self { logical, swapchain, hwnd, format, wanted: desc.format, color_space, present_mode: desc.present_mode, pacing, state: Mutex::new(State { backbuffers: Vec::new(), width, height, textures: Vec::new(), generation: 0 }) };
         {
             let mut state = sc.state.lock().unwrap();
             sc.fetch_buffers(&mut state)?;
@@ -208,8 +236,7 @@ impl D3d12Swapchain {
         state.textures.clear();
         state.generation += 1;
         state.backbuffers.clear();
-        // The flags of the creation, or the tearing one is lost.
-        let flags = if self.present_mode == PresentMode::Immediate { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
+        let flags = flags(self.present_mode, self.pacing.is_some());
         unsafe { self.swapchain.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, flags) }.map_err(hr("unable to resize Swapchain"))?;
         self.fetch_buffers(state)
     }
@@ -254,6 +281,26 @@ impl SwapchainImpl for D3d12Swapchain {
         let mut state = self.state.lock().unwrap();
         let _ = self.resize_if_needed(&mut state);
         (state.width, state.height)
+    }
+
+    fn wait_frame(&self, timeout: std::time::Duration) -> Result<bool> {
+        let Some((handle, taken)) = &self.pacing else {
+            return Err(Error::Value("the swapchain was created without SwapchainDesc::frame_latency".into()));
+        };
+        let mut taken = taken.lock().unwrap();
+        if *taken {
+            return Ok(true);
+        }
+        // INFINITE is u32::MAX: the longest finite wait is one less. Rounded up to a millisecond.
+        let ms = timeout.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128 - 1) as u32;
+        match unsafe { WaitForSingleObjectEx(*handle, ms, false) } {
+            WAIT_OBJECT_0 => {
+                *taken = true;
+                Ok(true)
+            }
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(hr("unable to wait for the Swapchain")(windows::core::Error::from_thread())),
+        }
     }
 
     fn out_of_date(&self) -> bool {
@@ -345,12 +392,25 @@ impl D3d12Swapchain {
             PresentMode::Immediate => (0, DXGI_PRESENT_ALLOW_TEARING),
             PresentMode::Mailbox => (0, DXGI_PRESENT(0)),
         };
-        unsafe { self.swapchain.Present(interval, flags) }.ok().map_err(|e| self.logical.or_lost(hr("unable to Present() Swapchain")(e)))
+        unsafe { self.swapchain.Present(interval, flags) }.ok().map_err(|e| self.logical.or_lost(hr("unable to Present() Swapchain")(e)))?;
+        if let Some((handle, taken)) = &self.pacing {
+            // A frame presented without a wait takes its turn now, or the turns pile up and
+            // later waits return early.
+            if !std::mem::take(&mut *taken.lock().unwrap()) {
+                unsafe { WaitForSingleObjectEx(*handle, 0, false) };
+            }
+        }
+        Ok(())
     }
 }
 
 impl Drop for D3d12Swapchain {
     fn drop(&mut self) {
         let _ = self.logical.flush();
+        if let Some((handle, _)) = &self.pacing {
+            unsafe {
+                let _ = CloseHandle(*handle);
+            }
+        }
     }
 }

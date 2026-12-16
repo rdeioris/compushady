@@ -155,6 +155,11 @@ harness = false
 required-features = ["utils-window"]
 
 [[test]]
+name = "frame_pacing"
+harness = false
+required-features = ["utils-window"]
+
+[[test]]
 name = "window_resize"
 harness = false
 required-features = ["utils-window"]

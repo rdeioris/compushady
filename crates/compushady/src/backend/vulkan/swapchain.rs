@@ -146,6 +146,9 @@ struct State {
     acquired: Option<u32>,
     /// A present or acquire said the images no longer fit the surface.
     stale: bool,
+    /// The id of the last present to this swapchain object (they start at 1), with a frame
+    /// latency.
+    presented: u64,
 }
 
 /// Semaphores of the acquire ring: more than the images that can be acquired at once.
@@ -232,6 +235,7 @@ impl VulkanSwapchain {
                 next_acquire: 0,
                 acquired: None,
                 stale: false,
+                presented: 0,
             }),
         };
         // Drop destroys what was made so far when the first build fails.
@@ -333,6 +337,7 @@ impl VulkanSwapchain {
         state.generation += 1;
         state.acquired = None;
         state.stale = false;
+        state.presented = 0;
         state.swapchain = swapchain;
         state.extent = extent;
         state.format = format.format;
@@ -342,6 +347,23 @@ impl VulkanSwapchain {
 }
 
 impl VulkanSwapchain {
+    /// Present image `index` after `waits`, with the next present id when the swapchain paces
+    /// frames. (The callers hold the queue lock over their submission and this: it nests.)
+    unsafe fn queue_present(&self, state: &mut State, queue: vk::Queue, waits: &[vk::Semaphore], index: u32) -> ash::prelude::VkResult<bool> {
+        let (swapchains, indices, ids) = ([state.swapchain], [index], [state.presented + 1]);
+        let mut id = vk::PresentIdKHR::default().present_ids(&ids);
+        let mut present = vk::PresentInfoKHR::default().wait_semaphores(waits).swapchains(&swapchains).image_indices(&indices);
+        if self.desc.frame_latency.is_some() {
+            present = present.push_next(&mut id);
+        }
+        let _q = self.logical.queue_lock.hold();
+        let presented = unsafe { self.loader.queue_present(queue, &present) };
+        if presented.is_ok() {
+            state.presented += 1;
+        }
+        presented
+    }
+
     /// The wanted format when the surface has it (it may be one of several names of the
     /// Vulkan format), else the name of what was chosen in its place.
     fn format_name(&self, state: &State) -> Format {
@@ -541,6 +563,25 @@ impl SwapchainImpl for VulkanSwapchain {
         (s.extent.width, s.extent.height)
     }
 
+    fn wait_frame(&self, timeout: std::time::Duration) -> Result<bool> {
+        let (Some(latency), Some(wait)) = (self.desc.frame_latency, &self.logical.present_wait) else {
+            return Err(Error::Value("the swapchain was created without SwapchainDesc::frame_latency".into()));
+        };
+        // Held for the wait: the swapchain must not be rebuilt under it.
+        let state = self.state.lock().unwrap();
+        // The frame whose showing leaves fewer than `latency` behind it. Nothing to wait for
+        // in the first frames, nor after a rebuild.
+        let Some(id) = (state.presented + 1).checked_sub(latency as u64).filter(|id| *id > 0) else { return Ok(true) };
+        let ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
+        match unsafe { wait.wait_for_present(state.swapchain, id, ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            // The images no longer fit: the next acquire or present rebuilds them.
+            Err(vk::Result::SUBOPTIMAL_KHR | vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(true),
+            Err(e) => Err(lost_or("unable to wait for the Swapchain")(e)),
+        }
+    }
+
     fn out_of_date(&self) -> bool {
         let state = self.state.lock().unwrap();
         self.stale(&state)
@@ -625,12 +666,9 @@ impl SwapchainImpl for VulkanSwapchain {
             let signal_values = [0];
             let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
             let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).signal_semaphores(&rendered).push_next(&mut values)];
-            let swapchains = [state.swapchain];
-            let indices = [index];
-            let present = vk::PresentInfoKHR::default().wait_semaphores(&rendered).swapchains(&swapchains).image_indices(&indices);
             let _q = self.logical.queue_lock.hold();
             unsafe { d.queue_submit(main.queue, &submit, vk::Fence::null()) }.map_err(lost_or("unable to submit to Queue"))?;
-            unsafe { self.loader.queue_present(main.queue, &present) }
+            unsafe { self.queue_present(&mut state, main.queue, &rendered, index) }
         };
         match presented {
             Ok(suboptimal) => {
@@ -778,14 +816,10 @@ impl SwapchainImpl for VulkanSwapchain {
                 let cmds = [cmd];
                 let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
                 let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals).push_next(&mut values)];
-                let swapchains = [state.swapchain];
-                let indices = [index];
-                let present_waits = [rendered];
-                let present = vk::PresentInfoKHR::default().wait_semaphores(&present_waits).swapchains(&swapchains).image_indices(&indices);
                 let _q = self.logical.queue_lock.hold();
                 let submitted = unsafe { d.queue_submit(main.queue, &submit, vk::Fence::null()) };
                 // Presented right after its copy, under the same lock.
-                let presented = submitted.map(|()| unsafe { self.loader.queue_present(main.queue, &present) });
+                let presented = submitted.map(|()| unsafe { self.queue_present(&mut state, main.queue, &[rendered], index) });
                 drop(_q);
                 let presented = match presented {
                     Ok(p) => p,
@@ -815,12 +849,9 @@ impl SwapchainImpl for VulkanSwapchain {
                     unsafe { d.queue_submit(main.queue, &submit, main.fence) }
                 };
                 submitted.map_err(lost_or("unable to copy image to Swapchain"))?;
-                let swapchains = [state.swapchain];
-                let indices = [index];
-                let present = vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&swapchains).image_indices(&indices);
                 let presented = {
                     let _q = self.logical.queue_lock.hold();
-                    unsafe { self.loader.queue_present(main.queue, &present) }
+                    unsafe { self.queue_present(&mut state, main.queue, &signals, index) }
                 };
                 unsafe {
                     d.wait_for_fences(&[main.fence], true, u64::MAX).map_err(vkerr)?;

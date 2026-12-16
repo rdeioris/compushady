@@ -1483,6 +1483,7 @@ impl DeviceImpl for D3d12Device {
             pipeline_statistics: true,
             tessellation: true,
             density_map: false,
+            frame_pacing: true,
         }
     }
     fn int64_ops(&self) -> bool {

@@ -1050,6 +1050,11 @@ pub trait SwapchainImpl: Send + Sync {
     fn set_hdr_metadata(&self, _metadata: &HdrMetadata) -> Result<()> {
         Err(crate::Error::Unsupported("HDR metadata on this swapchain".into()))
     }
+    /// Wait for the display to catch up (`Swapchain::wait_frame`): only a swapchain created
+    /// with a `frame_latency` can.
+    fn wait_frame(&self, _timeout: std::time::Duration) -> Result<bool> {
+        Err(crate::Error::Value("the swapchain was created without SwapchainDesc::frame_latency".into()))
+    }
     /// The images no longer match the window (resized): the core lets go of the textures it
     /// holds for them before the next `acquire`, which rebuilds them once nothing else holds
     /// them either.

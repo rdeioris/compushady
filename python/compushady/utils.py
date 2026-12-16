@@ -521,6 +521,12 @@ class Window(object):
         self._call("present_mode", ctypes.byref(mode))
         return _PRESENT_MODE_NAMES[mode.value]
 
+    def wait_frame(self, timeout=1.0):
+        """As ``compushady.Swapchain.wait_frame``, for a window with a ``frame_latency``."""
+        from compushady._native import _wait_frame
+
+        return _wait_frame(timeout, lambda ns, ready: self._call("wait_frame", ns, ready))
+
     def display_info(self):
         """The display the window is on now, as ``compushady.Swapchain.display_info``."""
         from compushady._native import DisplayInfo, _DisplayInfo
@@ -696,16 +702,17 @@ class App(object):
         self._windows = []
         self._events = None
 
-    def create_window(self, device=None, title="compushady", width=1024, height=768, resizable=True, visible=True, format=B8G8R8A8_UNORM, num_buffers=3, close_on_request=True, color_space=None, present_mode=None):
+    def create_window(self, device=None, title="compushady", width=1024, height=768, resizable=True, visible=True, format=B8G8R8A8_UNORM, num_buffers=3, close_on_request=True, color_space=None, present_mode=None, frame_latency=None):
         """``color_space``: None, "srgb", "scrgb" or "hdr10", and ``present_mode``: None,
-        "vsync", "immediate" or "mailbox", as ``compushady.Swapchain``."""
+        "vsync", "immediate" or "mailbox", and ``frame_latency`` (None, or 1 to 16 for
+        ``Window.wait_frame``), as ``compushady.Swapchain``."""
         from compushady import get_current_device
-        from compushady._native import _color_space, _present_mode
+        from compushady._native import _color_space, _frame_latency, _present_mode
 
         device = device if device else get_current_device()
         desc = _WindowDesc(title.encode("utf8"), width, height, int(resizable), int(visible), format, num_buffers, int(close_on_request), _color_space(color_space))
         wid = _u64()
-        _check(_lib.compushady_utils_app_create_window2(self._handle, device, ctypes.byref(desc), _present_mode(present_mode), ctypes.byref(wid)))
+        _check(_lib.compushady_utils_app_create_window3(self._handle, device, ctypes.byref(desc), _present_mode(present_mode), _frame_latency(frame_latency), ctypes.byref(wid)))
         self._events = None  # the native event list is invalid after create_window
         window = Window(self, wid.value)
         window._device = device

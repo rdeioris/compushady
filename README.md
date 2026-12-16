@@ -79,15 +79,16 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | Multisampling (MSAA) with resolve | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (4 samples) |
 | GPU draw counts (`count_buffer`, `device.has_draw_indirect_count`) | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ | ✅ over Vulkan and DX12 |
 | Alpha-to-coverage | ✅ | ✅ | ✅ | ✅ |
-| Depth clamp (`device.has_depth_clamp`) | ✅ | ✅ (`depthClamp`) | ❌ | ✅ (`DEPTH_CLIP_CONTROL`) |
+| Depth clamp (`device.has_depth_clamp`) | ✅ | ✅ (`depthClamp`) | ✅ | ✅ (`DEPTH_CLIP_CONTROL`) |
 | [Depth bounds test](#depth-bounds) (`device.has_depth_bounds`) | ✅ (where `DepthBoundsTestSupported`) | ✅ (`depthBounds`) | ❌ | ❌ |
 | [Multiview](#multiview) (`device.max_views`) | ✅ (view instancing, 4 views) | ✅ (`multiview`) | ✅ (vertex amplification, up to 8) | ✅ (`MULTIVIEW`; over Vulkan the view index is read in the vertex shader only) |
 | [Tessellation](#tessellation) (`device.has_tessellation`) | ✅ | ✅ (`tessellationShader`) | ❌ | ❌ |
-| [Occlusion queries](#occlusion-and-pipeline-statistics-queries) (`device.has_occlusion_queries`) | ✅ | ✅ | ❌ | ❌ |
+| [Occlusion queries](#occlusion-and-pipeline-statistics-queries) (`device.has_occlusion_queries`) | ✅ | ✅ | ✅ | ❌ |
 | [Pipeline statistics queries](#occlusion-and-pipeline-statistics-queries) (`device.has_pipeline_statistics`) | ✅ | ✅ (`pipelineStatisticsQuery`) | ❌ | ❌ |
 | Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) | ❌ |
 | [Variable rate shading](#variable-rate-shading) | ✅ (tier 1; images on tier 2) | ✅ (`VK_KHR_fragment_shading_rate`) | ❌ | ❌ |
 | [Fragment density maps](#foveated-rendering-density-maps) (`device.has_density_map`) | ❌ | ✅ (`VK_EXT_fragment_density_map`) | ❌ | ❌ |
+| [Frame pacing](#frame-pacing) (`device.has_frame_pacing`) | ✅ | ✅ (`VK_KHR_present_wait`) | ❌ | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
 | Per-pipeline bindless | ✅ | ✅ | ✅ | ❌ |
 | `DescriptorHeap` (SM 6.6) | ✅ (binding tier 3) | ✅ (`VK_EXT_mutable_descriptor_type`) | ✅ (tier 2 argument buffers) | ❌ |
@@ -1193,7 +1194,7 @@ rasterizer.draw(num_vertices=36, num_instances=10)
   nothing on targets of one sample. Every backend has it.
 * `depth_clamp=True`: fragments nearer than the near plane or farther than the far plane are
   drawn, at depth 0 or 1, instead of clipped (shadow maps: casters behind the light's near plane
-  still cast). `NotImplementedError` without `device.has_depth_clamp` (Metal).
+  still cast). `NotImplementedError` without `device.has_depth_clamp`.
 * `depth_bounds=True`: the [depth bounds test](#depth-bounds).
 * `hs=` and `ds=` beside `vs` and `ps` make a [tessellation](#tessellation) pipeline.
 * `views=N`: [multiview](#multiview).
@@ -1354,19 +1355,23 @@ commands.end_render()
   addressing, no anisotropy, no comparison), which puts the regions back where they belong. It
   cannot be copied, read back, presented or bound as a UAV.
 * Densities are a hint: a device rounds them to what it can do.
+* In a [multiview](#multiview) pass a map of one layer gives its densities to every view, and
+  `DensityMap(width, height, slices=views)` has a layer for each: every eye is sharp around its
+  own centre. `upload_densities` takes the layers one after the other.
 * An OpenXR runtime that foveates a swapchain (`XR_FB_foveation`) hands out the density map of
   each image (`XrSwapchainImageFoveationVulkanFB`): `DensityMap.adopt(image, width, height)`
-  wraps that `VkImage` (an int), and passes take it like a map of your own. It stays the
+  wraps that `VkImage` (an int; `slices=2` for a stereo swapchain of two layers), and passes take it like a map of your own. It stays the
   runtime's: it is never written or copied here, and it rests in
   `FRAGMENT_DENSITY_MAP_OPTIMAL_EXT`. The colour images of such a swapchain are adopted
   subsampled when the runtime created them so.
 
-In Rust: `Device::density_map_limits`, `create_density_map`, `adopt_density_map`, `upload_densities`,
+In Rust: `Device::density_map_limits`, `create_density_map`, `adopt_density_map` (both with an `_array`
+twin for several layers), `upload_densities`,
 `CommandList::set_density_map`, `RasterizerDesc::density_map`, `TextureDesc::subsampled` and
 `SamplerDesc::subsampled`; a device adopted from another Vulkan application says it enabled the
 extension with `NATIVE_VULKAN_FRAGMENT_DENSITY_MAP` (and `..._PLAIN_TARGETS`). In C:
 `compushady_device_density_map_limits`, `compushady_device_create_density_map`,
-`compushady_device_adopt_density_map`,
+`compushady_device_adopt_density_map` (and their `_array` twins),
 `compushady_device_upload_densities`, `compushady_command_list_set_density_map`, `density_map`
 in `CompushadyRasterizerDesc2`, `COMPUSHADY_RESOURCE_SUBSAMPLED` and
 `compushady_device_create_sampler3` with `COMPUSHADY_SAMPLER_SUBSAMPLED`.
@@ -1405,8 +1410,9 @@ samples = struct.unpack("<Q", results.readback(8))[0]    # 0: nothing of the box
 * `resolve_queries(queries, range, buffer, offset=0)` goes outside render passes, on a main
   list, with `offset` a multiple of 8 and `queries.result_size` bytes a query. Every query of
   the range was ended in the same list or in one already submitted (`ValueError` otherwise).
-* D3D12 and Vulkan only (`device.has_occlusion_queries`, `device.has_pipeline_statistics`;
-  `NotImplementedError` otherwise), and not in [multiview](#multiview) passes
+* Occlusion queries are there on D3D12, Vulkan and Metal (`device.has_occlusion_queries`),
+  pipeline statistics on D3D12 and Vulkan (`device.has_pipeline_statistics`;
+  `NotImplementedError` otherwise), and neither in [multiview](#multiview) passes
   (`NotImplementedError`).
 
 In Rust: `Device::create_queries(QueryKind::Occlusion, count)`, `CommandList::begin_query`,
@@ -2115,6 +2121,34 @@ In Rust this is `SwapchainDesc::present_mode` (a `PresentMode`), `Device::surfac
 and `Swapchain::present_mode`, with the same on `WindowDesc` and `Window`; in C
 `compushady_device_create_swapchain3`, `compushady_device_surface_present_modes`,
 `compushady_swapchain_present_mode` and `compushady_utils_app_create_window2`.
+
+#### Frame pacing
+
+A loop that only calls `present()` with vsync runs ahead of the display until every buffer
+of the swapchain is queued: what it draws now is seen several refreshes later. With a
+`frame_latency` the swapchain says when it wants the next frame:
+
+```python
+swapchain = Swapchain(window_handle, B8G8R8A8_UNORM, frame_latency=1)
+while running:
+    swapchain.wait_frame()      # fewer than 1 presented frame still waits for the display
+    read_input()                # as late as possible
+    draw(texture)
+    swapchain.present(texture)
+```
+
+`frame_latency` is 1 to 16: 1 has the least latency, 2 lets the GPU draw a frame while the CPU
+prepares the next one. `wait_frame(timeout=1.0)` is `False` when the time passed first (a
+minimized window may show nothing for long), and once it was `True` it stays so until the next
+present. D3D12 does it with a waitable swapchain, Vulkan with `VK_KHR_present_id` and
+`VK_KHR_present_wait`; elsewhere (`device.has_frame_pacing` is `False`) a `frame_latency` is a
+`NotImplementedError`. Windows of `compushady.utils.App` take `frame_latency` in
+`create_window()` and have `wait_frame()`.
+
+In Rust: `SwapchainDesc::frame_latency`, `Swapchain::wait_frame`, `Capabilities::frame_pacing`
+and `WindowDesc::frame_latency`; in C `compushady_device_create_swapchain4`,
+`compushady_swapchain_wait_frame`, `compushady_device_has_frame_pacing`,
+`compushady_utils_app_create_window3` and `compushady_utils_window_wait_frame`.
 
 #### HDR and colour spaces
 

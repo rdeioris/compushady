@@ -77,7 +77,7 @@ pub use heap::{DescriptorHeap, DescriptorHeapDesc};
 pub use layout::SubresourceLayout;
 pub use lost::{DeviceLostReport, LostCandidate};
 pub use native::{
-    NATIVE_BACKEND_D3D12, NATIVE_BACKEND_METAL, NATIVE_BACKEND_VULKAN, NATIVE_STATE_COMMON, NATIVE_STATE_DENSITY_MAP, NATIVE_STATE_DEPTH_WRITE, NATIVE_STATE_RENDER_TARGET, NATIVE_VERSION, NATIVE_VULKAN_DYNAMIC_RENDERING, NATIVE_VULKAN_FRAGMENT_DENSITY_MAP, NATIVE_VULKAN_FRAGMENT_DENSITY_MAP_PLAIN_TARGETS, NATIVE_VULKAN_MULTIVIEW,
+    NATIVE_BACKEND_D3D12, NATIVE_BACKEND_METAL, NATIVE_BACKEND_VULKAN, NATIVE_STATE_COMMON, NATIVE_STATE_DENSITY_MAP, NATIVE_STATE_DEPTH_WRITE, NATIVE_STATE_RENDER_TARGET, NATIVE_VERSION, NATIVE_VULKAN_DYNAMIC_RENDERING, NATIVE_VULKAN_FRAGMENT_DENSITY_MAP, NATIVE_VULKAN_FRAGMENT_DENSITY_MAP_PLAIN_TARGETS, NATIVE_VULKAN_PRESENT_WAIT, NATIVE_VULKAN_MULTIVIEW,
     NATIVE_VULKAN_TIMELINE_SEMAPHORE, NativeDevice, NativeLock, NativeResource,
 };
 #[cfg_attr(not(any(feature = "vulkan", test)), allow(unused_imports))]
@@ -1006,6 +1006,14 @@ impl Device {
         if desc.format.pixel_size().is_none() {
             return Err(Error::Value("invalid pixel format".into()));
         }
+        if let Some(n) = desc.frame_latency {
+            if !(1..=16).contains(&n) {
+                return Err(Error::Value(format!("a frame latency of {n}: 1 to 16 frames")));
+            }
+            if !self.capabilities().frame_pacing {
+                return Err(Error::Unsupported(format!("frame pacing on this {} device (Capabilities::frame_pacing)", self.backend().name())));
+            }
+        }
         Ok(Swapchain { inner: self.observe(unsafe { self.inner.create_swapchain(display, window, &desc) })?, device: self.clone(), images: Mutex::default() })
     }
 
@@ -1151,6 +1159,17 @@ impl Swapchain {
         let presented = self.device.observe(self.inner.present_acquired());
         images.acquired = None;
         presented
+    }
+
+    /// Wait until the swapchain wants the next frame: until fewer than
+    /// [`SwapchainDesc::frame_latency`] presented frames are still on their way to the display.
+    /// Call it once a frame, before reading the input and recording. `false` when `timeout`
+    /// passed first (a minimized or covered window may show nothing for long: go on, or try
+    /// again). Once it returned `true` it does so at once until the next present.
+    /// `Error::Value` for a swapchain without a frame latency.
+    pub fn wait_frame(&self, timeout: std::time::Duration) -> Result<bool> {
+        self.device.alive()?;
+        self.device.observe(self.inner.wait_frame(timeout))
     }
 
     /// The images no longer have the window's size: drop their textures and acquire again
