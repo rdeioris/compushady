@@ -452,16 +452,18 @@ fn three_deep_replays() {
         list.dispatch(&c, 64, 1, 1, &[]).unwrap();
         let recorded = list.finish().unwrap();
         let fences: Vec<Fence> = (0..3).map(|_| device.submit_recorded(&recorded).unwrap()).collect();
+        // Asked after the third submission: if the first still runs, it ran during all of them.
+        let overlapped = !fences[0].is_done();
         fences.last().unwrap().wait().unwrap();
-        // With every native copy busy, the third submission replays. D3D12 GPU-based validation
-        // can finish the 50 ms submissions before the next one is made, leaving a copy free:
-        // fewer replays then, never more.
+        // With every native copy busy, the third submission replays. Where the first finished
+        // before the third was made (a busy CPU, D3D12 GPU-based validation) a copy was free:
+        // fewer replays then, never more. Metal and wgpu replay either way.
         let replays = 3u64.saturating_sub(native_copies(&device));
-        let gbv = device.backend() == BackendKind::D3D12 && std::env::var("COMPUSHADY_SYNC_VALIDATION").as_deref() == Ok("1") && std::env::var("COMPUSHADY_TEST_DEBUG").as_deref() == Ok("1");
-        if gbv {
-            assert!(recorded.debug_replays() <= replays, "{:?}", device.backend());
-        } else {
+        if overlapped || native_copies(&device) == 0 {
             assert_eq!(recorded.debug_replays(), replays, "{:?}", device.backend());
+        } else {
+            println!("{:?}: the first submission finished before the third was made", device.backend());
+            assert!(recorded.debug_replays() <= replays, "{:?}", device.backend());
         }
         assert_eq!(recorded.debug_submit_count() + recorded.debug_replays(), 3, "{:?}", device.backend());
         // The same work as three one-shot lists.
