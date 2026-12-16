@@ -317,18 +317,23 @@ set -e
 mkdir -p {remote}
 cd {remote}
 {clone}
+# Clang, as Microsoft builds it: the image's GCC 14 miscompiles DXC (2026-12-16, v1.9.2609:
+# Texture2D<float4> declared as u32 in DXIL, so every Sample failed validation). The
+# container runs as root to install it, then gives the files back.
 cat > build.sh <<'BUILD'
 set -e
 cd /work
-cmake -S src -B build {options} > configure.log 2>&1 || {{ tail -40 configure.log; exit 1; }}
-make -C build -j{jobs} {targets} > make.log 2>&1 || {{ grep -m5 -A5 " error" make.log; tail -20 make.log; exit 1; }}
+dnf install -y -q clang lld > dnf.log 2>&1 || {{ tail -20 dnf.log; exit 1; }}
+cmake -S src -B build-clang {options} -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DLLVM_USE_LINKER=lld > configure.log 2>&1 || {{ tail -40 configure.log; exit 1; }}
+make -C build-clang -j{jobs} {targets} > make.log 2>&1 || {{ grep -m5 -A5 " error" make.log; tail -20 make.log; exit 1; }}
 rm -rf out && mkdir out
-for lib in {libs}; do strip -o out/$lib build/lib/$lib; done
+for lib in {libs}; do strip -o out/$lib build-clang/lib/$lib; done
 cp src/LICENSE.TXT out/LICENSE-LLVM.txt
 cp src/ThirdPartyNotices.txt out/LICENSE-ThirdPartyNotices.txt
 echo {tag} > out/VERSION
+chown -R "$OWNER" /work
 BUILD
-docker run --rm --user "$(id -u):$(id -g)" -e HOME=/work -v "$PWD:/work" {image} bash /work/build.sh
+docker run --rm -e OWNER="$(id -u):$(id -g)" -v "$PWD:/work" {image} bash /work/build.sh
 ls -la out
 """.format(remote=remote, tag=VERSION, image=image, jobs=linux_conf(config, name, "dxc_jobs"),
            targets=" ".join(DXC_TARGETS), libs=" ".join(DXC_LIBS), options=DXC_CMAKE_OPTIONS,
