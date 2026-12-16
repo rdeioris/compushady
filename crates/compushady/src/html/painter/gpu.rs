@@ -77,6 +77,7 @@ fn ps(in: Varyings) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// The page shader; `page_wgsl` puts in how the instance reaches the pixels.
 const PAGE_WGSL: &str = r#"
 struct Push {
     target_size: vec2<f32>,
@@ -126,12 +127,7 @@ fn mask_coverage(texel: vec2<i32>, even_odd: f32) -> f32 {
     return min(abs(acc), 1.0);
 }
 
-struct Varyings {
-    @builtin(position) position: vec4<f32>,
-    @location(0) local: vec2<f32>,
-    @location(1) @interpolate(flat) index: u32,
-}
-
+/*VARYINGS*/
 // Pixels per unit of the instance's own space.
 fn scale_of(i: Instance) -> f32 {
     return sqrt(abs(i.lin.x * i.lin.w - i.lin.y * i.lin.z));
@@ -153,8 +149,7 @@ fn vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32
     var out: Varyings;
     out.position = vec4<f32>(2.0 * p.x / push.target_size.x - 1.0, 1.0 - 2.0 * p.y / push.target_size.y, 0.0, 1.0);
     out.local = local;
-    out.index = index;
-    return out;
+/*VS_OUT*/    return out;
 }
 
 // Signed distance to a rounded rectangle centred on the origin; radii: top left, top right,
@@ -324,8 +319,7 @@ fn shadow_coverage(at: u32, mode: f32, p: vec2<f32>, scale: f32) -> f32 {
 
 @fragment
 fn ps(in: Varyings) -> @location(0) vec4<f32> {
-    let i = instance_at(in.index);
-    let page = in.position.xy - push.origin;
+/*PS_INSTANCE*/    let page = in.position.xy - push.origin;
     var coverage = 1.0;
     if (i.misc.w > 3.5) {
         coverage = 1.0;
@@ -371,6 +365,83 @@ fn ps(in: Varyings) -> @location(0) vec4<f32> {
     return color;
 }
 "#;
+
+/// Varyings, the lines of `vs` that fill them, and how `ps` gets its instance.
+struct PageVariant {
+    varyings: &'static str,
+    vs_out: &'static str,
+    ps_instance: &'static str,
+}
+
+/// Each pixel loads its instance from the storage buffer.
+const STORAGE_INSTANCE: PageVariant = PageVariant {
+    varyings: r#"struct Varyings {
+    @builtin(position) position: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) @interpolate(flat) index: u32,
+}
+"#,
+    vs_out: "    out.index = index;\n",
+    ps_instance: "    let i = instance_at(in.index);\n",
+};
+
+/// The instance is read once per vertex and handed to its pixels unchanged.
+const FLAT_INSTANCE: PageVariant = PageVariant {
+    varyings: r#"// The instance is read once per vertex and handed to its pixels unchanged.
+struct Varyings {
+    @builtin(position) position: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) @interpolate(flat) rect: vec4<f32>,
+    @location(2) @interpolate(flat) radii: vec4<f32>,
+    @location(3) @interpolate(flat) lin: vec4<f32>,
+    @location(4) @interpolate(flat) misc: vec4<f32>,
+    @location(5) @interpolate(flat) color: vec4<f32>,
+    @location(6) @interpolate(flat) clip: vec4<f32>,
+    @location(7) @interpolate(flat) mask: vec4<f32>,
+    @location(8) @interpolate(flat) refs: vec4<f32>,
+}
+"#,
+    vs_out: r#"    out.rect = i.rect;
+    out.radii = i.radii;
+    out.lin = i.lin;
+    out.misc = i.misc;
+    out.color = i.color;
+    out.clip = i.clip;
+    out.mask = i.mask;
+    out.refs = i.refs;
+"#,
+    ps_instance: "    let i = Instance(in.rect, in.radii, in.lin, in.misc, in.color, in.clip, in.mask, in.refs);\n",
+};
+
+/// The page shader, with the instance as flat varyings or loaded per pixel.
+fn page_wgsl(flat: bool) -> String {
+    let v = if flat { &FLAT_INSTANCE } else { &STORAGE_INSTANCE };
+    PAGE_WGSL
+        .replace("/*VARYINGS*/", v.varyings)
+        .replace("/*VS_OUT*/", v.vs_out)
+        .replace("/*PS_INSTANCE*/", v.ps_instance)
+}
+
+/// Qualcomm's vendor id (Adreno).
+const QUALCOMM: u32 = 0x5143;
+
+/// Whether the page shader takes the instance as flat varyings. Measured on the Quest 2
+/// (Adreno 650, Vulkan, 72 Hz): the page pass takes 4.2 -> 2.5 ms at 1920 x 1080 and
+/// 10.5 -> 6.2 ms at 3840 x 2160 with them; Metal (M2 Pro), Vulkan and wgpu (RX 6650 XT) are
+/// 18-50 % slower with them. Other mobile GPUs were not measured. `forced` is
+/// COMPUSHADY_HTML_FLAT (1 or 0), to measure or test either shader on any device.
+fn flat_varyings(vendor_id: u32, forced: Option<bool>) -> bool {
+    forced.unwrap_or(vendor_id == QUALCOMM)
+}
+
+/// COMPUSHADY_HTML_FLAT=1 or 0; any other value is ignored.
+fn flat_override() -> Option<bool> {
+    match std::env::var("COMPUSHADY_HTML_FLAT").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    }
+}
 
 pub(crate) struct Gpu {
     device: Device,
@@ -422,13 +493,14 @@ fn buffers(
     Ok((gpu, staging))
 }
 
-/// The two stages of the mask shader, then the two of the page shader.
-fn make_shaders() -> [Shader; 4] {
+/// The two stages of the mask shader, then the two of the page shader (see `page_wgsl`).
+fn make_shaders(flat: bool) -> [Shader; 4] {
+    let page = page_wgsl(flat);
     [
         shaders::wgsl(MASK_WGSL, "vs"),
         shaders::wgsl(MASK_WGSL, "ps"),
-        shaders::wgsl(PAGE_WGSL, "vs"),
-        shaders::wgsl(PAGE_WGSL, "ps"),
+        shaders::wgsl(page.as_str(), "vs"),
+        shaders::wgsl(page, "ps"),
     ]
 }
 
@@ -509,7 +581,7 @@ impl Gpu {
         let capacity = 256 * INSTANCE_FLOATS / 4;
         let (data, data_staging) = buffers(device, 4, capacity)?;
         let (segments, segment_staging) = buffers(device, SEGMENT_FLOATS, 4096)?;
-        let shaders = make_shaders();
+        let shaders = make_shaders(flat_varyings(device.info().vendor_id, flat_override()));
         let mask_pipeline = mask_pipeline(device, &shaders, mask_format, &segments)?;
         Ok(Self {
             device: device.clone(),
@@ -868,7 +940,12 @@ mod tests {
         } else {
             println!("the_shaders_compile: no DXC library, DXIL skipped");
         }
-        for (source, name) in [(MASK_WGSL, "mask"), (PAGE_WGSL, "page")] {
+        let sources = [
+            (MASK_WGSL.to_string(), "mask"),
+            (page_wgsl(false), "page"),
+            (page_wgsl(true), "flat page"),
+        ];
+        for (source, name) in &sources {
             for entry in ["vs", "ps"] {
                 for &target in &targets {
                     let blob = shaders::compile_wgsl(source, entry, target)
@@ -878,5 +955,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Adreno takes the flat varyings, other vendors the storage loads; COMPUSHADY_HTML_FLAT
+    /// (passed in as a value) overrides both ways.
+    #[test]
+    fn the_page_shader_is_chosen_by_vendor() {
+        assert!(flat_varyings(0x5143, None));
+        assert!(!flat_varyings(0x1002, None));
+        assert!(!flat_varyings(0x5143, Some(false)));
+        assert!(flat_varyings(0x1002, Some(true)));
+        assert!(!page_wgsl(false).contains("/*"));
+        assert!(!page_wgsl(true).contains("/*"));
     }
 }
