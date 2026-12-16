@@ -1797,7 +1797,13 @@ impl VulkanDevice {
             let mut rendering_features = vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
             let mut astc_hdr_features = vk::PhysicalDeviceTextureCompressionASTCHDRFeaturesEXT::default().texture_compression_astc_hdr(true);
             let mut ycbcr_features = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default().sampler_ycbcr_conversion(true);
-            let mut portability_features = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default().image_view_format_reinterpretation(true);
+            // All the device has: what it lacks of plain Vulkan is the rest (multisampled arrays,
+            // NV12's plane views, comparison samplers in descriptors...).
+            let mut portability_features = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
+            if c.portability {
+                i.get_physical_device_features2(self.physical, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut portability_features));
+                portability_features.p_next = std::ptr::null_mut();
+            }
             let mut float16_features = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
             let mut storage16_features = vk::PhysicalDevice16BitStorageFeatures::default()
                 .storage_buffer16_bit_access(true)
@@ -1860,8 +1866,7 @@ impl VulkanDevice {
             if c.multiview {
                 features2 = features2.push_next(&mut multiview_features);
             }
-            let reinterpretation_on = c.portability && c.view_reinterpretation;
-            if reinterpretation_on {
+            if c.portability {
                 features2 = features2.push_next(&mut portability_features);
             }
             if c.shader_16bit {
@@ -1875,7 +1880,7 @@ impl VulkanDevice {
             }
             let extensions: Vec<*const std::ffi::c_char> = c.extensions.iter().map(|e| e.as_ptr()).collect();
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if c.bindless || c.timeline || c.raytracing || c.mesh || c.dynamic_rendering || c.astc_hdr || c.ycbcr || c.multiview || reinterpretation_on || c.shader_16bit || c.fault || c.int64_atomics || c.shading_rate || c.density_map || c.present_wait {
+            if c.bindless || c.timeline || c.raytracing || c.mesh || c.dynamic_rendering || c.astc_hdr || c.ycbcr || c.multiview || c.portability || c.shader_16bit || c.fault || c.int64_atomics || c.shading_rate || c.density_map || c.present_wait {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
