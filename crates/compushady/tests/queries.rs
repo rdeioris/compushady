@@ -213,3 +213,85 @@ fn query_misuse_is_refused() {
         debug_common::clean(&device);
     }
 }
+
+/// A triangle over both views of a multiview pass, at a depth of its own in each.
+const VIEWS: &str = r#"
+struct Push { float4 depth; float4 pad; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+float4 vs(uint id : SV_VertexID, uint view : SV_ViewID) : SV_Position
+{
+    float2 whole[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    return float4(whole[id], view == 0 ? push.depth.x : push.depth.y, 1);
+}
+float4 ps() : SV_Target0 { return 1; }
+"#;
+
+/// A query of a pass with two views takes two indices, and their sum counts both views. The
+/// indices of one that hid everything hold 0, whatever they held before.
+#[test]
+fn queries_count_every_view() {
+    // And the render pass objects of devices without VK_KHR_dynamic_rendering (the Quest).
+    let fallbacks: Vec<Device> = devices().iter().filter_map(|d| d.debug_render_pass_fallback()).collect();
+    for device in devices().into_iter().chain(fallbacks) {
+        let backend = device.backend();
+        let caps = device.capabilities();
+        if !caps.occlusion_queries || caps.max_views < 2 || !shaders::dxc::available() {
+            continue;
+        }
+        let (vs, ps) = (shaders::hlsl(VIEWS, "vs", "vs_6_1"), shaders::hlsl(VIEWS, "ps", "ps_6_1"));
+        let pipeline = device
+            .create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], dsv_format: Some(D32), cull: CullMode::None, push_size: 32, views: 2, ..Default::default() })
+            .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+        let colour = device.create_texture(TextureDesc::d2(SIZE, SIZE, RGBA).with_slices(2)).unwrap();
+        let depth = device.create_texture(TextureDesc::d2(SIZE, SIZE, D32).with_slices(2)).unwrap();
+        let readback = device.create_buffer(BufferDesc { size: 1024, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let q = device.create_queries(QueryKind::Occlusion, 8).unwrap();
+        let statistics = caps.pipeline_statistics.then(|| device.create_queries(QueryKind::PipelineStatistics, 2).unwrap());
+        let push = |a: f32, b: f32| [a, b, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        for _ in 0..2 {
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc {
+                color: &[ColorTarget::new(&colour, Load::Clear([0.0; 4]), true)],
+                depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), true)),
+            })
+            .unwrap();
+            assert!(value(list.begin_query(&q, 7)), "{backend:?}: one query left for two views");
+            // Seen in both views, in the second alone, in none.
+            for (i, depths) in [(0, (0.5, 0.5)), (2, (0.75, 0.25)), (4, (0.9, 0.9))] {
+                list.begin_query(&q, i).unwrap();
+                if let (0, Some(s)) = (i, &statistics) {
+                    list.begin_query(s, 0).unwrap();
+                }
+                list.draw(&pipeline, 3, 1, 0, 0, &push(depths.0, depths.1)).unwrap();
+                list.end_query(&q, i).unwrap();
+                if let (0, Some(s)) = (i, &statistics) {
+                    list.end_query(s, 0).unwrap();
+                }
+            }
+            assert!(value(list.begin_query(&q, 5)), "{backend:?}: the second view's query of 4");
+            list.end_render().unwrap();
+            assert!(value(list.resolve_queries(&q, 0..7, &readback, 0)), "{backend:?}: query 6 unwritten");
+            list.resolve_queries(&q, 0..6, &readback, 0).unwrap();
+            if let Some(s) = &statistics {
+                list.resolve_queries(s, 0..2, &readback, 64).unwrap();
+            }
+            device.submit(list).unwrap().wait().unwrap();
+            let got: Vec<u64> = readback.readback(48, 0).unwrap().chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            println!("{backend:?}: {got:?}");
+            let sums: Vec<u64> = got.chunks(2).map(|v| v[0] + v[1]).collect();
+            if sums[0] == 2 * PIXELS {
+                assert_eq!(sums, [2 * PIXELS, PIXELS, 0], "{backend:?}: {got:?}");
+            } else {
+                // Not counted precisely: "some or none".
+                assert!(sums[0] > 0 && sums[1] > 0 && sums[2] == 0, "{backend:?}: {got:?}");
+            }
+            if statistics.is_some() {
+                let bytes = readback.readback(2 * PipelineStatistics::SIZE, 64).unwrap();
+                let each = [0, PipelineStatistics::SIZE as usize].map(|at| PipelineStatistics::from_bytes(&bytes[at..]).unwrap());
+                println!("{backend:?}: {each:?}");
+                assert!(each[0].pixel_invocations + each[1].pixel_invocations >= 2 * PIXELS, "{backend:?}: {each:?}");
+            }
+        }
+        debug_common::clean(&device);
+    }
+}

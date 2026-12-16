@@ -2008,7 +2008,9 @@ impl CommandList {
         let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, samples: pass.samples, views: pass.views, shading_rate: pass.shading_rate_image.as_ref(), density_map: pass.density_map.as_ref(), untracked: pass.untracked };
         for c in &pass.commands {
             if let PassCommand::BeginQuery { queries, index } = c {
-                self.inner.record(Op::ResetQuery { queries: &**queries, index: *index })?;
+                for view in 0..pass.views.max(1) {
+                    self.inner.record(Op::ResetQuery { queries: &**queries, index: *index + view })?;
+                }
             }
         }
         self.inner.record(Op::BeginRender { pass: &rp })?;
@@ -2087,7 +2089,12 @@ impl CommandList {
 
     /// Count the following draws of the open render pass into query `index` of `queries`,
     /// until [`end_query`](Self::end_query). One query of a kind is open at a time, and a
-    /// query is begun once in a pass. Not in multiview passes (`Error::Unsupported`).
+    /// query is begun once in a pass.
+    ///
+    /// In a multiview pass of `n` views the query takes `n` indices, `index..index + n`: their
+    /// results add up to the count over every view. How the count is spread over them is the
+    /// device's choice (Vulkan may give each view its own, D3D12 and Metal count in the first),
+    /// so resolve them all and add them.
     pub fn begin_query(&mut self, queries: &crate::Queries, index: u32) -> Result<()> {
         let result = self.begin_query_now(queries, index);
         self.logged(result, || LoggedOp::BeginQuery { queries: queries.clone(), index })
@@ -2101,23 +2108,25 @@ impl CommandList {
         }
         let (key, kind) = (queries.written.key(), queries.kind());
         let pass = self.open_pass("begin_query")?;
-        if pass.views > 1 {
-            return Err(Error::Unsupported("queries in a multiview render pass".into()));
+        let views = pass.views.max(1);
+        if views > queries.count() - index {
+            return Err(Error::Value(format!("query {index} in a pass of {views} views takes as many queries, past the {} there are", queries.count())));
         }
         if pass.queries_open.iter().any(|(_, _, k)| *k == kind) {
             return Err(Error::Value(format!("a {kind:?} query is already open: one at a time")));
         }
-        if pass.queries_begun.contains(&(key, index)) {
-            return Err(Error::Value(format!("query {index} was already begun in this render pass")));
+        if let Some(i) = (index..index + views).find(|i| pass.queries_begun.contains(&(key, *i))) {
+            return Err(Error::Value(format!("query {i} was already begun in this render pass")));
         }
         pass.queries_open.push((key, index, kind));
-        pass.queries_begun.push((key, index));
+        pass.queries_begun.extend((index..index + views).map(|i| (key, i)));
         pass.commands.push(PassCommand::BeginQuery { queries: queries.inner.clone(), index });
         self.list_queries(queries);
         Ok(())
     }
 
-    /// Stop counting into query `index` of `queries` (open in this render pass).
+    /// Stop counting into query `index` of `queries` (open in this render pass). In a multiview
+    /// pass the queries of the other views are written too (see [`begin_query`](Self::begin_query)).
     pub fn end_query(&mut self, queries: &crate::Queries, index: u32) -> Result<()> {
         let result = self.end_query_now(queries, index);
         self.logged(result, || LoggedOp::EndQuery { queries: queries.clone(), index })
@@ -2131,8 +2140,9 @@ impl CommandList {
             return Err(Error::Value(format!("end_query of query {index}, which is not open in this render pass")));
         };
         pass.queries_open.remove(open);
-        pass.commands.push(PassCommand::EndQuery { queries: queries.inner.clone(), index });
-        self.list_queries(queries).local[index as usize] = Slot::Written;
+        let views = pass.views.max(1);
+        pass.commands.push(PassCommand::EndQuery { queries: queries.inner.clone(), index, views });
+        self.list_queries(queries).local[index as usize..(index + views) as usize].fill(Slot::Written);
         Ok(())
     }
 

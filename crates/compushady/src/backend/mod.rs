@@ -666,9 +666,11 @@ pub enum Op<'a> {
     /// which it cannot do inside a pass).
     ResetQuery { queries: &'a dyn QueriesImpl, index: u32 },
     /// Inside a pass: start and stop counting into query `index` (the core checked the index,
-    /// that one query of a kind is open at a time, and that the pass has one view).
+    /// and that one query of a kind is open at a time). In a pass of several views the query
+    /// takes `views` indices from `index`, all reset before the pass, whose results add up to
+    /// the count: where the API writes the first one only, `EndQuery` leaves 0 in the others.
     BeginQuery { queries: &'a dyn QueriesImpl, index: u32 },
-    EndQuery { queries: &'a dyn QueriesImpl, index: u32 },
+    EndQuery { queries: &'a dyn QueriesImpl, index: u32, views: u32 },
     /// Outside a pass: the results of `count` written queries from `first` into `dst` at
     /// `offset`, `QueryKind::result_size` bytes each.
     ResolveQueries { queries: &'a dyn QueriesImpl, first: u32, count: u32, dst: &'a dyn ResourceImpl, offset: u64 },

@@ -2539,8 +2539,9 @@ class CommandList:
     def begin_query(self, queries, index):
         """Count the following draws of the open render pass into query ``index`` of
         ``queries`` (``Device.create_queries``), until ``end_query``. One query of a kind is
-        open at a time, and a query is begun once in a pass. Not in multiview passes
-        (NotImplementedError)."""
+        open at a time, and a query is begun once in a pass. In a multiview pass of n views the
+        query takes n indices from ``index``, whose results add up to the count over every view:
+        resolve them all and add them."""
         self.handle.begin_query(queries, index)
 
     def end_query(self, queries, index):

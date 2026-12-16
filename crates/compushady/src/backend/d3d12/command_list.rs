@@ -1413,9 +1413,16 @@ impl CommandListImpl for D3d12CommandList {
                 let q = queries(q)?;
                 unsafe { self.list()?.BeginQuery(&q.heap, q.query_type(), index) };
             }
-            Op::EndQuery { queries: q, index } => {
+            Op::EndQuery { queries: q, index, views } => {
                 let q = queries(q)?;
                 unsafe { self.list()?.EndQuery(&q.heap, q.query_type(), index) };
+                // The query counted every view: nothing for the others.
+                for i in index + 1..index + views {
+                    unsafe {
+                        self.list()?.BeginQuery(&q.heap, q.query_type(), i);
+                        self.list()?.EndQuery(&q.heap, q.query_type(), i);
+                    }
+                }
             }
             Op::ResolveQueries { queries: q, first, count, dst, offset } => {
                 let q = queries(q)?;

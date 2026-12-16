@@ -750,7 +750,8 @@ impl CommandListImpl for VulkanCommandList {
                 let flags = if q.precise && q.kind == crate::QueryKind::Occlusion { vk::QueryControlFlags::PRECISE } else { vk::QueryControlFlags::empty() };
                 unsafe { self.logical.device.cmd_begin_query(cmd, q.pool, index, flags) };
             }
-            Op::EndQuery { queries: q, index } => {
+            // Vulkan itself writes one query a view of a multiview pass.
+            Op::EndQuery { queries: q, index, .. } => {
                 let q = queries(q)?;
                 unsafe { self.logical.device.cmd_end_query(cmd, q.pool, index) };
             }

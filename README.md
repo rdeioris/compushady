@@ -88,7 +88,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) | ❌ |
 | [Variable rate shading](#variable-rate-shading) | ✅ (tier 1; images on tier 2) | ✅ (`VK_KHR_fragment_shading_rate`) | ❌ | ❌ |
 | [Fragment density maps](#foveated-rendering-density-maps) (`device.has_density_map`) | ❌ | ✅ (`VK_EXT_fragment_density_map`) | ❌ | ❌ |
-| [Frame pacing](#frame-pacing) (`device.has_frame_pacing`) | ✅ | ✅ (`VK_KHR_present_wait`) | ❌ | ❌ |
+| [Frame pacing](#frame-pacing) (`device.has_frame_pacing`) | ✅ | ✅ (`VK_KHR_present_wait`) | ✅ | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
 | [H.264 video encoding and decoding](#video-encoding-and-decoding) | ✅ | ✅ (`COMPUSHADY_VIDEO=1`) | ✅ | ❌ |
 | [Cluster acceleration structures](#cluster-acceleration-structures) (`device.has_cluster_acceleration`) | ❌ | ✅ (`VK_NV_cluster_acceleration_structure`) | ❌ | ❌ |
@@ -1309,9 +1309,11 @@ D3D12 (view instancing), Vulkan (`multiview`), Metal (vertex amplification) and 
 wgpu over Vulkan refuses a pixel shader that reads the view index itself
 (`NotImplementedError`): read it in the vertex shader and pass it on as a flat
 (`nointerpolation`) output, which works everywhere. A pass on array targets needs a pipeline
-of as many views, and queries are refused in multiview passes. In Rust: `RasterizerDesc::views`
-and `Capabilities::max_views`; in C: `views` in `CompushadyRasterizerDesc2` and
-`compushady_device_max_views`.
+of as many views. A [query](#occlusion-and-pipeline-statistics-queries) begun in a pass of `n`
+views takes `n` indices, and their results add up to the count over every view (how it is
+spread over them is the device's choice): resolve them all and add them. In Rust:
+`RasterizerDesc::views` and `Capabilities::max_views`; in C: `views` in
+`CompushadyRasterizerDesc2` and `compushady_device_max_views`.
 
 #### Foveated rendering: density maps
 
@@ -2241,7 +2243,7 @@ while running:
 prepares the next one. `wait_frame(timeout=1.0)` is `False` when the time passed first (a
 minimized window may show nothing for long), and once it was `True` it stays so until the next
 present. D3D12 does it with a waitable swapchain, Vulkan with `VK_KHR_present_id` and
-`VK_KHR_present_wait`; elsewhere (`device.has_frame_pacing` is `False`) a `frame_latency` is a
+`VK_KHR_present_wait`, Metal by hearing of each drawable shown; elsewhere (`device.has_frame_pacing` is `False`) a `frame_latency` is a
 `NotImplementedError`. Windows of `compushady.utils.App` take `frame_latency` in
 `create_window()` and have `wait_frame()`.
 

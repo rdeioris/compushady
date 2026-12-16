@@ -978,7 +978,13 @@ impl MetalCommandList {
                 self.pass_encoder()?.setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, 8 * slot);
                 Ok(())
             }
-            Op::EndQuery { .. } => {
+            Op::EndQuery { queries, index, views } => {
+                let results = &queries_of(queries)?.results;
+                // The query counted every view: nothing for the others.
+                for i in index + 1..index + views {
+                    let slot = self.queries.iter().position(|(b, j)| *j == i && Retained::as_ptr(b) == Retained::as_ptr(results)).ok_or_else(|| Error::Value("the query is not of this render pass".into()))?;
+                    self.pass_encoder()?.setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, 8 * slot);
+                }
                 self.pass_encoder()?.setVisibilityResultMode_offset(MTLVisibilityResultMode::Disabled, 0);
                 Ok(())
             }
