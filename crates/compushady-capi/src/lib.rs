@@ -2578,6 +2578,116 @@ pub unsafe extern "C" fn compushady_video_encoder_destroy(encoder: *mut Compusha
 }
 
 // ---------------------------------------------------------------------------------------------
+// Video decoding
+
+pub struct CompushadyVideoDecoder(cs::VideoDecoder);
+
+/// What a stream's headers say (`cs::VideoInfo`).
+#[repr(C)]
+pub struct CompushadyVideoInfo {
+    pub width: u32,
+    pub height: u32,
+    pub max_references: u32,
+    pub max_reorder: u32,
+    pub full_range: u32,
+}
+
+#[repr(C)]
+pub struct CompushadyVideoDecoderDesc {
+    /// 0 = H.264.
+    pub codec: u32,
+    pub width: u32,
+    pub height: u32,
+    /// 1 to 16.
+    pub max_references: u32,
+}
+
+fn video_codec(codec: u32) -> Result<cs::VideoCodec, i32> {
+    if codec != 0 {
+        return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("unknown video codec {codec}")));
+    }
+    Ok(cs::VideoCodec::H264)
+}
+
+/// The size and the references of a stream, from `data`, a part of it with its headers (its
+/// first access unit, say): what to create its decoder with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_video_info(codec: u32, data: *const u8, size: usize, info: *mut CompushadyVideoInfo) -> i32 {
+    guard(|| {
+        let i = video_codec(codec)?.info(unsafe { bytes_arg(data, size) }).check()?;
+        let info = unsafe { info.as_mut() }.ok_or_else(|| value_error("unexpected NULL output pointer".into()))?;
+        *info = CompushadyVideoInfo { width: i.width, height: i.height, max_references: i.max_references, max_reorder: i.max_reorder, full_range: i.full_range as u32 };
+        Ok(())
+    })
+}
+
+/// The access units of a whole stream (Annex B): their number goes to `*count`, and the offset
+/// and size of the first `capacity` of them to `offsets` and `sizes` (NULL with `capacity` 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_video_access_units(codec: u32, data: *const u8, size: usize, offsets: *mut usize, sizes: *mut usize, capacity: usize, count: *mut usize) -> i32 {
+    guard(|| {
+        let stream = unsafe { bytes_arg(data, size) };
+        let units = video_codec(codec)?.access_units(stream);
+        if count.is_null() || (capacity > 0 && (offsets.is_null() || sizes.is_null())) {
+            return Err(value_error("unexpected NULL output pointer".into()));
+        }
+        unsafe { *count = units.len() };
+        for (i, unit) in units.iter().take(capacity).enumerate() {
+            unsafe {
+                *offsets.add(i) = unit.as_ptr() as usize - stream.as_ptr() as usize;
+                *sizes.add(i) = unit.len();
+            }
+        }
+        Ok(())
+    })
+}
+
+/// An H.264 decoder into NV12 textures of `desc->width` x `desc->height` (even). UNSUPPORTED
+/// where the device has no decoder (Vulkan needs video enabled: COMPUSHADY_VIDEO=1).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_video_decoder(device: *const CompushadyDevice, desc: *const CompushadyVideoDecoderDesc, decoder: *mut *mut CompushadyVideoDecoder) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let c = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL video decoder desc".into()))?;
+        let desc = cs::VideoDecoderDesc { codec: video_codec(c.codec)?, width: c.width, height: c.height, max_references: c.max_references };
+        let v = d.0.create_video_decoder(desc).check()?;
+        unsafe { out(decoder, CompushadyVideoDecoder(v)) }
+    })
+}
+
+/// Decodes the stream's next access unit (Annex B) into `picture`, an NV12 texture of the
+/// decoder's size. `order` grows from a picture to the next one shown, `key` is nonzero where
+/// decoding can start; both may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_video_decoder_decode(
+    decoder: *const CompushadyVideoDecoder,
+    data: *const u8,
+    size: usize,
+    picture: *const CompushadyResource,
+    order: *mut i64,
+    key: *mut u32,
+) -> i32 {
+    guard(|| {
+        let (d, p) = unsafe { (obj(decoder)?, obj(picture)?) };
+        let decoded = d.0.decode(unsafe { bytes_arg(data, size) }, &p.0).check()?;
+        unsafe {
+            if let Some(o) = order.as_mut() {
+                *o = decoded.order;
+            }
+            if let Some(k) = key.as_mut() {
+                *k = decoded.key as u32;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_video_decoder_destroy(decoder: *mut CompushadyVideoDecoder) {
+    unsafe { free(decoder) }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Ray tracing: acceleration structures and ray tracing pipelines
 
 pub struct CompushadyBlas(cs::Blas);

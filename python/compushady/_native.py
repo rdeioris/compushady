@@ -503,6 +503,25 @@ class _VideoEncoderDesc(ctypes.Structure):
     ]
 
 
+class _VideoInfo(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("max_references", ctypes.c_uint32),
+        ("max_reorder", ctypes.c_uint32),
+        ("full_range", ctypes.c_uint32),
+    ]
+
+
+class _VideoDecoderDesc(ctypes.Structure):
+    _fields_ = [
+        ("codec", ctypes.c_uint32),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("max_references", ctypes.c_uint32),
+    ]
+
+
 def _struct_from(cls, native):
     """`native` as a `cls`: its bytes, or an int address of one."""
     if isinstance(native, int):
@@ -771,6 +790,11 @@ _sig("compushady_fence_free", [_vp], None)
 _sig("compushady_device_create_video_encoder", [_vp, ctypes.POINTER(_VideoEncoderDesc), _out])
 _sig("compushady_video_encoder_encode", [_vp, _vp, _u32, ctypes.POINTER(_vp), ctypes.POINTER(_usize)])
 _sig("compushady_video_encoder_destroy", [_vp], None)
+_sig("compushady_video_info", [_u32, _vp, _usize, ctypes.POINTER(_VideoInfo)])
+_sig("compushady_video_access_units", [_u32, _vp, _usize, ctypes.POINTER(_usize), ctypes.POINTER(_usize), _usize, ctypes.POINTER(_usize)])
+_sig("compushady_device_create_video_decoder", [_vp, ctypes.POINTER(_VideoDecoderDesc), _out])
+_sig("compushady_video_decoder_decode", [_vp, _vp, _usize, _vp, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(_u32)])
+_sig("compushady_video_decoder_destroy", [_vp], None)
 _sig("compushady_bytes_free", [_vp, _usize], None)
 _sig(
     "compushady_device_create_rasterizer",
@@ -1656,6 +1680,12 @@ class Device(_Handle):
         video queue needs ``COMPUSHADY_VIDEO=1`` in the environment)."""
         desc = _VideoEncoderDesc(0, width, height, fps, bitrate, gop)
         return VideoEncoder(_create(_lib.compushady_device_create_video_encoder, self, ctypes.byref(desc)))
+
+    def create_video_decoder(self, width, height, max_references):
+        """An H.264 decoder (NotImplementedError where the device has none: on Vulkan the
+        video queue needs ``COMPUSHADY_VIDEO=1`` in the environment)."""
+        desc = _VideoDecoderDesc(0, width, height, max_references)
+        return VideoDecoder(_create(_lib.compushady_device_create_video_decoder, self, ctypes.byref(desc)))
 
     def get_debug_messages(self):
         messages = _take_string(_lib.compushady_device_debug_messages(self))
@@ -3334,6 +3364,38 @@ class VideoEncoder(_Handle):
             return ctypes.string_at(data, size.value) if size.value else b""
         finally:
             _lib.compushady_bytes_free(data, size.value)
+
+
+VideoInfo = collections.namedtuple("VideoInfo", ["width", "height", "max_references", "max_reorder", "full_range"])
+VideoPicture = collections.namedtuple("VideoPicture", ["order", "key"])
+
+
+def video_info(data):
+    info = _VideoInfo()
+    pointer, length, keep = _readable(data)
+    _check(_lib.compushady_video_info(0, pointer, length, ctypes.byref(info)))
+    return VideoInfo(info.width, info.height, info.max_references, info.max_reorder, bool(info.full_range))
+
+
+def video_access_units(stream):
+    stream = bytes(stream)
+    count = _usize()
+    _check(_lib.compushady_video_access_units(0, stream, len(stream), None, None, 0, ctypes.byref(count)))
+    n = count.value
+    offsets, sizes = (_usize * n)(), (_usize * n)()
+    _check(_lib.compushady_video_access_units(0, stream, len(stream), offsets, sizes, n, ctypes.byref(count)))
+    return [stream[o:o + s] for o, s in zip(offsets, sizes)]
+
+
+class VideoDecoder(_Handle):
+    _free = _lib.compushady_video_decoder_destroy
+
+    def decode(self, access_unit, resource):
+        order = ctypes.c_int64()
+        key = _u32()
+        pointer, length, keep = _readable(access_unit)
+        _check(_lib.compushady_video_decoder_decode(self, pointer, length, resource, ctypes.byref(order), ctypes.byref(key)))
+        return VideoPicture(order.value, bool(key.value))
 
 
 class Fence(_Handle):

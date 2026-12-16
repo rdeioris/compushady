@@ -90,6 +90,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | [Fragment density maps](#foveated-rendering-density-maps) (`device.has_density_map`) | ❌ | ✅ (`VK_EXT_fragment_density_map`) | ❌ | ❌ |
 | [Frame pacing](#frame-pacing) (`device.has_frame_pacing`) | ✅ | ✅ (`VK_KHR_present_wait`) | ❌ | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
+| [H.264 video encoding and decoding](#video-encoding-and-decoding) | ✅ | ✅ (`COMPUSHADY_VIDEO=1`) | ✅ | ❌ |
 | [Cluster acceleration structures](#cluster-acceleration-structures) (`device.has_cluster_acceleration`) | ❌ | ✅ (`VK_NV_cluster_acceleration_structure`) | ❌ | ❌ |
 | Per-pipeline bindless | ✅ | ✅ | ✅ | ❌ |
 | `DescriptorHeap` (SM 6.6) | ✅ (binding tier 3) | ✅ (`VK_EXT_mutable_descriptor_type`) | ✅ (tier 2 argument buffers) | ❌ |
@@ -1942,6 +1943,46 @@ Rust (`QueueKind`, `Device::queue`, `create_command_list_for`, `wait_idle`), C
 `compushady_device_wait_idle`) and JavaScript (`device.queue(kind)`, `createCommandList(kind)`,
 `waitIdle()`) have the same feature.
 
+### Video encoding and decoding
+
+The GPU's video engines encode and decode H.264 (High profile, 8-bit 4:2:0) from and to `NV12`
+textures. `VideoEncoder` and `VideoDecoder` raise `NotImplementedError` where there is none. On
+Vulkan the device opens its video queues only when asked: set `COMPUSHADY_VIDEO=1`
+(`BackendOptions::video` in Rust) before the first device is made.
+
+```python
+from compushady import VideoEncoder, VideoDecoder, video_info, video_access_units
+
+encoder = VideoEncoder(1920, 1080, bitrate=8000000, fps=60)
+picture = encoder.picture()                 # an NV12 Texture2D: draw into its planes
+access_unit = encoder.encode(picture)       # bytes, Annex B
+
+stream = open('movie.h264', 'rb').read()    # ffmpeg -i movie.mp4 -c copy -bsf:v h264_mp4toannexb movie.h264
+info = video_info(stream)
+decoder = VideoDecoder(info.width, info.height, info.max_references)
+picture = decoder.picture()
+for access_unit in video_access_units(stream):
+    order, key = decoder.decode(access_unit, picture)
+    # sample picture.view(plane=PLANE_Y) and picture.view(plane=PLANE_UV)
+```
+
+* `decode` returns once the picture is in the texture. The decoder keeps the pictures it needs for
+  the next ones itself, so the texture is free to use, change or swap for another every time.
+* Pictures come in the order they are decoded. A stream with B frames shows them in another:
+  `order` grows with it, so keep `info.max_reorder + 1` pictures and show the one of the lowest
+  `order`. Without B frames (`info.max_reorder` 0) every picture is the next to show.
+* Streams start at a key frame (`key` is `True`). After a picture that does not decode (it is an
+  error, and counts as never given), go on from the next one.
+* Interlaced video, more than 8 bits a sample and chroma other than 4:2:0 are `NotImplementedError`.
+  Colours stay as they are in the stream, YCbCr, with luma from 16 to 235 unless `info.full_range`.
+* A stream that changes its size is a `ValueError`: make another decoder for it.
+* A device adopted from another copy of compushady encodes but does not decode on Vulkan.
+
+In Rust: `Device::create_video_encoder`, `Device::create_video_decoder`, `VideoCodec::info` and
+`VideoCodec::access_units`; `utils::video::Mp4Writer` writes MP4 files of what the encoder gives. In
+C: `compushady_device_create_video_decoder`, `compushady_video_decoder_decode`,
+`compushady_video_info` and `compushady_video_access_units`.
+
 ### Profiling and debugging
 
 Command lists record GPU timestamps, debug groups and markers, and every object can carry a
@@ -2515,6 +2556,7 @@ the buffer otherwise (vertices, indices, indirect arguments, copies) stays allow
 | `COMPUSHADY_NATIVE_LIB` | native library to load instead of the bundled one (also used by `setup.py` to skip cargo) |
 | `COMPUSHADY_DXC_DIR` | (building) folder with the DXC libraries to bundle in the wheel |
 | `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING` | `1` makes Vulkan record render passes with `VkRenderPass` and framebuffers even where dynamic rendering exists |
+| `COMPUSHADY_VIDEO` | `1` opens the video queues of Vulkan devices (see [Video encoding and decoding](#video-encoding-and-decoding)) |
 | `COMPUSHADY_SYNC_VALIDATION` | `1` turns on D3D12 GPU-based validation on debug devices (slow). Vulkan debug devices run the layer's synchronization validation (missing barriers, reported as `SYNC-HAZARD-*`) whenever the layer offers `VK_EXT_validation_features`; `0` turns it off |
 | `COMPUSHADY_BREADCRUMBS` | `1` records breadcrumbs for device-lost reports on every device (see [Profiling and debugging](#profiling-and-debugging)) |
 | `COMPUSHADY_CACHE` | `0` turns the [shader cache](#shader-cache) off; `1` turns it on in a source checkout, where it is off by default |

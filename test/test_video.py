@@ -1,7 +1,8 @@
+import os
 import unittest
 
 import compushady
-from compushady import VideoEncoder
+from compushady import HEAP_READBACK, PLANE_UV, PLANE_Y, Buffer, VideoDecoder, VideoEncoder, video_access_units, video_info
 from compushady.formats import R8G8B8A8_UNORM
 
 # The Vulkan encoder needs the device's video queue: run with COMPUSHADY_VIDEO=1 (the Python
@@ -53,6 +54,79 @@ class VideoEncoderTests(unittest.TestCase):
     def test_bad_desc(self):
         with self.assertRaises((ValueError, NotImplementedError)):
             VideoEncoder(63, 64)
+
+
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "compushady", "tests", "fixtures", "video")
+
+
+def fixture(name):
+    with open(os.path.join(FIXTURES, name + ".h264"), "rb") as f:
+        stream = f.read()
+    with open(os.path.join(FIXTURES, name + ".txt")) as f:
+        return stream, f.read().split()
+
+
+def fnv1a(data):
+    h = 0xCBF29CE484222325
+    for b in bytearray(data):
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return "{0:016x}".format(h)
+
+
+def read_picture(picture):
+    """The luma then the chroma, rows packed."""
+    out = []
+    for plane in (PLANE_Y, PLANE_UV):
+        readback = Buffer(picture.plane_layout(plane=plane).size, HEAP_READBACK)
+        picture.copy_to(readback, src_plane=plane)
+        out.append(bytes(readback.readback2d(texture=picture, plane=plane)))
+    return b"".join(out)
+
+
+class VideoDecoderTests(unittest.TestCase):
+
+    def make(self, *args, **kw):
+        try:
+            return VideoDecoder(*args, **kw)
+        except NotImplementedError as e:
+            self.skipTest(str(e))
+
+    def test_headers_and_access_units(self):
+        stream, frames = fixture("b_pyramid")
+        info = video_info(stream)
+        self.assertEqual((info.width, info.height, info.max_references, info.full_range), (322, 180, 4, False))
+        self.assertGreater(info.max_reorder, 0)
+        units = video_access_units(stream)
+        self.assertEqual(len(units), len(frames))
+        self.assertEqual(b"".join(units), stream)
+        self.assertEqual(video_access_units(b""), [])
+        with self.assertRaises(ValueError):
+            video_info(b"not a video")
+
+    def test_pictures_are_exact(self):
+        stream, frames = fixture("b_pyramid")
+        info = video_info(stream)
+        decoder = self.make(info.width, info.height, info.max_references)
+        picture = decoder.picture()
+        shown = []
+        for i, unit in enumerate(video_access_units(stream)):
+            order, key = decoder.decode(unit, picture)
+            self.assertEqual(key, i in (0, 16))
+            shown.append((order, fnv1a(read_picture(picture))))
+        self.assertEqual([h for _, h in sorted(shown)], frames)
+
+    def test_errors(self):
+        for args in ((321, 240), (0, 240), (320, 240, 17)):
+            with self.assertRaises(ValueError):
+                VideoDecoder(*args)
+        stream, _ = fixture("baseline")
+        decoder = self.make(320, 240, 3)
+        units = video_access_units(stream)
+        with self.assertRaises(ValueError):
+            decoder.decode(units[1], decoder.picture())
+        with self.assertRaises(ValueError):
+            decoder.decode(units[0], compushady.Texture2D(320, 240, R8G8B8A8_UNORM))
+        decoder.decode(units[0], decoder.picture())
 
 
 if __name__ == "__main__":

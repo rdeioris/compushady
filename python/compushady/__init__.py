@@ -1022,8 +1022,9 @@ class Texture3D(Resource):
 
 
 class VideoEncoder(object):
-    """H.264 encoder of NV12 Texture2D pictures (Annex B access units). Vulkan only, and the
-    device needs its video queue: set ``COMPUSHADY_VIDEO=1`` before the first device is made.
+    """H.264 encoder of NV12 Texture2D pictures (Annex B access units), on D3D12, Metal and
+    Vulkan. A Vulkan device needs its video queue: set ``COMPUSHADY_VIDEO=1`` before the first
+    device is made.
     An adopted Vulkan device gets its video queue from the exporting device (if that one was
     created with it), regardless of the adopter's ``COMPUSHADY_VIDEO``.
     Raises NotImplementedError where there is no encoder."""
@@ -1043,6 +1044,48 @@ class VideoEncoder(object):
     def encode(self, picture, force_idr=False):
         """The access unit (Annex B bytes) of ``picture``, an IDR frame when ``force_idr``."""
         return self.handle.encode(picture.handle, bool(force_idr))
+
+
+def video_info(data):
+    """What the headers in ``data`` (an H.264 stream in Annex B, or its first access unit) say:
+    ``width``, ``height`` and ``max_references`` to create a ``VideoDecoder`` with,
+    ``max_reorder`` (how many pictures can be decoded before one that is shown before them) and
+    ``full_range`` (luma from 0 to 255, not 16 to 235)."""
+    from compushady._native import video_info as info
+
+    return info(data)
+
+
+def video_access_units(stream):
+    """The access units of a whole H.264 stream (Annex B), one for each picture, as bytes."""
+    from compushady._native import video_access_units as access_units
+
+    return access_units(stream)
+
+
+class VideoDecoder(object):
+    """H.264 decoder into NV12 Texture2D pictures, on D3D12, Metal and Vulkan (which needs
+    ``COMPUSHADY_VIDEO=1``, as for ``VideoEncoder``). ``video_info`` gives the arguments for a
+    stream. Raises NotImplementedError where there is no decoder."""
+
+    def __init__(self, width, height, max_references=16, device=None):
+        self.device = device if device else get_current_device()
+        self.width = width
+        self.height = height
+        self.handle = self.device.create_video_decoder(width, height, max_references)
+
+    def picture(self):
+        """An NV12 Texture2D of this decoder's size, on its device."""
+        from compushady.formats import NV12
+
+        return Texture2D(self.width, self.height, NV12, device=self.device)
+
+    def decode(self, access_unit, picture):
+        """Decode the stream's next access unit (Annex B bytes) into ``picture``. Returns
+        ``(order, key)``: ``order`` grows from a picture to the next one shown (with B frames
+        pictures are not decoded in that order), ``key`` is True where decoding can start.
+        After an error, go on from a key frame."""
+        return self.handle.decode(access_unit, picture.handle)
 
 
 class Swapchain:
