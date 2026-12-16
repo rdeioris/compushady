@@ -1,6 +1,6 @@
 # compushady::html: HTML/CSS drawn into compushady textures
 
-Date: 2026-12-15. Status: stages 1 to 4 implemented (headless page; GPU painter for rectangles, borders, clips, text, paths, gradients, box shadows, images and opacity groups; HUD examples and their cost on desktop and on the Quest 2). Blend modes are blended normally; filters, `mask` and `background-clip: text` are not applied, stroked text is filled and synthetic bold is drawn regular. D3D12 has run on the software adapter (WARP) only, never on a GPU. The Quest 2 is measured, with the headset asleep (low GPU clocks).
+Date: 2026-12-15. Status: stages 1 to 5 implemented (headless page; GPU painter for rectangles, borders, clips, text, paths, gradients, box shadows, images and opacity groups; HUD examples and their cost on desktop and on the Quest 2; C ABI and `compushady.html` in Python). Blend modes are blended normally; filters, `mask` and `background-clip: text` are not applied, stroked text is filled and synthetic bold is drawn regular. D3D12 has run on the software adapter (WARP) only, never on a GPU. The Quest 2 is measured, with the headset asleep (low GPU clocks).
 
 ## Goal
 
@@ -348,13 +348,37 @@ are all at depth 1, has one layer pass.
   directory. Anything else fails the request (logged), never the document.
 - System fonts through Blitz's default, plus `add_font(bytes)`.
 
-## C ABI and Python (after the Rust module works)
+## C ABI and Python
 
-Blitz is large (the spike executable was 24 MB), so it does not go into `compushady_native`.
-A separate cdylib and optional Python package share the caller's device through the native
-adoption mechanism (`crates/compushady-adopt-test` exercises it). API: the same calls as above,
-with node handles as integers and events as a polled array. The Python module is
-`compushady.html` (a thin module in the main package that loads an optional native wheel).
+Blitz is large: `compushady_native` is 17.1 MB on Windows without it and 35.3 MB with it. So the
+Cargo feature `html` of `crates/compushady-capi` is off by default, and the `compushady-html` wheel
+carries `compushady_native` built with it: the whole library, not an addition. The wheels are 13.2 MB
+on Windows, 15.8 MB on Linux x86-64 and 27.2 MB on macOS (universal). `import compushady` loads that
+library in place of its own when a `VERSION` file says both are of the same version; another version
+is ignored with a warning, and so is a compushady-html that is broken (it fails to import, has no
+library or fails to load): compushady then runs on its own library. `compushady.html` is a module of
+the main package that raises `ImportError` when the loaded library has no `compushady_html_*`.
+
+- **Why not a second library next to the first** (the first design: a cdylib that adopts the
+  caller's device). Two copies of compushady cannot record into one command list, so `draw` would be
+  lost and every HUD would be a submission of its own; every target would have to be exported and
+  adopted, and would then rest in the common state between submissions; wgpu devices cannot be
+  adopted at all. The price of one library is 17 MB of it twice on disk.
+- **API**: the calls of `HtmlView`, `compushady_html_*` in `crates/compushady-capi/src/html.rs`. Text
+  and event lists given out are owned by the caller.
+- **Nodes**: Blitz's 64-bit id and the number of the document, as a struct in C and as one int in
+  Python (`document << 64 | id`).
+- **Threads**: Blitz's document is not `Send`, so a view is refused on any thread but its own. Freeing
+  is allowed anywhere, since Python's garbage collector runs on any thread: the view is then dropped
+  at its own thread's next create, update or free (never, if that thread has ended).
+- **Keys** are the web's names (`"Enter"`, `"ArrowLeft"`); modifiers are Shift, Control, Alt and Meta.
+- **fontconfig** (Linux) is loaded at run time, not linked, so the wheel needs neither it nor its
+  headers. Without it there are no system fonts, only `add_font`.
+- **Licences**: Stylo and its helpers are MPL-2.0; `LICENSES.txt` in the wheel lists them with where
+  their source is.
+- **Wheels built**: both wheels (`compushady` and `compushady-html`) were built on Windows, on Linux
+  x86-64 (`manylinux_2_28`) and on macOS (universal2), and smoke tested there. Linux arm64 was not
+  built.
 
 ## Testing
 
@@ -586,7 +610,7 @@ with node handles as integers and events as a polled array. The Python module is
    masks. Fidelity tests for those.
 4. Gradients, opacity layers, box shadows, images, arbitrary path masks. Done (stage 3).
 5. Command-list `draw`, HUD example, measurements on desktop and Quest. Done (stage 4).
-6. C ABI library and Python package.
+6. C ABI and Python package. Done (stage 5).
 
 ## Risks
 

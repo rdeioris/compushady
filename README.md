@@ -58,6 +58,8 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 * **Python 3.6+**, through ctypes: one wheel per platform serves every Python version. No
   compiler and no numpy needed; with numpy, or any DLPack library such as PyTorch, mapped
   buffers are arrays with no copy.
+* **HTML and CSS pages** drawn into textures by the GPU, for HUDs and panels
+  ([compushady.html](#compushadyhtml), an optional package).
 * **GPU memory sharing:** shared buffers and textures export their memory as an OS handle, for
   another device or API; [CUDA frameworks](#sharing-gpu-memory-cuda-and-other-devices)
   (CuPy, PyTorch, Numba) see a shared buffer as a CUDA array, with no copy and no CUDA toolkit,
@@ -2320,6 +2322,51 @@ In Rust this is `SwapchainDesc::color_space`, `Device::surface_formats`,
 with patches from 80 to 4000 nits in the best colour space the display lists; the same in Rust is
 `cargo run -p compushady --features utils-window --example hdr`.
 
+### compushady.html
+
+HTML and CSS drawn by the GPU into a texture you already have, over what it holds: HUDs, panels,
+menus. It is an optional package (a wheel of 13 to 27 MB: compushady's native library, built with the
+[Blitz](https://github.com/DioxusLabs/blitz) engine):
+
+```sh
+pip install compushady[html]
+```
+
+```python
+from compushady import Texture2D
+from compushady.formats import R8G8B8A8_UNORM
+from compushady.html import Click, HtmlView
+
+target = Texture2D(1280, 720, R8G8B8A8_UNORM)   # with your frame in it
+hud = HtmlView(1280, 720)
+hud.load_html("<style>#speed { color: #fff; font: 48px sans-serif }</style><div id=speed></div>")
+speed = hud.query("#speed")                     # a node, found once
+
+while running:
+    hud.set_text(speed, "{0:.0f} km/h".format(kmh))
+    hud.update()                                # style and layout; True if anything changed
+    hud.render_to(target)                       # or hud.draw(command_list, target)
+    for event in hud.poll_events():             # Click, Input, Navigate, Cursor
+        if isinstance(event, Click) and event.id == "ok":
+            ...
+```
+
+* Change the page and send input (`pointer_move`, `pointer_down`, `pointer_up`, `wheel`, `key`,
+  `text_input`) first, then `update`, then draw. A frame where nothing changed costs next to nothing.
+* Targets are `R8G8B8A8_UNORM`, `B8G8R8A8_UNORM`, their sRGB variants and `R16G16B16A16_FLOAT`
+  (`white_scale` sets the paper white of an HDR target).
+* `add_resource(name, data)`, `add_font(data)` and `set_base_dir(path)`, before `load_html`, give the
+  page its images, stylesheets and fonts. Nothing is fetched from the network and no JavaScript runs.
+* A view is used on the thread that made it.
+* No filters, blend modes, `mask` or `background-clip: text`: the docs of the Rust module
+  `compushady::html` (Cargo feature `html`) list what is drawn instead.
+* [examples/html_hud.py](https://github.com/rdeioris/compushady/blob/main/examples/html_hud.py) is a
+  HUD over a moving scene in a window. From C: `compushady_html_*` in
+  [html.rs](https://github.com/rdeioris/compushady/blob/main/crates/compushady-capi/src/html.rs).
+
+In a source checkout, `cargo build --release -p compushady-capi --features html` (Rust 1.96) builds
+the library with it.
+
 ## Rust
 
 The Python module is a thin ctypes layer over the `compushady` crate, which you can use directly:
@@ -2603,7 +2650,7 @@ the buffer otherwise (vertices, indices, indirect arguments, copies) stays allow
 | `COMPUSHADY_D3D12_SDK` | folder with the [Agility SDK](#shader-execution-reordering-on-d3d12)'s `D3D12Core.dll` (and optionally WARP's `d3d10warp.dll`): every D3D12 device is created on that runtime (Shader Model 6.9) |
 | `COMPUSHADY_D3D12_WARP` | `1` makes D3D12 list only WARP, the software adapter (no GPU is probed or opened) |
 | `COMPUSHADY_TEST_BACKEND` | (Rust tests) the only backend the tests open (`d3d12`, `vulkan`, `metal`, `wgpu`); with `d3d12`, `COMPUSHADY_D3D12_WARP=1` keeps them on the CPU |
-| `COMPUSHADY_HTML_FLAT` | (Rust, `html` feature) `1` makes the HTML page shader take its instances as flat varyings, `0` makes it load them from the buffer, on any device (by default flat on Adreno only); for measuring and testing either shader |
+| `COMPUSHADY_HTML_FLAT` | (Rust `html` feature, `compushady.html`) `1` makes the HTML page shader take its instances as flat varyings, `0` makes it load them from the buffer, on any device (by default flat on Adreno only); for measuring and testing either shader |
 | `COMPUSHADY_TEST_DEBUG` | (Rust tests) `1` runs the tests on debug devices, with the validation layers (on Vulkan, synchronization validation included) |
 
 ## Building from source
