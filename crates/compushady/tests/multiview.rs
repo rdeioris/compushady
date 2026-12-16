@@ -59,7 +59,9 @@ fn ps_read(in: Out) -> @location(0) vec4<f32> {
 "#;
 
 fn multiview() -> Vec<Device> {
-    devices().into_iter().inspect(|d| println!("{:?}: max_views {}", d.backend(), d.capabilities().max_views)).filter(|d| d.capabilities().max_views >= 2).collect()
+    // And the render pass objects of devices without VK_KHR_dynamic_rendering (the Quest).
+    let fallbacks: Vec<Device> = devices().iter().filter_map(|d| d.debug_render_pass_fallback()).collect();
+    devices().into_iter().chain(fallbacks).inspect(|d| println!("{:?}: max_views {}", d.backend(), d.capabilities().max_views)).filter(|d| d.capabilities().max_views >= 2).collect()
 }
 
 fn array(device: &Device, format: Format) -> Texture {

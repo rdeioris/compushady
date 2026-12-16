@@ -736,7 +736,7 @@ impl VulkanCompute {
 
         let dynamic = logical.dynamic_rendering.is_some();
         // Owned by the device's cache, so nothing to destroy with the pipeline.
-        let render_pass = if dynamic { vk::RenderPass::null() } else { logical.compatible_render_pass(&color_formats, depth_format, state.samples, state.density_map)? };
+        let render_pass = if dynamic { vk::RenderPass::null() } else { logical.compatible_render_pass(&color_formats, depth_format, state.samples, state.density_map, state.views.max(1))? };
         let graphics = Graphics { width, height, rtv, dsv, samples: state.samples };
         let (wireframe, ccw) = (desc.wireframe, desc.ccw);
         let stages: Vec<(&ShaderBlob, vk::ShaderStageFlags)> = match geometry {

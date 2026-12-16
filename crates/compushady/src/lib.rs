@@ -808,6 +808,16 @@ impl Device {
     /// `native` names a live image as described, of this device, that outlives the result and
     /// every submission that uses it.
     pub unsafe fn adopt_density_map(&self, native: &NativeResource, width: u32, height: u32) -> Result<Texture> {
+        unsafe { self.adopt_density_map_array(native, width, height, 1) }
+    }
+
+    /// As [`adopt_density_map`](Self::adopt_density_map), for an image of `slices` layers: the
+    /// map of a multiview pass over that many views, what a runtime hands out for a swapchain
+    /// of two-layer (stereo) images.
+    ///
+    /// # Safety
+    /// As [`adopt_density_map`](Self::adopt_density_map); the image has `slices` layers.
+    pub unsafe fn adopt_density_map_array(&self, native: &NativeResource, width: u32, height: u32, slices: u32) -> Result<Texture> {
         self.alive()?;
         check_native_resource(native, true)?;
         if self.density_map_limits().is_none() {
@@ -816,10 +826,8 @@ impl Device {
         if native.state != NATIVE_STATE_DENSITY_MAP {
             return Err(Error::Value("a density map is adopted in NATIVE_STATE_DENSITY_MAP".into()));
         }
-        if width == 0 || height == 0 {
-            return Err(Error::Value("a density map has at least 1 x 1 texels".into()));
-        }
-        let inner = self.observe(unsafe { self.inner.adopt_density_map(native, width, height) })?;
+        rasterizer::check_density_map(width, height, slices)?;
+        let inner = self.observe(unsafe { self.inner.adopt_density_map(native, width, height, slices) })?;
         let map = self.adopted(inner);
         // Where the tracker keeps it: no barrier ever moves it.
         self.state.lock().unwrap_or_else(|e| e.into_inner()).rest_as(tracked_key(&map.inner), tracker::Access::ShadingRate);

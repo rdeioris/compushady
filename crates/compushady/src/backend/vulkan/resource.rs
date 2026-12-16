@@ -628,10 +628,10 @@ impl VulkanResource {
         Ok(image)
     }
 
-    /// A density map of `width` x `height` texels: an R8G8_UNORM image that is also a fragment
-    /// density map attachment.
-    pub fn new_density_map(logical: Arc<Logical>, width: u32, height: u32) -> Result<Self> {
-        let desc = TextureDesc::d2(width, height, crate::DENSITY_MAP_FORMAT);
+    /// A density map of `width` x `height` texels, `slices` layers: an R8G8_UNORM image that is
+    /// also a fragment density map attachment.
+    pub fn new_density_map(logical: Arc<Logical>, width: u32, height: u32, slices: u32) -> Result<Self> {
+        let desc = TextureDesc::d2(width, height, crate::DENSITY_MAP_FORMAT).with_slices(slices);
         let mut image = Self::build_texture(logical, &desc, None, None, vk::ImageUsageFlags::FRAGMENT_DENSITY_MAP_EXT)?;
         image.density_map = true;
         Ok(image)
@@ -883,9 +883,9 @@ impl VulkanResource {
     /// # Safety
     /// `native` names a live R8G8_UNORM image of `width` x `height` on this `VkDevice`, with
     /// FRAGMENT_DENSITY_MAP usage, in FRAGMENT_DENSITY_MAP_OPTIMAL_EXT, outliving the result.
-    pub unsafe fn adopt_density_map(logical: Arc<Logical>, native: &crate::NativeResource, width: u32, height: u32) -> Result<Self> {
+    pub unsafe fn adopt_density_map(logical: Arc<Logical>, native: &crate::NativeResource, width: u32, height: u32, slices: u32) -> Result<Self> {
         use vk::Handle;
-        let desc = TextureDesc::d2(width, height, crate::DENSITY_MAP_FORMAT);
+        let desc = TextureDesc::d2(width, height, crate::DENSITY_MAP_FORMAT).with_slices(slices);
         let image = vk::Image::from_raw(native.handles[0]);
         if image == vk::Image::null() {
             return Err(Error::Value("the native density map has a null VkImage".into()));

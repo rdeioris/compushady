@@ -94,7 +94,7 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
             }
             unsafe { dr.cmd_begin_rendering(cmd, &info) };
         }
-        None if t.shading_rate.is_some() || t.views > 1 => return Err(crate::Error::Unsupported("shading rate images and multiview without VK_KHR_dynamic_rendering".into())),
+        None if t.shading_rate.is_some() => return Err(crate::Error::Unsupported("shading rate images without VK_KHR_dynamic_rendering".into())),
         None => begin_fallback(logical, cmd, t, area)?,
     }
     set_defaults(&logical.device, cmd, t.width, t.height);
@@ -120,6 +120,8 @@ pub(crate) struct RenderPassKey {
     pub resolve: Vec<Option<vk::ImageLayout>>,
     /// A density map (R8G8_UNORM, in this layout) is attached last.
     pub density: Option<vk::ImageLayout>,
+    /// The views of the subpass (above 1: multiview over the attachments' first layers).
+    pub views: u32,
 }
 
 /// A framebuffer: its render pass, the views it attaches (colour targets, then depth) and size.
@@ -193,6 +195,12 @@ impl Logical {
         if key.density.is_some() {
             info = info.push_next(&mut density_info);
         }
+        // The views may be rendered together: they are the eyes of a headset or the like.
+        let view_masks = [(1u32 << key.views.max(1)) - 1];
+        let mut multiview_info = vk::RenderPassMultiviewCreateInfo::default().view_masks(&view_masks).correlation_masks(&view_masks);
+        if key.views > 1 {
+            info = info.push_next(&mut multiview_info);
+        }
         let p = unsafe { self.device.create_render_pass(&info, None) }.map_err(vkerr)?;
         cache.insert(key.clone(), p);
         Ok(p)
@@ -201,7 +209,7 @@ impl Logical {
     /// For pipeline creation: a render pass of these formats that loads and stores (render
     /// passes that differ only in load and store ops are compatible, so the pipeline draws in
     /// every pass on these formats).
-    pub(crate) fn compatible_render_pass(&self, colors: &[vk::Format], depth: Option<vk::Format>, samples: u32, density: bool) -> Result<vk::RenderPass> {
+    pub(crate) fn compatible_render_pass(&self, colors: &[vk::Format], depth: Option<vk::Format>, samples: u32, density: bool, views: u32) -> Result<vk::RenderPass> {
         // Layouts are no part of compatibility.
         let general = vk::ImageLayout::GENERAL;
         let ops = |f: vk::Format| (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, general);
@@ -210,10 +218,11 @@ impl Logical {
             (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, sl, ss, general)
         });
         // A one-subpass render pass is compatible with one that adds resolve attachments.
-        self.render_pass_for(&RenderPassKey { color: colors.iter().copied().map(ops).collect(), depth, samples, resolve: Vec::new(), density: density.then_some(general) })
+        self.render_pass_for(&RenderPassKey { color: colors.iter().copied().map(ops).collect(), depth, samples, resolve: Vec::new(), density: density.then_some(general), views })
     }
 
-    /// The framebuffer of `key` (cached), one layer.
+    /// The framebuffer of `key` (cached), one layer (the views of a multiview pass are not
+    /// framebuffer layers: its view mask picks the attachments').
     pub(crate) fn framebuffer_for(&self, key: &FramebufferKey) -> Result<vk::Framebuffer> {
         let mut cache = self.framebuffers.lock().unwrap();
         if let Some(f) = cache.get(key) {
@@ -251,6 +260,7 @@ pub(crate) fn begin_fallback(logical: &Logical, cmd: vk::CommandBuffer, t: &Pass
         samples: t.samples,
         resolve: t.resolve.iter().map(|r| r.map(|(_, layout, _)| layout)).collect(),
         density: t.density.map(|d| d.1),
+        views: t.views.max(1),
     };
     let render_pass = logical.render_pass_for(&key)?;
     if t.depth_resolve.is_some() {

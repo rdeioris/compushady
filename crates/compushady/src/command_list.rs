@@ -2294,6 +2294,10 @@ impl CommandList {
         if pass.density_map.is_some() || pass.drawn {
             return Err(Error::Value("set_density_map comes once in a render pass, before its draws".into()));
         }
+        let layers = map.info().texture.map_or(1, |t| t.slices);
+        if layers != 1 && layers != pass.views {
+            return Err(Error::Value(format!("a density map of {layers} layers in a render pass of {} view(s): one layer for all, or one for each", pass.views)));
+        }
         let size = (map.info().width(), map.info().height());
         let (min, max) = (limits.min_size(pass.size.0, pass.size.1), limits.max_size(pass.size.0, pass.size.1));
         if size.0 < min.0 || size.1 < min.1 || size.0 > max.0 || size.1 > max.1 {

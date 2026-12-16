@@ -163,3 +163,76 @@ fn density_map_mistakes() {
         debug_common::clean(&device);
     }
 }
+
+/// How far apart the shaded pixels are: an eighth a pixel.
+const SPACING: &str = r#"
+@vertex
+fn vs(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
+    let xy = vec2<f32>(f32((id << 1u) & 2u), f32(id & 2u)) * 2.0 - 1.0;
+    return vec4<f32>(xy, 0.0, 1.0);
+}
+@fragment
+fn ps(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(abs(dpdx(pos.x)) / 8.0, abs(dpdy(pos.y)) / 8.0, 0.0, 1.0);
+}
+"#;
+
+/// Stereo foveation: a multiview pass with one map for both views, and with a layer for each.
+#[test]
+fn each_view_has_its_own_densities() {
+    for device in debug_common::devices() {
+        let backend = device.backend();
+        let Some(limits) = device.density_map_limits() else {
+            assert!(matches!(device.create_density_map_array(8, 8, 2), Err(Error::Unsupported(_))), "{backend:?}");
+            continue;
+        };
+        assert!(matches!(device.create_density_map_array(8, 8, 0), Err(Error::Value(_))));
+        if device.capabilities().max_views < 2 || !limits.plain_targets {
+            println!("{backend:?}: skipped, {} views, {limits:?}", device.capabilities().max_views);
+            continue;
+        }
+        let (min, max) = (limits.min_size(SIZE, SIZE), limits.max_size(SIZE, SIZE));
+        let (w, h) = (16.clamp(min.0, max.0), 16.clamp(min.1, max.1));
+        let layer = (w * h) as usize;
+        let (fine, coarse) = ([1.0f32, 1.0], [0.25f32, 0.25]);
+        let (vs, ps) = (shaders::wgsl(SPACING, "vs"), shaders::wgsl(SPACING, "ps"));
+        let pipeline = |views| device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], density_map: true, cull: CullMode::None, views, ..Default::default() }).unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+        let stereo = pipeline(2);
+        let target = device.create_texture(TextureDesc::d2(SIZE, SIZE, RGBA).with_slices(2)).unwrap();
+        let spacing = |map: &Texture| -> [u8; 2] {
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget::new(&target, Load::Clear([1.0; 4]), true)], depth: None }).unwrap();
+            list.set_density_map(map).unwrap();
+            list.draw(&stereo, 3, 1, 0, 0, &[]).unwrap();
+            list.end_render().unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            [0, 1].map(|slice| {
+                let rb = device.create_buffer(BufferDesc { size: target.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+                target.copy_to(&rb, &CopyRegion { src_slice: slice, ..Default::default() }).unwrap();
+                rb.readback2d(target.row_pitch(), SIZE, SIZE, 4).unwrap()[((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize]
+            })
+        };
+        let of = |layers: &[[f32; 2]]| {
+            let map = device.create_density_map_array(w, h, layers.len() as u32).unwrap();
+            let densities: Vec<[f32; 2]> = layers.iter().flat_map(|d| vec![*d; layer]).collect();
+            device.upload_densities(&map, &densities).unwrap();
+            assert!(matches!(device.upload_densities(&map, &densities[1..]), Err(Error::Value(_))));
+            map
+        };
+        let got = [spacing(&of(&[fine])), spacing(&of(&[coarse])), spacing(&of(&[fine, coarse])), spacing(&of(&[coarse, fine]))];
+        println!("{backend:?} ({}): pixel spacing by view, in 1/32: fine {:?}, coarse {:?}, fine and coarse {:?}, coarse and fine {:?}", device.debug_render_path(), got[0], got[1], got[2], got[3]);
+        let [near, far] = [got[0][0], got[1][0]];
+        assert!(far > near, "{backend:?}: {got:?}");
+        assert_eq!(got, [[near, near], [far, far], [near, far], [far, near]], "{backend:?}");
+
+        // A layer too many for the views, or for a pass without multiview.
+        let single = device.create_texture(TextureDesc::d2(SIZE, SIZE, RGBA)).unwrap();
+        for (target, layers) in [(&target, 3), (&single, 2)] {
+            let map = of(&vec![fine; layers]);
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget::new(target, Load::Clear([1.0; 4]), true)], depth: None }).unwrap();
+            assert!(matches!(list.set_density_map(&map), Err(Error::Value(_))), "{backend:?}: {layers} layers");
+        }
+        debug_common::clean(&device);
+    }
+}

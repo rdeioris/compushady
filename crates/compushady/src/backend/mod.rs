@@ -253,7 +253,7 @@ pub trait DeviceImpl: Send + Sync {
     }
     /// A density map of `width` x `height` texels (the core checked the capability): an
     /// `R8G8_UNORM` 2D texture a pass takes as `RenderPassImpl::density_map`.
-    fn create_density_map(&self, _width: u32, _height: u32) -> Result<Arc<dyn ResourceImpl>> {
+    fn create_density_map(&self, _width: u32, _height: u32, _slices: u32) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported(format!("fragment density maps on the {} backend", self.backend().name())))
     }
     /// What variable rate shading can do, `None` without it.
@@ -365,8 +365,8 @@ pub trait DeviceImpl: Send + Sync {
     }
     /// A density map someone else owns (`Device::adopt_density_map`; the core checked the
     /// capability and the state). Safety: `native` names a live image of this device.
-    unsafe fn adopt_density_map(&self, native: &crate::NativeResource, width: u32, height: u32) -> Result<Arc<dyn ResourceImpl>> {
-        let _ = (native, width, height);
+    unsafe fn adopt_density_map(&self, native: &crate::NativeResource, width: u32, height: u32, slices: u32) -> Result<Arc<dyn ResourceImpl>> {
+        let _ = (native, width, height, slices);
         Err(crate::Error::Unsupported(format!("fragment density maps on the {} backend", self.backend().name())))
     }
     /// A BLAS (`tlas: None`) or a TLAS of room for `tlas` instances of the device this one was

@@ -476,14 +476,20 @@ impl Device {
     /// [`DensityMapLimits::min_size`](crate::DensityMapLimits::min_size) and
     /// [`max_size`](crate::DensityMapLimits::max_size) texels. It starts undefined.
     pub fn create_density_map(&self, width: u32, height: u32) -> Result<Texture> {
+        self.create_density_map_array(width, height, 1)
+    }
+
+    /// A density map with one layer per view of a multiview pass
+    /// ([`RasterizerDesc::views`]): each eye of a headset has its own fovea, since the centre
+    /// of its lens is not the centre of its image. A map of one layer serves every view alike.
+    /// [`upload_densities`](Self::upload_densities) takes the layers one after the other.
+    pub fn create_density_map_array(&self, width: u32, height: u32, slices: u32) -> Result<Texture> {
         self.alive()?;
         if self.density_map_limits().is_none() {
             return Err(Error::Unsupported(format!("fragment density maps on this {} device", self.backend().name())));
         }
-        if width == 0 || height == 0 {
-            return Err(Error::Value("a density map has at least 1 x 1 texels".into()));
-        }
-        let texture = self.new_resource(self.observe(self.inner.create_density_map(width, height))?, None);
+        check_density_map(width, height, slices)?;
+        let texture = self.new_resource(self.observe(self.inner.create_density_map(width, height, slices))?, None);
         if self.inner.needs_texture_init() {
             let mut list = self.create_command_list()?;
             list.init_texture(&texture)?;
@@ -499,16 +505,20 @@ impl Device {
         if !map.backend_impl().is_density_map() {
             return Err(Error::Value("not a density map: create it with Device::create_density_map".into()));
         }
-        let (width, height) = (map.info().width(), map.info().height());
-        if densities.len() as u64 != width as u64 * height as u64 {
-            return Err(Error::Value(format!("{} densities for a density map of {width} x {height} texels", densities.len())));
+        let (width, height, slices) = (map.info().width(), map.info().height(), map.info().texture.map_or(1, |t| t.slices));
+        let layer = width as usize * height as usize;
+        if densities.len() != layer * slices as usize {
+            return Err(Error::Value(format!("{} densities for a density map of {width} x {height} texels and {slices} layer(s)", densities.len())));
         }
         // Zero is no density at all: the coarsest a byte can say is 1/255.
         let byte = |d: f32| ((d.clamp(0.0, 1.0) * 255.0).round() as u8).max(1);
         let bytes: Vec<u8> = densities.iter().flat_map(|d| [byte(d[0]), byte(d[1])]).collect();
         let staging = self.create_buffer(crate::BufferDesc { size: map.size(), heap_type: crate::HeapType::Upload, ..Default::default() })?;
-        staging.upload2d(&bytes, map.row_pitch(), width, height, 2)?;
-        staging.copy_to(map, &crate::CopyRegion::default())
+        for (slice, bytes) in (0..slices).zip(bytes.chunks_exact(2 * layer)) {
+            staging.upload2d(bytes, map.row_pitch(), width, height, 2)?;
+            staging.copy_to(map, &crate::CopyRegion { dst_slice: slice, ..Default::default() })?;
+        }
+        Ok(())
     }
 
     /// `Error::Unsupported` unless draws can be shaded at `rate`.
@@ -998,4 +1008,12 @@ impl Rasterizer {
         }
         self.bindings.bind(class, index, r.backend_impl(), || self.inner.bind(class, index, r.backend_impl()))
     }
+}
+
+/// The size of a density map: at least a texel, and a layer for each view of a multiview pass.
+pub(crate) fn check_density_map(width: u32, height: u32, slices: u32) -> Result<()> {
+    if width == 0 || height == 0 || slices == 0 {
+        return Err(Error::Value("a density map has at least 1 x 1 texels and one layer".into()));
+    }
+    Ok(())
 }

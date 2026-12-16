@@ -467,7 +467,7 @@ edges.
 ## Multiview
 
 One draw can render to several views at once (`Capabilities::max_views`: 4 on D3D12 with view
-instancing, the device's `maxMultiviewViewCount` on Vulkan with dynamic rendering, up to 8 on
+instancing, the device's `maxMultiviewViewCount` on Vulkan, up to 8 on
 Metal through vertex amplification, the adapter's count on wgpu, where a fragment shader
 cannot read the view index over Vulkan): the two eyes of a headset, the cascades of a shadow map. The targets of the render
 pass are 2D arrays (or views of several slices of one) with one slice per view, the pipeline
@@ -2030,7 +2030,7 @@ What the struct promises:
 |---|---|
 | `NATIVE_VULKAN_TIMELINE_SEMAPHORE` | the `timelineSemaphore` feature (Vulkan 1.2) |
 | `NATIVE_VULKAN_DYNAMIC_RENDERING` | Vulkan 1.2, `VK_KHR_dynamic_rendering` and its `dynamicRendering` feature |
-| `NATIVE_VULKAN_MULTIVIEW` | the `multiview` feature (Vulkan 1.1); counts only with dynamic rendering |
+| `NATIVE_VULKAN_MULTIVIEW` | the `multiview` feature (Vulkan 1.1) |
 
   The other bits are private to the copy of compushady that exports them.
 - `queue_lock` is the owner's lock, or all zero when it has none. Whoever calls the queue holds

@@ -1566,8 +1566,8 @@ impl VulkanDevice {
                 i.get_physical_device_features2(self.physical, &mut f2);
                 y.sampler_ycbcr_conversion != 0
             };
-            // Multiview (Vulkan 1.1 core), for passes opened by dynamic rendering only.
-            let multiview = vulkan11 && dynamic_rendering && {
+            // Multiview (Vulkan 1.1 core).
+            let multiview = vulkan11 && {
                 let mut m = vk::PhysicalDeviceMultiviewFeatures::default();
                 let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut m);
                 i.get_physical_device_features2(self.physical, &mut f2);
@@ -3204,8 +3204,8 @@ impl DeviceImpl for VulkanDevice {
     unsafe fn adopt_texture(&self, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(unsafe { VulkanResource::adopt_texture(self.logical()?, native, desc)? }))
     }
-    unsafe fn adopt_density_map(&self, native: &crate::NativeResource, width: u32, height: u32) -> Result<Arc<dyn ResourceImpl>> {
-        Ok(Arc::new(unsafe { VulkanResource::adopt_density_map(self.logical()?, native, width, height)? }))
+    unsafe fn adopt_density_map(&self, native: &crate::NativeResource, width: u32, height: u32, slices: u32) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(unsafe { VulkanResource::adopt_density_map(self.logical()?, native, width, height, slices)? }))
     }
     unsafe fn adopt_accel(&self, native: &crate::NativeResource, tlas: Option<u32>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(unsafe { raytracing::VulkanAccelerationStructure::adopt(self.logical()?, native, tlas)? }))
@@ -3570,8 +3570,8 @@ impl DeviceImpl for VulkanDevice {
     fn density_map_limits(&self) -> Option<crate::DensityMapLimits> {
         self.logical().ok().and_then(|l| l.density_map)
     }
-    fn create_density_map(&self, width: u32, height: u32) -> Result<Arc<dyn ResourceImpl>> {
-        Ok(Arc::new(VulkanResource::new_density_map(self.logical()?, width, height)?))
+    fn create_density_map(&self, width: u32, height: u32, slices: u32) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(VulkanResource::new_density_map(self.logical()?, width, height, slices)?))
     }
     fn create_shading_rate_image(&self, width: u32, height: u32) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(VulkanResource::new_shading_rate_image(self.logical()?, width, height)?))
