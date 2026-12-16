@@ -135,6 +135,10 @@ sha2 = { version = "0.10", optional = true }
 [dev-dependencies]
 winit = "0.30"
 
+# winit does not build for Android without one of its activity features.
+[target.'cfg(target_os = "android")'.dev-dependencies]
+winit = { version = "0.30", features = ["android-native-activity"] }
+
 # Tests: D3D11 textures and fences shared with D3D12 and Vulkan.
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_Graphics_Direct3D11"] }
