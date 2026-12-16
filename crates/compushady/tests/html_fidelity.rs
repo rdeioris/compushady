@@ -6,7 +6,7 @@ mod html_common;
 use std::time::Duration;
 
 use compushady::html::{DrawDesc, HtmlDesc, HtmlView};
-use compushady::Device;
+use compushady::{BackendKind, Device};
 use html_common::{clean, devices, read, target};
 
 const BASE: &str = "<style>html,body{margin:0;background:#101820}div{position:absolute}</style>";
@@ -54,16 +54,34 @@ fn difference(a: &[u8], b: &[u8], width: u32) -> Difference {
 /// Draws `body` with both painters. `max` bounds any channel of any pixel, `mean` the average
 /// difference, `far` the number of pixels allowed to be more than 32 away (edge pixels).
 fn compare(name: &str, body: &str, scale: f32, max: u8, mean: f64, far: usize) {
-    compare_with(name, body, scale, max, mean, far, &[]);
+    compare_with(name, body, scale, max, mean, mean, far, &[]);
+}
+
+/// `compare` with another `mean` for D3D12. WARP rounds the premultiplied colour of the pixel
+/// shader to 8 bits before it blends, where other devices blend the float: translucent colours
+/// land a level off (see `rectangles`).
+#[allow(clippy::too_many_arguments)]
+fn compare_d3d12(
+    name: &str,
+    body: &str,
+    scale: f32,
+    max: u8,
+    mean: f64,
+    d3d12_mean: f64,
+    far: usize,
+) {
+    compare_with(name, body, scale, max, mean, d3d12_mean, far, &[]);
 }
 
 /// `compare` for a document with resources (name and bytes), added before it is loaded.
+#[allow(clippy::too_many_arguments)]
 fn compare_with(
     name: &str,
     body: &str,
     scale: f32,
     max: u8,
     mean: f64,
+    d3d12_mean: f64,
     far: usize,
     resources: &[(&str, &[u8])],
 ) {
@@ -83,6 +101,7 @@ fn compare_with(
         }
         view.load_html(&format!("{BASE}{body}"));
         assert!(view.update(Duration::ZERO));
+        let mean = if device.backend() == BackendKind::D3D12 { d3d12_mean } else { mean };
         check(&device, &mut view, name, SIZE, BACKGROUND, max, mean, far);
     }
 }
@@ -171,6 +190,7 @@ fn images() {
         1.0,
         15,
         0.17,
+        0.17,
         0,
         &[("checker.png", CHECKER), ("tile41.png", TILE41)],
     );
@@ -182,9 +202,14 @@ fn images() {
 // 0.005, far 0. Before plain rectangles were covered by area, the bars inside one pixel drew
 // 0.7 and 0.75 for 0.4 and 0.5, and the boxes without width a line of half coverage at
 // x = 50.5 and 60.5 (max 119, mean 0.540, far 300 on Linux).
+// D3D12 (WARP): max 1, mean 0.057, far 0. WARP rounds the premultiplied colour to 8 bits before
+// it blends: the 60% blue over the background is 0.6 * 64 + 0.4 * 16 = 44.8 red, 45 elsewhere,
+// but 38.4 -> 38, + 6.4 = 44.4 -> 44 on WARP (2610 pixels); the bars of coverage 0.4, 0.5 and
+// 0.2 are a level off the same way (300 pixels). The images differ from Vulkan's (Linux) by
+// those 2910 pixels only, each by one level.
 #[test]
 fn rectangles() {
-    compare(
+    compare_d3d12(
         "rectangles",
         "<div style='left:10px;top:10px;width:100px;height:60px;background:#e04040'></div>\
          <div style='left:60.5px;top:40.25px;width:80.5px;height:50.5px;background:rgba(64,160,255,0.6)'></div>\
@@ -198,6 +223,7 @@ fn rectangles() {
         1.0,
         2,
         0.01,
+        0.06,
         0,
     );
 }
@@ -212,7 +238,10 @@ fn rectangles() {
 fn rounded_rectangles() {
     // Measured: max 39, mean 0.269, far 20 (each one an arc edge pixel). Of the mean, about 0.1
     // is the 70% white: the reference blends in 8 bits and lands one level above (184 vs 183).
-    compare(
+    // D3D12 (WARP): max 38, mean 0.360, far 20. WARP rounds the white's 178.5 to 178 before it
+    // blends (see `rectangles`): green 178 + 7.2 = 185 where the others have 185.7 -> 186, two
+    // levels under the reference's 187 on about 4900 pixels.
+    compare_d3d12(
         "rounded",
         "<div style='left:10px;top:10px;width:100px;height:60px;background:#e04040;border-radius:12px'></div>\
          <div style='left:130px;top:10px;width:100px;height:60px;background:#40c060;border-radius:30px 4px 20px 0'></div>\
@@ -220,6 +249,7 @@ fn rounded_rectangles() {
         1.0,
         40,
         0.3,
+        0.37,
         24,
     );
 }
