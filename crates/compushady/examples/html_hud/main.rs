@@ -82,6 +82,7 @@ fn forward(view: &mut HtmlView, e: &Event, mouse: (f32, f32)) {
         EventKind::WHEEL => view.wheel(mouse.0, mouse.1, e.x, e.y),
         EventKind::KEY => {
             if let Some((key, code)) = e.key().and_then(named) {
+                // No modifiers are forwarded: Shift+Tab arrives as Tab.
                 view.key(HtmlKey::Named(key), code, e.pressed(), Modifiers::empty());
             }
         }
@@ -154,6 +155,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         if tick != shown {
             shown = tick;
             hud.set(&mut view, Hud::VALUES, tick)?;
+            // Replaces the text that `Hud::set` gave #warn.
             view.set_text(warning, if acknowledged { "ACKNOWLEDGED" } else { "CLICK TO ACKNOWLEDGE" })?;
         }
         view.update(now);

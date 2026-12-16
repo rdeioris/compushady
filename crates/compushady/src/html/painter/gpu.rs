@@ -426,10 +426,12 @@ fn page_wgsl(flat: bool) -> String {
 const QUALCOMM: u32 = 0x5143;
 
 /// Whether the page shader takes the instance as flat varyings. Measured on the Quest 2
-/// (Adreno 650, Vulkan, 72 Hz): the page pass takes 4.2 -> 2.5 ms at 1920 x 1080 and
-/// 10.5 -> 6.2 ms at 3840 x 2160 with them; Metal (M2 Pro), Vulkan and wgpu (RX 6650 XT) are
-/// 18-50 % slower with them. Other mobile GPUs were not measured. `forced` is
-/// COMPUSHADY_HTML_FLAT (1 or 0), to measure or test either shader on any device.
+/// (Adreno 650, Vulkan, paced at 72 Hz, headset asleep): the page pass takes 4.2 -> 2.5 ms at
+/// 1920 x 1080 and 10.5 -> 6.2 ms at 3840 x 2160 with them. Unpaced, 1920 x 1080 was about
+/// equal (2.59 / 2.80 against 2.56 / 2.55 ms) and 3840 x 2160 about 50 % faster. Metal
+/// (M2 Pro), Vulkan and wgpu (RX 6650 XT) are 18-50 % slower with them. Other mobile GPUs were
+/// not measured. `forced` is COMPUSHADY_HTML_FLAT (1 or 0), to measure or test either shader
+/// on any device.
 fn flat_varyings(vendor_id: u32, forced: Option<bool>) -> bool {
     forced.unwrap_or(vendor_id == QUALCOMM)
 }
@@ -967,5 +969,7 @@ mod tests {
         assert!(flat_varyings(0x1002, Some(true)));
         assert!(!page_wgsl(false).contains("/*"));
         assert!(!page_wgsl(true).contains("/*"));
+        assert!(page_wgsl(true).contains("@interpolate(flat) refs"));
+        assert!(!page_wgsl(false).contains("@interpolate(flat) refs"));
     }
 }

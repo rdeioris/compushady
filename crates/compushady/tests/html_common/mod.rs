@@ -1,7 +1,8 @@
-//! Shared by the GPU tests. They only run with COMPUSHADY_HTML_GPU=1 (never on the Windows
-//! development machine: its GPU is in use). COMPUSHADY_TEST_BACKEND picks one backend,
-//! COMPUSHADY_TEST_DEBUG=1 turns on validation (checked by `clean`). COMPUSHADY_HTML_WARP=1 runs
-//! them on D3D12's software adapter instead, which leaves the GPU alone.
+//! Shared by the GPU tests. They run with one of two switches: COMPUSHADY_HTML_GPU=1 (the
+//! GPUs; never on the Windows development machine: its GPU is in use), or
+//! COMPUSHADY_HTML_WARP=1 (D3D12's software adapter alone, which leaves the GPU alone).
+//! COMPUSHADY_TEST_BACKEND picks one backend for the first, COMPUSHADY_TEST_DEBUG=1 turns on
+//! validation (checked by `clean`) for both.
 #![allow(dead_code)]
 
 use compushady::{
@@ -9,8 +10,10 @@ use compushady::{
     Texture, TextureDesc,
 };
 
-/// D3D12's software adapter (WARP). The adapters are asked for one by one from the last: the
-/// software one is listed last, so no GPU is opened. `None` when the last one is a GPU.
+/// D3D12's software adapter (WARP). The adapters are asked for one by one from the last.
+/// No GPU is touched only as long as the software adapter is listed last and passes the
+/// backend's feature level probe; otherwise the search goes on to the adapter before it, which
+/// is probed, not opened. `None` when that one is a GPU.
 fn software(debug: bool) -> Option<Device> {
     for index in (0..16).rev() {
         let options = BackendOptions {

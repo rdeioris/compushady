@@ -345,9 +345,15 @@ fn tab_moves_the_focus_and_backspace_edits() {
     assert_eq!(ids, ["a"]);
     press(&mut page, NamedKey::Tab, Code::Tab);
     press(&mut page, NamedKey::Backspace, Code::Backspace);
-    assert!(
-        page.poll_events()
-            .iter()
-            .any(|e| matches!(e, HtmlEvent::Input { id: Some(id), .. } if id == "b"))
-    );
+    // Focus does not move the caret: it is still at the start of "two", where Backspace
+    // deletes nothing (an Input event comes all the same).
+    let values: Vec<_> = page
+        .poll_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            HtmlEvent::Input { id: Some(id), value, .. } if id == "b" => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(values, ["two"]);
 }

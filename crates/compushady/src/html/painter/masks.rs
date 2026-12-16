@@ -344,6 +344,10 @@ type HinterKey = (u64, u32, u32, u64);
 /// (a page that animates its font size makes a new one at every step).
 const MAX_HINTERS: usize = 64;
 
+/// Glyphs without a mask kept at most; past it all are forgotten. An animated size on text
+/// with spaces makes new keys at every step and may never overflow the atlas.
+const MAX_EMPTY: usize = 4096;
+
 /// The CPU side of the mask atlas: which masks exist, and the segments of the new ones.
 pub(crate) struct MaskCache {
     shelves: Shelves,
@@ -409,6 +413,9 @@ impl MaskCache {
 
     /// Remembers that the glyph has no mask.
     pub(crate) fn insert_empty(&mut self, key: Key) {
+        if self.empty.len() >= MAX_EMPTY {
+            self.empty.clear();
+        }
         self.empty.insert(key);
     }
 
@@ -724,5 +731,33 @@ mod tests {
         assert!(cache.segments.is_empty() && !cache.overflow);
         cache.reset(32);
         assert!(!cache.is_empty_glyph(&key), "a reset forgets everything");
+    }
+
+    #[test]
+    fn the_glyphs_without_a_mask_are_bounded() {
+        let glyph = |size: u32| Key::Glyph {
+            font: 1,
+            index: 0,
+            glyph: 3,
+            size,
+            coords: 0,
+            shape: [0; 10],
+            bin: [0, 0],
+            hint: true,
+        };
+        let mut cache = MaskCache::new(32);
+        for size in 0..MAX_EMPTY as u32 * 2 + 7 {
+            cache.insert_empty(glyph(size));
+            assert!(cache.empty.len() <= MAX_EMPTY);
+        }
+        let mut cache = MaskCache::new(32);
+        for size in 0..MAX_EMPTY as u32 {
+            cache.insert_empty(glyph(size));
+        }
+        assert_eq!(cache.empty.len(), MAX_EMPTY);
+        let key = glyph(u32::MAX);
+        cache.insert_empty(key.clone());
+        assert!(cache.is_empty_glyph(&key), "a key inserted after the clearing is kept");
+        assert_eq!(cache.empty.len(), 1);
     }
 }
