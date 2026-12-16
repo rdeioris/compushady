@@ -189,6 +189,45 @@ fn clip_chain(first: u32, page: vec2<f32>) -> f32 {
     return coverage;
 }
 
+// The colour of a gradient record at `p`, in the gradient's space; premultiplied.
+fn gradient_at(at: u32, kind: f32, extend: f32, p: vec2<f32>) -> vec4<f32> {
+    let head = record(at + 2u);
+    var raw = p.x;
+    if (kind > 2.5) {
+        raw = 0.0;
+        if (p.x != 0.0 || p.y != 0.0) { raw = atan2(p.y, p.x) / 6.283185307; }
+        if (raw < 0.0) { raw = raw + 1.0; }
+    } else if (kind > 1.5) {
+        raw = length(p);
+    }
+    var t = raw * head.z + head.y;
+    if (extend > 1.5) {
+        t = 1.0 - abs(t - 2.0 * floor(t * 0.5) - 1.0);
+    } else if (extend > 0.5) {
+        t = t - floor(t);
+    }
+    var last = record(at + 3u).x;
+    var last_color = record(at + 4u);
+    if (t < last) { return last_color; }
+    let count = u32(head.x);
+    for (var k = 1u; k < count; k = k + 1u) {
+        let offset = record(at + 3u + k * 2u).x;
+        let color = record(at + 4u + k * 2u);
+        if (t < offset) { return mix(last_color, color, (t - last) / max(offset - last, 0.0000001)); }
+        last = offset;
+        last_color = color;
+    }
+    return last_color;
+}
+
+// The premultiplied colour a paint record gives a pixel of the page.
+fn paint_at(at: u32, page: vec2<f32>) -> vec4<f32> {
+    let m = record(at);
+    let more = record(at + 1u);
+    let p = vec2<f32>(m.x * page.x + m.z * page.y + more.x, m.y * page.x + m.w * page.y + more.y);
+    return gradient_at(at, more.z, more.w, p);
+}
+
 @fragment
 fn ps(in: Varyings) -> @location(0) vec4<f32> {
     let i = instance_at(in.index);
@@ -217,7 +256,10 @@ fn ps(in: Varyings) -> @location(0) vec4<f32> {
     let inside = clamp(min(page + vec2<f32>(0.5), i.clip.zw) - max(page - vec2<f32>(0.5), i.clip.xy), vec2<f32>(0.0), vec2<f32>(1.0));
     coverage = coverage * inside.x * inside.y;
     if (coverage > 0.0) { coverage = coverage * clip_chain(u32(i.refs.y), page); }
-    var color = i.color * coverage;
+    var source = i.color;
+    let paint = u32(i.refs.x);
+    if (paint != 0u) { source = source * paint_at(paint, page); }
+    var color = source * coverage;
     if (push.linear > 0.5 && color.a > 0.0) {
         color = vec4<f32>(to_linear(color.rgb / color.a) * push.white * color.a, color.a);
     }

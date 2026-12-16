@@ -243,6 +243,23 @@ fn scale_two() {
     );
 }
 
+#[test]
+fn gradients() {
+    compare(
+        "gradients",
+        "<div style='left:10px;top:10px;width:110px;height:40px;background:linear-gradient(90deg,#2fd36b,#e8d44a,#e2533a)'></div>\
+         <div style='left:130px;top:10px;width:110px;height:40px;background:linear-gradient(30deg,rgba(255,0,0,0.8),transparent 70%,#40c0ff)'></div>\
+         <div style='left:10px;top:60px;width:110px;height:60px;background:radial-gradient(circle at 30% 40%,#fff,#e04040 50%,#203040)'></div>\
+         <div style='left:130px;top:60px;width:110px;height:60px;background:conic-gradient(from 45deg,#e04040,#40c060,#40c0ff,#e04040)'></div>\
+         <div style='left:10px;top:130px;width:110px;height:50px;background:repeating-linear-gradient(90deg,#ffd040 0,#ffd040 10px,#203040 20px)'></div>\
+         <div style='left:130px;top:130px;width:110px;height:50px;border-radius:20px;background:linear-gradient(180deg,#fff,#203040)'></div>",
+        1.0,
+        56,
+        0.6,
+        80,
+    );
+}
+
 /// `count` opaque 8 x 8 boxes from `first` on, 25 to a row, each its own colour: one fill
 /// instance each. Mirrored by the headless `the_growth_document_crosses_256_instances`.
 fn boxes(first: usize, count: usize) -> String {

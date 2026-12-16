@@ -43,7 +43,6 @@
 //! What is left out is drawn without the effect, and each kind is logged once per view through
 //! `log::warn!`:
 //!
-//! - gradients: the colour of their first stop, as a solid fill;
 //! - opacity and blend modes (layers): ignored, so a panel with `opacity: 0.5` is drawn
 //!   opaque (translucent colours such as `rgba()` are drawn translucent);
 //! - box shadows, images, CSS filters and backdrop filters, mask layers: not drawn;

@@ -3,6 +3,7 @@
 pub(crate) mod atlas;
 pub(crate) mod gpu;
 pub(crate) mod masks;
+pub(crate) mod paints;
 pub(crate) mod scene;
 
 /// Floats per instance (eight `vec4<f32>` in the shader).
@@ -108,7 +109,6 @@ impl Scene {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unsupported {
     Layer,
-    Gradient,
     Image,
     Shadow,
     Filter,
@@ -121,9 +121,8 @@ pub(crate) enum Unsupported {
 
 impl Unsupported {
     #[cfg(test)]
-    pub(crate) const ALL: [Unsupported; 9] = [
+    pub(crate) const ALL: [Unsupported; 8] = [
         Unsupported::Layer,
-        Unsupported::Gradient,
         Unsupported::Image,
         Unsupported::Shadow,
         Unsupported::Filter,

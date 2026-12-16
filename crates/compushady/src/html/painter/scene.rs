@@ -8,10 +8,10 @@ use anyrender::{
     NormalizedCoord, PaintRef, PaintScene, RenderContext,
 };
 use kurbo::{Affine, BezPath, Join, Rect, Shape, Stroke, StrokeOpts, Vec2};
-use peniko::color::Srgb;
 use peniko::{BlendMode, Color, Compose, Fill, FontData, StyleRef};
 
 use super::masks::{self, Entry, Key, MaskCache};
+use super::paints::{self, GradientPaint};
 use super::{Instance, KIND_FILL, KIND_MASK, KIND_STROKE, Scene, Unsupported, Warned};
 use crate::html::Page;
 
@@ -24,6 +24,13 @@ struct Clip {
     rect: [f32; 4],
     /// The innermost of its clip records (see `Scene::record`), 0 for none.
     chain: f32,
+}
+
+/// What colours an instance: a premultiplied colour, times a record's when there is one.
+#[derive(Clone, Copy)]
+struct Painted {
+    color: [f32; 4],
+    paint: f32,
 }
 
 struct SceneBuilder<'a> {
@@ -171,14 +178,22 @@ impl SceneBuilder<'_> {
         *self.clips.last().expect("the page clip is never popped")
     }
 
-    /// Premultiplied, sRGB encoded colour of a paint; `None` for what is not drawn.
-    fn color(&mut self, paint: PaintRef<'_>, alpha: f32) -> Option<[f32; 4]> {
+    /// `to_page` takes the brush's space to page pixels. `None` for what is not drawn.
+    fn paint(&mut self, paint: PaintRef<'_>, alpha: f32, to_page: Affine) -> Option<Painted> {
+        if alpha <= 0.0 {
+            return None;
+        }
         let color: Color = match paint {
             PaintRef::Solid(color) => color,
-            PaintRef::Gradient(gradient) => {
-                self.warned.once(Unsupported::Gradient);
-                gradient.stops.first()?.color.to_alpha_color::<Srgb>()
-            }
+            PaintRef::Gradient(gradient) => match paints::gradient(gradient, to_page)? {
+                GradientPaint::Solid(color) => color,
+                GradientPaint::Record(record) => {
+                    return Some(Painted {
+                        color: [alpha; 4],
+                        paint: self.scene.record(&record),
+                    });
+                }
+            },
             _ => {
                 self.warned.once(Unsupported::Image);
                 return None;
@@ -186,7 +201,10 @@ impl SceneBuilder<'_> {
         };
         let [r, g, b, a] = color.components;
         let a = a * alpha;
-        (a > 0.0).then_some([r * a, g * a, b * a, a])
+        (a > 0.0).then_some(Painted {
+            color: [r * a, g * a, b * a, a],
+            paint: 0.0,
+        })
     }
 
     fn push(&mut self, mut instance: Instance) {
@@ -226,7 +244,7 @@ impl SceneBuilder<'_> {
         rect: [f32; 4],
         radii: [f32; 4],
         transform: [f32; 6],
-        color: [f32; 4],
+        painted: Painted,
         stroke: Option<f32>,
     ) {
         self.push(Instance {
@@ -239,16 +257,16 @@ impl SceneBuilder<'_> {
             } else {
                 KIND_FILL
             },
-            color,
+            color: painted.color,
             clip: [0.0; 4],
             mask: [0.0; 4],
-            paint: 0.0,
+            paint: painted.paint,
             clips: 0.0,
             extra: 0.0,
         });
     }
 
-    fn mask(&mut self, entry: Entry, x: i32, y: i32, even_odd: bool, color: [f32; 4]) {
+    fn mask(&mut self, entry: Entry, x: i32, y: i32, even_odd: bool, painted: Painted) {
         if entry.width == 0 || entry.height == 0 {
             return;
         }
@@ -259,7 +277,7 @@ impl SceneBuilder<'_> {
             transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             stroke: 0.0,
             kind: KIND_MASK,
-            color,
+            color: painted.color,
             clip: [0.0; 4],
             mask: [
                 entry.x as f32,
@@ -267,7 +285,7 @@ impl SceneBuilder<'_> {
                 if even_odd { 1.0 } else { 0.0 },
                 0.0,
             ],
-            paint: 0.0,
+            paint: painted.paint,
             clips: 0.0,
             extra: 0.0,
         });
@@ -300,10 +318,10 @@ impl SceneBuilder<'_> {
     }
 
     /// Fills a path given in page pixels.
-    fn path(&mut self, path: &BezPath, fill: Fill, color: [f32; 4]) {
+    fn path(&mut self, path: &BezPath, fill: Fill, painted: Painted) {
         let polygons = masks::polygons(path);
         if let Some(rect) = masks::as_rect(&polygons) {
-            self.rounded_rect(rect, [0.0; 4], [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], color, None);
+            self.rounded_rect(rect, [0.0; 4], [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], painted, None);
             return;
         }
         let Some(bounds) = masks::bounds(&polygons) else {
@@ -321,7 +339,7 @@ impl SceneBuilder<'_> {
         let Some((entry, bounds)) = self.path_mask(&polygons, even_odd) else {
             return;
         };
-        self.mask(entry, bounds[0], bounds[1], even_odd, color);
+        self.mask(entry, bounds[0], bounds[1], even_odd, painted);
     }
 
     /// Narrows the clip by `shape` under `transform`.
@@ -443,11 +461,12 @@ impl PaintScene for SceneBuilder<'_> {
         style: &Stroke,
         transform: Affine,
         brush: impl Into<PaintRef<'a>>,
-        _brush_transform: Option<Affine>,
+        brush_transform: Option<Affine>,
         shape: &impl Shape,
         _anti_aliasing: AntiAliasing,
     ) {
-        let Some(color) = self.color(brush.into(), 1.0) else {
+        let to_page = transform * brush_transform.unwrap_or_default();
+        let Some(painted) = self.paint(brush.into(), 1.0, to_page) else {
             return;
         };
         let width = style.width as f32;
@@ -461,7 +480,7 @@ impl PaintScene for SceneBuilder<'_> {
             let sharp_ok = style.join == Join::Miter && radii.iter().all(|r| *r == 0.0);
             let round_ok = radii.iter().all(|r| *r >= width * 0.5);
             if style.dash_pattern.is_empty() && (sharp_ok || round_ok) {
-                self.rounded_rect(rect, radii, coeffs(transform), color, Some(width));
+                self.rounded_rect(rect, radii, coeffs(transform), painted, Some(width));
                 return;
             }
         }
@@ -471,7 +490,7 @@ impl PaintScene for SceneBuilder<'_> {
             &StrokeOpts::default(),
             stroke_tolerance(transform),
         );
-        self.path(&(transform * outline), Fill::NonZero, color);
+        self.path(&(transform * outline), Fill::NonZero, painted);
     }
 
     fn fill<'a>(
@@ -479,28 +498,29 @@ impl PaintScene for SceneBuilder<'_> {
         style: Fill,
         transform: Affine,
         brush: impl Into<PaintRef<'a>>,
-        _brush_transform: Option<Affine>,
+        brush_transform: Option<Affine>,
         shape: &impl Shape,
         _anti_aliasing: AntiAliasing,
     ) {
-        let Some(color) = self.color(brush.into(), 1.0) else {
+        let to_page = transform * brush_transform.unwrap_or_default();
+        let Some(painted) = self.paint(brush.into(), 1.0, to_page) else {
             return;
         };
         if let Some(rect) = shape.as_rect() {
-            self.rounded_rect(rect_of(rect), [0.0; 4], coeffs(transform), color, None);
+            self.rounded_rect(rect_of(rect), [0.0; 4], coeffs(transform), painted, None);
         } else if let Some(rounded) = shape.as_rounded_rect() {
             self.rounded_rect(
                 rect_of(rounded.rect()),
                 radii_of(&rounded),
                 coeffs(transform),
-                color,
+                painted,
                 None,
             );
         } else {
             self.path(
                 &(transform * shape.to_path(tolerance(transform))),
                 style,
-                color,
+                painted,
             );
         }
     }
@@ -526,7 +546,7 @@ impl PaintScene for SceneBuilder<'_> {
         if embolden != Vec2::ZERO {
             self.warned.once(Unsupported::Embolden);
         }
-        let Some(color) = self.color(brush.into(), brush_alpha) else {
+        let Some(painted) = self.paint(brush.into(), brush_alpha, transform) else {
             return;
         };
         let t = coeffs(transform);
@@ -602,7 +622,7 @@ impl PaintScene for SceneBuilder<'_> {
                     pen_x as i32 + entry.off_x,
                     pen_y as i32 + entry.off_y,
                     false,
-                    color,
+                    painted,
                 );
             }
         }
@@ -667,6 +687,22 @@ mod tests {
     }
 
     const BASE: &str = "<style>html,body{margin:0}div{position:absolute}</style>";
+
+    #[test]
+    fn a_gradient_background_is_one_fill_with_a_paint() {
+        let (i, _, scene) = paint(&format!(
+            "{BASE}<div style='left:10px;top:20px;width:100px;height:40px;background:linear-gradient(90deg,#f00,#00f)'></div>"
+        ));
+        let bar = i.iter().find(|i| i.paint != 0.0).unwrap();
+        assert_eq!(bar.kind, KIND_FILL);
+        assert_eq!(page_rect(bar), [10.0, 20.0, 110.0, 60.0]);
+        let r = &scene.records[bar.paint as usize * 4..];
+        let middle = crate::html::painter::paints::tests::sample(r, [60.0, 30.0]);
+        assert!(
+            (middle[0] - 0.5).abs() < 0.01 && (middle[2] - 0.5).abs() < 0.01,
+            "{middle:?}"
+        );
+    }
 
     #[test]
     fn a_coloured_box_is_one_fill_instance() {
@@ -1199,12 +1235,10 @@ mod tests {
         assert!(count > 300 && mask_instances > 250, "the HUD is mostly text");
         assert_eq!(scene.instances.len(), count as usize * INSTANCE_FLOATS);
         assert_eq!(path_masks, 0, "no path masks other than glyphs");
-        // What this stage knowingly leaves out: the opacity of `.label` and `.unit` (layers)
-        // and the bars' linear gradients (their first stop). Synthetic bold depends on the
-        // machine's fonts: `.big` and `.warn` are bold.
+        // What this stage knowingly leaves out: the opacity of `.label` and `.unit` (layers).
+        // Synthetic bold depends on the machine's fonts: `.big` and `.warn` are bold.
         let skipped = [
             Unsupported::Layer,
-            Unsupported::Gradient,
             Unsupported::Embolden,
         ];
         let kinds = warned.kinds();
@@ -1212,7 +1246,7 @@ mod tests {
             kinds.iter().all(|kind| skipped.contains(kind)),
             "unexpected: {kinds:?}"
         );
-        assert!(kinds.contains(&Unsupported::Layer) && kinds.contains(&Unsupported::Gradient));
+        assert!(kinds.contains(&Unsupported::Layer));
     }
 
     /// The document of `repaints_into_caller_lists_and_growth` (tests/html_fidelity.rs), with
