@@ -357,3 +357,25 @@ fn tab_moves_the_focus_and_backspace_edits() {
         .collect();
     assert_eq!(values, ["two"]);
 }
+
+#[test]
+fn backspace_deletes_the_character_typed_before_it() {
+    let mut page = Page::new(PageDesc::default());
+    page.load_html("<input id=a value='one'>");
+    page.update(Duration::ZERO);
+    page.key(Key::Named(NamedKey::Tab), Code::Tab, true, Modifiers::empty());
+    page.key(Key::Named(NamedKey::Tab), Code::Tab, false, Modifiers::empty());
+    // The caret is at the start of "one": "x" goes before it, Backspace takes it away.
+    page.text_input("x");
+    page.key(Key::Named(NamedKey::Backspace), Code::Backspace, true, Modifiers::empty());
+    page.key(Key::Named(NamedKey::Backspace), Code::Backspace, false, Modifiers::empty());
+    let values: Vec<_> = page
+        .poll_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            HtmlEvent::Input { id: Some(id), value, .. } if id == "a" => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(values, ["xone", "one"]);
+}

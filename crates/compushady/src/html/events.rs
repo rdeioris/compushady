@@ -13,7 +13,7 @@ use blitz_traits::events::{
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
 use blitz_traits::shell::ShellProvider;
 use cursor_icon::CursorIcon;
-use keyboard_types::{Code, Key, Location, Modifiers};
+use keyboard_types::{Code, Key, Location, Modifiers, NamedKey};
 
 use crate::html::{NodeHandle, Page};
 
@@ -284,12 +284,19 @@ impl Page {
     /// A key press or release, for the focused element (Tab, Enter, arrows, shortcuts).
     /// Printable characters go through [`Page::text_input`].
     pub fn key(&mut self, key: Key, code: Code, pressed: bool, modifiers: Modifiers) {
+        let backspace = pressed && key == Key::Named(NamedKey::Backspace);
         let event = Self::key_event(key, code, pressed, modifiers, None);
         self.dispatch(if pressed {
             UiEventData::KeyDown(event)
         } else {
             UiEventData::KeyUp(event)
         });
+        // Blitz leaves Backspace to the command macOS sends with it.
+        if cfg!(target_os = "macos") && backspace {
+            if let Some(command) = backspace_command(modifiers) {
+                self.dispatch(UiEventData::AppleStandardKeybinding(command.into()));
+            }
+        }
         // Not shown to ask for a redraw for everything a key can do, so always a change.
         self.dirty = true;
     }
@@ -307,5 +314,36 @@ impl Page {
         self.dispatch(UiEventData::KeyDown(down));
         let up = Self::key_event(key, Code::Unidentified, false, Modifiers::empty(), None);
         self.dispatch(UiEventData::KeyUp(up));
+    }
+}
+
+/// The command macOS sends with a pressed Backspace (Shift changes nothing); `None` for other
+/// modifiers.
+fn backspace_command(modifiers: Modifiers) -> Option<&'static str> {
+    let modifiers = modifiers - Modifiers::SHIFT;
+    if modifiers.is_empty() {
+        Some("deleteBackward:")
+    } else if modifiers == Modifiers::ALT {
+        Some("deleteWordBackward:")
+    } else if modifiers == Modifiers::META {
+        Some("deleteToBeginningOfLine:")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backspace_takes_the_command_of_macos() {
+        assert_eq!(backspace_command(Modifiers::empty()), Some("deleteBackward:"));
+        assert_eq!(backspace_command(Modifiers::SHIFT), Some("deleteBackward:"));
+        assert_eq!(backspace_command(Modifiers::ALT), Some("deleteWordBackward:"));
+        assert_eq!(backspace_command(Modifiers::ALT | Modifiers::SHIFT), Some("deleteWordBackward:"));
+        assert_eq!(backspace_command(Modifiers::META), Some("deleteToBeginningOfLine:"));
+        assert_eq!(backspace_command(Modifiers::CONTROL), None);
+        assert_eq!(backspace_command(Modifiers::ALT | Modifiers::META), None);
     }
 }
