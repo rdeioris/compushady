@@ -3,6 +3,7 @@
 //! `present_acquired` presents. The swapchain follows the window's client size.
 
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -40,10 +41,60 @@ pub struct D3d12Swapchain {
     color_space: ColorSpace,
     present_mode: PresentMode,
     /// The frame latency waitable object (`SwapchainDesc::frame_latency`): a semaphore the
-    /// display releases once per frame it shows. With whether the next frame already took its
-    /// turn (`wait_frame` returned true since the last present).
-    pacing: Option<(HANDLE, Mutex<bool>)>,
+    /// display releases once per frame it shows.
+    pacing: Option<(HANDLE, Mutex<Turns>)>,
     state: Mutex<State>,
+}
+
+/// Who took the turns the waitable object gives.
+#[derive(Default)]
+struct Turns {
+    /// The next frame has its turn: `wait_frame` returned true since the last present.
+    taken: bool,
+    /// `wait_frame` returned false since the last present.
+    timed_out: bool,
+    /// Frames presented without a turn: that many to take before one is the next frame's.
+    owed: u32,
+}
+
+impl Turns {
+    /// The next frame's turn, `take` waiting for one at most the time it is given.
+    fn wait(&mut self, timeout: Duration, mut take: impl FnMut(Duration) -> Result<bool>) -> Result<bool> {
+        let start = Instant::now();
+        while !self.taken {
+            if !take(timeout.saturating_sub(start.elapsed()))? {
+                self.timed_out = true;
+                return Ok(false);
+            }
+            match self.owed {
+                0 => self.taken = true,
+                _ => self.owed -= 1,
+            }
+        }
+        Ok(true)
+    }
+
+    /// Before a frame is presented (after it, a turn could be the one it gives back itself).
+    fn present(&mut self, mut take: impl FnMut(Duration) -> Result<bool>) -> Result<()> {
+        let late = std::mem::take(&mut self.timed_out);
+        if !std::mem::take(&mut self.taken) && !take(Duration::ZERO)? {
+            // A wait in vain: the turn was lost (a rebuild of the buffers can), and this frame
+            // brings it back.
+            self.owed = if late { 0 } else { self.owed + 1 };
+        }
+        Ok(())
+    }
+}
+
+/// Wait for a turn of `handle`.
+fn take_turn(handle: HANDLE, timeout: Duration) -> Result<bool> {
+    // INFINITE is u32::MAX: the longest finite wait is one less. Rounded up to a millisecond.
+    let ms = timeout.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128 - 1) as u32;
+    match unsafe { WaitForSingleObjectEx(handle, ms, false) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(hr("unable to wait for the Swapchain")(windows::core::Error::from_thread())),
+    }
 }
 
 /// The flags of the swapchain, at creation and at each resize (they must be the same).
@@ -199,7 +250,7 @@ impl D3d12Swapchain {
                 if handle.is_invalid() {
                     return Err(Error::Backend("the Swapchain has no frame latency waitable object".into()));
                 }
-                Some((handle, Mutex::new(false)))
+                Some((handle, Mutex::default()))
             }
             None => None,
         };
@@ -283,24 +334,11 @@ impl SwapchainImpl for D3d12Swapchain {
         (state.width, state.height)
     }
 
-    fn wait_frame(&self, timeout: std::time::Duration) -> Result<bool> {
-        let Some((handle, taken)) = &self.pacing else {
+    fn wait_frame(&self, timeout: Duration) -> Result<bool> {
+        let Some((handle, turns)) = &self.pacing else {
             return Err(Error::Value("the swapchain was created without SwapchainDesc::frame_latency".into()));
         };
-        let mut taken = taken.lock().unwrap();
-        if *taken {
-            return Ok(true);
-        }
-        // INFINITE is u32::MAX: the longest finite wait is one less. Rounded up to a millisecond.
-        let ms = timeout.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128 - 1) as u32;
-        match unsafe { WaitForSingleObjectEx(*handle, ms, false) } {
-            WAIT_OBJECT_0 => {
-                *taken = true;
-                Ok(true)
-            }
-            WAIT_TIMEOUT => Ok(false),
-            _ => Err(hr("unable to wait for the Swapchain")(windows::core::Error::from_thread())),
-        }
+        turns.lock().unwrap().wait(timeout, |t| take_turn(*handle, t))
     }
 
     fn out_of_date(&self) -> bool {
@@ -392,14 +430,12 @@ impl D3d12Swapchain {
             PresentMode::Immediate => (0, DXGI_PRESENT_ALLOW_TEARING),
             PresentMode::Mailbox => (0, DXGI_PRESENT(0)),
         };
-        unsafe { self.swapchain.Present(interval, flags) }.ok().map_err(|e| self.logical.or_lost(hr("unable to Present() Swapchain")(e)))?;
-        if let Some((handle, taken)) = &self.pacing {
-            // A frame presented without a wait takes its turn now, or the turns pile up and
-            // later waits return early.
-            if !std::mem::take(&mut *taken.lock().unwrap()) {
-                unsafe { WaitForSingleObjectEx(*handle, 0, false) };
-            }
+        if let Some((handle, turns)) = &self.pacing {
+            turns.lock().unwrap().present(|t| take_turn(*handle, t))?;
         }
+        unsafe { self.swapchain.Present(interval, flags) }.ok().map_err(|e| self.logical.or_lost(hr("unable to Present() Swapchain")(e)))?;
+        #[cfg(test)]
+        std::thread::sleep(tests::AFTER_PRESENT.get());
         Ok(())
     }
 }
@@ -412,5 +448,59 @@ impl Drop for D3d12Swapchain {
                 let _ = CloseHandle(*handle);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::w;
+
+    thread_local! {
+        /// How long the thread loses the CPU after a present.
+        pub static AFTER_PRESENT: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    /// A turn that gets lost costs one wait, not every one after it, however late the thread runs
+    /// after its presents; and frames presented without a wait leave no turns behind.
+    #[test]
+    fn turns_are_neither_lost_nor_piled_up() {
+        let Ok(device) = crate::Device::best(crate::BackendKind::D3D12) else { return };
+        let Ok(hwnd) = (unsafe { CreateWindowExW(WS_EX_NOACTIVATE, w!("STATIC"), None, WS_POPUP | WS_VISIBLE, 0, 0, 64, 64, None, None, None, None) }) else { return };
+        let window = RawWindowHandle::Win32(raw_window_handle::Win32WindowHandle::new(std::num::NonZeroIsize::new(hwnd.0 as isize).unwrap()));
+        let display = raw_window_handle::RawDisplayHandle::Windows(raw_window_handle::WindowsDisplayHandle::new());
+        let picture = device.create_texture(crate::TextureDesc::d2(64, 64, Format::B8G8R8A8_UNORM)).unwrap();
+        for (present_mode, latency, slow) in [(PresentMode::Vsync, 1, 0), (PresentMode::Vsync, 1, 40), (PresentMode::Vsync, 2, 0), (PresentMode::Mailbox, 1, 40), (PresentMode::Mailbox, 2, 0)] {
+            let what = format!("{present_mode:?}, latency {latency}, {slow} ms after each present");
+            let sc = unsafe { device.create_swapchain(display, window, SwapchainDesc { frame_latency: Some(latency), present_mode, ..Default::default() }) }.unwrap();
+            // SAFETY: what the D3D12 backend makes.
+            let inner = unsafe { &*(Arc::as_ptr(&sc.inner) as *const D3d12Swapchain) };
+            let turns = |ms| (0..16).take_while(|_| unsafe { WaitForSingleObjectEx(inner.pacing.as_ref().unwrap().0, ms, false) } == WAIT_OBJECT_0).count() as u32;
+            for _ in 0..20 {
+                sc.present(&picture, 0, 0).unwrap();
+            }
+            assert!(sc.wait_frame(Duration::from_secs(1)).unwrap(), "{what}");
+            std::thread::sleep(Duration::from_millis(200));
+            let left = turns(0);
+            println!("{what}: {left} turns after 20 unpaced frames and one paced");
+            assert!(left < latency, "{what}: {left} turns");
+            sc.present(&picture, 0, 0).unwrap();
+            turns(200);
+            // Now there is none, and no frame on its way to give one back.
+            AFTER_PRESENT.set(Duration::from_millis(slow));
+            let late = (0..10)
+                .filter(|_| {
+                    let turn = sc.wait_frame(Duration::from_millis(500)).unwrap();
+                    sc.present(&picture, 0, 0).unwrap();
+                    !turn
+                })
+                .count();
+            AFTER_PRESENT.set(Duration::ZERO);
+            println!("{what}: {late} late");
+            assert!(late <= latency as usize + 1, "{what}: {late} of 10 waits timed out");
+        }
+        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 }

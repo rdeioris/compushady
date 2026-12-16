@@ -50,7 +50,7 @@ fn run(app: &mut App, device: &Device) {
     for latency in [1, 2] {
         let id = app.create_window(device, &desc(&format!("latency {latency} {backend:?}"), Some(latency))).unwrap();
         app.poll().unwrap();
-        let mut late = 0;
+        let mut late = Vec::new();
         let start = Instant::now();
         for i in 0..FRAMES {
             app.poll().unwrap();
@@ -60,7 +60,7 @@ fn run(app: &mut App, device: &Device) {
             }
             let swapchain = app.window(id).unwrap().swapchain().unwrap();
             if !swapchain.wait_frame(SECOND).unwrap() {
-                late += 1;
+                late.push(i);
             } else {
                 // The turn is ours until the present: no second wait.
                 let again = Instant::now();
@@ -70,8 +70,8 @@ fn run(app: &mut App, device: &Device) {
             swapchain.present(&picture, 0, 0).unwrap();
         }
         let took = start.elapsed();
-        println!("{backend:?}: latency {latency}: {FRAMES} frames in {took:?}, {late} waits timed out");
-        assert!(late < FRAMES / 4, "{backend:?}: {late} of {FRAMES} waits timed out");
+        println!("{backend:?}: latency {latency}: {FRAMES} frames in {took:?}, waits timed out: {late:?}");
+        assert!(late.len() < FRAMES as usize / 4, "{backend:?}: latency {latency}: waits timed out: {late:?} of {FRAMES}");
         app.window_mut(id).unwrap().close();
         app.poll().unwrap();
     }
