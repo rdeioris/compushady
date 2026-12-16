@@ -201,6 +201,11 @@ pub(crate) struct MetalCommandList {
     pass_formats: Vec<MTLPixelFormat>,
     /// The index buffer of the open pass.
     index: Option<IndexBinding>,
+    /// The occlusion queries of the pass (`Op::ResetQuery` before it opens): where each one's
+    /// result goes when the pass ends. Query `i` of the list counts at `8 * i` of `visibility`.
+    queries: Vec<(Buffer, u32)>,
+    /// The open pass's visibility result buffer.
+    visibility: Option<Buffer>,
     /// The open debug groups, outermost first: encoders are labelled with the innermost.
     groups: Vec<String>,
     /// The timestamp samples of the list.
@@ -263,6 +268,8 @@ impl MetalCommandList {
             tile_resolves: Vec::new(),
             pass_formats: Vec::new(),
             index: None,
+            queries: Vec::new(),
+            visibility: None,
             groups: Vec::new(),
             samples: ListSamples::default(),
             encoders: 0,
@@ -459,6 +466,31 @@ impl Drop for MetalCommandList {
             self.gpu.give_back_gate(gate);
         }
     }
+}
+
+/// Visibility result offsets go up to 65528 on every family.
+const MAX_PASS_QUERIES: usize = 8192;
+
+/// Occlusion queries: 8 bytes a query, written by a copy after the pass that counted.
+pub(crate) struct MetalQueries {
+    pub results: Buffer,
+}
+
+// SAFETY: Metal buffers are used from any thread.
+unsafe impl Send for MetalQueries {}
+unsafe impl Sync for MetalQueries {}
+
+impl crate::backend::QueriesImpl for MetalQueries {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn set_label(&self, label: &str) {
+        self.results.setLabel(Some(&NSString::from_str(label)));
+    }
+}
+
+fn queries_of(q: &dyn crate::backend::QueriesImpl) -> Result<&MetalQueries> {
+    q.as_any().downcast_ref::<MetalQueries>().ok_or_else(|| Error::Value("Expected metal queries".into()))
 }
 
 fn version(bindings: &RecordedBindings) -> Result<&MetalBindingVersion> {
@@ -918,7 +950,7 @@ impl MetalCommandList {
                 self.close();
                 self.in_pass = false;
                 self.index = None;
-                Ok(())
+                self.store_queries()
             }
             Op::SetViewport(v) => {
                 let enc = self.pass_encoder()?;
@@ -933,7 +965,36 @@ impl MetalCommandList {
             // The core refuses it first (`Capabilities::shading_rate` is false).
             Op::SetShadingRate(_) => Err(Error::Unsupported("Metal has no shading rates".into())),
             Op::SetDepthBounds(..) => Err(Error::Unsupported("Metal has no depth bounds test".into())),
-            Op::ResetQuery { .. } | Op::BeginQuery { .. } | Op::EndQuery { .. } | Op::ResolveQueries { .. } => Err(Error::Unsupported("queries on the Metal backend".into())),
+            Op::ResetQuery { queries, index } => {
+                if self.queries.len() == MAX_PASS_QUERIES {
+                    return Err(Error::Unsupported(format!("more than {MAX_PASS_QUERIES} queries in a render pass on Metal")));
+                }
+                self.queries.push((queries_of(queries)?.results.clone(), index));
+                Ok(())
+            }
+            Op::BeginQuery { queries, index } => {
+                let results = &queries_of(queries)?.results;
+                let slot = self.queries.iter().position(|(b, i)| *i == index && Retained::as_ptr(b) == Retained::as_ptr(results)).ok_or_else(|| Error::Value("the query is not of this render pass".into()))?;
+                self.pass_encoder()?.setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, 8 * slot);
+                Ok(())
+            }
+            Op::EndQuery { .. } => {
+                self.pass_encoder()?.setVisibilityResultMode_offset(MTLVisibilityResultMode::Disabled, 0);
+                Ok(())
+            }
+            Op::ResolveQueries { queries, first, count, dst, offset } => {
+                let results = queries_of(queries)?.results.clone();
+                let to = resource(dst)?.buffer.clone().ok_or_else(|| Error::Value("resolve_queries writes into a Buffer".into()))?;
+                // After the copy that stored the results, maybe in the open blit encoder.
+                self.split = true;
+                let touches = is_untracked(dst);
+                self.encoder_for(Kind::Blit, touches)?;
+                let open = self.open.as_mut().unwrap();
+                open.touched |= touches;
+                let Encoder::Blit(e) = &open.encoder else { unreachable!() };
+                unsafe { e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&results, 8 * first as usize, &to, offset as usize, 8 * count as usize) };
+                Ok(())
+            }
             Op::SetBlendConstant([r, g, b, a]) => {
                 self.pass_encoder()?.setBlendColorRed_green_blue_alpha(r, g, b, a);
                 Ok(())
@@ -1188,6 +1249,13 @@ impl MetalCommandList {
             // that many slices), which the draws reach by vertex amplification.
             rpd.setRenderTargetArrayLength(pass.views as usize);
         }
+        self.visibility = None;
+        if !self.queries.is_empty() {
+            let size = 8 * self.queries.len();
+            let buffer = self.gpu.device.newBufferWithLength_options(size, MTLResourceOptions::StorageModePrivate).ok_or_else(|| Error::Backend("unable to create a Metal visibility result buffer".into()))?;
+            rpd.setVisibilityResultBuffer(Some(&buffer));
+            self.visibility = Some(buffer);
+        }
         if self.open.is_some() && self.hazard {
             self.barriers_emitted += 1;
         }
@@ -1222,6 +1290,19 @@ impl MetalCommandList {
         self.pass_formats = formats;
         self.pass_untracked = pass.untracked;
         self.index = None;
+        Ok(())
+    }
+
+    /// Copy the results of the pass that just ended to their queries: a pass has one
+    /// visibility buffer, its queries may be of several objects.
+    fn store_queries(&mut self) -> Result<()> {
+        let queries = std::mem::take(&mut self.queries);
+        let Some(counted) = self.visibility.take() else { return Ok(()) };
+        self.encoder_for(Kind::Blit, false)?;
+        let Some(Open { encoder: Encoder::Blit(e), .. }) = &self.open else { unreachable!() };
+        for (i, (results, index)) in queries.iter().enumerate() {
+            unsafe { e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&counted, 8 * i, results, 8 * *index as usize, 8) };
+        }
         Ok(())
     }
 

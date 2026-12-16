@@ -901,7 +901,8 @@ impl DeviceImpl for MetalDevice {
             shading_rate: false, shading_rate_image: false,
             // Multiview is vertex amplification: as many views as the device amplifies to.
             max_views: (2..=MAX_VIEWS).take_while(|n| self.gpu.device.supportsVertexAmplificationCount(*n as usize)).last().unwrap_or(0),
-            depth_clamp: false, depth_bounds: false, occlusion_queries: false, pipeline_statistics: false, tessellation: false, density_map: false }
+            // Every GPU of the Metal 3 baseline has both.
+            depth_clamp: true, depth_bounds: false, occlusion_queries: true, pipeline_statistics: false, tessellation: false, density_map: false }
     }
     fn timestamp_period_ns(&self) -> f64 {
         if self.gpu.timestamp_set.is_none() {
@@ -924,6 +925,13 @@ impl DeviceImpl for MetalDevice {
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
         let store = self.gpu.device.newBufferWithLength_options(8 * count as usize, MTLResourceOptions::StorageModePrivate).ok_or_else(|| Error::Backend("unable to create the Metal timestamp store".into()))?;
         Ok(Arc::new(timestamps::MetalTimestamps { store }))
+    }
+    fn create_queries(&self, kind: crate::QueryKind, count: u32) -> Result<Arc<dyn super::QueriesImpl>> {
+        if kind != crate::QueryKind::Occlusion {
+            return Err(Error::Unsupported(format!("{kind:?} queries on the Metal backend")));
+        }
+        let results = self.gpu.device.newBufferWithLength_options(8 * count as usize, MTLResourceOptions::StorageModePrivate).ok_or_else(|| Error::Backend("unable to create the Metal query results".into()))?;
+        Ok(Arc::new(command_list::MetalQueries { results }))
     }
     fn limits(&self) -> crate::Limits {
         // Apple7+ and Mac2 feature set tables, and the device's buffer and thread group sizes.

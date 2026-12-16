@@ -41,6 +41,7 @@ pub struct MetalRasterizer {
     samplers: Vec<Option<Arc<dyn SamplerImpl>>>,
     push_size: u32,
     wireframe: bool,
+    depth_clamp: bool,
     ccw: bool,
     /// Mesh pipelines: threads per object (if any) and per mesh threadgroup.
     mesh: Option<(Option<MTLSize>, MTLSize)>,
@@ -349,6 +350,7 @@ impl MetalRasterizer {
             samplers: b.samplers.to_vec(),
             push_size: b.push_size,
             wireframe: desc.wireframe,
+            depth_clamp: state.depth_clamp,
             ccw: desc.ccw,
             mesh,
             bindless: b.bindless,
@@ -367,6 +369,7 @@ impl MetalRasterizer {
         enc.setCullMode(self.cull);
         enc.setFrontFacingWinding(if self.ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
         enc.setTriangleFillMode(if self.wireframe { MTLTriangleFillMode::Lines } else { MTLTriangleFillMode::Fill });
+        enc.setDepthClipMode(if self.depth_clamp { MTLDepthClipMode::Clamp } else { MTLDepthClipMode::Clip });
         // A clamp matters only with a bias (as on Vulkan, where bias is otherwise disabled).
         let b = self.bias;
         let clamp = if b.constant != 0 || b.slope != 0.0 { b.clamp } else { 0.0 };

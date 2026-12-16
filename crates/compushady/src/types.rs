@@ -210,15 +210,15 @@ pub struct Capabilities {
     /// (what `supportsVertexAmplificationCount:` takes, up to 8).
     pub max_views: u32,
     /// Pipelines can clamp depth instead of clipping at the near and far planes
-    /// ([`RasterizerDesc::depth_clamp`](crate::RasterizerDesc::depth_clamp)): D3D12, and Vulkan
-    /// with `depthClamp`.
+    /// ([`RasterizerDesc::depth_clamp`](crate::RasterizerDesc::depth_clamp)): D3D12, Metal, Vulkan
+    /// with `depthClamp`, wgpu with `DEPTH_CLIP_CONTROL`.
     pub depth_clamp: bool,
     /// The depth bounds test ([`RasterizerDesc::depth_bounds`](crate::RasterizerDesc::depth_bounds)
     /// and [`CommandList::set_depth_bounds`](crate::CommandList::set_depth_bounds)): D3D12 with
     /// `DepthBoundsTestSupported`, Vulkan with `depthBounds`.
     pub depth_bounds: bool,
     /// Occlusion queries ([`Device::create_queries`](crate::Device::create_queries) with
-    /// [`QueryKind::Occlusion`](crate::QueryKind::Occlusion)): D3D12 and Vulkan.
+    /// [`QueryKind::Occlusion`](crate::QueryKind::Occlusion)): D3D12, Vulkan and Metal.
     pub occlusion_queries: bool,
     /// Pipeline statistics queries
     /// ([`QueryKind::PipelineStatistics`](crate::QueryKind::PipelineStatistics)): D3D12, and
