@@ -112,8 +112,9 @@ class HtmlTests(unittest.TestCase):
             view.text(a)
         self.assertEqual(view.text(view.query("#a")), "two")
         view.update(0.1)
-        with self.assertRaises(Exception):
+        with self.assertRaises(ValueError) as raised:
             view.render_to(Texture2D(8, 8, R8_UNORM))
+        self.assertIn("draw", str(raised.exception))
 
     def test_events(self):
         view = self.view("""<style>html, body { margin: 0 } a, input { position: absolute; left: 0;

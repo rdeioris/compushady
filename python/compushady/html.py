@@ -120,7 +120,9 @@ class HtmlView(_Handle):
     frame where ``update`` returns False costs next to nothing to draw.
 
     Nodes are ints, found once with ``query``. They are stale (ValueError) after
-    ``load_html``. Use a view on the thread that made it (ValueError elsewhere)."""
+    ``load_html``. A node is only for the view that gave it: another view may take it for one of
+    its own. Use a view on the thread that made it (ValueError elsewhere), and drop it there: a
+    view freed after its thread ended is never released."""
 
     _free = _lib.compushady_html_free
 

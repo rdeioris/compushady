@@ -41,7 +41,8 @@ machine builds two wheels: `compushady` and `compushady-html` (the native librar
 
 * Windows: this machine (`py -3.6` builds, so old-Python builds keep working)
 * Linux x86_64: over ssh, native library built in the manylinux Docker image, checked with `auditwheel`
-* Linux aarch64 (`linux-arm64`): the same on an aarch64 host with Docker (a Raspberry Pi 5 works);
+* Linux aarch64 (`linux-arm64`): the same on an aarch64 host with Docker (a Raspberry Pi 5 works; the
+  html wheel has not been built there yet);
   its build Python needs setuptools and wheel, so point `linux_arm64_build_python` at a venv if
   the system one has none
 * macOS: over ssh, one `universal2` wheel of each (arm64 + x86_64 lipo'd)

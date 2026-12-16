@@ -53,7 +53,8 @@ pub struct CompushadyHtmlDesc {
     pub atlas_size: u32,
 }
 
-/// A node of the document that was loaded when it was found. Compare both fields.
+/// A node of the document that was loaded when it was found. Compare both fields. A node is only
+/// for the view that gave it: another view may take it for one of its own.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CompushadyHtmlNode {
@@ -69,7 +70,8 @@ pub struct CompushadyHtmlDrawDesc {
     /// Not 0: clear the target to `clear_color` first.
     pub clear: u32,
     pub clear_color: [f32; 4],
-    /// Multiplier of the linear colour on sRGB and float targets (1.0: none).
+    /// Multiplier of the linear colour on sRGB and float targets. 1.0 is the normal value: a zeroed
+    /// struct has 0, a black page on sRGB and float targets.
     pub white_scale: f32,
 }
 
@@ -88,7 +90,7 @@ pub const COMPUSHADY_HTML_META: u32 = 8;
 pub struct CompushadyHtmlEvent {
     /// `COMPUSHADY_HTML_EVENT_*`.
     pub kind: u32,
-    /// Click and input: the target. Zeroes otherwise.
+    /// Click and input: the target. Zeroes otherwise, which is no mark of "none": check `kind` first.
     pub node: CompushadyHtmlNode,
     /// Click and input: the `id` of the target or of its nearest ancestor with one; or NULL.
     pub id: *const c_char,
@@ -168,7 +170,8 @@ pub unsafe extern "C" fn compushady_html_create(device: *const CompushadyDevice,
 
 /// On any thread; on another than the view's, the view goes at its own thread's next
 /// `compushady_html_create`, `_update` or `_free`. Lists that `compushady_html_draw` recorded into
-/// keep what they use: the view may go first.
+/// keep what they use: the view may go first. A view freed after its thread ended is never
+/// released: drop a view on its thread. Freeing while another call uses the view is undefined.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_html_free(view: *mut CompushadyHtmlView) {
     guard(|| {

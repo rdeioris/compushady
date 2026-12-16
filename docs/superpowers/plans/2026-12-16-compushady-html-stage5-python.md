@@ -748,7 +748,7 @@ mod tests {
 
 - [ ] **Step 5: Nothing changed without the feature**
 
-  `CARGO_TARGET_DIR=F:/cs-html-target cargo test --locked -j 3 -p compushady-capi` passes, and `cargo test --locked -j 3 -p compushady --features html-reference --lib html::` still passes its 80 tests.
+  `COMPUSHADY_TEST_BACKEND=d3d12 COMPUSHADY_BACKEND=d3d12 COMPUSHADY_D3D12_WARP=1 CARGO_TARGET_DIR=F:/cs-html-target cargo test --locked -j 3 -p compushady-capi -- --skip tlas_` passes (the ray tracing tests crash on the software adapter, on main too), and `cargo test --locked -j 3 -p compushady --features html-reference --lib html::` still passes its 80 tests.
   On Linux: `cargo build --release --locked -p compushady-capi --features html && ldd target/release/libcompushady_native.so`. Expected: no `libfontconfig`. Then the text documents still match, under the lock: `COMPUSHADY_HTML_GPU=1 COMPUSHADY_TEST_DEBUG=1 cargo test -p compushady --features html-reference --test html_fidelity -- --test-threads=1` passes its 14 tests.
 
 - [ ] **Step 6: Commit** the six files: `html: C API`

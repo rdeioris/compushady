@@ -2326,10 +2326,11 @@ with patches from 80 to 4000 nits in the best colour space the display lists; th
 
 HTML and CSS drawn by the GPU into a texture you already have, over what it holds: HUDs, panels,
 menus. It is an optional package (a wheel of 13 to 27 MB: compushady's native library, built with the
-[Blitz](https://github.com/DioxusLabs/blitz) engine):
+[Blitz](https://github.com/DioxusLabs/blitz) engine). Its wheels are for Windows x64, Linux x86_64 and
+macOS (universal2); while the 1.0 versions are pre-releases, pip needs `--pre`:
 
 ```sh
-pip install compushady[html]
+pip install --pre compushady[html]
 ```
 
 ```python
@@ -2357,7 +2358,8 @@ while running:
   (`white_scale` sets the paper white of an HDR target).
 * `add_resource(name, data)`, `add_font(data)` and `set_base_dir(path)`, before `load_html`, give the
   page its images, stylesheets and fonts. Nothing is fetched from the network and no JavaScript runs.
-* A view is used on the thread that made it.
+* A view is used on the thread that made it; drop it there too: one freed after its thread ended is never
+  released.
 * No filters, blend modes, `mask` or `background-clip: text`: the docs of the Rust module
   `compushady::html` (Cargo feature `html`) list what is drawn instead.
 * [examples/html_hud.py](https://github.com/rdeioris/compushady/blob/main/examples/html_hud.py) is a

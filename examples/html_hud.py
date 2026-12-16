@@ -25,7 +25,7 @@ html, body { margin: 0; color: #d8ffe0; font-family: sans-serif }
 .bar { width: 300px; height: 14px; margin-top: 8px; border-radius: 7px; overflow: hidden;
        background: rgba(255, 255, 255, 0.12) }
 #throttle { height: 100%; background: linear-gradient(90deg, #2fd36b, #e8d44a, #e2533a) }
-#warning { color: #ffb347; cursor: pointer }
+#warning { margin-top: 6px; color: #ffb347; cursor: pointer }
 </style>
 <div class=panel style="left: 24px">AIRSPEED<div class=value id=speed>000</div></div>
 <div class=panel style="right: 24px">THROTTLE<div class=bar><div id=throttle></div></div>

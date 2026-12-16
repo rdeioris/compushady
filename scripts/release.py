@@ -493,6 +493,8 @@ def command_publish(args, config):
                    if not wheels_of(dist_dir(pep440), package, name)]
         if missing and not args.allow_missing:
             sys.exit("no wheel for {0} (build it, or pass --allow-missing)".format(", ".join(missing)))
+        if missing:
+            log("no wheel for {0}: going on (--allow-missing)".format(", ".join(missing)))
         run([sys.executable, "-m", "twine", "check"] + wheels)
         if not args.dry_run:
             repository = config["pypi_repositories"].get(args.pypi, args.pypi)
