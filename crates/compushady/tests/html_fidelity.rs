@@ -123,6 +123,9 @@ fn compare_with(
 
 const CHECKER: &[u8] = include_bytes!("fixtures/html/checker.png");
 
+// Measured on Vulkan and wgpu (Linux), Metal, Vulkan and wgpu (Mac): max 16, mean 0.186, far 0,
+// the same on all five. The worst pixel is (209, 10), the top right corner of the pixelated
+// copy: an edge pixel the reference and the shader cover differently; nothing else is above 16.
 #[test]
 fn images() {
     compare_with(
@@ -133,9 +136,9 @@ fn images() {
          <div style='left:10px;top:90px;width:100px;height:60px;background:#203040 url(checker.png)'></div>\
          <div style='left:130px;top:90px;width:100px;height:60px;border-radius:16px;background:url(checker.png) center/contain no-repeat #405060'></div>",
         1.0,
-        56,
-        0.6,
-        40,
+        20,
+        0.25,
+        0,
         &[("checker.png", CHECKER)],
     );
 }
