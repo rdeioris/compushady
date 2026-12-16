@@ -2786,15 +2786,19 @@ fn instance_flags(bits: u32) -> Result<cs::InstanceFlags, i32> {
     })
 }
 
+fn vertex_format(format: u32) -> Result<cs::VertexFormat, i32> {
+    Ok(match format {
+        COMPUSHADY_VERTEX_F32X3 => cs::VertexFormat::F32x3,
+        COMPUSHADY_VERTEX_F16X4 => cs::VertexFormat::F16x4,
+        COMPUSHADY_VERTEX_SNORM16X4 => cs::VertexFormat::Snorm16x4,
+        _ => return Err(bad("unknown vertex format")),
+    })
+}
+
 fn geometry_desc(d: &CompushadyGeometryDesc) -> Result<cs::GeometryDesc, i32> {
     Ok(match d.kind {
         COMPUSHADY_GEOMETRY_TRIANGLES => cs::GeometryDesc::Triangles {
-            vertex_format: match d.vertex_format {
-                COMPUSHADY_VERTEX_F32X3 => cs::VertexFormat::F32x3,
-                COMPUSHADY_VERTEX_F16X4 => cs::VertexFormat::F16x4,
-                COMPUSHADY_VERTEX_SNORM16X4 => cs::VertexFormat::Snorm16x4,
-                _ => return Err(bad("unknown vertex format")),
-            },
+            vertex_format: vertex_format(d.vertex_format)?,
             max_vertices: d.max_vertices,
             index_format: match d.index_format {
                 COMPUSHADY_INDEX_U32 => Some(cs::IndexFormat::U32),
@@ -2866,6 +2870,190 @@ pub unsafe extern "C" fn compushady_command_list_build_blas(list: *mut Compushad
             });
         }
         unsafe { with_list(list, |l| l.build_blas(&b.0, &converted, mode).check()) }
+    })
+}
+
+pub struct CompushadyClusters(cs::Clusters);
+
+/// `ClusterLimits`: what one cluster can hold.
+#[repr(C)]
+pub struct CompushadyClusterLimits {
+    pub max_vertices: u32,
+    pub max_triangles: u32,
+    pub max_geometry: u32,
+}
+
+/// `ClustersDesc`. `vertex_format` is `COMPUSHADY_VERTEX_*`, `prefer` as in `CompushadyBlasDesc`.
+#[repr(C)]
+pub struct CompushadyClustersDesc {
+    pub count: u32,
+    pub max_vertices: u32,
+    pub max_triangles: u32,
+    pub max_geometry: u32,
+    pub vertex_format: u32,
+    pub prefer: u32,
+}
+
+/// `Cluster`. `flags` as in `CompushadyGeometryDesc`.
+#[repr(C)]
+pub struct CompushadyCluster {
+    pub id: u32,
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+    pub first_index: u32,
+    pub triangle_count: u32,
+    pub geometry: u32,
+    pub flags: u32,
+}
+
+/// `ClusterInput`. `index_size`: the bytes of one index (1, 2 or 4).
+#[repr(C)]
+pub struct CompushadyClusterInput {
+    pub vertices: *const CompushadyResource,
+    pub vertex_offset: u64,
+    pub indices: *const CompushadyResource,
+    pub index_offset: u64,
+    pub vertex_stride: u32,
+    pub index_size: u32,
+}
+
+/// What a cluster can hold: `COMPUSHADY_ERROR_UNSUPPORTED` on a device without cluster
+/// acceleration structures.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_cluster_limits(device: *const CompushadyDevice, limits: *mut CompushadyClusterLimits) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        if limits.is_null() {
+            return Err(bad("unexpected NULL limits"));
+        }
+        let l = d.0.cluster_limits().ok_or_else(|| cs::Error::Unsupported("cluster acceleration structures on this device".into())).check()?;
+        unsafe { limits.write(CompushadyClusterLimits { max_vertices: l.max_vertices, max_triangles: l.max_triangles, max_geometry: l.max_geometry }) };
+        Ok(())
+    })
+}
+
+/// A set of cluster slots, none built (`Device::create_clusters`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_clusters(device: *const CompushadyDevice, desc: *const CompushadyClustersDesc, clusters: *mut *mut CompushadyClusters) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let desc = unsafe { obj(desc)? };
+        let desc = cs::ClustersDesc {
+            count: desc.count,
+            max_vertices: desc.max_vertices,
+            max_triangles: desc.max_triangles,
+            max_geometry: desc.max_geometry,
+            vertex_format: vertex_format(desc.vertex_format)?,
+            prefer: accel_flags(desc.prefer, 0)?.prefer,
+        };
+        let c = d.0.create_clusters(&desc).check()?;
+        unsafe { out(clusters, CompushadyClusters(c)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_clusters_free(clusters: *mut CompushadyClusters) {
+    unsafe { free(clusters) }
+}
+
+/// The GPU address of a slot: `address(0) + slot * slot_size`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_clusters_address(clusters: *const CompushadyClusters, slot: u32) -> u64 {
+    unsafe { clusters.as_ref() }.map_or(0, |c| c.0.address(slot))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_clusters_slot_size(clusters: *const CompushadyClusters) -> u64 {
+    unsafe { clusters.as_ref() }.map_or(0, |c| c.0.slot_size())
+}
+
+/// Bytes of GPU memory of the set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_clusters_size(clusters: *const CompushadyClusters) -> u64 {
+    unsafe { clusters.as_ref() }.map_or(0, |c| c.0.size())
+}
+
+/// An unbuilt BLAS of at most `max_clusters` clusters of `clusters`
+/// (`Device::create_cluster_blas`); `compushady_command_list_build_cluster_blas` builds it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_cluster_blas(device: *const CompushadyDevice, clusters: *const CompushadyClusters, max_clusters: u32, blas: *mut *mut CompushadyBlas) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let c = unsafe { obj(clusters)? };
+        let b = d.0.create_cluster_blas(&c.0, max_clusters).check()?;
+        unsafe { out(blas, CompushadyBlas(b)) }
+    })
+}
+
+/// Build `count` clusters into slots `first..` of `clusters` (`CommandList::build_clusters`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_build_clusters(
+    list: *mut CompushadyCommandList,
+    clusters: *const CompushadyClusters,
+    first: u32,
+    input: *const CompushadyClusterInput,
+    items: *const CompushadyCluster,
+    count: usize,
+) -> i32 {
+    guard(|| {
+        let c = unsafe { obj(clusters)? };
+        let input = unsafe { obj(input)? };
+        if count > 0 && items.is_null() {
+            return Err(bad("unexpected NULL clusters"));
+        }
+        let raw = if count > 0 { unsafe { slice::from_raw_parts(items, count) } } else { &[] };
+        let items = raw
+            .iter()
+            .map(|c| {
+                Ok(cs::Cluster {
+                    id: c.id,
+                    first_vertex: c.first_vertex,
+                    vertex_count: c.vertex_count,
+                    first_index: c.first_index,
+                    triangle_count: c.triangle_count,
+                    geometry: c.geometry,
+                    flags: geometry_flags(c.flags)?,
+                })
+            })
+            .collect::<Result<Vec<_>, i32>>()?;
+        let input = cs::ClusterInput {
+            vertices: &unsafe { obj(input.vertices)? }.0,
+            vertex_offset: input.vertex_offset,
+            vertex_stride: input.vertex_stride,
+            indices: &unsafe { obj(input.indices)? }.0,
+            index_offset: input.index_offset,
+            index_format: match input.index_size {
+                1 => cs::ClusterIndexFormat::U8,
+                2 => cs::ClusterIndexFormat::U16,
+                4 => cs::ClusterIndexFormat::U32,
+                _ => return Err(bad("the index size of clusters is 1, 2 or 4")),
+            },
+        };
+        unsafe { with_list(list, |l| l.build_clusters(&c.0, first, &input, &items).check()) }
+    })
+}
+
+/// Build a BLAS of clusters from `count` slots of its set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_build_cluster_blas(list: *mut CompushadyCommandList, blas: *const CompushadyBlas, slots: *const u32, count: usize) -> i32 {
+    guard(|| {
+        let b = unsafe { obj(blas)? };
+        if count > 0 && slots.is_null() {
+            return Err(bad("unexpected NULL slots"));
+        }
+        let slots = if count > 0 { unsafe { slice::from_raw_parts(slots, count) } } else { &[] };
+        unsafe { with_list(list, |l| l.build_cluster_blas(&b.0, cs::ClusterRefs::Slots(slots)).check()) }
+    })
+}
+
+/// Build a BLAS of clusters from the `count` 64-bit cluster addresses at `offset` of `buffer`,
+/// read when the GPU runs the build (`ClusterRefs::Addresses`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_build_cluster_blas_from(list: *mut CompushadyCommandList, blas: *const CompushadyBlas, buffer: *const CompushadyResource, offset: u64, count: u32) -> i32 {
+    guard(|| {
+        let b = unsafe { obj(blas)? };
+        let buffer = &unsafe { obj(buffer)? }.0;
+        unsafe { with_list(list, |l| l.build_cluster_blas(&b.0, cs::ClusterRefs::Addresses { buffer, offset, count }).check()) }
     })
 }
 

@@ -90,6 +90,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | [Fragment density maps](#foveated-rendering-density-maps) (`device.has_density_map`) | ❌ | ✅ (`VK_EXT_fragment_density_map`) | ❌ | ❌ |
 | [Frame pacing](#frame-pacing) (`device.has_frame_pacing`) | ✅ | ✅ (`VK_KHR_present_wait`) | ❌ | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
+| [Cluster acceleration structures](#cluster-acceleration-structures) (`device.has_cluster_acceleration`) | ❌ | ✅ (`VK_NV_cluster_acceleration_structure`) | ❌ | ❌ |
 | Per-pipeline bindless | ✅ | ✅ | ✅ | ❌ |
 | `DescriptorHeap` (SM 6.6) | ✅ (binding tier 3) | ✅ (`VK_EXT_mutable_descriptor_type`) | ✅ (tier 2 argument buffers) | ❌ |
 | 16-bit shader types | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | ✅ | ✅ (`SHADER_F16`) |
@@ -1528,6 +1529,9 @@ raytracer.dispatch_rays(output.width, output.height, 1)
 * `TLAS` is bound as an SRV (`RaytracingAccelerationStructure`).
 * `tlas.build(instances)` rebuilds it with new transforms, up to `max_instances`.
 * A TLAS can also be used from compute shaders with inline `RayQuery`.
+* `dx::MaybeReorderThread(hint, bits)` in a ray generation shader regroups threads by `hint`
+  (shader execution reordering). Every backend compiles the call; it reorders on Vulkan GPUs
+  that can (`device.has_shader_execution_reordering`), and does nothing elsewhere.
 
 Indirect ray dispatches take width, height and depth from a GPU buffer, so a GPU pass decides how
 many rays to launch (no readback, no worst-case launch):
@@ -1588,6 +1592,42 @@ lst.build_blas(blas, [TriangleGeometry(vb, 1024, 8, index_buffer=ib, index_count
   an `index_offset` above 2**32 - 1.
 * Ray tracing needs the D3D12, Vulkan or Metal backend. Rasterizers can trace rays (`RayQuery`) in
   vertex and pixel shaders on all three; on Metal, mesh pipelines cannot.
+
+#### Cluster acceleration structures
+
+On Vulkan with `VK_NV_cluster_acceleration_structure` (`device.has_cluster_acceleration`),
+triangles can be built once in small clusters, and a BLAS then from any selection of them, at a
+small part of the cost of a build from triangles. It suits geometry that is streamed, or whose
+level of detail is chosen per cluster.
+
+```py
+clusters = Clusters(1024, max_vertices=64, max_triangles=124)  # 1024 empty slots
+blas = BLAS.of_clusters(clusters, max_clusters=256)
+items = [Cluster(64, 124, first_vertex=64 * i, first_index=372 * i, id=i) for i in range(1024)]
+lst = CommandList()
+lst.build_clusters(clusters, items, vertex_buffer, index_buffer)  # once
+lst.build_cluster_blas(blas, slots=selected)                      # whenever the selection changes
+lst.build_tlas(tlas, [TLASInstance(blas)])
+lst.submit().wait()
+```
+
+* Indices count from the cluster's `first_vertex`, in `index_size` bytes each (1 by default, 2 or
+  4). `device.cluster_limits()` has the most vertices and triangles of one cluster.
+* Every slot has room for the largest cluster of the set, so addresses are known beforehand:
+  slot `i` is at `clusters.address(0) + i * clusters.slot_size`. A shader can select clusters by
+  writing these 64-bit addresses in a buffer, for
+  `build_cluster_blas(blas, addresses=buffer, count=n)`. Nothing checks them.
+* `build_clusters(..., first=n)` builds into slots from `n`, also ones built before: the BLASes
+  that use them must then be built again.
+* The BLAS goes in a TLAS beside ordinary ones, for `RayQuery` and `RayTracer` alike.
+  `PrimitiveIndex()` counts in the cluster, `GeometryIndex()` is the `geometry` of the `Cluster`,
+  and its `id` is the `ClusterIDNV` of SPIR-V.
+* Cluster templates, moves and compaction of the extension are not exposed.
+* In Rust: `Device::create_clusters`, `create_cluster_blas`, `cluster_limits`,
+  `CommandList::build_clusters` and `build_cluster_blas`. In C: `compushady_device_create_clusters`,
+  `compushady_device_create_cluster_blas`, `compushady_device_cluster_limits`,
+  `compushady_command_list_build_clusters`, `compushady_command_list_build_cluster_blas` and
+  `compushady_command_list_build_cluster_blas_from`.
 
 See [examples/raytracer.py](https://github.com/rdeioris/compushady/blob/main/examples/raytracer.py) and [examples/raytracer_cubes_callable.py](https://github.com/rdeioris/compushady/blob/main/examples/raytracer_cubes_callable.py).
 

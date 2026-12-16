@@ -270,6 +270,35 @@ fn a_ray_tracing_pipeline_sees_clusters_beside_triangles() {
     }
 }
 
+/// The arguments of the builds live as long as the recorded list: it runs again from new
+/// contents of the same vertex buffer.
+#[test]
+fn a_recorded_list_builds_clusters_again() {
+    for device in cluster_devices() {
+        let (low, high) = (geometry(&device, 0.0), geometry(&device, 10.0));
+        let set = device.create_clusters(&DESC).unwrap();
+        let blas = device.create_cluster_blas(&set, 2).unwrap();
+        let tlas = device.create_tlas(1).unwrap();
+        let tracer = Tracer::new(&device, &tlas, false);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.build_clusters(&set, 0, &low.input(), &low.clusters).unwrap();
+        list.build_cluster_blas(&blas, ClusterRefs::Slots(&[0, 5])).unwrap();
+        list.build_tlas(&tlas, &[TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)], BuildMode::Build).unwrap();
+        list.dispatch(&tracer.compute, 2 * CLUSTERS, 1, 1, &[]).unwrap();
+        let recorded = list.finish().unwrap();
+        for lift in [0.0, 10.0] {
+            if lift > 0.0 {
+                high.vertices.copy_to(&low.vertices, &CopyRegion::default()).unwrap();
+            }
+            for _ in 0..3 {
+                device.submit_recorded(&recorded).unwrap().wait().unwrap();
+            }
+            tracer.check(&device, &expected(&[0, 5], lift, false), &format!("recorded, lift {lift}"));
+        }
+        clean(&device);
+    }
+}
+
 #[test]
 fn what_cannot_be_built_is_refused() {
     for device in cluster_devices() {

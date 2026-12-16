@@ -2082,6 +2082,50 @@ class AabbGeometry:
         return (GEOMETRY_AABBS, self.aabbs.handle, self.offset, self.stride, self.count, None, 0, 0)
 
 
+class Cluster:
+    """The triangles of one cluster in the buffers of ``CommandList.build_clusters``:
+    ``vertex_count`` vertices from ``first_vertex``, and three indices a triangle from index
+    ``first_index``, counting from ``first_vertex``. ``geometry`` is ``GeometryIndex()`` of its
+    triangles, ``id`` the cluster ID of SPIR-V."""
+
+    def __init__(self, vertex_count, triangle_count, first_vertex=0, first_index=0, geometry=0, id=0, opaque=True, no_duplicate_any_hit=False):
+        self.vertex_count, self.triangle_count = vertex_count, triangle_count
+        self.first_vertex, self.first_index = first_vertex, first_index
+        self.geometry, self.id = geometry, id
+        self.opaque, self.no_duplicate_any_hit = opaque, no_duplicate_any_hit
+
+    def _native(self):
+        flags = (0 if self.opaque else GEOMETRY_NON_OPAQUE) | (GEOMETRY_NO_DUPLICATE_ANY_HIT if self.no_duplicate_any_hit else 0)
+        return (self.id, self.first_vertex, self.vertex_count, self.first_index, self.triangle_count, self.geometry, flags)
+
+
+class Clusters:
+    """A set of ``count`` slots for clusters of at most ``max_vertices`` vertices and
+    ``max_triangles`` triangles (``Device.cluster_limits()``), built by
+    ``CommandList.build_clusters``. ``BLAS.of_clusters`` makes a BLAS from any of them.
+    ``NotImplementedError`` without ``Device.has_cluster_acceleration``."""
+
+    def __init__(self, count, max_vertices, max_triangles, max_geometry=0, vertex_format=VERTEX_F32X3, prefer=PREFER_FAST_TRACE, device=None):
+        self.device = device if device else get_current_device()
+        self.handle = self.device.create_clusters(count, max_vertices, max_triangles, max_geometry, vertex_format, prefer)
+        self.count = count
+
+    def address(self, slot=0):
+        """The GPU address of a slot: ``address(0) + slot * slot_size``, for shaders that pick
+        clusters (``CommandList.build_cluster_blas(addresses=...)``)."""
+        return self.handle.address(slot)
+
+    @property
+    def slot_size(self):
+        """Bytes from a slot to the next."""
+        return self.handle.slot_size
+
+    @property
+    def size(self):
+        """Bytes of GPU memory of the set."""
+        return self.handle.size
+
+
 class Micromap:
     """An opacity micromap (VK_EXT_opacity_micromap, D3D12 ray tracing tier 1.2: see
     ``Device.has_opacity_micromap``): per-triangle opacity masks that let traversal skip the
@@ -2159,6 +2203,15 @@ class BLAS(_Labelled):
         lst = CommandList(self.device)
         lst.build_blas(self, geometry, mode)
         lst.submit().wait()
+
+    @classmethod
+    def of_clusters(cls, clusters, max_clusters):
+        """An unbuilt BLAS of at most ``max_clusters`` clusters of the set ``clusters``, which it
+        keeps alive: ``CommandList.build_cluster_blas`` builds it, any number of times."""
+        self = cls.__new__(cls)
+        self.device = clusters.device
+        self.handle = self.device.create_cluster_blas(clusters.handle, max_clusters)
+        return self
 
     @classmethod
     def adopt(cls, device, native, owner=None):
@@ -2589,6 +2642,23 @@ class CommandList:
     def build_blas(self, blas, geometry, mode=BUILD):
         """Build (or update) ``blas`` from ``TriangleGeometry`` / ``AabbGeometry``."""
         self.handle.build_blas(blas.handle, [g._native() for g in geometry], mode)
+
+    def build_clusters(self, clusters, items, vertices, indices, vertex_stride=12, index_size=1, first=0, vertex_offset=0, index_offset=0):
+        """Build ``items`` (a list of ``Cluster``) into the slots of ``clusters`` from ``first``.
+        ``index_size`` is the bytes of one index: 1, 2 or 4. The BLASes that use a slot built
+        again must be built again after it."""
+        self.handle.build_clusters(clusters.handle, first, [i._native() for i in items], vertices.handle, vertex_offset, vertex_stride, indices.handle, index_offset, index_size)
+
+    def build_cluster_blas(self, blas, slots=None, addresses=None, count=0, offset=0):
+        """Build ``blas`` (``BLAS.of_clusters``) from a list of ``slots`` of its set, or from
+        ``count`` 64-bit cluster addresses (``Clusters.address``) that a shader wrote into the
+        buffer ``addresses``, from ``offset`` bytes."""
+        if (slots is None) == (addresses is None):
+            raise ValueError("a cluster BLAS is built from slots or from addresses")
+        if slots is not None:
+            self.handle.build_cluster_blas(blas.handle, list(slots))
+        else:
+            self.handle.build_cluster_blas_from(blas.handle, addresses.handle, offset, count)
 
     def build_micromap(self, micromap, data, triangles, data_offset=0, triangles_offset=0):
         """Build ``micromap`` from the packed opacity bits in ``data`` and one 8-byte record per

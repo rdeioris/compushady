@@ -553,6 +553,22 @@ class _BlasMicromap(ctypes.Structure):
     _fields_ = [("micromap", _vp), ("indices", _vp), ("index_offset", _u64), ("index_format", _u32), ("base_triangle", _u32)]
 
 
+class _ClusterLimits(ctypes.Structure):
+    _fields_ = [("max_vertices", _u32), ("max_triangles", _u32), ("max_geometry", _u32)]
+
+
+class _ClustersDesc(ctypes.Structure):
+    _fields_ = [(name, _u32) for name in ("count", "max_vertices", "max_triangles", "max_geometry", "vertex_format", "prefer")]
+
+
+class _Cluster(ctypes.Structure):
+    _fields_ = [(name, _u32) for name in ("id", "first_vertex", "vertex_count", "first_index", "triangle_count", "geometry", "flags")]
+
+
+class _ClusterInput(ctypes.Structure):
+    _fields_ = [("vertices", _vp), ("vertex_offset", _u64), ("indices", _vp), ("index_offset", _u64), ("vertex_stride", _u32), ("index_size", _u32)]
+
+
 MICROMAP_TWO_STATE, MICROMAP_FOUR_STATE = 1, 2
 MICROMAP_TRIANGLE_SIZE, MICROMAP_BUILD_ALIGNMENT = 8, 256
 # Special micromap indices of a triangle (as uint32; the low 16 bits for 16-bit indices).
@@ -848,6 +864,16 @@ _sig("compushady_blas_free", [_vp], None)
 _sig("compushady_device_create_tlas", [_vp, _u32, _out])
 _sig("compushady_device_create_blas_with", [_vp, ctypes.POINTER(_BlasDesc), _out])
 _sig("compushady_device_has_opacity_micromap", [_vp], _u32)
+_sig("compushady_device_cluster_limits", [_vp, ctypes.POINTER(_ClusterLimits)])
+_sig("compushady_device_create_clusters", [_vp, ctypes.POINTER(_ClustersDesc), _out])
+_sig("compushady_clusters_free", [_vp], None)
+_sig("compushady_clusters_address", [_vp, _u32], _u64)
+_sig("compushady_clusters_slot_size", [_vp], _u64)
+_sig("compushady_clusters_size", [_vp], _u64)
+_sig("compushady_device_create_cluster_blas", [_vp, _vp, _u32, _out])
+_sig("compushady_command_list_build_clusters", [_vp, _vp, _u32, ctypes.POINTER(_ClusterInput), ctypes.POINTER(_Cluster), _usize])
+_sig("compushady_command_list_build_cluster_blas", [_vp, _vp, ctypes.POINTER(_u32), _usize])
+_sig("compushady_command_list_build_cluster_blas_from", [_vp, _vp, _vp, _u64, _u32])
 _sig("compushady_device_create_micromap", [_vp, ctypes.POINTER(_MicromapUsage), _usize, _out])
 _sig("compushady_micromap_free", [_vp], None)
 _sig("compushady_micromap_size", [_vp], _u64)
@@ -1416,6 +1442,9 @@ class _DensityMapLimitsC(ctypes.Structure):
     _fields_ = [(name, ctypes.c_uint32) for name in ("min_texel_width", "min_texel_height", "max_texel_width", "max_texel_height", "plain_targets")]
 
 
+ClusterLimits = collections.namedtuple("ClusterLimits", ["max_vertices", "max_triangles", "max_geometry"])
+
+
 class DensityMapLimits(collections.namedtuple("DensityMapLimits", ["min_texel_size", "max_texel_size", "plain_targets"])):
     """What fragment density maps can do (``Device.density_map_limits``): the smallest and the
     largest region of the targets a texel of a map may cover, in pixels (width, height), and
@@ -1974,6 +2003,28 @@ class Device(_Handle):
         """Opacity micromaps (``Capabilities::opacity_micromap``: VK_EXT_opacity_micromap, or
         D3D12 ray tracing tier 1.2)."""
         return bool(_lib.compushady_device_has_opacity_micromap(self))
+
+    @property
+    def has_cluster_acceleration(self):
+        """Cluster acceleration structures (``Capabilities::cluster_acceleration``:
+        VK_NV_cluster_acceleration_structure)."""
+        return self.cluster_limits() is not None
+
+    def cluster_limits(self):
+        """What one cluster can hold, a ``ClusterLimits``, or None without clusters."""
+        limits = _ClusterLimits()
+        if _lib.compushady_device_cluster_limits(self, ctypes.byref(limits)) != 0:
+            return None
+        return ClusterLimits(limits.max_vertices, limits.max_triangles, limits.max_geometry)
+
+    def create_clusters(self, count, max_vertices, max_triangles, max_geometry=0, vertex_format=VERTEX_F32X3, prefer=PREFER_FAST_TRACE):
+        """A set of ``count`` cluster slots, none built."""
+        desc = _ClustersDesc(count, max_vertices, max_triangles, max_geometry, vertex_format, prefer)
+        return Clusters(_create(_lib.compushady_device_create_clusters, self, ctypes.byref(desc)))
+
+    def create_cluster_blas(self, clusters, max_clusters):
+        """An unbuilt BLAS of at most ``max_clusters`` clusters of ``clusters``."""
+        return Blas(_create(_lib.compushady_device_create_cluster_blas, self, clusters, max_clusters))
 
     def create_micromap(self, usage):
         """An unbuilt opacity micromap: ``usage`` is (count, subdivision_level, format) tuples,
@@ -2754,6 +2805,25 @@ class Rasterizer(_Labelled):
         self._bind(2, index, resource)
 
 
+class Clusters(_Handle):
+    """Cluster slots (``Device.create_clusters``), built by ``CommandList.build_clusters``."""
+
+    _free = _lib.compushady_clusters_free
+
+    def address(self, slot):
+        """The GPU address of a slot: ``address(0) + slot * slot_size``."""
+        return _lib.compushady_clusters_address(self, slot)
+
+    @property
+    def slot_size(self):
+        return _lib.compushady_clusters_slot_size(self)
+
+    @property
+    def size(self):
+        """Bytes of GPU memory of the set."""
+        return _lib.compushady_clusters_size(self)
+
+
 class Micromap(_Handle):
     """An opacity micromap (``Device.create_micromap``), built by ``CommandList.build_micromap``."""
 
@@ -3123,6 +3193,21 @@ class CommandList(_Handle):
             *[_BlasGeometry(k, b._as_parameter_, o, s, c, i._as_parameter_ if i is not None else None, io, ic) for (k, b, o, s, c, i, io, ic) in geometry]
         )
         _check(_lib.compushady_command_list_build_blas(self, blas, ctypes.cast(items, ctypes.POINTER(_BlasGeometry)), len(geometry), mode))
+
+    def build_clusters(self, clusters, first, items, vertices, vertex_offset, vertex_stride, indices, index_offset, index_size):
+        """Build ``items`` ((id, first_vertex, vertex_count, first_index, triangle_count,
+        geometry, flags) tuples) into slots ``first..``."""
+        native = (_Cluster * max(len(items), 1))(*[_Cluster(*i) for i in items])
+        source = _ClusterInput(vertices._as_parameter_, vertex_offset, indices._as_parameter_, index_offset, vertex_stride, index_size)
+        _check(_lib.compushady_command_list_build_clusters(self, clusters, first, ctypes.byref(source), native, len(items)))
+
+    def build_cluster_blas(self, blas, slots):
+        """Build a BLAS of clusters from slots of its set."""
+        _check(_lib.compushady_command_list_build_cluster_blas(self, blas, (_u32 * max(len(slots), 1))(*slots), len(slots)))
+
+    def build_cluster_blas_from(self, blas, buffer, offset, count):
+        """Build a BLAS of clusters from 64-bit cluster addresses in ``buffer``."""
+        _check(_lib.compushady_command_list_build_cluster_blas_from(self, blas, buffer, offset, count))
 
     def build_micromap(self, micromap, data, data_offset, triangles, triangles_offset):
         """Build ``micromap`` from packed opacity bits in ``data`` and 8-byte triangle records
