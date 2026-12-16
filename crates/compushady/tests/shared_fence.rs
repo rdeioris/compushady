@@ -249,7 +249,6 @@ fn d3d11_fence() {
         println!("{b:?}: waited for a D3D11 fence three times");
         done += 1;
         drop((texture, timeline));
-        unsafe { windows::Win32::Foundation::CloseHandle(handle) }.ok();
         clean(&device);
     }
     println!("{done} devices shared a D3D11 fence");
