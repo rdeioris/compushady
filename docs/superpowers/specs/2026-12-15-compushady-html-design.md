@@ -1,6 +1,6 @@
 # compushady::html: HTML/CSS drawn into compushady textures
 
-Date: 2026-12-15. Status: stages 1 to 3 implemented (headless page; GPU painter for rectangles, borders, clips, text, paths, gradients, box shadows, images and opacity groups). Blend modes, filters, `mask`, `background-clip: text`, stroked text and synthetic bold are not drawn. The page shader compiles to DXIL, but D3D12 has not been run.
+Date: 2026-12-15. Status: stages 1 to 3 implemented (headless page; GPU painter for rectangles, borders, clips, text, paths, gradients, box shadows, images and opacity groups). Blend modes are blended normally; filters, `mask` and `background-clip: text` are not applied, stroked text is filled and synthetic bold is drawn regular. The page shader compiles to DXIL, but D3D12 has not been run.
 
 ## Goal
 
@@ -129,7 +129,8 @@ view.resize(width, height, scale);
   lists may be pending on the GPU; draws without a change do not count. `render_to` waits.
 - **Failures**: when `draw` returns an error the caller discards that list (it may hold part of
   the frame); the next draw records the whole frame again. When a list from `draw` is dropped
-  or its submission fails, the caller calls `invalidate()`: every mask is forgotten and the
+  or its submission fails, the caller calls `invalidate()`: every mask and image is forgotten
+  and the
   page is painted again at the next draw that may paint it (`render_to` does this itself);
   until then nothing is drawn.
 - **Errors**: `compushady::html::Error`; compushady's errors (`compushady::Error`) arrive as `Error::Gpu`.
@@ -162,7 +163,8 @@ target size, the page origin and the output encoding.
 
 | Primitive | How |
 |---|---|
-| Rectangle, rounded rectangle (per-corner radii) | signed distance, one-pixel anti-aliasing |
+| Plain rectangle | the area of each pixel inside it (exact, also for rectangles thinner than a pixel) |
+| Rounded rectangle (per-corner radii), rectangle under a rotation or skew | signed distance, one-pixel anti-aliasing |
 | Border (stroke of a rounded rectangle) | difference of outer and inner distance |
 | Linear, radial and sweep gradient | parameter computed per pixel; the stops are in the gradient's record and scanned per pixel (no ramp texture); the repeat modes are applied to the parameter |
 | Box shadow | closed-form blurred rounded rectangle, as vello computes it (drop shadows, spread and inset); an elliptical corner is drawn as a circle of the mean radius |
@@ -173,22 +175,30 @@ target size, the page origin and the output encoding.
 Shapes are recognised from the `impl Shape` Blitz passes (`as_rect`, `as_rounded_rect`); among
 paths only plain axis-aligned rectangles are recognised (not rounded ones). Everything else is
 an arbitrary path and goes to the mask atlas. A plain rectangle under an axis-aligned
-transform (a scale, with or without a translation) is written in page pixels with the identity
-transform, so its edges are exact whatever the scale; images stretched by their box are such
-rectangles.
+transform (a scale, flips included, with or without a translation) is written in page pixels
+with the identity transform, and the shader covers each pixel by the area inside it, so its
+edges are exact whatever the scale; images stretched by their box are such rectangles. One
+of no width or no height (a box of width 0, `scaleX(0)`) is not drawn.
 
-Gradient stops that lie outside 0 to 1, or that go down, are drawn as CSS says (offsets clamped
-to 0..1 and made non-decreasing). The reference (`vello_cpu`) paints the first stop flat for such
-a gradient, so they differ from it. A negative first stop (`red -50%`) comes from Blitz as two
-stops; after the clamp the ramp starts at 0, not at -50%.
+Gradient stops that lie outside 0 to 1, or that go down, are drawn as CSS says: offsets are
+made non-decreasing (a stop before the previous one is moved to it), offsets beyond 0..1 are
+kept, and `pad` holds the end stops' colours. The reference (`vello_cpu`) paints the first stop
+flat for such a gradient, so they differ from it. A negative first stop (`red -50%`) comes from
+Blitz as two stops, red at 0 and red at -0.5; the second is moved up to 0, so the ramp starts
+at 0, not at -50%.
+
+A `radial-gradient` of radius 0 draws nothing, where CSS paints the last colour. The stops are
+scanned per pixel, so a gradient with a very long stop list costs time in every pixel it
+covers.
 
 Image atlas. One `R8G8B8A8_UNORM` texture of premultiplied pixels with a shelf allocator, up to
 the device's 2D texture limit, at most 8192. An image is uploaded once and found again by the
 id of its pixels. An image wider or taller than the largest atlas is refused up front and not
-drawn (logged). When a repaint needs more room, the atlas is emptied if it holds images that the
-page no longer uses, otherwise it grows (doubling, up to the maximum); at the maximum with every
+drawn (logged). When a repaint needs more room, the atlas is emptied if it holds images not
+used so far in this repaint, otherwise it grows (doubling, up to the maximum); at the maximum with every
 image in use, what does not fit is not drawn (logged) and the atlas is not emptied, so the
-images are not uploaded again at every repaint.
+images are not uploaded again at every repaint. A raster image inside an SVG is decoded again
+at every paint, with new pixels (a new id) each time, so it is uploaded at every repaint.
 
 ### Mask atlas (GPU)
 
@@ -228,13 +238,16 @@ images are not uploaded again at every repaint.
   atlas. No extra pass and no layer is needed for clips, however deeply they nest. A clip path
   wider or taller than 4096 pixels clips by its bounding box (logged once).
 - An opacity group (`opacity` below 1) is drawn into a layer atlas: a texture of the view, one
-  per nesting depth modulo 2, that all the groups of that depth of one repaint share. The group's
-  instances are drawn in one pass per depth (the deepest first), and the group is composited as
-  one instance of its parent's surface, with the group's alpha and its clip. The atlas starts
-  at 1 x 1 and grows with the page, up to the device's texture limit (at most 8192); a group
-  that does not fit the largest atlas is not isolated: its parts are faded one by one, so
-  where they overlap they show through each other (logged once). Atlases are `R8G8B8A8_UNORM`
-  and never shrink.
+  for the odd and one for the even nesting depths, that all the groups of those depths of one
+  repaint share (depths 1 and 3 share one). The groups are drawn in one pass per depth (the
+  deepest first), one draw call per group (each has its own origin in the push constants), and
+  each group is composited as one instance of its parent's surface, with the group's alpha and
+  its clip. An atlas is square, 1 x 1 until a group needs it, then 256 x 256, doubled until a
+  repaint's groups fit, up to the device's texture limit (at most 8192); two full-page groups
+  at 1920 x 1080 need 4096 x 4096 (64 MiB). A group that does not fit the largest atlas is not
+  isolated: its parts are faded one by one, so where they overlap they show through each other
+  (logged once). Atlases are `R8G8B8A8_UNORM`, never shrink, and are cleared at every repaint
+  that draws a group in them.
 - Opacity groups are blended in sRGB-encoded space on every target and made linear when they
   are composited onto an sRGB or float target, so that one group texture serves targets of
   different formats. On those targets the translucency inside a group blends as in a browser,
@@ -243,17 +256,21 @@ images are not uploaded again at every repaint.
   reference clips them once as a group. This shows only on edge pixels (it is already so for a
   single rounded clip).
 - Not drawn: CSS filters and backdrop filters (the content is drawn unfiltered), mask layers
-  (`mask`, `background-clip: text`: the content is drawn unmasked and the mask's own content
-  is not drawn), blend modes (blended normally; `plus-lighter` and other compositing modes
-  draw nothing), stroked text (filled), synthetic bold (regular). Each kind is logged once per
-  view.
+  (`mask`, and the `DestIn` layer of `background-clip: text`: the content is drawn unmasked and
+  the mask's own content is not drawn), blend and compositing modes (blended normally,
+  `plus-lighter` included), paths and glyphs wider or taller than 4096 pixels (not drawn),
+  stroked text (filled), synthetic bold (regular). Each kind is logged once per view.
+- SVG (Blitz draws inline and image SVG through the painter): radial gradients with a focal
+  point are drawn in their first colour (logged), gradients are interpolated premultiplied
+  where SVG asks for unpremultiplied, a `clipPath` of several shapes does not clip (it comes as
+  a mask layer), patterns are not drawn (logged).
 
 ### Passes per frame
 
 1. Mask pass (only when there are cache misses), and the copies of new images into the image
    atlas.
 2. One pass per nesting depth of opacity groups, the deepest first, into that depth's layer
-   atlas, as one draw call.
+   atlas, with one draw call per group.
 3. The page pass on the caller's target (`Load::Load` unless `clear` is set): one draw call for
    all the page's instances, group composites included.
 
@@ -349,8 +366,9 @@ with node handles as integers and events as a polled array. The Python module is
   | HUD (1920 x 1080) | 54 | 0.257 / 0.036 | 372 / 332 |
 
   Every pixel that is far off lies on an arc (a corner, a bar end, a ring). The reference
-  flattens arcs to chords with a tolerance of 0.25 px, so its edge pixels are up to a fifth of
-  a pixel of coverage inside the exact circle that the shader evaluates, 35 to 55 levels; the
+  flattens arcs to chords with a tolerance of 0.25 px, so its edge pixels are up to about a
+  quarter of a pixel of coverage inside the exact circle that the shader evaluates (35 to 55
+  levels; 0.24 at the HUD's worst pixel); the
   worst HUD pixel is on the crosshair's ring: the exact coverage there is 0.57 (130 of 230,
   as drawn) and the reference has 0.33 (76). The images document's worst pixel is also a
   corner arc. Opacity: the reference rounds a group composite up by one level, so the
@@ -368,7 +386,7 @@ with node handles as integers and events as a polled array. The Python module is
   |---|---|---|---|---|
   | Linux, Vulkan | 21 us | 0.20 ms | 145 us | 3.13 ms |
   | Linux, wgpu | 22 us | 0.51 ms | 78 us | 3.30 ms |
-  | Mac, Metal | 8 us | 0.61 ms | 22 us | 2.29 ms |
+  | Mac, Metal | 8.5 us | 0.61 ms | 22 us | 2.29 ms |
   | Mac, Vulkan | 8 us | 0.63 ms | 23 us | 2.25 ms |
   | Mac, wgpu | 8 us | 0.65 ms | 30 us | 2.42 ms |
 

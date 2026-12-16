@@ -94,6 +94,7 @@ pub(crate) fn build(
         scene,
         ..
     } = builder;
+    debug_assert_eq!(open.len(), 1, "a group was left open");
     done.sort_by_key(|(depth, ..)| std::cmp::Reverse(*depth));
     let page = open.drain(..).next().expect("the page");
     done.push((0, [0, 0], page.instances));
@@ -234,6 +235,10 @@ impl SceneBuilder<'_> {
         let color: Color = match paint {
             PaintRef::Solid(color) => color,
             PaintRef::Gradient(gradient) => match paints::gradient(gradient, to_page)? {
+                GradientPaint::Solid(color) if paints::two_centred(gradient) => {
+                    self.warned.once(Unsupported::FocalGradient);
+                    color
+                }
                 GradientPaint::Solid(color) => color,
                 GradientPaint::Record(record) => {
                     return Some(Painted {
@@ -308,8 +313,8 @@ impl SceneBuilder<'_> {
         painted: Painted,
         stroke: Option<f32>,
     ) {
-        // A plain rectangle without rotation or skew goes in page pixels: its coverage is then
-        // exact, not scaled by the square root of the determinant.
+        // A plain rectangle without rotation or skew goes in page pixels with the identity
+        // transform: the shader then covers each pixel by its area inside the rectangle.
         let (rect, transform) = if stroke.is_none()
             && radii == [0.0; 4]
             && transform[1] == 0.0
@@ -323,6 +328,10 @@ impl SceneBuilder<'_> {
                 rect[1] * transform[3] + transform[5],
                 rect[3] * transform[3] + transform[5],
             );
+            // No area, nothing to cover (a box of width 0, or `scaleX(0)`).
+            if x0 == x1 || y0 == y1 {
+                return;
+            }
             (
                 [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)],
                 [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
@@ -579,15 +588,18 @@ impl PaintScene for SceneBuilder<'_> {
         backdrop_filter: Option<Arc<Filter>>,
     ) {
         let blend: BlendMode = blend.into();
-        if blend != BlendMode::default() {
-            self.warned.once(Unsupported::Blend);
-        }
         if filter.is_some() || backdrop_filter.is_some() {
             self.warned.once(Unsupported::Filter);
         }
-        if blend.compose != Compose::SrcOver {
+        // `background-clip: text` draws its text in such a layer to mask what is under it.
+        if blend.compose == Compose::DestIn {
+            self.warned.once(Unsupported::MaskLayer);
             self.hide();
             return;
+        }
+        // Every other mode (`plus-lighter` included) is drawn as source over.
+        if blend != BlendMode::default() {
+            self.warned.once(Unsupported::Blend);
         }
         self.push_clip(fill, transform, clip);
         // `isolation: isolate` comes as an opacity one step below 1.
@@ -837,10 +849,14 @@ mod tests {
     use crate::html::painter::INSTANCE_FLOATS;
 
     fn paint(html: &str) -> (Vec<Instance>, MaskCache, Scene) {
+        paint_scaled(html, 1.0)
+    }
+
+    fn paint_scaled(html: &str, scale: f32) -> (Vec<Instance>, MaskCache, Scene) {
         let mut page = Page::new(PageDesc {
             width: 400,
             height: 300,
-            scale: 1.0,
+            scale,
         });
         page.load_html(html);
         page.update(Duration::ZERO);
@@ -1034,6 +1050,106 @@ mod tests {
         let i = instances.iter().find(|i| i.kind == KIND_FILL).unwrap();
         assert_eq!(i.transform, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         assert_eq!(i.rect, [10.0, 20.0, 130.0, 30.0]);
+    }
+
+    #[test]
+    fn a_rectangle_without_width_is_not_emitted() {
+        // At scale 1.5 the zero-width box is at x = 16.5, and scaleX(0) folds the box to
+        // x = 24: both would be a line of half coverage.
+        for style in [
+            "left:11px;top:10px;width:0;height:10px",
+            "left:11px;top:10px;width:10px;height:10px;transform:scaleX(0)",
+        ] {
+            let (instances, _, _) = paint_scaled(
+                &format!("{BASE}<div style='{style};background:#f00'></div>"),
+                1.5,
+            );
+            assert!(instances.is_empty(), "{style}: {instances:?}");
+        }
+    }
+
+    /// A builder over an empty page of 400 x 300, as `build` makes it.
+    fn with_builder(f: impl FnOnce(&mut SceneBuilder)) -> (Vec<Instance>, Warned) {
+        let mut caches = Caches::new(1024, 8192);
+        let (mut warned, mut scene) = (Warned::default(), Scene::default());
+        let mut builder = SceneBuilder {
+            caches: &mut caches,
+            warned: &mut warned,
+            scene: &mut scene,
+            clips: vec![Clip {
+                rect: [0.0, 0.0, 400.0, 300.0],
+                chain: 0.0,
+                alpha: 1.0,
+            }],
+            open: vec![Open::default()],
+            done: Vec::new(),
+            stack: Vec::new(),
+        };
+        f(&mut builder);
+        let floats = std::mem::take(&mut builder.open[0].instances);
+        let instances = (0..floats.len() / INSTANCE_FLOATS)
+            .map(|i| Instance::read(&floats, i))
+            .collect();
+        (instances, warned)
+    }
+
+    /// A red 10 x 10 box inside a layer of `compose`.
+    fn box_in_layer(compose: Compose) -> (Vec<Instance>, Warned) {
+        with_builder(|b| {
+            b.push_layer(
+                Fill::NonZero,
+                BlendMode::new(peniko::Mix::Normal, compose),
+                1.0,
+                Affine::IDENTITY,
+                &Rect::new(0.0, 0.0, 100.0, 100.0),
+                None,
+                None,
+            );
+            b.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgb8(255, 0, 0),
+                None,
+                &Rect::new(10.0, 10.0, 20.0, 20.0),
+                AntiAliasing::default(),
+            );
+            b.pop_layer();
+        })
+    }
+
+    #[test]
+    fn plus_lighter_content_is_drawn_normally() {
+        let (instances, warned) = box_in_layer(Compose::PlusLighter);
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].rect, [10.0, 10.0, 20.0, 20.0]);
+        assert_eq!(warned.kinds(), [Unsupported::Blend]);
+    }
+
+    #[test]
+    fn a_radial_gradient_with_a_focal_point_is_its_first_colour() {
+        let gradient = peniko::Gradient::new_two_point_radial((30.0, 30.0), 0.0, (50.0, 50.0), 40.0)
+            .with_stops([Color::from_rgb8(255, 0, 0), Color::from_rgb8(0, 0, 255)]);
+        let (instances, warned) = with_builder(|b| {
+            b.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                &gradient,
+                None,
+                &Rect::new(10.0, 10.0, 90.0, 90.0),
+                AntiAliasing::default(),
+            );
+        });
+        assert_eq!(instances.len(), 1);
+        assert_eq!((instances[0].color, instances[0].paint), ([1.0, 0.0, 0.0, 1.0], 0.0));
+        assert_eq!(warned.kinds(), [Unsupported::FocalGradient]);
+    }
+
+    #[test]
+    fn the_content_of_a_dest_in_layer_is_not_drawn() {
+        // `background-clip: text` draws its text mask in such a layer.
+        let (instances, warned) = box_in_layer(Compose::DestIn);
+        assert!(instances.is_empty(), "{instances:?}");
+        assert_eq!(warned.kinds(), [Unsupported::MaskLayer]);
     }
 
     #[test]

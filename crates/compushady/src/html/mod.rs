@@ -31,7 +31,8 @@
 //!
 //! When `draw` returns an error, discard its command list: it may hold part of the frame.
 //! When a list that `draw` recorded into is dropped without being submitted, or its submission
-//! fails, call [`HtmlView::invalidate`]: the page and its masks are painted again.
+//! fails, call [`HtmlView::invalidate`]: the masks and images are forgotten and the page is
+//! painted again.
 //!
 //! # Colour
 //!
@@ -45,18 +46,33 @@
 //!
 //! # Not drawn in this version
 //!
-//! What is left out is drawn without the effect, and each kind is logged once per view through
-//! `log::warn!`:
+//! What is left out, and what is drawn instead. Each kind is logged once per view through
+//! `log::warn!`, except the interpolation of SVG gradients:
 //!
-//! - blend modes (`mix-blend-mode`): blended normally; `plus-lighter` draws nothing;
+//! - blend modes (`mix-blend-mode`, `plus-lighter` included): blended normally;
 //! - `mask` and `background-clip: text`: the content is drawn unmasked;
 //! - CSS filters and backdrop filters: not applied;
 //! - an image that does not fit the largest image atlas (the device's texture limit, at most
-//!   8192): not drawn; an opacity group that large fades its parts one by one;
-//! - paths wider or taller than 4096 pixels: not drawn, and a clip that large clips by its
-//!   bounding box;
+//!   8192): not drawn; an opacity group that does not fit the largest layer atlas fades its
+//!   parts one by one;
+//! - paths and glyphs wider or taller than 4096 pixels: not drawn, and a clip that large
+//!   clips by its bounding box;
 //! - stroked text: filled;
-//! - synthetic bold (a bold weight the font does not have): drawn regular.
+//! - synthetic bold (a bold weight the font does not have): drawn regular;
+//! - in SVG: radial gradients with a focal point are drawn in their first colour, gradients
+//!   are interpolated premultiplied, a `clipPath` of several shapes does not clip, patterns
+//!   are not drawn.
+//!
+//! # Memory and uploads
+//!
+//! Opacity groups are drawn into layer atlases: square `R8G8B8A8_UNORM` textures, one for odd
+//! and one for even nesting depths, made at 256 x 256 when a group first needs one and doubled
+//! until a repaint's groups fit (up to the device's texture limit, at most 8192); they never
+//! shrink. Two full-page groups at 1920 x 1080 take 4096 x 4096 (64 MiB). An atlas is
+//! cleared at every repaint that draws a group in it.
+//!
+//! A raster image inside an SVG is decoded again at every paint, with new pixels each time, so
+//! it is uploaded to the image atlas at every repaint.
 
 mod dom;
 mod events;

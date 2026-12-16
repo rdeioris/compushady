@@ -149,16 +149,17 @@ impl Pending {
 
     /// A list that `recorded` was about failed to submit or to finish: it may or may not have
     /// run, so its copies and mask draws cannot simply be recorded again (the atlas adds, and
-    /// would count them twice). Every mask is forgotten; the caller paints the page again.
+    /// would count them twice). Every mask and image is forgotten; the caller paints the page
+    /// again.
     fn list_lost(&mut self) {
         self.forget_atlases();
         self.staged = None;
         self.uncommitted = false;
     }
 
-    /// `HtmlView::invalidate`: a list may have been lost. Every mask is forgotten and the page
-    /// is painted again at the next draw that may paint it; until then nothing is drawn (the
-    /// instance buffer may not hold what the lost list was to copy into it).
+    /// `HtmlView::invalidate`: a list may have been lost. Every mask and image is forgotten and
+    /// the page is painted again at the next draw that may paint it; until then nothing is
+    /// drawn (the instance buffer may not hold what the lost list was to copy into it).
     fn invalidate(&mut self) {
         self.list_lost();
         self.painted = None;
@@ -168,11 +169,12 @@ impl Pending {
 
 /// A page drawn by the GPU. It derefs to [`Page`] for the document, input and events.
 ///
-/// This version leaves some CSS out (blend modes are blended normally, `mask` and
-/// `background-clip: text` leave the content unmasked, filters are not applied, an image or
-/// an opacity group that does not fit the largest atlas is not drawn or fades its parts one by
-/// one, stroked text is filled, synthetic bold is regular); each kind is logged once with
-/// `log::warn!`.
+/// This version leaves some CSS out (blend modes, `plus-lighter` included, are blended
+/// normally, `mask` and `background-clip: text` leave the content unmasked, filters are not
+/// applied, an image that does not fit the largest atlas is not drawn and an opacity group that
+/// does not fit fades its parts one by one, paths and glyphs wider or taller than 4096 pixels
+/// are not drawn, stroked text is filled, synthetic bold is regular, and some SVG features are
+/// left out); each kind is logged once with `log::warn!`.
 /// The [module documentation](crate::html) has the details, and the colour behaviour of
 /// each target format.
 pub struct HtmlView {
@@ -332,11 +334,12 @@ impl HtmlView {
         Ok(())
     }
 
-    /// Forgets every glyph and path mask and paints the page again at the next draw. For a
-    /// caller whose command list recorded by [`draw`](Self::draw) was dropped or failed to
-    /// submit (or to finish): what that list was to put in the mask atlas and the instance
-    /// buffer may be missing. If the page has changes not laid out yet, draws record nothing
-    /// until the `update` that lays them out.
+    /// Forgets every glyph and path mask and every image, and paints the page again at the next
+    /// draw (the images are uploaded again). For a caller whose command list recorded by
+    /// [`draw`](Self::draw) was dropped or failed to submit (or to finish): what that list was
+    /// to put in the mask atlas, the image atlas and the instance buffer may be missing. If the
+    /// page has changes not laid out yet, draws record nothing until the `update` that lays them
+    /// out.
     pub fn invalidate(&mut self) {
         self.pending.invalidate();
         self.scene.clear();

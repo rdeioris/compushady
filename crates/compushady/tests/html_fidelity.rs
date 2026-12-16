@@ -89,6 +89,7 @@ fn compare_with(
 
 /// Draws the loaded and updated `view` and the reference, and compares them. `background` is
 /// what the page paints nowhere (an opaque colour, or `[0; 4]` for a transparent page).
+/// Returns the two images.
 #[allow(clippy::too_many_arguments)]
 fn check(
     device: &Device,
@@ -99,7 +100,7 @@ fn check(
     max: u8,
     mean: f64,
     far: usize,
-) {
+) -> (Vec<u8>, Vec<u8>) {
     let backend = device.backend();
     let reference = view.render_reference();
     let texture = target(device, size.0, size.1);
@@ -142,9 +143,13 @@ fn check(
         d.far,
         d.worst
     );
+    (gpu, reference)
 }
 
 const CHECKER: &[u8] = include_bytes!("fixtures/html/checker.png");
+/// 41 x 41: a first and a last row and column of their own colours, so a tile seam that reads
+/// the wrong edge shows.
+const TILE41: &[u8] = include_bytes!("fixtures/html/tile41.png");
 
 // Measured on Vulkan and wgpu (Linux), Metal, Vulkan and wgpu (Mac): max 12, mean 0.140 (0.139
 // on the Mac), far 0. The worst pixel is (143, 90): gpu [54, 69, 83] against reference
@@ -158,12 +163,14 @@ fn images() {
          <img src='checker.png' style='position:absolute;left:30px;top:10px;width:80px;height:60px'>\
          <img src='checker.png' style='position:absolute;left:130px;top:10px;width:80px;height:60px;image-rendering:pixelated'>\
          <div style='left:10px;top:90px;width:100px;height:60px;background:#203040 url(checker.png)'></div>\
-         <div style='left:130px;top:90px;width:100px;height:60px;border-radius:16px;background:url(checker.png) center/contain no-repeat #405060'></div>",
+         <div style='left:130px;top:90px;width:100px;height:60px;border-radius:16px;background:url(checker.png) center/contain no-repeat #405060'></div>\
+         <div style='left:10px;top:155px;width:113px;height:32px;background:url(tile41.png) 0 -20px;image-rendering:pixelated'></div>\
+         <div style='left:133px;top:155px;width:113px;height:32px;background:url(tile41.png) 0 -20px'></div>",
         1.0,
         15,
         0.17,
         0,
-        &[("checker.png", CHECKER)],
+        &[("checker.png", CHECKER), ("tile41.png", TILE41)],
     );
 }
 
@@ -173,7 +180,13 @@ fn rectangles() {
         "rectangles",
         "<div style='left:10px;top:10px;width:100px;height:60px;background:#e04040'></div>\
          <div style='left:60.5px;top:40.25px;width:80.5px;height:50.5px;background:rgba(64,160,255,0.6)'></div>\
-         <div style='left:150px;top:100px;width:90.75px;height:70.75px;background:#40c060'></div>",
+         <div style='left:150px;top:100px;width:90.75px;height:70.75px;background:#40c060'></div>\
+         <div style='left:20px;top:100px;width:10px;height:60px;background:#ffd040;transform-origin:0 0;transform:translateX(0.3px) scaleX(0.04)'></div>\
+         <div style='left:30px;top:100px;width:10px;height:60px;background:#ffd040;transform-origin:0 0;transform:translateX(0.25px) scaleX(0.05)'></div>\
+         <div style='left:40px;top:100px;width:10px;height:60px;background:#ffd040;transform-origin:0 0;transform:translateX(0.8px) scaleX(0.04)'></div>\
+         <div style='left:50px;top:100px;width:0;height:60px;background:#ffd040;transform:translateX(0.5px)'></div>\
+         <div style='left:60px;top:100px;width:10px;height:60px;background:#ffd040;transform-origin:0 0;transform:translateX(0.5px) scaleX(0)'></div>\
+         <div style='left:80px;top:100px;width:60px;height:10px;background:#ffd040;transform-origin:0 0;transform:translateY(0.3px) scaleY(0.04)'></div>",
         1.0,
         3,
         0.05,
@@ -500,16 +513,25 @@ fn hud(device: &Device) -> HtmlView {
 // drawn); the reference has 0.33, an edge 0.24 px further in, as the chords of its 0.25 px
 // flattening put it.
 //
-// The mean on Linux comes from the panels, not from arcs: 23% of the pixels are 1 to 4 off.
-// A bar's white at 12% over the panel at (384, 960) is exactly 35.4, 45.1, 40.3, 154.0 over
-// the panel; Linux writes 35, 45, 40, 154, the Mac 36, 46, 40, 154, the reference 37, 46, 41,
-// 154: it keeps both layers in 8 bits and rounds each composite up (as in `opacity`), and the
-// two machines' blending units round differently.
+// The mean on Linux comes from the panels, not from arcs. The panel's premultiplied colour,
+// rgba(10, 30, 20, 0.55), is exactly 5.5, 16.5, 11, 140.25: the Linux GPU resolves the .5
+// ties down (5, 16, 11, 140 at the bare panel pixel (30, 30)), the Mac and the reference up
+// (6, 17, 11, 140), so the panels' pixels are one level lower on Linux. Hence a mean bound
+// for each machine.
 #[test]
 fn the_hud() {
+    let mean = if cfg!(target_os = "macos") { 0.05 } else { 0.27 };
     for device in devices() {
         let mut view = hud(&device);
-        check(&device, &mut view, "hud", (1920, 1080), [0; 4], 56, 0.27, 400);
+        let (gpu, reference) =
+            check(&device, &mut view, "hud", (1920, 1080), [0; 4], 56, mean, 400);
+        let at = (30 * 1920 + 30) * 4;
+        println!(
+            "fidelity: {:?} hud: bare panel pixel (30, 30) gpu {:?} reference {:?}",
+            device.backend(),
+            &gpu[at..at + 4],
+            &reference[at..at + 4]
+        );
         timings(&device, &mut view);
     }
 }

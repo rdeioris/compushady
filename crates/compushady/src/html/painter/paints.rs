@@ -29,8 +29,15 @@ pub(crate) fn extend(extend: Extend) -> f32 {
     }
 }
 
-/// `to_page` takes the gradient's space to page pixels. Blitz makes only sRGB gradients with
-/// premultiplied interpolation, and radial ones with a single centre.
+/// A radial gradient whose two circles have different centres: SVG's focal point (CSS
+/// gradients have one centre). `gradient` draws it in its first colour.
+pub(crate) fn two_centred(gradient: &Gradient) -> bool {
+    matches!(gradient.kind, GradientKind::Radial(p)
+        if (p.end_center - p.start_center).hypot() > 1e-6)
+}
+
+/// `to_page` takes the gradient's space to page pixels. The colours are interpolated in sRGB,
+/// premultiplied, as Blitz makes CSS gradients (SVG asks for unpremultiplied interpolation).
 pub(crate) fn gradient(gradient: &Gradient, to_page: Affine) -> Option<GradientPaint> {
     let colour = |i: usize| gradient.stops[i].color.to_alpha_color::<Srgb>();
     if gradient.stops.is_empty() {
@@ -56,7 +63,7 @@ pub(crate) fn gradient(gradient: &Gradient, to_page: Affine) -> Option<GradientP
         }
         GradientKind::Radial(p) => {
             let length = p.end_radius - p.start_radius;
-            if length.abs() < 1e-6 || (p.end_center - p.start_center).hypot() > 1e-6 {
+            if length.abs() < 1e-6 || two_centred(gradient) {
                 return Some(GradientPaint::Solid(colour(0)));
             }
             (

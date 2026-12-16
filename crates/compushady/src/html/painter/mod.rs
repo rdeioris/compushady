@@ -151,28 +151,32 @@ impl Caches {
     }
 }
 
-/// What this version draws without its effect.
+/// What this version leaves out; `instead` says what is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unsupported {
-    /// Blend modes other than the default: blended normally.
+    /// Blend and compositing modes other than the default (`plus-lighter` included).
     Blend,
     /// Resources, custom paints and patterns as brushes.
     CustomPaint,
     Filter,
+    /// Mask layers, and the `DestIn` layer of `background-clip: text`.
     MaskLayer,
     GlyphStroke,
+    /// A path, glyph or clip path wider or taller than 4096 pixels.
     HugeMask,
-    /// An image larger than the largest atlas.
+    /// An image that does not fit in the largest image atlas.
     HugeImage,
-    /// An opacity group larger than the largest layer atlas: its parts are faded one by one.
+    /// An opacity group that does not fit in the largest layer atlas.
     HugeLayer,
-    /// Synthetic bold: the glyphs are drawn regular.
+    /// Synthetic bold.
     Embolden,
+    /// A radial gradient with two centres (SVG's focal point).
+    FocalGradient,
 }
 
 impl Unsupported {
     #[cfg(test)]
-    pub(crate) const ALL: [Unsupported; 9] = [
+    pub(crate) const ALL: [Unsupported; 10] = [
         Unsupported::Blend,
         Unsupported::CustomPaint,
         Unsupported::Filter,
@@ -182,7 +186,24 @@ impl Unsupported {
         Unsupported::HugeImage,
         Unsupported::HugeLayer,
         Unsupported::Embolden,
+        Unsupported::FocalGradient,
     ];
+
+    /// What is drawn in its place.
+    fn instead(self) -> &'static str {
+        match self {
+            Unsupported::Blend => "blended as normal source over",
+            Unsupported::CustomPaint => "not drawn",
+            Unsupported::Filter => "drawn unfiltered",
+            Unsupported::MaskLayer => "the content is drawn unmasked, the mask is not drawn",
+            Unsupported::GlyphStroke => "the text is filled",
+            Unsupported::HugeMask => "not drawn; a clip clips by its bounding box",
+            Unsupported::HugeImage => "not drawn",
+            Unsupported::HugeLayer => "its parts are faded one by one",
+            Unsupported::Embolden => "drawn regular",
+            Unsupported::FocalGradient => "drawn in its first colour",
+        }
+    }
 }
 
 /// Remembers which unsupported kinds were already logged.
@@ -195,7 +216,8 @@ impl Warned {
         if self.0 & bit == 0 {
             self.0 |= bit;
             log::warn!(
-                "compushady::html: {kind:?} is not drawn by this version (drawn without the effect)"
+                "compushady::html: {kind:?} is not supported by this version: {}",
+                kind.instead()
             );
         }
     }

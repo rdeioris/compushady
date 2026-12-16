@@ -173,6 +173,13 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(high, low, c <= vec3<f32>(0.04045));
 }
 
+// The area of the pixel centred on `page` that lies inside the rectangle, 0 to 1.
+fn area(page: vec2<f32>, rect: vec4<f32>) -> f32 {
+    let low = max(page - vec2<f32>(0.5), rect.xy);
+    let inside = clamp(min(page + vec2<f32>(0.5), rect.zw) - low, vec2<f32>(0.0), vec2<f32>(1.0));
+    return inside.x * inside.y;
+}
+
 // The product of every clip of the chain: rounded rectangles and masks.
 fn clip_chain(first: u32, page: vec2<f32>) -> f32 {
     var coverage = 1.0;
@@ -186,10 +193,11 @@ fn clip_chain(first: u32, page: vec2<f32>) -> f32 {
             let half_size = (rect.zw - rect.xy) * 0.5;
             coverage = coverage * clamp(0.5 - rounded(page - centre, half_size, more), 0.0, 1.0);
         } else if (page.x < rect.x || page.y < rect.y || page.x >= rect.z || page.y >= rect.w) {
-            coverage = 0.0;
+            return 0.0;
         } else {
             coverage = coverage * mask_coverage(vec2<i32>(floor(page - rect.xy) + head.zw), more.x);
         }
+        if (coverage <= 0.0) { return 0.0; }
         at = u32(head.y);
     }
     return coverage;
@@ -226,13 +234,23 @@ fn gradient_at(at: u32, kind: f32, extend: f32, p: vec2<f32>) -> vec4<f32> {
     return last_color;
 }
 
+// `v - period * floor(v / period)` in [0, period): the division is not exact, so at a
+// multiple of the period the floor can be one off either way.
+fn modulo(v: f32, period: f32) -> f32 {
+    var x = v - period * floor(v / period);
+    if (x >= period) { x = x - period; }
+    if (x < 0.0) { x = x + period; }
+    return x;
+}
+
+// `v` is a whole texel.
 fn wrap(v: f32, size: f32, extend: f32) -> f32 {
     var x = v;
     if (extend > 1.5) {
-        x = v - 2.0 * size * floor(v / (2.0 * size));
+        x = modulo(v, 2.0 * size);
         if (x >= size) { x = 2.0 * size - 1.0 - x; }
     } else if (extend > 0.5) {
-        x = v - size * floor(v / size);
+        x = modulo(v, size);
     }
     return clamp(x, 0.0, size - 1.0);
 }
@@ -288,7 +306,12 @@ fn shadow_coverage(at: u32, mode: f32, p: vec2<f32>, scale: f32) -> f32 {
         // The p-norm, by its larger part: `pow` of a small base underflows.
         let big = max(o.x, o.y);
         var d = min(max(q.x, q.y), 0.0) - a.w;
-        if (big > 0.0) { d = d + big * pow(1.0 + pow(min(o.x, o.y) / big, a.z), 1.0 / a.z); }
+        if (big > 0.0) {
+            // pow(0, y) is not defined everywhere (DXC, fast math): 0 by `select`.
+            let ratio = min(o.x, o.y) / big;
+            let part = select(pow(ratio, a.z), 0.0, ratio <= 0.0);
+            d = d + big * pow(1.0 + part, 1.0 / a.z);
+        }
         shadow = b.x * (erf7(b.y * (b.z + d)) - erf7(b.y * d));
     } else {
         shadow = shape_coverage(p, rect, record(at + 1u), scale);
@@ -323,13 +346,16 @@ fn ps(in: Varyings) -> @location(0) vec4<f32> {
             let outer = clamp(0.5 - rounded(p, half_size + vec2<f32>(w), outer_radii) * s, 0.0, 1.0);
             let inner = clamp(0.5 - rounded(p, half_size - vec2<f32>(w), max(i.radii - vec4<f32>(w), vec4<f32>(0.0))) * s, 0.0, 1.0);
             coverage = outer * (1.0 - inner);
+        } else if (all(i.radii == vec4<f32>(0.0)) && all(i.lin == vec4<f32>(1.0, 0.0, 0.0, 1.0))) {
+            // A plain rectangle in page pixels (see `rounded_rect`): exact, also when it is
+            // thinner than a pixel.
+            coverage = area(page - i.misc.xy, i.rect);
         } else {
             coverage = clamp(0.5 - rounded(p, half_size, i.radii) * s, 0.0, 1.0);
         }
     }
     // The clip rectangle, by the area of the pixel inside it.
-    let inside = clamp(min(page + vec2<f32>(0.5), i.clip.zw) - max(page - vec2<f32>(0.5), i.clip.xy), vec2<f32>(0.0), vec2<f32>(1.0));
-    coverage = coverage * inside.x * inside.y;
+    coverage = coverage * area(page, i.clip);
     if (coverage > 0.0) { coverage = coverage * clip_chain(u32(i.refs.y), page); }
     var source = i.color;
     let paint = u32(i.refs.x);
