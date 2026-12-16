@@ -54,23 +54,37 @@ fn difference(a: &[u8], b: &[u8], width: u32) -> Difference {
 /// Draws `body` with both painters. `max` bounds any channel of any pixel, `mean` the average
 /// difference, `far` the number of pixels allowed to be more than 32 away (edge pixels).
 fn compare(name: &str, body: &str, scale: f32, max: u8, mean: f64, far: usize) {
-    compare_with(name, body, scale, max, mean, mean, far, &[]);
+    compare_with(name, body, scale, max, (mean, mean, |_| false), far, &[]);
 }
 
-/// `compare` with another `mean` for D3D12. WARP rounds the premultiplied colour of the pixel
-/// shader to 8 bits before it blends, where other devices blend the float: translucent colours
-/// land a level off (see `rectangles`).
+/// Qualcomm's vendor id (the Adreno 650 of the Quest 2).
+const QUALCOMM: u32 = 0x5143;
+
+/// D3D12's software adapter (WARP).
+fn warp(device: &Device) -> bool {
+    device.backend() == BackendKind::D3D12 && !device.info().is_hardware
+}
+
+/// Devices that round the premultiplied colour of the pixel shader to 8 bits before they blend,
+/// where others blend the float: translucent colours land a level off (see `rectangles`). WARP
+/// and the Adreno 650 (Quest 2, Vulkan).
+fn rounds_before_blending(device: &Device) -> bool {
+    warp(device) || device.info().vendor_id == QUALCOMM
+}
+
+/// `compare` with another `mean` for the devices `raised` picks.
 #[allow(clippy::too_many_arguments)]
-fn compare_d3d12(
+fn compare_raised(
     name: &str,
     body: &str,
     scale: f32,
     max: u8,
     mean: f64,
-    d3d12_mean: f64,
+    raised_mean: f64,
+    raised: fn(&Device) -> bool,
     far: usize,
 ) {
-    compare_with(name, body, scale, max, mean, d3d12_mean, far, &[]);
+    compare_with(name, body, scale, max, (mean, raised_mean, raised), far, &[]);
 }
 
 /// `compare` for a document with resources (name and bytes), added before it is loaded.
@@ -80,8 +94,7 @@ fn compare_with(
     body: &str,
     scale: f32,
     max: u8,
-    mean: f64,
-    d3d12_mean: f64,
+    (mean, raised_mean, raised): (f64, f64, fn(&Device) -> bool),
     far: usize,
     resources: &[(&str, &[u8])],
 ) {
@@ -101,7 +114,7 @@ fn compare_with(
         }
         view.load_html(&format!("{BASE}{body}"));
         assert!(view.update(Duration::ZERO));
-        let mean = if device.backend() == BackendKind::D3D12 { d3d12_mean } else { mean };
+        let mean = if raised(&device) { raised_mean } else { mean };
         check(&device, &mut view, name, SIZE, BACKGROUND, max, mean, far);
     }
 }
@@ -189,8 +202,7 @@ fn images() {
          <div style='left:133px;top:155px;width:113px;height:32px;background:url(tile41.png) 0 -20px'></div>",
         1.0,
         15,
-        0.17,
-        0.17,
+        (0.17, 0.17, |_| false),
         0,
         &[("checker.png", CHECKER), ("tile41.png", TILE41)],
     );
@@ -207,9 +219,10 @@ fn images() {
 // but 38.4 -> 38, + 6.4 = 44.4 -> 44 on WARP (2610 pixels); the bars of coverage 0.4, 0.5 and
 // 0.2 are a level off the same way (300 pixels). The images differ from Vulkan's (Linux) by
 // those 2910 pixels only, each by one level.
+// The Adreno 650 (Quest 2, Vulkan) rounds the same way: its image is WARP's, byte for byte.
 #[test]
 fn rectangles() {
-    compare_d3d12(
+    compare_raised(
         "rectangles",
         "<div style='left:10px;top:10px;width:100px;height:60px;background:#e04040'></div>\
          <div style='left:60.5px;top:40.25px;width:80.5px;height:50.5px;background:rgba(64,160,255,0.6)'></div>\
@@ -224,6 +237,7 @@ fn rectangles() {
         2,
         0.01,
         0.06,
+        rounds_before_blending,
         0,
     );
 }
@@ -240,8 +254,9 @@ fn rounded_rectangles() {
     // is the 70% white: the reference blends in 8 bits and lands one level above (184 vs 183).
     // D3D12 (WARP): max 38, mean 0.360, far 20. WARP rounds the white's 178.5 to 178 before it
     // blends (see `rectangles`): green 178 + 7.2 = 185 where the others have 185.7 -> 186, two
-    // levels under the reference's 187 on about 4900 pixels.
-    compare_d3d12(
+    // levels under the reference's 187 on about 4900 pixels. The Adreno 650 (Quest 2) also
+    // rounds first but takes 179 (184, 186, 189): mean 0.270, so the raise is WARP's only.
+    compare_raised(
         "rounded",
         "<div style='left:10px;top:10px;width:100px;height:60px;background:#e04040;border-radius:12px'></div>\
          <div style='left:130px;top:10px;width:100px;height:60px;background:#40c060;border-radius:30px 4px 20px 0'></div>\
@@ -250,6 +265,7 @@ fn rounded_rectangles() {
         40,
         0.3,
         0.37,
+        warp,
         24,
     );
 }
