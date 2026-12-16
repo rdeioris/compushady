@@ -1099,8 +1099,6 @@ chosen!(
     raytracing,
     accel_update_after_bind,
     rt_pipeline,
-    reorder_ext,
-    reorder_nv,
     micromap,
     mesh,
     dynamic_rendering,
@@ -1129,6 +1127,9 @@ chosen!(
     external_semaphore,
     density_map,
     density_map_plain,
+    // (appended: the bits above are NATIVE_VULKAN_* positions, a public contract)
+    reorder_ext,
+    reorder_nv,
 );
 
 /// What VK_KHR_fragment_shading_rate (present on `physical`) offers: `None` without
