@@ -265,6 +265,10 @@ fn gradients() {
 
 #[test]
 fn shadows() {
+    // Measured: max 49, far 72 on every backend and both machines, mean 0.339 on Linux, 0.340 on
+    // the Mac. Every pixel more than 8 off lies within 14 px of a box corner (the arcs of the
+    // radius 8, 10 and the ring); the blurred edges and the sharp shadow edges agree to 8.
+    // Worst pixel (147, 114), the corner arc of the inset shadow.
     compare(
         "shadows",
         "<div style='left:20px;top:20px;width:80px;height:50px;background:#e8e8e8;border-radius:8px;box-shadow:0 4px 12px rgba(0,0,0,0.8)'></div>\
@@ -272,9 +276,9 @@ fn shadows() {
          <div style='left:20px;top:110px;width:80px;height:50px;background:#40c060;border-radius:12px;box-shadow:inset 0 0 14px #000'></div>\
          <div style='left:140px;top:110px;width:80px;height:50px;background:#203040;border-radius:10px;box-shadow:0 0 0 4px #e04040, inset 3px 3px 0 #fff'></div>",
         1.0,
-        56,
-        0.4,
-        80,
+        52,
+        0.36,
+        76,
     );
 }
 
