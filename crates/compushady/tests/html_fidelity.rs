@@ -329,6 +329,9 @@ fn shadows() {
 
 #[test]
 fn opacity() {
+    // Measured: max 2, far 0 on every backend, mean 0.255 on Linux, 0.249 on the Mac. The
+    // reference rounds group composites up by one: (135, 15), #203040 at 0.7 over #101820, is
+    // 27.2, 40.8, 54.4 exactly; the reference has 28, 42, 55. The groups cover half the page.
     compare(
         "opacity",
         "<div style='left:10px;top:10px;width:110px;height:70px;opacity:0.5'>\
@@ -338,8 +341,8 @@ fn opacity() {
            <div style='left:10px;top:10px;width:90px;height:50px;opacity:0.5;background:#ffd040;color:#fff'>Nested</div></div>\
          <div style='left:10px;top:100px;width:230px;height:40px;opacity:0.8;color:#fff;font-size:24px'>Altitude 10400</div>",
         1.0,
-        8,
-        0.2,
+        3,
+        0.27,
         0,
     );
 }
