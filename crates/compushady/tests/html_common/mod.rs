@@ -1,14 +1,38 @@
 //! Shared by the GPU tests. They only run with COMPUSHADY_HTML_GPU=1 (never on the Windows
 //! development machine: its GPU is in use). COMPUSHADY_TEST_BACKEND picks one backend,
-//! COMPUSHADY_TEST_DEBUG=1 turns on validation (checked by `clean`).
+//! COMPUSHADY_TEST_DEBUG=1 turns on validation (checked by `clean`). COMPUSHADY_HTML_WARP=1 runs
+//! them on D3D12's software adapter instead, which leaves the GPU alone.
 #![allow(dead_code)]
 
 use compushady::{
-    BackendKind, BackendOptions, BufferDesc, CopyRegion, Device, Format, HeapType, Texture,
-    TextureDesc,
+    AdapterSelector, BackendKind, BackendOptions, BufferDesc, CopyRegion, Device, Format, HeapType,
+    Texture, TextureDesc,
 };
 
+/// D3D12's software adapter (WARP). The adapters are asked for one by one from the last: the
+/// software one is listed last, so no GPU is opened. `None` when the last one is a GPU.
+fn software(debug: bool) -> Option<Device> {
+    for index in (0..16).rev() {
+        let options = BackendOptions {
+            debug,
+            adapter: Some(AdapterSelector::Index(index)),
+            ..Default::default()
+        };
+        let devices = Device::discover_with(BackendKind::D3D12, options).ok()?;
+        if let Some(device) = devices.into_iter().next() {
+            return (!device.info().is_hardware).then_some(device);
+        }
+    }
+    None
+}
+
 pub fn devices() -> Vec<Device> {
+    if std::env::var("COMPUSHADY_HTML_WARP").as_deref() == Ok("1") {
+        let debug = std::env::var("COMPUSHADY_TEST_DEBUG").as_deref() == Ok("1");
+        let device = software(debug).expect("COMPUSHADY_HTML_WARP=1 but no D3D12 software adapter");
+        eprintln!("GPU tests: running on D3D12, {}", device.info().name);
+        return vec![device];
+    }
     if std::env::var("COMPUSHADY_HTML_GPU").as_deref() != Ok("1") {
         eprintln!("GPU tests skipped: set COMPUSHADY_HTML_GPU=1 to run them");
         return Vec::new();
@@ -60,7 +84,12 @@ pub fn clean(device: &Device) {
     }
     let errors: Vec<&String> = messages
         .iter()
-        .filter(|m| m.contains("VUID-") || m.contains("SYNC-HAZARD") || m.contains("ERROR"))
+        .filter(|m| {
+            m.contains("VUID-")
+                || m.contains("SYNC-HAZARD")
+                || m.contains("ERROR")
+                || m.contains("CORRUPTION")
+        })
         .collect();
     assert!(
         errors.is_empty(),
