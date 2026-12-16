@@ -245,6 +245,9 @@ fn scale_two() {
 
 #[test]
 fn gradients() {
+    // Measured: max 42, far 16 on every backend, all on the arcs of the 20 px corners (without
+    // them: max 2, far 0, the repeats' hard edges included); mean 0.371 on the Linux machine,
+    // 0.344 on the Mac. Worst pixel (138, 133), a corner arc.
     compare(
         "gradients",
         "<div style='left:10px;top:10px;width:110px;height:40px;background:linear-gradient(90deg,#2fd36b,#e8d44a,#e2533a)'></div>\
@@ -254,9 +257,9 @@ fn gradients() {
          <div style='left:10px;top:130px;width:110px;height:50px;background:repeating-linear-gradient(90deg,#ffd040 0,#ffd040 10px,#203040 20px)'></div>\
          <div style='left:130px;top:130px;width:110px;height:50px;border-radius:20px;background:linear-gradient(180deg,#fff,#203040)'></div>",
         1.0,
-        56,
-        0.6,
-        80,
+        44,
+        0.4,
+        18,
     );
 }
 
