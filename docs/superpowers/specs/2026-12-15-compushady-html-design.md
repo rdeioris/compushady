@@ -1,6 +1,6 @@
 # compushady::html: HTML/CSS drawn into compushady textures
 
-Date: 2026-12-15. Status: stages 1 to 3 implemented (headless page; GPU painter for rectangles, borders, clips, text, paths, gradients, box shadows, images and opacity groups). Blend modes are blended normally; filters, `mask` and `background-clip: text` are not applied, stroked text is filled and synthetic bold is drawn regular. The page shader compiles to DXIL, but D3D12 has not been run.
+Date: 2026-12-15. Status: stages 1 to 4 implemented (headless page; GPU painter for rectangles, borders, clips, text, paths, gradients, box shadows, images and opacity groups; HUD examples and their cost on desktop and on the Quest 2). Blend modes are blended normally; filters, `mask` and `background-clip: text` are not applied, stroked text is filled and synthetic bold is drawn regular. D3D12 has run on the software adapter (WARP) only, never on a GPU. The Quest 2 is measured, with the headset asleep (low GPU clocks).
 
 ## Goal
 
@@ -102,7 +102,8 @@ view.render_to(&target, DrawDesc::default())?; // own command list, submit, wait
 view.invalidate();                          // a list from `draw` was dropped or not submitted
 
 view.pointer_move(x, y); view.pointer_down(x, y, button); view.pointer_up(x, y, button);
-view.wheel(x, y, dx, dy); view.key(key, code, pressed, modifiers); view.text_input("a");
+view.wheel(x, y, dx, dy); view.text_input("a");
+view.key(Key::Named(NamedKey::Tab), Code::Tab, true, Modifiers::empty());
 for event in view.poll_events() { /* Click, Input, Navigate, Cursor */ }
 view.resize(width, height, scale);
 ```
@@ -132,6 +133,9 @@ view.resize(width, height, scale);
   or its submission fails, the caller calls `invalidate()`: every mask and image is forgotten
   and the page is painted again at the next draw that may paint it (`render_to` does this
   itself); until then nothing is drawn.
+- **Keys**: `Key`, `NamedKey`, `Code` and `Modifiers` are re-exported from `keyboard_types`.
+  `key` is for Tab, Enter, Backspace, arrows and shortcuts; printable characters go through
+  `text_input`.
 - **Errors**: `compushady::html::Error`; compushady's errors (`compushady::Error`) arrive as `Error::Gpu`.
 
 ## Painter
@@ -157,6 +161,37 @@ The vertex shader reads instances from the buffer by instance index and emits a 
 buffers, so no dependence on `Capabilities::vertex_buffers`). Every draw starts at instance 0,
 because `SV_InstanceID` differs between D3D12 and the other backends; push constants carry the
 target size, the page origin and the output encoding.
+
+How the pixel shader gets its instance depends on the GPU, chosen once when the painter is
+made. On Adreno (vendor id 0x5143) the vertex shader passes the instance on as eight flat
+`vec4` varyings; on every other GPU the pixel shader loads it from the buffer by instance index.
+`COMPUSHADY_HTML_FLAT=1` or `0` forces one or the other, to test or measure either shader on
+any device. Both come from one WGSL source that differs in three places. Why: the page pass
+(the `gpu` column of `html_hud_bench`, median ms, 0 values; both shaders on the same machine
+and day):
+
+| GPU, backend | pacing | size | storage loads | flat varyings |
+|---|---|---|---|---|
+| Quest 2 (Adreno 650), Vulkan | 72 Hz | 1920 x 1080 | 4.24 / 4.26 | 2.52 / 2.53 |
+| Quest 2 (Adreno 650), Vulkan | 72 Hz | 3840 x 2160 | 10.47 / 10.47 | 6.22 / 6.23 |
+| Quest 2 (Adreno 650), Vulkan | unpaced | 1920 x 1080 | 2.59 / 2.80 | 2.56 / 2.55 |
+| Quest 2 (Adreno 650), Vulkan | unpaced | 3840 x 2160 | 6.37 / 6.39 | 2.95 / 3.44 |
+| M2 Pro, Metal | unpaced | 1920 x 1080 | 0.29 | 0.42 |
+| M2 Pro, Metal | unpaced | 3840 x 2160 | 0.30 | 0.45 |
+| M2 Pro, Metal | 72 Hz | 1920 x 1080 | 0.29 | 0.43 |
+| M2 Pro, Metal | 72 Hz | 3840 x 2160 | 0.95 | 1.41 |
+| RX 6650 XT, Vulkan and wgpu | both | 1920 x 1080 | 0.08-0.10 | 0.10-0.12 |
+| RX 6650 XT, Vulkan and wgpu | both | 3840 x 2160 | 0.34 | 0.40 |
+
+(Two runs each where two figures are given; one Vulkan run of the flat shader at 4K gave 0.15,
+every other 0.40.) On the Quest at 72 Hz the flat varyings make the page pass 40 % faster at
+both sizes with nothing changed, and 36 % (1920 x 1080) and 23 % (3840 x 2160) with 3 and 33
+values; unpaced at 1920 x 1080 only 1.2 to 9 %. Metal is 45-50 % slower with them, Vulkan
+and wgpu on the RX 6650 XT about 18-20 %, so neither shader is right for all. The two draw the
+same pixels: the fidelity and view tests give the same numbers with both on the Quest, Linux,
+the Mac and WARP. Nine inter-stage locations fit every backend (wgpu allows 16 by default,
+Vulkan at least 64 components, D3D12 32 `vec4`). Only the Adreno 650 was measured; the vendor
+id matches every Adreno, and other mobile GPUs keep the storage loads.
 
 ### What the pixel shader evaluates
 
@@ -226,6 +261,13 @@ at every paint, with new pixels (a new id) each time, so it is uploaded at every
   device's 2D texture limit, at most 8192, then an error (`Error::Gpu`)). Per-entry eviction and a separate area for paths that change every frame are
   later work.
 - Masks are generated in a render pass before the page's pass, in the same command list.
+- Glyphs without an outline (a space) and glyphs too large for a mask are remembered as having
+  no mask, so a repaint does not extract their outline again; they are forgotten with the
+  masks. Hinting instances (which run the font's own programs) are kept per font, size and
+  variation coordinates, at most 64 (past that all are dropped), also when the atlas is
+  emptied. On the HUD with one changed value, draw and wait (`render_to` in the `the_hud`
+  test, release) went from 2.25 to 3.30 ms down to 0.69 to 1.22 ms on Linux (Vulkan, wgpu) and
+  the Mac (Metal, Vulkan, wgpu); a frame without a change and `update` did not move.
 
 ### Clips and layers
 
@@ -347,23 +389,38 @@ with node handles as integers and events as a polled array. The Python module is
   `vello_cpu` on Vulkan and wgpu (Linux) and Metal, Vulkan and wgpu (Mac); the backends of a
   machine agree. Max is the largest channel difference of any pixel, far the number of pixels
   more than 32 away. The rectangles document has bars thinner than a pixel and boxes of no
-  width; the images document tiles a 41 x 41 image across its seams:
+  width; the images document tiles a 41 x 41 image across its seams. Stage 4 added the Quest 2
+  (Vulkan, Adreno 650) and D3D12 on WARP (the software adapter), given as max / mean / far:
 
-  | document | max | mean (Linux / Mac) | far |
-  |---|---|---|---|
-  | rectangles | 1 | 0.005 | 0 |
-  | rounded rectangles | 39 | 0.269 | 20 |
-  | borders | 49 | 0.091 | 64 |
-  | clips | 52 | 0.056 | 40 |
-  | nested and path clips | 47 | 0.059 / 0.057 | 16 |
-  | paths | 11 | 0.025 / 0.024 | 0 |
-  | text | 2 | 0.060 / 0.048 | 0 |
-  | scale 2 | 54 | 0.072 / 0.071 | 20 |
-  | gradients | 42 | 0.371 / 0.344 | 16 |
-  | shadows | 49 | 0.339 / 0.340 | 72 |
-  | images | 12 | 0.140 / 0.139 | 0 |
-  | opacity | 2 | 0.255 / 0.249 | 0 |
-  | HUD (1920 x 1080) | 54 | 0.257 / 0.036 | 372 / 332 |
+  | document | max | mean (Linux / Mac) | far | Quest 2 | D3D12 (WARP) |
+  |---|---|---|---|---|---|
+  | rectangles | 1 | 0.005 | 0 | 1 / 0.057 / 0 | 1 / 0.057 / 0 |
+  | rounded rectangles | 39 | 0.269 | 20 | 38 / 0.270 / 20 | 38 / 0.360 / 20 |
+  | borders | 49 | 0.091 | 64 | 48 / 0.091 / 64 | 48 / 0.091 / 64 |
+  | clips | 52 | 0.056 | 40 | 52 / 0.056 / 40 | 52 / 0.056 / 40 |
+  | nested and path clips | 47 | 0.059 / 0.057 | 16 | 47 / 0.059 / 16 | 47 / 0.059 / 16 |
+  | paths | 11 | 0.025 / 0.024 | 0 | 11 / 0.026 / 0 | 11 / 0.026 / 0 |
+  | text | 2 | 0.060 / 0.048 | 0 | 2 / 0.068 / 0 | 3 / 0.054 / 0 |
+  | scale 2 | 54 | 0.072 / 0.071 | 20 | 53 / 0.073 / 12 | 53 / 0.072 / 12 |
+  | gradients | 42 | 0.371 / 0.344 | 16 | 42 / 0.353 / 16 | 42 / 0.354 / 16 |
+  | shadows | 49 | 0.339 / 0.340 | 72 | 49 / 0.329 / 72 | 49 / 0.329 / 72 |
+  | images | 12 | 0.140 / 0.139 | 0 | 12 / 0.146 / 0 | 12 / 0.146 / 0 |
+  | opacity | 2 | 0.255 / 0.249 | 0 | 2 / 0.183 / 0 | 2 / 0.179 / 0 |
+  | HUD (1920 x 1080) | 54 | 0.257 / 0.036 | 372 / 332 | 54 / 0.037 / 332 | 54 / 0.228 / 372 |
+
+  The repaint frames: Quest max 2, 2, 2, 1 and mean 0.005 to 0.004, WARP max 2, 1, 2, 2 and
+  mean 0.004 to 0.003, far 0 on both.
+
+  WARP and the Adreno 650 round the shader's premultiplied output to 8 bits before blending,
+  where the other GPUs blend the float and round once. Proven by pixels on `rectangles`: the
+  references are byte-identical, the Quest's image is WARP's byte for byte, and all 2910 pixels
+  that differ from Vulkan on Linux take the value of that rule (60 % blue over the background:
+  38.4 -> 38, + 6.4 = 44.4 -> 44, where the float blend gives 44.8 -> 45). Every one is one
+  level off (max 1, far 0), but the mean is 0.057; the test allows 0.06 instead of 0.01 for
+  devices that round first (WARP, and vendor id 0x5143). On `rounded rectangles` both round
+  first, but the 70 % white's tie (0.7 x 255 = 178.49999) goes down on WARP, two levels from
+  the reference on about 4900 pixels (mean 0.360, allowed 0.37 on WARP only), and up on the
+  Quest, one level from it (0.270, under the usual 0.3). Max and far are bounded as everywhere.
 
   Every pixel that is far off lies on an arc (a corner, a bar end, a ring). The reference
   flattens arcs to chords with a tolerance of 0.25 px, so its edge pixels are up to about a
@@ -378,31 +435,114 @@ with node handles as integers and events as a polled array. The Python module is
   up (6, 17, 11, 140), so the panels' pixels are one level lower on Linux. The test bounds the
   mean at 0.05 on macOS and 0.27 elsewhere. The text of the HUD has no pixel more than 32
   away.
-- **Redraw cost** (HUD, 1920 x 1080, 24 rows, mean of 20 frames; `update` is CPU time,
-  *draw and wait* is `render_to`, which includes recording, submission and the wait for the GPU,
-  so it is not CPU time alone). *Changed* sets a new speed before each frame, which repaints
-  (new masks for new digits are possible; instances, records and masks are uploaded):
+- **What a HUD frame costs** (`cargo run --release -p compushady --features html --example
+  html_hud_bench -- --backend <name> [--hz N]`): the HUD page (24 rows) over a target that
+  keeps its contents, 0, 3 and 33 values changed per frame, 300 frames after 60 of warm-up.
+  Milliseconds, median / p95. *update*: setting the values, style and layout. *draw*: making
+  the command list and `HtmlView::draw` (paint and upload when the page changed, then the
+  recording; with timestamps, writing and resolving them). *gpu*: between two timestamps
+  around the draw. *wait*: from the submission to the end of the GPU's work, as the CPU sees
+  it. Unpaced (the next frame starts when the GPU is done), first of two runs; the second is
+  within 0.05 ms in almost every median (the largest: Linux Vulkan 3840 x 2160 / 0 values,
+  `update` and `draw` 0.06 against 0.09, `wait` 0.73 against 0.78; Linux wgpu 1920 x 1080 / 3,
+  `draw` 0.49 against 0.40). `-`: no timestamps (MoltenVK has them turned off by compushady,
+  wgpu on Metal lacks the feature).
 
-  | machine, backend | no change: update | no change: draw and wait | changed: update | changed: draw and wait |
+  | machine | backend | size | values | update | draw | gpu | wait |
+  |---|---|---|---|---|---|---|---|
+  | Linux (RX 6650 XT) | Vulkan | 1920 x 1080 | 0 | 0.02 / 0.02 | 0.01 / 0.02 | 0.08 / 0.09 | 0.13 / 0.15 |
+  | Linux (RX 6650 XT) | Vulkan | 1920 x 1080 | 3 | 0.12 / 0.12 | 0.26 / 0.27 | 0.13 / 0.13 | 0.46 / 0.47 |
+  | Linux (RX 6650 XT) | Vulkan | 1920 x 1080 | 33 | 0.54 / 0.58 | 0.26 / 0.29 | 0.13 / 0.14 | 0.47 / 0.49 |
+  | Linux (RX 6650 XT) | Vulkan | 3840 x 2160 | 0 | 0.06 / 0.12 | 0.06 / 0.12 | 0.34 / 0.34 | 0.73 / 0.78 |
+  | Linux (RX 6650 XT) | Vulkan | 3840 x 2160 | 3 | 0.11 / 0.12 | 0.25 / 0.27 | 0.44 / 0.44 | 0.71 / 0.76 |
+  | Linux (RX 6650 XT) | Vulkan | 3840 x 2160 | 33 | 0.59 / 0.60 | 0.28 / 0.29 | 0.44 / 0.45 | 0.78 / 0.79 |
+  | Linux (RX 6650 XT) | wgpu | 1920 x 1080 | 0 | 0.02 / 0.03 | 0.01 / 0.01 | 0.10 / 0.10 | 0.21 / 0.21 |
+  | Linux (RX 6650 XT) | wgpu | 1920 x 1080 | 3 | 0.10 / 0.14 | 0.49 / 0.61 | 0.13 / 0.13 | 0.25 / 0.28 |
+  | Linux (RX 6650 XT) | wgpu | 1920 x 1080 | 33 | 0.47 / 0.55 | 0.55 / 0.60 | 0.13 / 0.13 | 0.26 / 0.28 |
+  | Linux (RX 6650 XT) | wgpu | 3840 x 2160 | 0 | 0.05 / 0.06 | 0.03 / 0.03 | 0.34 / 0.34 | 0.73 / 0.78 |
+  | Linux (RX 6650 XT) | wgpu | 3840 x 2160 | 3 | 0.12 / 0.23 | 0.48 / 0.88 | 0.36 / 0.37 | 0.63 / 0.71 |
+  | Linux (RX 6650 XT) | wgpu | 3840 x 2160 | 33 | 0.55 / 0.56 | 0.63 / 0.65 | 0.37 / 0.37 | 0.66 / 0.69 |
+  | Mac (M2 Pro) | Metal | 1920 x 1080 | 0 | 0.01 / 0.03 | 0.01 / 0.02 | 0.12 / 0.14 | 0.51 / 7.03 |
+  | Mac (M2 Pro) | Metal | 1920 x 1080 | 3 | 0.03 / 0.03 | 0.15 / 0.16 | 0.20 / 0.22 | 0.52 / 0.55 |
+  | Mac (M2 Pro) | Metal | 1920 x 1080 | 33 | 0.16 / 0.16 | 0.14 / 0.15 | 0.20 / 0.23 | 0.53 / 0.56 |
+  | Mac (M2 Pro) | Metal | 3840 x 2160 | 0 | 0.01 / 0.01 | 0.01 / 0.01 | 0.38 / 0.41 | 0.77 / 0.81 |
+  | Mac (M2 Pro) | Metal | 3840 x 2160 | 3 | 0.03 / 0.03 | 0.14 / 0.14 | 0.51 / 0.54 | 0.88 / 0.91 |
+  | Mac (M2 Pro) | Metal | 3840 x 2160 | 33 | 0.15 / 0.16 | 0.14 / 0.15 | 0.51 / 0.54 | 0.84 / 0.87 |
+  | Mac (M2 Pro) | Vulkan | 1920 x 1080 | 0 | 0.01 / 0.01 | 0.00 / 0.00 | - | 0.40 / 0.43 |
+  | Mac (M2 Pro) | Vulkan | 1920 x 1080 | 3 | 0.03 / 0.04 | 0.12 / 0.19 | - | 0.44 / 0.49 |
+  | Mac (M2 Pro) | Vulkan | 1920 x 1080 | 33 | 0.15 / 0.16 | 0.12 / 0.12 | - | 0.44 / 0.47 |
+  | Mac (M2 Pro) | Vulkan | 3840 x 2160 | 0 | 0.01 / 0.01 | 0.00 / 0.00 | - | 0.65 / 0.68 |
+  | Mac (M2 Pro) | Vulkan | 3840 x 2160 | 3 | 0.03 / 0.04 | 0.13 / 0.15 | - | 0.77 / 0.82 |
+  | Mac (M2 Pro) | Vulkan | 3840 x 2160 | 33 | 0.15 / 0.16 | 0.12 / 0.12 | - | 0.75 / 0.79 |
+  | Mac (M2 Pro) | wgpu | 1920 x 1080 | 0 | 0.01 / 0.01 | 0.00 / 0.00 | - | 0.42 / 0.45 |
+  | Mac (M2 Pro) | wgpu | 1920 x 1080 | 3 | 0.03 / 0.03 | 0.27 / 0.29 | - | 0.48 / 0.51 |
+  | Mac (M2 Pro) | wgpu | 1920 x 1080 | 33 | 0.15 / 0.16 | 0.28 / 0.29 | - | 0.48 / 0.51 |
+  | Mac (M2 Pro) | wgpu | 3840 x 2160 | 0 | 0.01 / 0.01 | 0.00 / 0.00 | - | 0.68 / 0.72 |
+  | Mac (M2 Pro) | wgpu | 3840 x 2160 | 3 | 0.03 / 0.03 | 0.27 / 0.29 | - | 0.78 / 0.81 |
+  | Mac (M2 Pro) | wgpu | 3840 x 2160 | 33 | 0.15 / 0.16 | 0.27 / 0.29 | - | 0.79 / 0.83 |
+
+  With nothing changed the GPU still composites the page (0.08 to 0.38 ms here), a cost of the
+  target's size. `update` grows with the number of values; `draw` and the GPU do not (Linux wgpu
+  `draw` a little). On Linux Vulkan at 1920 x 1080, `wait` rises 0.32 ms from 0 to 3 values
+  while `gpu` rises 0.04 ms: about half of that is a delay of the first work after the queue
+  was idle (measured), the rest is not explained. Metal's GPU times moved between sessions for a reason not found
+  (the same binaries gave the same figures within a session): unpaced at 0 values, 1920 x 1080
+  gave 0.12, 0.09 and 0.29 ms in three sessions.
+
+  Paced at 90 Hz (`--hz 90`, a frame started at that rate, as by an application that waits for
+  the display), the CPU times on the desktops were 5 to 7 times higher: Linux Vulkan, 33 values,
+  `update` 0.54 -> 2.94 ms and `draw` 0.26 -> 1.33 ms; Mac Vulkan `draw` 0.12 -> 0.87, Mac wgpu
+  0.27 -> 1.27. That is what such an application may see; the cause was not measured. The GPU
+  times did not change on Linux; on Metal, paced, they were 0.13 to 0.39 ms at 1920 x 1080 and
+  0.37 to 1.23 ms at 3840 x 2160, depending on the session.
+
+  Quest 2 (Adreno 650, Vulkan; `--backend vulkan`, `--hz 72` for paced). The headset was
+  asleep, nobody wearing it, so its GPU clocks were low (305 MHz when idle): the times are an
+  upper bound for a running VR application. With the default shader (flat varyings, see
+  Instances), `gpu` median:
+
+  | size | pacing | 0 values | 3 values | 33 values |
   |---|---|---|---|---|
-  | Linux, Vulkan | 21 us | 0.20 ms | 145 us | 3.13 ms |
-  | Linux, wgpu | 22 us | 0.51 ms | 78 us | 3.30 ms |
-  | Mac, Metal | 8.5 us | 0.61 ms | 22 us | 2.29 ms |
-  | Mac, Vulkan | 8 us | 0.63 ms | 23 us | 2.25 ms |
-  | Mac, wgpu | 8 us | 0.65 ms | 30 us | 2.42 ms |
+  | 1920 x 1080 | 72 Hz | 2.49 | 3.00 | 3.00 |
+  | 1920 x 1080 | unpaced | 1.92 | 3.03 | 3.05 |
+  | 3840 x 2160 | 72 Hz | 6.22 | 7.94 | 7.98 |
+  | 3840 x 2160 | unpaced | 3.46 | 5.26 | 6.01 |
 
-  Release build (`cargo test --release`, validation off). The debug build, with validation on,
-  takes 0.1 to 1.1 ms of `update` and 30 to 36 ms of draw and wait when the page changed.
+  The full table, measured before with the storage-buffer shader: its `gpu` and `wait` columns
+  are that shader's; `update` and `draw` hold for both (the CPU columns did not change by more
+  than 0.03 ms between the shaders). First of three unpaced and of two paced runs:
+
+  | size | pacing | values | update | draw | gpu (storage) | wait (storage) |
+  |---|---|---|---|---|---|---|
+  | 1920 x 1080 | unpaced | 0 | 0.08 / 0.30 | 0.09 / 0.32 | 2.83 / 3.59 | 3.05 / 3.84 |
+  | 1920 x 1080 | unpaced | 3 | 0.24 / 0.81 | 0.75 / 1.91 | 4.01 / 4.06 | 4.22 / 4.48 |
+  | 1920 x 1080 | unpaced | 33 | 1.13 / 3.42 | 0.77 / 1.49 | 4.72 / 4.77 | 4.96 / 5.17 |
+  | 3840 x 2160 | unpaced | 0 | 0.04 / 0.30 | 0.05 / 0.16 | 6.38 / 6.38 | 6.60 / 6.96 |
+  | 3840 x 2160 | unpaced | 3 | 0.25 / 1.03 | 0.75 / 1.90 | 7.68 / 8.58 | 7.91 / 8.91 |
+  | 3840 x 2160 | unpaced | 33 | 1.12 / 2.46 | 0.75 / 0.90 | 10.11 / 10.39 | 10.42 / 10.74 |
+  | 1920 x 1080 | 72 Hz | 0 | 0.05 / 0.33 | 0.05 / 0.32 | 4.24 / 4.25 | 4.52 / 4.78 |
+  | 1920 x 1080 | 72 Hz | 3 | 0.27 / 1.32 | 0.79 / 2.16 | 4.71 / 4.74 | 5.08 / 5.34 |
+  | 1920 x 1080 | 72 Hz | 33 | 1.15 / 3.79 | 0.80 / 2.03 | 4.72 / 4.76 | 5.08 / 5.30 |
+  | 3840 x 2160 | 72 Hz | 0 | 0.05 / 0.29 | 0.05 / 0.30 | 10.48 / 10.50 | 10.79 / 11.09 |
+  | 3840 x 2160 | 72 Hz | 3 | 0.25 / 0.96 | 0.78 / 2.21 | 10.89 / 12.08 | 11.19 / 12.44 |
+  | 3840 x 2160 | 72 Hz | 33 | 1.13 / 3.69 | 0.78 / 1.94 | 10.41 / 12.14 | 10.77 / 12.46 |
+
+  On the Quest pacing does not change the CPU times; it makes the GPU slower, since the Adreno
+  clocks down between frames. A 72 Hz frame is 13.9 ms: with the default shader the HUD takes
+  2.49 to 3.00 ms of it at 1920 x 1080 and 6.22 to 7.98 ms at 3840 x 2160.
 - **Mask accumulation**: known shapes (rectangle, triangle, circle, self-intersecting path)
   against analytic coverage.
 - **DOM and events**: headless (no GPU): mutation dirties only what it should, click on a
   button yields `Click` with its id, link yields `Navigate`, checkbox yields `Change`.
-- **Performance**: the HUD page as an example that prints style+layout, paint and GPU time per
-  frame (timestamp queries), for 3 and 33 changing values. Stage 3 prints the times above
-  (`update`, and `render_to` with its wait) for no change and for one changed value.
-- GPU tests run on the Linux and macOS test machines and on Android; not on the Windows
-  development machine's GPU. D3D12 has not been run: the page shader compiles to DXIL (checked
-  with DXC), and nothing more is known of it there.
+- **The window example** (`html_hud`, features `html` and `utils-window`): the HUD over a
+  moving horizon, values changed 30 times a second, input forwarded to the page. Run on the Mac
+  (Metal, Vulkan, wgpu, 300 frames each, no validation message) and its picture checked by eye;
+  built only on Linux. Resizing and input were read in the code, not exercised.
+- GPU tests run on the Linux and macOS test machines and on the Quest 2 (Android, Vulkan); not
+  on the Windows development machine's GPU. D3D12 ran on the software adapter (WARP) only:
+  `html_view` and `html_fidelity` pass, and the debug layer reports 68 warnings that a render
+  target was cleared without an optimised clear value (compushady passes none when it creates a
+  texture), no error. It has not run on a D3D12 GPU.
 
 ## Order of work
 
@@ -423,12 +563,13 @@ with node handles as integers and events as a polled array. The Python module is
    | Vulkan (macOS, likely MoltenVK) | R32_FLOAT | ok |
    | Wgpu (macOS) | R16_FLOAT | ok |
    | Wgpu (macOS) | R32_FLOAT | ok |
-   | D3D12 | both | not verified |
-   | Android/Quest | both | not verified |
+   | D3D12 (software adapter, WARP) | the one chosen | masks correct (fidelity tests pass); which format was chosen was not recorded |
+   | D3D12 (GPU) | both | not run |
+   | Vulkan (Android, Quest 2) | the one chosen | masks correct (fidelity tests pass); which format was chosen was not recorded |
 3. GPU painter: solid and rounded rectangles, borders, rectangular and rounded clips, glyph
    masks. Fidelity tests for those.
 4. Gradients, opacity layers, box shadows, images, arbitrary path masks. Done (stage 3).
-5. Command-list `draw`, HUD example, measurements on desktop and Quest.
+5. Command-list `draw`, HUD example, measurements on desktop and Quest. Done (stage 4).
 6. C ABI library and Python package.
 
 ## Risks
@@ -439,6 +580,8 @@ with node handles as integers and events as a polled array. The Python module is
   the reference comparison is the guard.
 - **CPU floor**: style, layout and the paint walk remain on the CPU (about 5 ms on a Quest 2
   for 33 changed values with `vello_cpu`'s overhead included). `update` at a lower rate than
-  the scene is the mitigation. On the Linux and Mac machines, one changed value takes 22 to
-  145 us of `update` in a release build (see Testing); the Quest is not measured yet (step 5).
+  the scene is the mitigation. Measured with `html_hud_bench` (see Testing), 3 and 33 changed
+  values: on the Linux and Mac machines `update` takes 0.02 to 0.62 ms and `draw` 0.12 to
+  0.65 ms, unpaced; on the Quest 2 (asleep) `update` takes 0.23 to 1.15 ms and `draw` 0.74 to
+  0.84 ms (p95 up to 3.79 and 2.59 ms).
 - **wasm**: not verified that Blitz builds for `wasm32`; out of scope for the first version.

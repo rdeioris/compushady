@@ -7,6 +7,8 @@
 //! [`HtmlView::draw`] records the page into a compushady command list (or
 //! [`HtmlView::render_to`] draws it at once). A command list that `draw` recorded into must
 //! be submitted, in order, since it carries the buffer copies and mask draws of that repaint.
+//! The examples `html_hud` (a HUD over a moving scene, in a window; features `html` and
+//! `utils-window`) and `html_hud_bench` (what a HUD frame costs, without a window) use both.
 //!
 //! The `html` feature needs Rust 1.96 (Blitz does) and is not for wasm32. It turns on
 //! compushady's `naga`, `dxc` and `spirv-cross` features: the painter's WGSL goes through
@@ -33,6 +35,19 @@
 //! When a list that `draw` recorded into is dropped without being submitted, or its submission
 //! fails, call [`HtmlView::invalidate`]: the masks and images are forgotten and the page is
 //! painted again.
+//!
+//! # Cost
+//!
+//! The HUD page (24 rows), medians per frame from `cargo run --release -p compushady --features
+//! html --example html_hud_bench`, 1920 x 1080 to 3840 x 2160. Desktop (RX 6650 XT, M2 Pro),
+//! unpaced: with nothing changed `update` and `draw` take 0.00-0.11 ms of CPU each and the GPU
+//! 0.07-0.38 ms (the page is composited again); with 3 or 33 changed values `update` takes
+//! 0.02-0.62 ms, `draw` 0.12-0.65 ms and the GPU 0.13-0.51 ms. Paced at 90 Hz, as by an
+//! application that waits for the display, the CPU times were 5 to 7 times higher (cause not
+//! measured). Quest 2 (asleep, low GPU clocks): the GPU takes 1.92-6.22 ms with nothing
+//! changed and 3.00-7.98 ms with changes; `update` 0.23-1.15 ms and `draw` 0.74-0.84 ms.
+//! `update` may be called at a lower rate than `draw`: a `draw` with nothing changed since the
+//! last `update` only records.
 //!
 //! # Colour
 //!

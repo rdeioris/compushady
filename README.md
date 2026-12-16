@@ -2481,7 +2481,7 @@ compilers (`dxc`, `naga`, `spirv-cross`). All of them are on by default, as is `
 (`cargo run -p compushady-red-screen --bin glfw` / `--bin sdl`, see
 [examples/red-screen](https://github.com/rdeioris/compushady/tree/main/examples/red-screen)). The examples in
 [crates/compushady/examples](https://github.com/rdeioris/compushady/tree/main/crates/compushady/examples) run with
-`cargo run -p compushady --example mandelbrot`. There is also an Android example in
+`cargo run -p compushady --example mandelbrot`. `html_hud` (with `--features html,utils-window`) draws an HTML and CSS HUD over a moving scene. There is also an Android example in
 [examples/android-mandelbrot](https://github.com/rdeioris/compushady/tree/main/examples/android-mandelbrot).
 
 ## JavaScript / WebAssembly
