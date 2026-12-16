@@ -2,11 +2,11 @@
 //! target platform, so HLSL works with no setup. Without it, this script does nothing.
 //!
 //! DXC is too big for crates.io (each platform is 10-18 MB compressed), so it comes from the
-//! compushady GitHub release `dxc-<version>`: Microsoft's official libraries for Windows, and
+//! compushady GitHub release `dxc-<release>`: Microsoft's official libraries for Windows, and
 //! builds of the same tag for Linux x86_64 and aarch64 (manylinux_2_28: glibc 2.28+) and macOS (universal, 11+),
 //! which Microsoft does not publish. Archives are checked against the SHA-256 digests below.
 //!
-//! The libraries land in `<target>/<profile>/.compushady-dxc/<version>/<platform>/`, whose path
+//! The libraries land in `<target>/<profile>/.compushady-dxc/<release>/<platform>/`, whose path
 //! is compiled in (`COMPUSHADY_DXC_BUILD_DIR`), and are also copied next to the binaries in
 //! `<target>/<profile>/`, to ship with them. Downloads are skipped on docs.rs, when offline
 //! (`CARGO_NET_OFFLINE`) or with `COMPUSHADY_DXC_DOWNLOAD=0`: the build continues, and DXC is
@@ -73,12 +73,16 @@ mod dxc {
     use sha2::{Digest, Sha256};
 
     const VERSION: &str = "v1.9.2609";
+    /// The GitHub release (`dxc-<RELEASE>`) and the folder the libraries land in: a rebuild of
+    /// the same DXC version gets a new one, so builds that kept the old files fetch again
+    /// (-1: linux-x64 built with Clang, the GCC 14 build miscompiled DXC).
+    const RELEASE: &str = "v1.9.2609-1";
     const BASE: &str = "https://github.com/rdeioris/compushady/releases/download/dxc-";
     /// platform -> (SHA-256 of `dxc-<version>-<platform>.tar.gz`, libraries in it)
     const ARCHIVES: &[(&str, &str, &[&str])] = &[
         ("windows-x64", "5103b5cb44c55ab1209398c192ac230c58e3f60f60cd62c6eabdafa292786a7b", &["dxcompiler.dll", "dxil.dll"]),
         ("windows-arm64", "a707f032ef0b8aa850b59db5e884f9cb83730472d209170cc693877bc485858f", &["dxcompiler.dll", "dxil.dll"]),
-        ("linux-x64", "fc544b873b36150a60bf0960c46abce37c8e1bb9f53b12a1b40ed78456c5903e", &["libdxcompiler.so"]),
+        ("linux-x64", "c8c4a475f00cca6db17715f1b5666e6a6e818aac8c2019b1ae6b4866c710e655", &["libdxcompiler.so"]),
         ("linux-arm64", "a719aef3d1f06f0a082e66cc6c9b8b5f5695afa5432b002ec719f9b2a5a3edc4", &["libdxcompiler.so"]),
         ("macos-universal", "e0967c3f7155599a482c7eb2771e57427e12c96f3b9867275951b6b4826650a4", &["libdxcompiler.dylib"]),
     ];
@@ -119,7 +123,7 @@ mod dxc {
     fn fetch(platform: &str, digest: &str, libs: &[&str], dest: &Path) -> Result<(), String> {
         let name = format!("dxc-{VERSION}-{platform}.tar.gz");
         // COMPUSHADY_DXC_DOWNLOAD_URL: another base (a mirror, or file:// for testing).
-        let base = std::env::var("COMPUSHADY_DXC_DOWNLOAD_URL").unwrap_or_else(|_| format!("{BASE}{VERSION}"));
+        let base = std::env::var("COMPUSHADY_DXC_DOWNLOAD_URL").unwrap_or_else(|_| format!("{BASE}{RELEASE}"));
         let url = format!("{}/{name}", base.trim_end_matches('/'));
         let tmp = dest.with_extension("partial");
         let _ = std::fs::remove_dir_all(&tmp);
@@ -155,7 +159,7 @@ mod dxc {
         };
         let (_, digest, libs) = ARCHIVES.iter().find(|(p, _, _)| *p == platform).unwrap();
         let profile = profile_dir();
-        let dest = profile.join(".compushady-dxc").join(VERSION).join(platform);
+        let dest = profile.join(".compushady-dxc").join(RELEASE).join(platform);
         let complete = libs.iter().all(|lib| dest.join(lib).is_file());
         if !complete {
             if std::env::var("CARGO_NET_OFFLINE").is_ok_and(|v| v == "true" || v == "1") {
