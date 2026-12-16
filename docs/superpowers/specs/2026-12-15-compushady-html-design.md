@@ -1,6 +1,6 @@
 # compushady::html: HTML/CSS drawn into compushady textures
 
-Date: 2026-12-15. Status: stages 1 and 2 implemented (headless page; GPU painter for rectangles, borders, clips, text and paths). Layers, gradients, shadows and images are not drawn yet.
+Date: 2026-12-15. Status: stages 1 to 3 implemented (headless page; GPU painter for rectangles, borders, clips, text, paths, gradients, box shadows, images and opacity groups). Blend modes, filters, `mask`, `background-clip: text`, stroked text and synthetic bold are not drawn. The page shader compiles to DXIL, but D3D12 has not been run.
 
 ## Goal
 
@@ -73,11 +73,13 @@ Modules, each with one job:
 | `dom` | node handles, queries, mutation (text, attributes, style, classes) |
 | `events` | input in, `HtmlEvent` out (Blitz `EventDriver`, `EventHandler`, `NavigationProvider`) |
 | `resources` | local loading of images, fonts and stylesheets (Blitz `NetProvider`) |
-| `painter::scene` | `PaintScene` implementation: turns paint commands into instances and layers |
+| `painter::scene` | `PaintScene` implementation: turns paint commands into instances, records and opacity groups |
 | `painter::masks` | mask atlas: allocation, cache, segment generation for glyphs and paths |
-| `painter::gradients` | gradient ramp texture (later: not in stages 1 and 2) |
-| `painter::images` | image atlas and standalone image textures (later: not in stages 1 and 2) |
-| `painter::gpu` | pipelines, buffers, shaders, recording draws into a command list |
+| `painter::paints` | gradient and image records from Blitz brushes |
+| `painter::shadows` | the record of a CSS box shadow |
+| `painter::images` | CPU side of the image atlas: places, cache, pixels to upload |
+| `painter::layers` | CPU side of a layer atlas: where the opacity groups of a repaint are drawn |
+| `painter::gpu` | pipelines, buffers, shaders, textures, recording the passes into a command list |
 
 ## Public API
 
@@ -138,13 +140,18 @@ view.resize(width, height, scale);
 
 Blitz paints through `PaintScene`. The scene implementation appends one fixed-size instance per
 primitive to a CPU vector, in paint order, and uploads the vector to a GPU buffer when the frame
-changed. An instance is 36 floats: rectangle (in its own space; page pixels for masks), corner
-radii, 2x3 transform to page pixels, stroke width, kind (fill, stroke, mask), premultiplied
-sRGB colour, clip rectangle, rounded clip rectangle and its radii, and the mask's atlas
-position with its fill rule. The instance buffer starts at 256 instances and the segment
-buffer at 4096 segments; each doubles to the next power of two that holds a repaint, and the
-new buffers (and the pipelines that bind them) replace the old ones only once all of them
-were made.
+changed. An instance is 32 floats (eight `vec4`): rectangle (in its own space; page pixels for
+masks), corner radii, 2x3 transform to page pixels, stroke width, kind (fill, stroke, mask,
+shadow, layer), premultiplied sRGB colour, clip rectangle, the mask's atlas position with its
+fill rule, and three indices into the records: the paint (what colours the instance; the colour
+then multiplies it), the innermost clip and what the kind needs (a shadow's parameters).
+Records are runs of `vec4` that follow the instances in the same buffer. A gradient record
+holds its geometry and its stops (scanned per pixel: CSS gradients have few), an image record
+its place in the image atlas, a shadow record its box, radii, blur and colours, and a clip
+record its shape and the index of the next clip of the chain. The instance buffer starts at 256
+instances and the segment buffer at 4096 segments; each doubles to the next power of two that
+holds a repaint, and the new buffers (and the pipelines that bind them) replace the old ones
+only once all of them were made.
 
 The vertex shader reads instances from the buffer by instance index and emits a quad (no vertex
 buffers, so no dependence on `Capabilities::vertex_buffers`). Every draw starts at instance 0,
@@ -157,14 +164,31 @@ target size, the page origin and the output encoding.
 |---|---|
 | Rectangle, rounded rectangle (per-corner radii) | signed distance, one-pixel anti-aliasing |
 | Border (stroke of a rounded rectangle) | difference of outer and inner distance |
-| Linear, radial and sweep gradient | parameter computed per pixel, colour from a ramp texture row |
-| Box shadow | closed-form blurred rounded rectangle |
+| Linear, radial and sweep gradient | parameter computed per pixel; the stops are in the gradient's record and scanned per pixel (no ramp texture); the repeat modes are applied to the parameter |
+| Box shadow | closed-form blurred rounded rectangle, as vello computes it (drop shadows, spread and inset); an elliptical corner is drawn as a circle of the mean radius |
 | Glyph, arbitrary path | coverage from the mask atlas |
-| Image | image atlas or the image's own texture |
+| Image | the image atlas, sampled nearest or bilinear by the brush's quality (`ImageQuality::High` is drawn bilinear; Blitz does not produce it for CSS) |
+| Opacity group | its part of a layer atlas, composited as one instance |
 
 Shapes are recognised from the `impl Shape` Blitz passes (`as_rect`, `as_rounded_rect`); among
 paths only plain axis-aligned rectangles are recognised (not rounded ones). Everything else is
-an arbitrary path and goes to the mask atlas.
+an arbitrary path and goes to the mask atlas. A plain rectangle under an axis-aligned
+transform (a scale, with or without a translation) is written in page pixels with the identity
+transform, so its edges are exact whatever the scale; images stretched by their box are such
+rectangles.
+
+Gradient stops that lie outside 0 to 1, or that go down, are drawn as CSS says (offsets clamped
+to 0..1 and made non-decreasing). The reference (`vello_cpu`) paints the first stop flat for such
+a gradient, so they differ from it. A negative first stop (`red -50%`) comes from Blitz as two
+stops; after the clamp the ramp starts at 0, not at -50%.
+
+Image atlas. One `R8G8B8A8_UNORM` texture of premultiplied pixels with a shelf allocator, up to
+the device's 2D texture limit, at most 8192. An image is uploaded once and found again by the
+id of its pixels. An image wider or taller than the largest atlas is refused up front and not
+drawn (logged). When a repaint needs more room, the atlas is emptied if it holds images that the
+page no longer uses, otherwise it grows (doubling, up to the maximum); at the maximum with every
+image in use, what does not fit is not drawn (logged) and the atlas is not emptied, so the
+images are not uploaded again at every repaint.
 
 ### Mask atlas (GPU)
 
@@ -196,24 +220,45 @@ an arbitrary path and goes to the mask atlas.
 
 ### Clips and layers
 
-- Rectangular clips are intersected on the CPU and carried per instance; one rounded clip is
-  carried per instance and evaluated in the shader.
-- An opacity group, a second nested rounded clip, or a clip by an arbitrary path opens a layer:
-  an intermediate texture from a pool owned by the view, drawn in its own pass and composited as
-  one instance. This is the only case where drawing to the target is not direct.
-- Stage 2 has no layers: a clip by a path that is not a rectangle is not drawn, its bounding box
-  is used instead (logged once). This is visible on dashed borders whose box has borders on the
-  adjacent sides (each dashed side is clipped to its corner trapezoid), and on nested rounded
-  clips, where only the outer rounded clip applies.
-- Not in the first version: CSS filters, backdrop filters, mask layers, blend modes other than
-  normal. They are drawn without the effect and logged once per kind.
+- Rectangular clips are intersected on the CPU and carried per instance, as the instance's
+  clip rectangle. Every other clip is a record: the clips of one instance form a chain (each
+  record names the next), and the shader multiplies the coverage of all of them. A rounded
+  rectangle is evaluated by signed distance; any other path (a `clip-path`, a rotated
+  `overflow: hidden` box, the corner trapezoid of a dashed border) reads a mask from the mask
+  atlas. No extra pass and no layer is needed for clips, however deeply they nest. A clip path
+  wider or taller than 4096 pixels clips by its bounding box (logged once).
+- An opacity group (`opacity` below 1) is drawn into a layer atlas: a texture of the view, one
+  per nesting depth modulo 2, that all the groups of that depth of one repaint share. The group's
+  instances are drawn in one pass per depth (the deepest first), and the group is composited as
+  one instance of its parent's surface, with the group's alpha and its clip. The atlas starts
+  at 1 x 1 and grows with the page, up to the device's texture limit (at most 8192); a group
+  that does not fit the largest atlas is not isolated: its parts are faded one by one, so
+  where they overlap they show through each other (logged once). Atlases are `R8G8B8A8_UNORM`
+  and never shrink.
+- Opacity groups are blended in sRGB-encoded space on every target and made linear when they
+  are composited onto an sRGB or float target, so that one group texture serves targets of
+  different formats. On those targets the translucency inside a group blends as in a browser,
+  and outside it linearly.
+- Draws that overlap under an anti-aliased clip edge are each multiplied by the clip, where the
+  reference clips them once as a group. This shows only on edge pixels (it is already so for a
+  single rounded clip).
+- Not drawn: CSS filters and backdrop filters (the content is drawn unfiltered), mask layers
+  (`mask`, `background-clip: text`: the content is drawn unmasked and the mask's own content
+  is not drawn), blend modes (blended normally; `plus-lighter` and other compositing modes
+  draw nothing), stroked text (filled), synthetic bold (regular). Each kind is logged once per
+  view.
 
 ### Passes per frame
 
-1. Mask pass (only when there are cache misses).
-2. One pass per layer, innermost first.
-3. The page pass on the caller's target (`Load::Load` unless `clear` is set): one draw call per
-   run of instances between layer composites and standalone image textures.
+1. Mask pass (only when there are cache misses), and the copies of new images into the image
+   atlas.
+2. One pass per nesting depth of opacity groups, the deepest first, into that depth's layer
+   atlas, as one draw call.
+3. The page pass on the caller's target (`Load::Load` unless `clear` is set): one draw call for
+   all the page's instances, group composites included.
+
+A page without opacity groups has passes 1 (when needed) and 3 only. The HUD, whose groups
+are all at depth 1, has one layer pass.
 
 ## Events
 
@@ -254,11 +299,12 @@ with node handles as integers and events as a polled array. The Python module is
   paths) plus the HUD page.
 - **Coverage**: the HUD page produces no arbitrary-path masks other than glyphs, and no layers
   beyond its opacity groups. Measured (headless `the_hud_paints`, the fixture with 24 telemetry
-  rows at 1920 x 1080): 454 instances, 413 of them glyph mask instances, no path mask; 91 glyph
-  masks on Windows, 78 on Linux, 75 on macOS (the machines' fonts). Reported as not drawn: `Layer` (the `opacity` of `.label` and `.unit`),
-  `Gradient` (the bars) and `NestedRoundedClip` (a gradient background is painted under its
-  own rounded clip, inside the bar's rounded `overflow: hidden`; both have the same radius).
-  Synthetic bold may be reported where the system font has no bold face.
+  rows at 1920 x 1080): 462 instances, 8 of them composites of opacity groups (the `opacity`
+  of `.label` and `.unit`, all at depth 1, so one layer pass) and 413 glyph mask instances, no
+  path mask; 91 glyph masks on Windows, 78 on Linux, 75 on macOS (the machines' fonts). The
+  bars' gradients and their nested rounded clips (a gradient background under its own rounded
+  clip, inside the bar's rounded `overflow: hidden`) are drawn. Nothing is reported as not
+  drawn, except synthetic bold where the system font has no bold face.
 - **Linear output** (`tests/html_view.rs`): a box of `rgba(255,128,0,0.5)` over a target
   cleared to linear `(0, 0, 0.25, 1)`. Expected from first principles (the CSS colour made
   linear, times the white scale, composited with alpha 0.5 in linear space) and by the shader's
@@ -281,14 +327,63 @@ with node handles as integers and events as a polled array. The Python module is
   text changed every frame (the ring wraps). Every frame against the reference: max 1 or 2,
   mean 0.003 to 0.004, nothing more than 32 away, on all five backend/machine pairs. A draw of
   the mutated page before its `update` draws the previous frame exactly.
+- **Fidelity of stage 3** (`tests/html_fidelity.rs`): one document per primitive, each against
+  `vello_cpu` on Vulkan and wgpu (Linux) and Metal, Vulkan and wgpu (Mac); the backends of a
+  machine agree. Max is the largest channel difference of any pixel, far the number of pixels
+  more than 32 away:
+
+  | document | max | mean (Linux / Mac) | far |
+  |---|---|---|---|
+  | rectangles | 1 | 0.002 | 0 |
+  | rounded rectangles | 39 | 0.269 | 20 |
+  | borders | 49 | 0.091 | 64 |
+  | clips | 52 | 0.056 | 40 |
+  | nested and path clips | 47 | 0.059 / 0.057 | 16 |
+  | paths | 11 | 0.025 / 0.024 | 0 |
+  | text | 2 | 0.060 / 0.048 | 0 |
+  | scale 2 | 54 | 0.072 / 0.071 | 20 |
+  | gradients | 42 | 0.371 / 0.344 | 16 |
+  | shadows | 49 | 0.339 / 0.340 | 72 |
+  | images | 12 | 0.140 / 0.139 | 0 |
+  | opacity | 2 | 0.255 / 0.249 | 0 |
+  | HUD (1920 x 1080) | 54 | 0.257 / 0.036 | 372 / 332 |
+
+  Every pixel that is far off lies on an arc (a corner, a bar end, a ring). The reference
+  flattens arcs to chords with a tolerance of 0.25 px, so its edge pixels are up to a fifth of
+  a pixel of coverage inside the exact circle that the shader evaluates, 35 to 55 levels; the
+  worst HUD pixel is on the crosshair's ring: the exact coverage there is 0.57 (130 of 230,
+  as drawn) and the reference has 0.33 (76). The images document's worst pixel is also a
+  corner arc. Opacity: the reference rounds a group composite up by one level, so the
+  difference is 1 or 2 over the groups, which lifts the mean. HUD: the mean on Linux (0.257,
+  against 0.036 on the Mac) is the panels: 23% of the pixels are 1 to 4 off, the reference
+  rounding each of two translucent layers up in 8 bits where the exact result of a bar's white
+  over a panel is 35.4, 45.1, 40.3, 154.0; Linux draws 35, 45, 40, 154, the Mac 36, 46, 40,
+  154, the reference 37, 46, 41, 154. The text of the HUD has no pixel more than 32 away.
+- **Redraw cost** (HUD, 1920 x 1080, 24 rows, mean of 20 frames; `update` is CPU time,
+  *draw and wait* is `render_to`, which includes recording, submission and the wait for the GPU,
+  so it is not CPU time alone). *Changed* sets a new speed before each frame, which repaints
+  (new masks for new digits are possible; instances, records and masks are uploaded):
+
+  | machine, backend | no change: update | no change: draw and wait | changed: update | changed: draw and wait |
+  |---|---|---|---|---|
+  | Linux, Vulkan | 21 us | 0.20 ms | 145 us | 3.13 ms |
+  | Linux, wgpu | 22 us | 0.51 ms | 78 us | 3.30 ms |
+  | Mac, Metal | 8 us | 0.61 ms | 22 us | 2.29 ms |
+  | Mac, Vulkan | 8 us | 0.63 ms | 23 us | 2.25 ms |
+  | Mac, wgpu | 8 us | 0.65 ms | 30 us | 2.42 ms |
+
+  Release build (`cargo test --release`, validation off). The debug build, with validation on,
+  takes 0.1 to 1.1 ms of `update` and 30 to 36 ms of draw and wait when the page changed.
 - **Mask accumulation**: known shapes (rectangle, triangle, circle, self-intersecting path)
   against analytic coverage.
 - **DOM and events**: headless (no GPU): mutation dirties only what it should, click on a
   button yields `Click` with its id, link yields `Navigate`, checkbox yields `Change`.
 - **Performance**: the HUD page as an example that prints style+layout, paint and GPU time per
-  frame (timestamp queries), for 3 and 33 changing values.
+  frame (timestamp queries), for 3 and 33 changing values. Stage 3 prints the times above
+  (`update`, and `render_to` with its wait) for no change and for one changed value.
 - GPU tests run on the Linux and macOS test machines and on Android; not on the Windows
-  development machine's GPU.
+  development machine's GPU. D3D12 has not been run: the page shader compiles to DXIL (checked
+  with DXC), and nothing more is known of it there.
 
 ## Order of work
 
@@ -313,7 +408,7 @@ with node handles as integers and events as a polled array. The Python module is
    | Android/Quest | both | not verified |
 3. GPU painter: solid and rounded rectangles, borders, rectangular and rounded clips, glyph
    masks. Fidelity tests for those.
-4. Gradients, opacity layers, box shadows, images, arbitrary path masks.
+4. Gradients, opacity layers, box shadows, images, arbitrary path masks. Done (stage 3).
 5. Command-list `draw`, HUD example, measurements on desktop and Quest.
 6. C ABI library and Python package.
 
@@ -325,5 +420,6 @@ with node handles as integers and events as a polled array. The Python module is
   the reference comparison is the guard.
 - **CPU floor**: style, layout and the paint walk remain on the CPU (about 5 ms on a Quest 2
   for 33 changed values with `vello_cpu`'s overhead included). `update` at a lower rate than
-  the scene is the mitigation; the real number is measured in step 5.
+  the scene is the mitigation. On the Linux and Mac machines, one changed value takes 22 to
+  145 us of `update` in a release build (see Testing); the Quest is not measured yet (step 5).
 - **wasm**: not verified that Blitz builds for `wasm32`; out of scope for the first version.

@@ -26,6 +26,9 @@
 //! drawn three repaints earlier. Draws without a change write nothing and do not count;
 //! `render_to` waits for its own list.
 //!
+//! Change the page and send input before `update`: a loop that does so after it in every frame
+//! never repaints.
+//!
 //! When `draw` returns an error, discard its command list: it may hold part of the frame.
 //! When a list that `draw` recorded into is dropped without being submitted, or its submission
 //! fails, call [`HtmlView::invalidate`]: the page and its masks are painted again.
@@ -36,21 +39,22 @@
 //! in sRGB-encoded space, as a browser does. On their sRGB variants and on
 //! `R16G16B16A16_FLOAT` the shader writes linear colours, multiplied by
 //! [`DrawDesc::white_scale`] (the paper white of an HDR target), and the blending is linear:
-//! translucent colours and anti-aliased edges come out differently from a browser's. Inside
-//! an opacity group the colours are blended as they are encoded, whatever the target.
+//! translucent colours and anti-aliased edges come out differently from a browser's. Opacity
+//! groups are blended in sRGB-encoded space on every target, and made linear when they are put
+//! on an sRGB or float target.
 //!
 //! # Not drawn in this version
 //!
 //! What is left out is drawn without the effect, and each kind is logged once per view through
 //! `log::warn!`:
 //!
-//! - blend modes (`mix-blend-mode`): blended normally;
-//! - an opacity group larger than the largest atlas (the device's texture limit, at most
-//!   8192): its parts are faded one by one, so where they overlap they show through each
-//!   other;
-//! - CSS filters and backdrop filters, mask layers: not drawn;
-//! - an image larger than the largest atlas (the device's texture limit, at most 8192): not
-//!   drawn, and logged;
+//! - blend modes (`mix-blend-mode`): blended normally; `plus-lighter` draws nothing;
+//! - `mask` and `background-clip: text`: the content is drawn unmasked;
+//! - CSS filters and backdrop filters: not applied;
+//! - an image that does not fit the largest image atlas (the device's texture limit, at most
+//!   8192): not drawn; an opacity group that large fades its parts one by one;
+//! - paths wider or taller than 4096 pixels: not drawn, and a clip that large clips by its
+//!   bounding box;
 //! - stroked text: filled;
 //! - synthetic bold (a bold weight the font does not have): drawn regular.
 

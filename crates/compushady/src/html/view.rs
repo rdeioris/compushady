@@ -168,10 +168,11 @@ impl Pending {
 
 /// A page drawn by the GPU. It derefs to [`Page`] for the document, input and events.
 ///
-/// This version leaves some CSS out (blend modes are blended normally, an opacity group larger
-/// than the largest atlas fades its parts one by one, filters and mask layers are not drawn,
-/// an image larger than the largest atlas is not drawn, stroked text is filled, synthetic bold
-/// is regular); each kind is logged once with `log::warn!`.
+/// This version leaves some CSS out (blend modes are blended normally, `mask` and
+/// `background-clip: text` leave the content unmasked, filters are not applied, an image or
+/// an opacity group that does not fit the largest atlas is not drawn or fades its parts one by
+/// one, stroked text is filled, synthetic bold is regular); each kind is logged once with
+/// `log::warn!`.
 /// The [module documentation](crate::html) has the details, and the colour behaviour of
 /// each target format.
 pub struct HtmlView {

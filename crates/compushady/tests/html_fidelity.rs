@@ -6,6 +6,7 @@ mod html_common;
 use std::time::Duration;
 
 use compushady::html::{DrawDesc, HtmlDesc, HtmlView};
+use compushady::Device;
 use html_common::{clean, devices, read, target};
 
 const BASE: &str = "<style>html,body{margin:0;background:#101820}div{position:absolute}</style>";
@@ -67,7 +68,6 @@ fn compare_with(
     resources: &[(&str, &[u8])],
 ) {
     for device in devices() {
-        let backend = device.backend();
         let mut view = HtmlView::new(
             &device,
             HtmlDesc {
@@ -83,48 +83,65 @@ fn compare_with(
         }
         view.load_html(&format!("{BASE}{body}"));
         assert!(view.update(Duration::ZERO));
-        let reference = view.render_reference();
-        let texture = target(&device, SIZE.0, SIZE.1);
-        view.render_to(
-            &texture,
-            DrawDesc {
-                clear: Some([0.0; 4]),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let gpu = read(&device, &texture);
-        assert_eq!(
-            gpu.len(),
-            reference.len(),
-            "{backend:?} {name}: image sizes"
-        );
-        let painted = reference.chunks(4).filter(|p| *p != BACKGROUND).count();
-        assert!(
-            painted >= PAINTED,
-            "{backend:?} {name}: the reference paints only {painted} pixels"
-        );
-        let d = difference(&gpu, &reference, SIZE.0);
-        println!(
-            "fidelity: {backend:?} {name}: max {} mean {:.3} far {} worst at {:?}",
-            d.max, d.mean, d.far, d.worst
-        );
-        let at = ((d.worst.1 * SIZE.0 + d.worst.0) * 4) as usize;
-        println!(
-            "fidelity: {backend:?} {name}: worst pixel gpu {:?} reference {:?}",
-            &gpu[at..at + 4],
-            &reference[at..at + 4]
-        );
-        clean(&device);
-        assert!(
-            d.max <= max && d.mean <= mean && d.far <= far,
-            "{backend:?} {name}: max {} (allowed {max}), mean {:.3} (allowed {mean}), far {} (allowed {far}), worst at {:?}",
-            d.max,
-            d.mean,
-            d.far,
-            d.worst
-        );
+        check(&device, &mut view, name, SIZE, BACKGROUND, max, mean, far);
     }
+}
+
+/// Draws the loaded and updated `view` and the reference, and compares them. `background` is
+/// what the page paints nowhere (an opaque colour, or `[0; 4]` for a transparent page).
+#[allow(clippy::too_many_arguments)]
+fn check(
+    device: &Device,
+    view: &mut HtmlView,
+    name: &str,
+    size: (u32, u32),
+    background: [u8; 4],
+    max: u8,
+    mean: f64,
+    far: usize,
+) {
+    let backend = device.backend();
+    let reference = view.render_reference();
+    let texture = target(device, size.0, size.1);
+    view.render_to(
+        &texture,
+        DrawDesc {
+            clear: Some([0.0; 4]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gpu = read(device, &texture);
+    assert_eq!(
+        gpu.len(),
+        reference.len(),
+        "{backend:?} {name}: image sizes"
+    );
+    let painted = reference.chunks(4).filter(|p| *p != background).count();
+    assert!(
+        painted >= PAINTED,
+        "{backend:?} {name}: the reference paints only {painted} pixels"
+    );
+    let d = difference(&gpu, &reference, size.0);
+    println!(
+        "fidelity: {backend:?} {name}: max {} mean {:.3} far {} worst at {:?}",
+        d.max, d.mean, d.far, d.worst
+    );
+    let at = ((d.worst.1 * size.0 + d.worst.0) * 4) as usize;
+    println!(
+        "fidelity: {backend:?} {name}: worst pixel gpu {:?} reference {:?}",
+        &gpu[at..at + 4],
+        &reference[at..at + 4]
+    );
+    clean(device);
+    assert!(
+        d.max <= max && d.mean <= mean && d.far <= far,
+        "{backend:?} {name}: max {} (allowed {max}), mean {:.3} (allowed {mean}), far {} (allowed {far}), worst at {:?}",
+        d.max,
+        d.mean,
+        d.far,
+        d.worst
+    );
 }
 
 const CHECKER: &[u8] = include_bytes!("fixtures/html/checker.png");
@@ -312,8 +329,10 @@ fn gradients() {
 fn shadows() {
     // Measured: max 49, far 72 on every backend and both machines, mean 0.339 on Linux, 0.340 on
     // the Mac. Every pixel more than 8 off lies within 14 px of a box corner (the arcs of the
-    // radius 8, 10 and the ring); the blurred edges and the sharp shadow edges agree to 8.
-    // Worst pixel (147, 114), the corner arc of the inset shadow.
+    // radius 8, 10 and the ring); the blurred edges and the sharp shadow edges agree to 8. The
+    // cause is the reference's flattening of arcs to chords (tolerance 0.25 px, see above), as
+    // in the other documents' corners; the shader evaluates the exact circle. Worst pixel
+    // (147, 114), the corner arc of the inset shadow.
     compare(
         "shadows",
         "<div style='left:20px;top:20px;width:80px;height:50px;background:#e8e8e8;border-radius:8px;box-shadow:0 4px 12px rgba(0,0,0,0.8)'></div>\
@@ -440,5 +459,86 @@ fn repaints_into_caller_lists_and_growth() {
             previous = gpu;
         }
         clean(&device);
+    }
+}
+
+/// The HUD fixture as the other tests fill it: 24 telemetry rows and a speed.
+fn hud(device: &Device) -> HtmlView {
+    let mut view = HtmlView::new(
+        device,
+        HtmlDesc {
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    view.load_html(include_str!("fixtures/html/hud.html"));
+    view.update(Duration::ZERO);
+    let rows = view.query("#rows").unwrap().unwrap();
+    let html: String = (0..24)
+        .map(|i| {
+            format!("<div class='row'><span>SENSOR {i:02}</span><span id='t{i}'>0.000</span></div>")
+        })
+        .collect();
+    view.set_inner_html(rows, &html).unwrap();
+    let speed = view.query("#speed").unwrap().unwrap();
+    view.set_text(speed, "312").unwrap();
+    assert!(view.update(Duration::from_millis(16)));
+    view
+}
+
+// The page is transparent, so the premultiplied RGBA are compared as they are. Measured on
+// Vulkan and wgpu (Linux) and Metal, Vulkan and wgpu (Mac), the same on the three backends of
+// a machine: max 54, far 372 (Linux) / 332 (Mac), mean 0.257 (Linux) / 0.036 (Mac). Worst
+// pixel (935, 509): gpu [61, 130, 81, 130] against reference [36, 76, 48, 76].
+//
+// Every pixel more than 32 off is on an arc: the four corners (radius 12) of each of the five
+// panels, the left ends of the bars (radius 7) and the crosshair's ring (outer radius 42).
+// The text has none. The worst pixel is on the ring: its centre is 41.93 px from the circle's
+// centre, 0.07 px inside the outer edge, so the exact coverage is about 0.57 of 230 (130, as
+// drawn); the reference has 0.33, an edge 0.24 px further in, as the chords of its 0.25 px
+// flattening put it.
+//
+// The mean on Linux comes from the panels, not from arcs: 23% of the pixels are 1 to 4 off.
+// A bar's white at 12% over the panel at (384, 960) is exactly 35.4, 45.1, 40.3, 154.0 over
+// the panel; Linux writes 35, 45, 40, 154, the Mac 36, 46, 40, 154, the reference 37, 46, 41,
+// 154: it keeps both layers in 8 bits and rounds each composite up (as in `opacity`), and the
+// two machines' blending units round differently.
+#[test]
+fn the_hud() {
+    for device in devices() {
+        let mut view = hud(&device);
+        check(&device, &mut view, "hud", (1920, 1080), [0; 4], 56, 0.27, 400);
+        timings(&device, &mut view);
+    }
+}
+
+/// Time of a redraw without a change, and of one with a new speed: `update`, and `render_to`,
+/// which includes the submission and the wait for the GPU. Printed, not asserted.
+fn timings(device: &Device, view: &mut HtmlView) {
+    let texture = target(device, 1920, 1080);
+    let speed = view.query("#speed").unwrap().unwrap();
+    let mut now = Duration::from_millis(16);
+    for changed in [false, true] {
+        let (mut update, mut draw) = (Duration::ZERO, Duration::ZERO);
+        for i in 0..20 {
+            if changed {
+                view.set_text(speed, &format!("{}", 300 + i)).unwrap();
+            }
+            now += Duration::from_millis(16);
+            let start = std::time::Instant::now();
+            view.update(now);
+            update += start.elapsed();
+            let start = std::time::Instant::now();
+            view.render_to(&texture, DrawDesc::default()).unwrap();
+            draw += start.elapsed();
+        }
+        println!(
+            "hud {:?}: changed {changed}: update {:?}, draw and wait {:?}",
+            device.backend(),
+            update / 20,
+            draw / 20
+        );
     }
 }
