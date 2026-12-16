@@ -1100,31 +1100,53 @@ def _filled_bytes(size, fill):
     return out.raw[:size]
 
 
+# The pointers _readable and _writable return are only ever passed to C (c_void_p arguments,
+# which take bytes in place and byref() of a ctypes object): building a c_void_p costs more
+# than the call it is for (scripts/bench_binding.py).
+
+
 def _readable(data):
-    """(pointer, length, keepalive) for any bytes-like object."""
+    """(pointer, length, keepalive) for any bytes-like object (None: no data)."""
+    if data is None:
+        return None, 0, None
     if isinstance(data, bytes):
-        return ctypes.cast(ctypes.c_char_p(data), _vp), len(data), data
+        return data, len(data), data
+    if type(data) is bytearray:
+        if not data:
+            return None, 0, None
+        first = ctypes.c_char.from_buffer(data)
+        return ctypes.byref(first), len(data), first
     view = memoryview(data)
-    if view.format != "B" or view.ndim != 1:
-        view = view.cast("B")
+    if view.nbytes == 0:
+        return None, 0, None
+    if not view.c_contiguous:
+        data = view.tobytes()
+        return data, len(data), data
     if view.readonly:
-        if _CPYTHON and view.c_contiguous:
+        if _CPYTHON:
             pinned = _Pinned(view)
             return _vp(pinned.view.buf), pinned.view.len, (view, pinned)
         data = view.tobytes()
-        return ctypes.cast(ctypes.c_char_p(data), _vp), len(data), data
-    array = (ctypes.c_char * view.nbytes).from_buffer(view)
-    return ctypes.cast(array, _vp), view.nbytes, (view, array)
+        return data, len(data), data
+    first = ctypes.c_char.from_buffer(view)
+    return ctypes.byref(first), view.nbytes, (view, first)
 
 
 def _writable(data):
+    if type(data) is bytearray:
+        if not data:
+            return None, 0, None
+        first = ctypes.c_char.from_buffer(data)
+        return ctypes.byref(first), len(data), first
     view = memoryview(data)
-    if view.format != "B" or view.ndim != 1:
-        view = view.cast("B")
     if view.readonly:
         raise ValueError("expected a writable buffer")
-    array = (ctypes.c_char * view.nbytes).from_buffer(view)
-    return ctypes.cast(array, _vp), view.nbytes, (view, array)
+    if not view.c_contiguous:
+        raise ValueError("expected a contiguous buffer")
+    if view.nbytes == 0:
+        return None, 0, None
+    first = ctypes.c_char.from_buffer(view)
+    return ctypes.byref(first), view.nbytes, (view, first)
 
 
 class _Handle(object):
@@ -2503,19 +2525,19 @@ class Compute(_Labelled):
     _free = _lib.compushady_compute_free
 
     def dispatch(self, x, y, z, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(_lib.compushady_compute_dispatch(self, x, y, z, ptr, length))
 
     def dispatch_indirect(self, indirect_buffer, offset=0, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(_lib.compushady_compute_dispatch_indirect(self, indirect_buffer, offset, ptr, length))
 
     def dispatch_submit(self, x, y, z, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         return Fence(_create(_lib.compushady_compute_dispatch_submit, self, x, y, z, ptr, length))
 
     def dispatch_indirect_submit(self, indirect_buffer, offset=0, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         return Fence(_create(_lib.compushady_compute_dispatch_indirect_submit, self, indirect_buffer, offset, ptr, length))
 
     def _bind(self, cls, index, resource):
@@ -2607,13 +2629,13 @@ class Rasterizer(_Labelled):
     _free = _lib.compushady_rasterizer_free
 
     def dispatch_mesh(self, x=1, y=1, z=1, push=None, submit=False):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         fence = _vp()
         _check(_lib.compushady_rasterizer_dispatch_mesh(self, x, y, z, ptr, length, ctypes.byref(fence) if submit else None))
         return Fence(fence.value) if submit else None
 
     def dispatch_mesh_indirect(self, args, offset=0, draw_count=1, stride=12, count=None, count_offset=0, push=None, submit=False):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         fence = _vp()
         _check(
             _lib.compushady_rasterizer_dispatch_mesh_indirect(
@@ -2623,17 +2645,17 @@ class Rasterizer(_Labelled):
         return Fence(fence.value) if submit else None
 
     def draw(self, vertex_count, instance_count=1, first_vertex=0, first_instance=0, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(_lib.compushady_rasterizer_draw(self, vertex_count, instance_count, first_vertex, first_instance, ptr, length))
 
     def draw_submit(self, vertex_count, instance_count=1, first_vertex=0, first_instance=0, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         return Fence(
             _create(_lib.compushady_rasterizer_draw_submit, self, vertex_count, instance_count, first_vertex, first_instance, ptr, length)
         )
 
     def draw_shaded(self, rate, image, vertex_count, instance_count=1, first_vertex=0, first_instance=0, push=None, submit=False):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         fence = _vp()
         _check(
             _lib.compushady_rasterizer_draw_shaded(
@@ -2643,7 +2665,7 @@ class Rasterizer(_Labelled):
         return Fence(fence.value) if submit else None
 
     def draw_indirect(self, args, offset=0, draw_count=1, stride=16, count=None, count_offset=0, push=None, submit=False):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         fence = _vp()
         _check(
             _lib.compushady_rasterizer_draw_indirect(
@@ -2653,7 +2675,7 @@ class Rasterizer(_Labelled):
         return Fence(fence.value) if submit else None
 
     def draw_indexed(self, index_buffer, indices, instances=1, first_index=0, base_vertex=0, first_instance=0, push=None, offset=0, format=1):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(
             _lib.compushady_rasterizer_draw_indexed(
                 self, index_buffer, offset, format, indices, instances, first_index, base_vertex, first_instance, ptr, length
@@ -2663,7 +2685,7 @@ class Rasterizer(_Labelled):
     def draw_indexed_indirect(
         self, index_buffer, args, offset=0, draw_count=1, stride=20, count=None, count_offset=0, push=None, index_offset=0, format=1, submit=False
     ):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         fence = _vp()
         _check(
             _lib.compushady_rasterizer_draw_indexed_indirect(
@@ -2875,19 +2897,19 @@ class RayTracer(_Labelled):
     _free = _lib.compushady_raytracer_free
 
     def dispatch_rays(self, x, y, z, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(_lib.compushady_raytracer_dispatch_rays(self, x, y, z, ptr, length))
 
     def dispatch_rays_submit(self, x, y, z, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         return Fence(_create(_lib.compushady_raytracer_dispatch_rays_submit, self, x, y, z, ptr, length))
 
     def dispatch_rays_indirect(self, indirect_buffer, offset=0, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(_lib.compushady_raytracer_dispatch_rays_indirect(self, indirect_buffer, offset, ptr, length))
 
     def dispatch_rays_indirect_submit(self, indirect_buffer, offset=0, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         return Fence(_create(_lib.compushady_raytracer_dispatch_rays_indirect_submit, self, indirect_buffer, offset, ptr, length))
 
     def _bind(self, cls, index, resource):
@@ -2997,35 +3019,35 @@ class CommandList(_Handle):
         _check(_lib.compushady_command_list_resolve_timestamps(self, queries, start, stop, buffer, offset))
 
     def dispatch(self, compute, x, y, z, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(_lib.compushady_command_list_dispatch(self, compute, x, y, z, ptr, length))
 
     def dispatch_indirect(self, compute, args, offset=0, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(_lib.compushady_command_list_dispatch_indirect(self, compute, args, offset, ptr, length))
 
     def dispatch_rays(self, raytracer, x, y, z, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(_lib.compushady_command_list_dispatch_rays(self, raytracer, x, y, z, ptr, length))
 
     def dispatch_rays_indirect(self, raytracer, args, offset=0, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(_lib.compushady_command_list_dispatch_rays_indirect(self, raytracer, args, offset, ptr, length))
 
     def draw(self, rasterizer, vertices, instances=1, first_vertex=0, first_instance=0, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(_lib.compushady_command_list_draw(self, rasterizer, vertices, instances, first_vertex, first_instance, ptr, length))
 
     def draw_indirect(self, rasterizer, args, offset=0, draw_count=1, stride=16, count=None, count_offset=0, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(_lib.compushady_command_list_draw_indirect(self, rasterizer, args, offset, draw_count, stride, count, count_offset, ptr, length))
 
     def dispatch_mesh(self, rasterizer, x, y, z, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(_lib.compushady_command_list_dispatch_mesh(self, rasterizer, x, y, z, ptr, length))
 
     def dispatch_mesh_indirect(self, rasterizer, args, offset=0, draw_count=1, stride=12, count=None, count_offset=0, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(
             _lib.compushady_command_list_dispatch_mesh_indirect(self, rasterizer, args, offset, draw_count, stride, count, count_offset, ptr, length)
         )
@@ -3175,11 +3197,11 @@ class CommandList(_Handle):
         _check(_lib.compushady_command_list_set_index_buffer(self, buffer, offset, format))
 
     def draw_indexed(self, rasterizer, indices, instances=1, first_index=0, base_vertex=0, first_instance=0, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(_lib.compushady_command_list_draw_indexed(self, rasterizer, indices, instances, first_index, base_vertex, first_instance, ptr, length))
 
     def draw_indexed_indirect(self, rasterizer, args, offset=0, draw_count=1, stride=20, count=None, count_offset=0, push=None):
-        ptr, length, keep = _readable(push if push is not None else b"")
+        ptr, length, keep = _readable(push)
         _check(
             _lib.compushady_command_list_draw_indexed_indirect(self, rasterizer, args, offset, draw_count, stride, count, count_offset, ptr, length)
         )
@@ -3241,9 +3263,23 @@ def _keeps_device(method):
     return wrapper
 
 
-for _cls in [c for c in list(globals().values()) if isinstance(c, type) and issubclass(c, _Handle)]:
+def _code_names(code):
+    """The global and attribute names ``code`` and the functions nested in it use."""
+    names = set(code.co_names)
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names |= _code_names(const)
+    return names
+
+
+_HANDLE_CLASSES = [c for c in list(globals().values()) if isinstance(c, type) and issubclass(c, _Handle)]
+# Only the methods that can return a new handle: those naming _create or a handle class
+# (directly or in a nested function). The wrapper costs a call frame on every call
+# (scripts/bench_binding.py), which hot methods such as dispatch and upload do without.
+_HANDLE_MAKERS = {c.__name__ for c in _HANDLE_CLASSES} | {"_create"}
+for _cls in _HANDLE_CLASSES:
     for _name, _method in list(vars(_cls).items()):
-        if isinstance(_method, types.FunctionType) and not _name.startswith("__"):
+        if isinstance(_method, types.FunctionType) and not _name.startswith("__") and _code_names(_method.__code__) & _HANDLE_MAKERS:
             setattr(_cls, _name, _keeps_device(_method))
 del _cls, _name, _method
 
