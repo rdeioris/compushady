@@ -310,6 +310,7 @@ impl Device {
             lod_min: v(8, 0.0) as f32,
             lod_max: v(9, f32::MAX as f64) as f32,
             border,
+            subsampled: false,
         };
         Ok(Sampler { inner: self.inner.create_sampler(desc).map_err(js_err)? })
     }
