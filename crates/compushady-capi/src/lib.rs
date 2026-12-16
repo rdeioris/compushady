@@ -1318,14 +1318,25 @@ pub unsafe extern "C" fn compushady_resource_upload_chunked(resource: *const Com
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_resource_readback(resource: *const CompushadyResource, size: u64, offset: u64, dst: *mut u8, dst_len: usize, written: *mut usize) -> i32 {
     guard(|| {
-        let data = unsafe { obj(resource)? }.0.readback(size, offset).check()?;
-        let dst = unsafe { bytes_mut_arg(dst, dst_len) };
-        if dst.len() < data.len() {
-            return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("destination too small ({} < {})", dst.len(), data.len())));
+        // Straight into `dst` (`readback_into`), not through `readback`'s Vec: one copy, no allocation.
+        let r = &unsafe { obj(resource)? }.0;
+        let total = r.size();
+        let size = if size == 0 { total.saturating_sub(offset) } else { size };
+        if offset.checked_add(size).is_none_or(|end| end > total) {
+            return Err(set_error(
+                COMPUSHADY_ERROR_VALUE,
+                format!("requested buffer out of bounds: (offset {offset}) {size} (expected no more than {total})"),
+            ));
         }
-        dst[..data.len()].copy_from_slice(&data);
+        let dst = unsafe { bytes_mut_arg(dst, dst_len) };
+        if (dst.len() as u64) < size {
+            return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("destination too small ({} < {})", dst.len(), size)));
+        }
+        let size = size as usize;
+        // also for 0 bytes: the device and heap checks still apply
+        r.readback_into(&mut dst[..size], offset).check()?;
         if let Some(w) = unsafe { written.as_mut() } {
-            *w = data.len();
+            *w = size;
         }
         Ok(())
     })
