@@ -162,7 +162,7 @@ class QueriesTests(unittest.TestCase):
         cl.submit().wait()
         self.assertEqual(struct.unpack("<Q", readback.readback(8))[0], 0, "nothing was drawn")
 
-    def test_multiview_passes_refuse_queries(self):
+    def test_multiview_passes_take_a_query_a_view(self):
         self.need(QUERY_OCCLUSION)
         if self.device.max_views < 2:
             self.skipTest("no multiview on this device")
@@ -170,7 +170,8 @@ class QueriesTests(unittest.TestCase):
         target = Texture2D(SIZE, SIZE, R8G8B8A8_UNORM, slices=2)
         cl = CommandList()
         cl.begin_render(color=[(target, BLACK)])
-        with self.assertRaises(NotImplementedError):
+        # One a view: there is one, for two views.
+        with self.assertRaises(ValueError):
             cl.begin_query(queries, 0)
 
 
