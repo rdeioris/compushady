@@ -10,10 +10,11 @@ use anyrender::{
 use kurbo::{Affine, BezPath, Join, Rect, Shape, Stroke, StrokeOpts, Vec2};
 use peniko::{BlendMode, Color, Compose, Fill, FontData, StyleRef};
 
-use super::masks::{self, Entry, Key, MaskCache};
+use super::masks::{self, Entry, Key};
 use super::paints::{self, GradientPaint};
 use super::{
-    Instance, KIND_FILL, KIND_MASK, KIND_SHADOW, KIND_STROKE, Scene, Unsupported, Warned, shadows,
+    Caches, Instance, KIND_FILL, KIND_MASK, KIND_SHADOW, KIND_STROKE, Scene, Unsupported, Warned,
+    shadows,
 };
 use crate::html::Page;
 
@@ -36,7 +37,7 @@ struct Painted {
 }
 
 struct SceneBuilder<'a> {
-    masks: &'a mut MaskCache,
+    caches: &'a mut Caches,
     warned: &'a mut Warned,
     scene: &'a mut Scene,
     clips: Vec<Clip>,
@@ -45,7 +46,7 @@ struct SceneBuilder<'a> {
 /// Paints `page` into `scene`.
 pub(crate) fn build(
     page: &mut Page,
-    masks: &mut MaskCache,
+    caches: &mut Caches,
     warned: &mut Warned,
     scene: &mut Scene,
 ) {
@@ -55,7 +56,7 @@ pub(crate) fn build(
         chain: 0.0,
     };
     let mut builder = SceneBuilder {
-        masks,
+        caches,
         warned,
         scene,
         clips: vec![whole],
@@ -196,8 +197,21 @@ impl SceneBuilder<'_> {
                     });
                 }
             },
+            PaintRef::Image(brush) => {
+                let Some(entry) = self.caches.images.get_or_insert(brush.image) else {
+                    if self.caches.images.full {
+                        self.warned.once(Unsupported::HugeImage);
+                    }
+                    return None;
+                };
+                let record = paints::image(entry, &brush.sampler, to_page)?;
+                return Some(Painted {
+                    color: [alpha * brush.sampler.alpha; 4],
+                    paint: self.scene.record(&record),
+                });
+            }
             _ => {
-                self.warned.once(Unsupported::Image);
+                self.warned.once(Unsupported::CustomPaint);
                 return None;
             }
         };
@@ -312,9 +326,9 @@ impl SceneBuilder<'_> {
             height: height as u32,
             even_odd,
         };
-        let entry = match self.masks.get(&key) {
+        let entry = match self.caches.masks.get(&key) {
             Some(entry) => entry,
-            None => self.masks.insert(key, polygons, bounds, [0, 0])?,
+            None => self.caches.masks.insert(key, polygons, bounds, [0, 0])?,
         };
         Some((entry, bounds))
     }
@@ -587,7 +601,7 @@ impl PaintScene for SceneBuilder<'_> {
                 bin,
                 hint,
             };
-            let entry = match self.masks.get(&key) {
+            let entry = match self.caches.masks.get(&key) {
                 Some(entry) => Some(entry),
                 None => {
                     let (size, outline_transform) = if hint {
@@ -610,7 +624,8 @@ impl PaintScene for SceneBuilder<'_> {
                             None
                         }
                         Some(bounds) => {
-                            self.masks
+                            self.caches
+                                .masks
                                 .insert(key, &polygons, bounds, [bounds[0], bounds[1]])
                         }
                         // A glyph without an outline (a space): nothing to draw, nothing to cache.
@@ -669,6 +684,7 @@ mod tests {
 
     use super::*;
     use crate::html::PageDesc;
+    use crate::html::painter::masks::MaskCache;
     use crate::html::painter::INSTANCE_FLOATS;
 
     fn paint(html: &str) -> (Vec<Instance>, MaskCache, Scene) {
@@ -679,10 +695,10 @@ mod tests {
         });
         page.load_html(html);
         page.update(Duration::ZERO);
-        let mut masks = MaskCache::new(1024);
+        let mut caches = Caches::new(1024);
         let (mut warned, mut scene) = (Warned::default(), Scene::default());
-        masks.begin_frame();
-        build(&mut page, &mut masks, &mut warned, &mut scene);
+        caches.masks.begin_frame();
+        build(&mut page, &mut caches, &mut warned, &mut scene);
         assert_eq!(
             scene.instances.len(),
             scene.count() as usize * INSTANCE_FLOATS
@@ -691,7 +707,7 @@ mod tests {
             (0..scene.count() as usize)
                 .map(|i| Instance::read(&scene.instances, i))
                 .collect(),
-            masks,
+            caches.masks,
             scene,
         )
     }
@@ -708,6 +724,36 @@ mod tests {
     }
 
     const BASE: &str = "<style>html,body{margin:0}div{position:absolute}</style>";
+
+    #[test]
+    fn an_image_is_one_fill_with_a_paint() {
+        let mut page = Page::new(PageDesc {
+            width: 400,
+            height: 300,
+            scale: 1.0,
+        });
+        let png = include_bytes!("../../../tests/fixtures/html/checker.png");
+        page.add_resource("checker.png", png.to_vec());
+        page.load_html(&format!(
+            "{BASE}<img src='checker.png' \
+             style='position:absolute;left:10px;top:20px;width:64px;height:32px'>"
+        ));
+        page.update(Duration::ZERO);
+        let mut caches = Caches::new(1024);
+        caches.images.reset(64);
+        let (mut warned, mut scene) = (Warned::default(), Scene::default());
+        build(&mut page, &mut caches, &mut warned, &mut scene);
+        let i = (0..scene.count() as usize)
+            .map(|i| Instance::read(&scene.instances, i))
+            .find(|i| i.paint != 0.0)
+            .unwrap();
+        assert_eq!(page_rect(&i), [10.0, 20.0, 74.0, 52.0]);
+        let r = &scene.records[i.paint as usize * 4..][..16];
+        // Page pixel (74, 52) is image pixel (8, 8).
+        assert_eq!([r[0] * 74.0 + r[4], r[3] * 52.0 + r[5]], [8.0, 8.0]);
+        assert_eq!(&r[6..12], &[4.0, 0.0, 0.0, 0.0, 8.0, 8.0]);
+        assert!(warned.kinds().is_empty());
+    }
 
     #[test]
     fn a_gradient_background_is_one_fill_with_a_paint() {
@@ -837,11 +883,11 @@ mod tests {
     /// is tested with commands sent straight to it.
     #[test]
     fn the_builder_culls_what_is_entirely_outside_the_clip() {
-        let mut masks = MaskCache::new(1024);
+        let mut caches = Caches::new(1024);
         let (mut warned, mut scene) = (Warned::default(), Scene::default());
-        masks.begin_frame();
+        caches.masks.begin_frame();
         let mut builder = SceneBuilder {
-            masks: &mut masks,
+            caches: &mut caches,
             warned: &mut warned,
             scene: &mut scene,
             clips: vec![Clip {
@@ -893,7 +939,7 @@ mod tests {
             aa,
         );
         assert_eq!(builder.scene.count(), 2);
-        assert!(masks.segments.is_empty(), "the ellipse made no mask");
+        assert!(caches.masks.segments.is_empty(), "the ellipse made no mask");
     }
 
     #[test]
@@ -1007,10 +1053,10 @@ mod tests {
                 "{BASE}<div style='left:10px;top:10px;color:#fff;font-size:20px'>Hi Hi</div>"
             ));
             page.update(Duration::ZERO);
-            let mut masks = MaskCache::new(1024);
+            let mut caches = Caches::new(1024);
             let (mut warned, mut scene) = (Warned::default(), Scene::default());
-            masks.begin_frame();
-            build(&mut page, &mut masks, &mut warned, &mut scene);
+            caches.masks.begin_frame();
+            build(&mut page, &mut caches, &mut warned, &mut scene);
             let count = scene.count();
             (0..count as usize)
                 .map(|i| Instance::read(&scene.instances, i))
@@ -1108,11 +1154,11 @@ mod tests {
         });
         page.load_html(&html);
         page.update(Duration::ZERO);
-        let mut masks = MaskCache::new(1024);
+        let mut caches = Caches::new(1024);
         let (mut warned, mut scene) = (Warned::default(), Scene::default());
 
-        masks.begin_frame();
-        build(&mut page, &mut masks, &mut warned, &mut scene);
+        caches.masks.begin_frame();
+        build(&mut page, &mut caches, &mut warned, &mut scene);
         let count = scene.count();
         let glyphs: Vec<_> = (0..count as usize)
             .map(|i| Instance::read(&scene.instances, i))
@@ -1121,7 +1167,7 @@ mod tests {
         // Four letters; the space has no outline.
         assert_eq!(glyphs.len(), 4);
         assert!(glyphs.iter().all(|g| g.color == [1.0, 1.0, 1.0, 1.0]));
-        assert!(!masks.segments.is_empty());
+        assert!(!caches.masks.segments.is_empty());
         // "H" twice and "i" twice share their masks unless they sit at different sub-pixel positions.
         assert!(
             glyphs
@@ -1181,12 +1227,12 @@ mod tests {
         );
 
         // A second paint of the same page makes no new mask.
-        masks.begin_frame();
+        caches.masks.begin_frame();
         scene.clear();
-        build(&mut page, &mut masks, &mut warned, &mut scene);
+        build(&mut page, &mut caches, &mut warned, &mut scene);
         let again = scene.count();
         assert_eq!(again, count);
-        assert!(masks.segments.is_empty());
+        assert!(caches.masks.segments.is_empty());
     }
 
     #[test]
@@ -1200,10 +1246,10 @@ mod tests {
             "{BASE}<div style='left:10px;top:20px;width:100px;height:50px;background:#f00'></div>"
         ));
         page.update(Duration::ZERO);
-        let mut masks = MaskCache::new(1024);
+        let mut caches = Caches::new(1024);
         let (mut warned, mut scene) = (Warned::default(), Scene::default());
-        masks.begin_frame();
-        build(&mut page, &mut masks, &mut warned, &mut scene);
+        caches.masks.begin_frame();
+        build(&mut page, &mut caches, &mut warned, &mut scene);
         let count = scene.count();
         let red = (0..count as usize)
             .map(|i| Instance::read(&scene.instances, i))
@@ -1235,17 +1281,17 @@ mod tests {
         assert!(page.update(Duration::from_millis(16)));
         assert!(!page.has_pending_changes());
 
-        let mut masks = MaskCache::new(2048);
+        let mut caches = Caches::new(2048);
         let (mut warned, mut scene) = (Warned::default(), Scene::default());
-        masks.begin_frame();
-        build(&mut page, &mut masks, &mut warned, &mut scene);
+        caches.masks.begin_frame();
+        build(&mut page, &mut caches, &mut warned, &mut scene);
         let count = scene.count();
-        assert!(!masks.overflow);
+        assert!(!caches.masks.overflow);
         let instances: Vec<_> = (0..count as usize)
             .map(|i| Instance::read(&scene.instances, i))
             .collect();
         let mask_instances = instances.iter().filter(|i| i.kind == KIND_MASK).count();
-        let (glyph_masks, path_masks) = masks.counts();
+        let (glyph_masks, path_masks) = caches.masks.counts();
         println!(
             "hud: {count} instances, {mask_instances} mask instances, {glyph_masks} glyph masks, \
              {path_masks} path masks, unsupported {:?}",
@@ -1299,10 +1345,10 @@ mod tests {
         ));
         page.update(Duration::ZERO);
         fn count(page: &mut Page) -> u32 {
-            let mut masks = MaskCache::new(1024);
+            let mut caches = Caches::new(1024);
             let (mut warned, mut scene) = (Warned::default(), Scene::default());
-            masks.begin_frame();
-            build(page, &mut masks, &mut warned, &mut scene);
+            caches.masks.begin_frame();
+            build(page, &mut caches, &mut warned, &mut scene);
             let count = scene.count();
             assert!(warned.kinds().is_empty(), "{:?}", warned.kinds());
             count
@@ -1423,16 +1469,16 @@ mod tests {
                  <div style='top:66px;font-size:11px;font-weight:bold'>ALT 10400 ft</div>",
             );
             page.update(Duration::ZERO);
-            let mut masks = MaskCache::new(1024);
+            let mut caches = Caches::new(1024);
             let (mut warned, mut scene) = (Warned::default(), Scene::default());
-            masks.begin_frame();
-            build(&mut page, &mut masks, &mut warned, &mut scene);
+            caches.masks.begin_frame();
+            build(&mut page, &mut caches, &mut warned, &mut scene);
             let count = scene.count();
             let instances: Vec<_> = (0..count as usize)
                 .map(|i| Instance::read(&scene.instances, i))
                 .collect();
             assert!(instances.iter().filter(|i| i.kind == KIND_MASK).count() > 30);
-            let atlas = accumulate_segments(&masks.segments, 1024);
+            let atlas = accumulate_segments(&caches.masks.segments, 1024);
             let ours = composite(&instances, &atlas, 1024);
             let theirs = page.render_reference();
             let (worst, mean, far) = compare(&ours, &theirs);

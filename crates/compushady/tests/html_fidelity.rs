@@ -53,6 +53,19 @@ fn difference(a: &[u8], b: &[u8], width: u32) -> Difference {
 /// Draws `body` with both painters. `max` bounds any channel of any pixel, `mean` the average
 /// difference, `far` the number of pixels allowed to be more than 32 away (edge pixels).
 fn compare(name: &str, body: &str, scale: f32, max: u8, mean: f64, far: usize) {
+    compare_with(name, body, scale, max, mean, far, &[]);
+}
+
+/// `compare` for a document with resources (name and bytes), added before it is loaded.
+fn compare_with(
+    name: &str,
+    body: &str,
+    scale: f32,
+    max: u8,
+    mean: f64,
+    far: usize,
+    resources: &[(&str, &[u8])],
+) {
     for device in devices() {
         let backend = device.backend();
         let mut view = HtmlView::new(
@@ -65,6 +78,9 @@ fn compare(name: &str, body: &str, scale: f32, max: u8, mean: f64, far: usize) {
             },
         )
         .unwrap();
+        for (resource, bytes) in resources {
+            view.add_resource(resource, bytes.to_vec());
+        }
         view.load_html(&format!("{BASE}{body}"));
         assert!(view.update(Duration::ZERO));
         let reference = view.render_reference();
@@ -103,6 +119,25 @@ fn compare(name: &str, body: &str, scale: f32, max: u8, mean: f64, far: usize) {
             d.worst
         );
     }
+}
+
+const CHECKER: &[u8] = include_bytes!("fixtures/html/checker.png");
+
+#[test]
+fn images() {
+    compare_with(
+        "images",
+        "<img src='checker.png' style='position:absolute;left:10px;top:10px;width:8px;height:8px'>\
+         <img src='checker.png' style='position:absolute;left:30px;top:10px;width:80px;height:60px'>\
+         <img src='checker.png' style='position:absolute;left:130px;top:10px;width:80px;height:60px;image-rendering:pixelated'>\
+         <div style='left:10px;top:90px;width:100px;height:60px;background:#203040 url(checker.png)'></div>\
+         <div style='left:130px;top:90px;width:100px;height:60px;border-radius:16px;background:url(checker.png) center/contain no-repeat #405060'></div>",
+        1.0,
+        56,
+        0.6,
+        40,
+        &[("checker.png", CHECKER)],
+    );
 }
 
 #[test]

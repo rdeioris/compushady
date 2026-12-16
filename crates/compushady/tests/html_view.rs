@@ -423,3 +423,44 @@ fn bgra_targets_get_their_channel_order() {
         clean(&device);
     }
 }
+
+#[test]
+fn images_stay_in_the_atlas_and_survive_invalidate() {
+    for device in devices() {
+        let mut view = HtmlView::new(
+            &device,
+            HtmlDesc {
+                width: 64,
+                height: 64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        view.add_resource(
+            "checker.png",
+            include_bytes!("fixtures/html/checker.png").to_vec(),
+        );
+        view.load_html(
+            "<body style='margin:0'><img src='checker.png' style='position:absolute;left:8px;top:8px;width:48px;height:48px;image-rendering:pixelated'></body>",
+        );
+        view.update(Duration::ZERO);
+        let mut shots = Vec::new();
+        for round in 0..3 {
+            if round == 2 {
+                view.invalidate();
+            }
+            let texture = target(&device, 64, 64);
+            let desc = DrawDesc {
+                clear: Some([0.0; 4]),
+                ..Default::default()
+            };
+            view.render_to(&texture, desc).unwrap();
+            shots.push(read(&device, &texture));
+        }
+        // Image pixel (2, 0) is opaque [255, 64, 32]; it covers page pixels 20..26, 8..14.
+        assert!(near(pixel(&shots[0], 64, 22, 10), [255, 64, 32, 255], 1));
+        assert_eq!(shots[0], shots[1], "a redraw");
+        assert_eq!(shots[0], shots[2], "painted again");
+        clean(&device);
+    }
+}

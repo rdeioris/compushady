@@ -5,8 +5,7 @@ use std::ops::{Deref, DerefMut};
 use crate::{CommandList, Device, Texture};
 
 use crate::html::painter::gpu::Gpu;
-use crate::html::painter::masks::MaskCache;
-use crate::html::painter::{Scene, Warned, scene};
+use crate::html::painter::{Caches, Scene, Warned, scene};
 use crate::html::{Page, PageDesc, Result};
 
 /// What an `HtmlView` is made with.
@@ -67,10 +66,10 @@ fn sane_white_scale(white_scale: f32) -> f32 {
     }
 }
 
-/// The mask cache, and how much of the last repaint has reached a command list. Kept apart
-/// from the GPU so the bookkeeping is tested without a device.
+/// The mask and image caches, and how much of the last repaint has reached a command list.
+/// Kept apart from the GPU so the bookkeeping is tested without a device.
 struct Pending {
-    masks: MaskCache,
+    caches: Caches,
     /// Instance and segment floats staged by the last repaint and not recorded yet.
     staged: Option<(usize, usize)>,
     /// Masks were added to the cache since the last repaint that was recorded: they may never
@@ -85,7 +84,7 @@ struct Pending {
 impl Pending {
     fn new(atlas_size: u32) -> Self {
         Self {
-            masks: MaskCache::new(atlas_size),
+            caches: Caches::new(atlas_size),
             staged: None,
             uncommitted: false,
             painted: None,
@@ -108,17 +107,20 @@ impl Pending {
         self.count = count;
     }
 
-    /// Forgets every mask; the atlas is cleared at the next mask pass.
-    fn forget_masks(&mut self) {
-        let size = self.masks.size();
-        self.masks.reset(size);
+    /// Forgets every mask and image; the mask atlas is cleared at the next mask pass, and the
+    /// images are uploaded again.
+    fn forget_atlases(&mut self) {
+        let size = self.caches.masks.size();
+        self.caches.masks.reset(size);
+        let size = self.caches.images.size();
+        self.caches.images.reset(size);
     }
 
     /// Before a repaint builds the scene. Masks of an earlier repaint that was never recorded
     /// are in the cache but maybe not in the atlas: they are all made again.
     fn begin_repaint(&mut self) {
         if self.uncommitted {
-            self.forget_masks();
+            self.forget_atlases();
         }
         self.uncommitted = true;
         self.staged = None;
@@ -127,20 +129,20 @@ impl Pending {
     /// A repaint stopped with an error: the masks it added will not be drawn, and neither is
     /// anything else until a repaint succeeds.
     fn repaint_failed(&mut self) {
-        self.forget_masks();
+        self.forget_atlases();
         self.staged = None;
         self.count = 0;
     }
 
     /// What the next `record` copies, and whether it clears the atlas.
     fn to_record(&self) -> (Option<(usize, usize)>, bool) {
-        (self.staged, self.masks.fresh)
+        (self.staged, self.caches.masks.fresh)
     }
 
     /// `record` put the copies and the mask pass in a command list.
     fn recorded(&mut self) {
         self.staged = None;
-        self.masks.fresh = false;
+        self.caches.masks.fresh = false;
         self.uncommitted = false;
     }
 
@@ -148,7 +150,7 @@ impl Pending {
     /// run, so its copies and mask draws cannot simply be recorded again (the atlas adds, and
     /// would count them twice). Every mask is forgotten; the caller paints the page again.
     fn list_lost(&mut self) {
-        self.forget_masks();
+        self.forget_atlases();
         self.staged = None;
         self.uncommitted = false;
     }
@@ -165,9 +167,9 @@ impl Pending {
 
 /// A page drawn by the GPU. It derefs to [`Page`] for the document, input and events.
 ///
-/// This version leaves some CSS out (`opacity` is ignored, images, filters and mask
-/// layers are not drawn, stroked text is filled, synthetic bold is regular); each kind is logged
-/// once with `log::warn!`.
+/// This version leaves some CSS out (`opacity` is ignored, filters and mask layers are not
+/// drawn, an image larger than the largest atlas is not drawn, stroked text is filled, synthetic
+/// bold is regular); each kind is logged once with `log::warn!`.
 /// The [module documentation](crate::html) has the details, and the colour behaviour of
 /// each target format.
 pub struct HtmlView {
@@ -209,38 +211,55 @@ impl HtmlView {
     }
 
     fn paint_and_upload(&mut self) -> Result<()> {
-        let masks = &mut self.pending.masks;
-        let mut just_reset = false;
+        let max = self.gpu.max_texture_size();
+        let caches = &mut self.pending.caches;
+        caches.masks.begin_frame();
+        caches.images.begin_frame();
+        let (mut masks_reset, mut images_reset) = (false, false);
         let mut count;
-        masks.begin_frame();
         loop {
             self.scene.clear();
-            scene::build(&mut self.page, masks, &mut self.warned, &mut self.scene);
+            scene::build(&mut self.page, caches, &mut self.warned, &mut self.scene);
             count = self.scene.count();
-            if !masks.overflow {
+            if !caches.masks.overflow && !caches.images.overflow {
                 break;
             }
-            // First make room by forgetting old masks; if an empty atlas is still too small,
-            // grow it, up to the largest the device takes.
-            let mut size = masks.size();
-            if just_reset {
-                let max = self.gpu.max_atlas_size();
-                if size >= max {
+            if caches.masks.overflow {
+                let old = caches.masks.size();
+                let Some(size) = next_size(old, max, masks_reset) else {
                     return Err(crate::Error::Value(
                         "the page needs more glyph and path masks than the largest atlas holds"
                             .into(),
                     )
                     .into());
+                };
+                if size != old {
+                    self.gpu.resize_atlas(size)?;
                 }
-                size = size.saturating_mul(2).min(max);
-                self.gpu.resize_atlas(size)?;
+                caches.masks.reset(size);
+                masks_reset = true;
             }
-            masks.reset(size);
-            just_reset = true;
+            if caches.images.overflow {
+                let old = caches.images.size();
+                match next_size(old, max, images_reset) {
+                    Some(size) => {
+                        if size != old {
+                            self.gpu.resize_images(size)?;
+                        }
+                        caches.images.reset(size);
+                    }
+                    None => {
+                        caches.images.reset(old);
+                        caches.images.full = true;
+                    }
+                }
+                images_reset = true;
+            }
         }
-        self.gpu.upload(&self.scene, &masks.segments)?;
+        self.gpu
+            .upload(&self.scene, &caches.masks.segments, &caches.images.uploads)?;
         let data = self.scene.instances.len() + self.scene.records.len();
-        self.pending.staged = Some((data, masks.segments.len()));
+        self.pending.staged = Some((data, caches.masks.segments.len()));
         self.pending.repainted(self.page.revision(), count);
         Ok(())
     }
@@ -322,6 +341,18 @@ impl HtmlView {
     }
 }
 
+/// The size an atlas is emptied to when something did not fit: the same once (what is in it
+/// may be stale), then twice as large; `None` when it is as large as it gets.
+fn next_size(size: u32, max: u32, was_reset: bool) -> Option<u32> {
+    if !was_reset && size > 1 {
+        Some(size)
+    } else if size >= max {
+        None
+    } else {
+        Some(size.saturating_mul(2).max(256).min(max))
+    }
+}
+
 impl Deref for HtmlView {
     type Target = Page;
 
@@ -354,12 +385,13 @@ mod tests {
             even_odd: false,
         };
         pending.begin_repaint();
-        pending.masks.begin_frame();
+        pending.caches.masks.begin_frame();
         pending
+            .caches
             .masks
             .insert(key.clone(), &polygons, bounds, [0, 0])
             .unwrap();
-        pending.staged = Some((32, pending.masks.segments.len()));
+        pending.staged = Some((32, pending.caches.masks.segments.len()));
         key
     }
 
@@ -380,10 +412,10 @@ mod tests {
         );
         pending.begin_repaint();
         assert!(
-            pending.masks.get(&key).is_some(),
+            pending.caches.masks.get(&key).is_some(),
             "the atlas has the mask: kept"
         );
-        assert!(!pending.masks.fresh);
+        assert!(!pending.caches.masks.fresh);
     }
 
     #[test]
@@ -393,9 +425,9 @@ mod tests {
         // Its draw failed (or the caller never recorded it): the next repaint starts over.
         let key = paint_one_mask(&mut pending);
         pending.begin_repaint();
-        assert!(pending.masks.get(&key).is_none());
+        assert!(pending.caches.masks.get(&key).is_none());
         assert!(
-            pending.masks.fresh,
+            pending.caches.masks.fresh,
             "the atlas is cleared at the next mask pass"
         );
         assert_eq!(pending.staged, None);
@@ -408,7 +440,7 @@ mod tests {
         // The masks went into the cache, then the upload (or an atlas resize) failed.
         let key = paint_one_mask(&mut pending);
         pending.repaint_failed();
-        assert!(pending.masks.get(&key).is_none());
+        assert!(pending.caches.masks.get(&key).is_none());
         assert_eq!(pending.to_record(), (None, true));
     }
 
@@ -417,13 +449,25 @@ mod tests {
         let mut pending = Pending::new(64);
         let key = paint_one_mask(&mut pending);
         pending.recorded();
+        let pixels = peniko::ImageData {
+            data: peniko::Blob::new(std::sync::Arc::new(vec![255u8; 16])),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: peniko::ImageAlphaType::Alpha,
+            width: 2,
+            height: 2,
+        };
+        pending.caches.images.reset(64);
+        pending.caches.images.get_or_insert(&pixels).unwrap();
+        pending.caches.images.begin_frame();
         // The submission failed: it may or may not have run.
         pending.list_lost();
-        assert!(pending.masks.get(&key).is_none());
+        assert!(pending.caches.masks.get(&key).is_none());
         assert_eq!(pending.to_record(), (None, true));
+        pending.caches.images.get_or_insert(&pixels).unwrap();
+        assert_eq!(pending.caches.images.uploads.len(), 1, "uploaded again");
         // The repaint that follows does not throw away what it makes itself.
         let key = paint_one_mask(&mut pending);
-        assert!(pending.masks.get(&key).is_some());
+        assert!(pending.caches.masks.get(&key).is_some());
     }
 
     #[test]
@@ -435,7 +479,7 @@ mod tests {
         assert!(!pending.needs_repaint(1, true));
         // The caller dropped the list `draw` recorded into.
         pending.invalidate();
-        assert!(pending.masks.get(&key).is_none());
+        assert!(pending.caches.masks.get(&key).is_none());
         assert_eq!(pending.to_record(), (None, true), "the atlas is cleared");
         assert_eq!(pending.count, 0, "the instance buffer may be stale: draw nothing");
         assert!(pending.needs_repaint(1, true), "the same revision is painted again");
@@ -468,6 +512,14 @@ mod tests {
         pending.repaint_failed();
         assert_eq!(pending.count, 0);
         assert!(pending.needs_repaint(2, true));
+    }
+
+    #[test]
+    fn atlases_start_over_before_they_grow() {
+        assert_eq!(next_size(1024, 8192, false), Some(1024));
+        assert_eq!(next_size(1024, 8192, true), Some(2048));
+        assert_eq!(next_size(1, 8192, false), Some(256), "nothing to start over");
+        assert_eq!(next_size(8192, 8192, true), None);
     }
 
     #[test]

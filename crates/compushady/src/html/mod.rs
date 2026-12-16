@@ -45,7 +45,9 @@
 //!
 //! - opacity and blend modes (layers): ignored, so a panel with `opacity: 0.5` is drawn
 //!   opaque (translucent colours such as `rgba()` are drawn translucent);
-//! - images, CSS filters and backdrop filters, mask layers: not drawn;
+//! - CSS filters and backdrop filters, mask layers: not drawn;
+//! - an image larger than the largest atlas (the device's texture limit, at most 8192): not
+//!   drawn, and logged;
 //! - stroked text: filled;
 //! - synthetic bold (a bold weight the font does not have): drawn regular.
 

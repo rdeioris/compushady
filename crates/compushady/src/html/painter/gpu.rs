@@ -9,8 +9,9 @@ use crate::{
     RenderPassDesc, Shader, Texture, TextureDesc,
 };
 
-use super::{INSTANCE_FLOATS, Scene};
+use super::images::{ImageEntry, ImageUpload};
 use super::masks::SEGMENT_FLOATS;
+use super::{INSTANCE_FLOATS, Scene};
 
 /// The CPU writes a staging buffer that an earlier, still running frame may be copying from:
 /// the staging buffers rotate, so that takes more frames in flight than there are buffers.
@@ -103,6 +104,7 @@ struct Instance {
 // Instances of eight vec4s, then the records.
 @group(0) @binding(0) var<storage, read> data: array<vec4<f32>>;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
+@group(0) @binding(2) var images: texture_2d<f32>;
 
 fn instance_at(index: u32) -> Instance {
     let at = index * 8u;
@@ -220,11 +222,40 @@ fn gradient_at(at: u32, kind: f32, extend: f32, p: vec2<f32>) -> vec4<f32> {
     return last_color;
 }
 
+fn wrap(v: f32, size: f32, extend: f32) -> f32 {
+    var x = v;
+    if (extend > 1.5) {
+        x = v - 2.0 * size * floor(v / (2.0 * size));
+        if (x >= size) { x = 2.0 * size - 1.0 - x; }
+    } else if (extend > 0.5) {
+        x = v - size * floor(v / size);
+    }
+    return clamp(x, 0.0, size - 1.0);
+}
+
+fn image_texel(p: vec2<f32>, rect: vec4<f32>, how: vec4<f32>) -> vec4<f32> {
+    let q = vec2<f32>(wrap(p.x, rect.z, how.x), wrap(p.y, rect.w, how.y));
+    return textureLoad(images, vec2<i32>(rect.xy + q), 0);
+}
+
+// Filtered by hand: a sampler cannot wrap inside an atlas.
+fn image_at(at: u32, p: vec2<f32>) -> vec4<f32> {
+    let rect = record(at + 2u);
+    let how = record(at + 3u);
+    if (how.z < 0.5) { return image_texel(floor(p), rect, how); }
+    let low = floor(p - vec2<f32>(0.5));
+    let f = p - vec2<f32>(0.5) - low;
+    let top = mix(image_texel(low, rect, how), image_texel(low + vec2<f32>(1.0, 0.0), rect, how), f.x);
+    let bottom = mix(image_texel(low + vec2<f32>(0.0, 1.0), rect, how), image_texel(low + vec2<f32>(1.0, 1.0), rect, how), f.x);
+    return mix(top, bottom, f.y);
+}
+
 // The premultiplied colour a paint record gives a pixel of the page.
 fn paint_at(at: u32, page: vec2<f32>) -> vec4<f32> {
     let m = record(at);
     let more = record(at + 1u);
     let p = vec2<f32>(m.x * page.x + m.z * page.y + more.x, m.y * page.x + m.w * page.y + more.y);
+    if (more.z > 3.5) { return image_at(at, p); }
     return gradient_at(at, more.z, more.w, p);
 }
 
@@ -310,7 +341,12 @@ pub(crate) struct Gpu {
     mask_format: Format,
     atlas: Texture,
     atlas_size: u32,
-    max_atlas_size: u32,
+    /// Premultiplied RGBA8 images; 1 x 1 until one is used.
+    images: Texture,
+    /// The largest side of an atlas this device takes.
+    max_texture_size: u32,
+    /// New images of the last upload: staged here, then copied to `images` by `record`.
+    image_uploads: Vec<(Buffer, Texture, ImageEntry)>,
     shaders: [Shader; 4],
     mask_pipeline: Rasterizer,
     page_pipelines: HashMap<Format, Rasterizer>,
@@ -423,9 +459,10 @@ impl Gpu {
                 "no float render target that blends, for the mask atlas".into(),
             ));
         };
-        let max_atlas_size = device.limits().max_texture_2d.min(ATLAS_CAP);
-        let atlas_size = atlas_size.clamp(1, max_atlas_size);
+        let max_texture_size = device.limits().max_texture_2d.min(ATLAS_CAP);
+        let atlas_size = atlas_size.clamp(1, max_texture_size);
         let atlas = device.create_texture(TextureDesc::d2(atlas_size, atlas_size, mask_format))?;
+        let images = device.create_texture(TextureDesc::d2(1, 1, Format::R8G8B8A8_UNORM))?;
         let capacity = 256 * INSTANCE_FLOATS / 4;
         let (data, data_staging) = buffers(device, 4, capacity)?;
         let (segments, segment_staging) = buffers(device, SEGMENT_FLOATS, 4096)?;
@@ -436,7 +473,9 @@ impl Gpu {
             mask_format,
             atlas,
             atlas_size,
-            max_atlas_size,
+            images,
+            max_texture_size,
+            image_uploads: Vec::new(),
             shaders,
             mask_pipeline,
             page_pipelines: HashMap::new(),
@@ -460,8 +499,8 @@ impl Gpu {
     }
 
     /// The largest atlas side this device takes.
-    pub(crate) fn max_atlas_size(&self) -> u32 {
-        self.max_atlas_size
+    pub(crate) fn max_texture_size(&self) -> u32 {
+        self.max_texture_size
     }
 
     /// A new, empty atlas of another size. On an error nothing changes: the old atlas, its
@@ -476,10 +515,26 @@ impl Gpu {
         Ok(())
     }
 
-    /// Stages the scene and the new segments of a repaint. Larger buffers (and the mask
-    /// pipeline that binds the segments) are made first and replace the old ones only once all
-    /// of them exist: on an error the old buffers, capacities and pipelines stay as they were.
-    pub(crate) fn upload(&mut self, scene: &Scene, segments: &[f32]) -> crate::Result<()> {
+    /// A new, empty image atlas of another size. On an error nothing changes.
+    pub(crate) fn resize_images(&mut self, size: u32) -> crate::Result<()> {
+        let images = self
+            .device
+            .create_texture(TextureDesc::d2(size, size, Format::R8G8B8A8_UNORM))?;
+        self.images = images;
+        self.page_pipelines.clear();
+        Ok(())
+    }
+
+    /// Stages the scene, the new segments and the new images of a repaint. Larger buffers (and
+    /// the mask pipeline that binds the segments) and the image textures are made first and
+    /// replace the old ones only once all of them exist: on an error the old buffers,
+    /// capacities and pipelines stay as they were.
+    pub(crate) fn upload(
+        &mut self,
+        scene: &Scene,
+        segments: &[f32],
+        images: &[ImageUpload],
+    ) -> crate::Result<()> {
         let needed = (scene.instances.len() + scene.records.len()) / 4;
         let grown_data = if needed > self.data_capacity {
             let capacity = needed.next_power_of_two();
@@ -497,6 +552,20 @@ impl Gpu {
         } else {
             None
         };
+        let mut image_uploads = Vec::new();
+        for image in images {
+            let (width, height) = (image.entry.width, image.entry.height);
+            let texture = self
+                .device
+                .create_texture(TextureDesc::d2(width, height, Format::R8G8B8A8_UNORM))?;
+            let staging = self.device.create_buffer(BufferDesc {
+                size: texture.size(),
+                heap_type: HeapType::Upload,
+                ..Default::default()
+            })?;
+            staging.upload2d(&image.pixels, texture.row_pitch(), width, height, 4)?;
+            image_uploads.push((staging, texture, image.entry));
+        }
         if let Some((capacity, gpu, staging)) = grown_data {
             self.data_capacity = capacity;
             self.data = gpu;
@@ -510,6 +579,7 @@ impl Gpu {
             self.segment_staging = staging;
             self.mask_pipeline = pipeline;
         }
+        self.image_uploads = image_uploads;
         self.ring = (self.ring + 1) % RING;
         let staging = &self.data_staging[self.ring];
         if !scene.instances.is_empty() {
@@ -539,7 +609,7 @@ impl Gpu {
                 &self.shaders[3],
                 RasterizerDesc {
                     rtv_formats: &[format],
-                    srv: &[&self.data, &self.atlas],
+                    srv: &[&self.data, &self.atlas, &self.images],
                     push_size: 32,
                     blend: &[BlendState {
                         color: over,
@@ -606,6 +676,20 @@ impl Gpu {
                 )?;
             }
             segment_count = (segment_floats / SEGMENT_FLOATS) as u32;
+            for (staging, texture, entry) in &self.image_uploads {
+                list.copy(staging, texture, &CopyRegion::default())?;
+                list.copy(
+                    texture,
+                    &self.images,
+                    &CopyRegion {
+                        width: entry.width,
+                        height: entry.height,
+                        dst_x: entry.x,
+                        dst_y: entry.y,
+                        ..Default::default()
+                    },
+                )?;
+            }
         }
 
         if segment_count > 0 || clear_atlas {
@@ -663,6 +747,10 @@ impl Gpu {
             )?;
         }
         list.end_render()?;
+        if staged.is_some() {
+            // The list keeps them alive.
+            self.image_uploads.clear();
+        }
         Ok(())
     }
 }

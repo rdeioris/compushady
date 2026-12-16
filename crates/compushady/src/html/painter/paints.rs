@@ -2,7 +2,9 @@
 
 use kurbo::{Affine, Point};
 use peniko::color::Srgb;
-use peniko::{Color, Extend, Gradient, GradientKind};
+use peniko::{Color, Extend, Gradient, GradientKind, ImageQuality, ImageSampler};
+
+use super::images::ImageEntry;
 
 pub(crate) enum GradientPaint {
     /// A gradient without a length: its first stop.
@@ -101,6 +103,30 @@ pub(crate) fn gradient(gradient: &Gradient, to_page: Affine) -> Option<GradientP
         record.extend_from_slice(&[last, 0.0, 0.0, 0.0, r * a, g * a, b * a, a]);
     }
     Some(GradientPaint::Record(record))
+}
+
+/// An image brush: `to_page` takes image pixels to page pixels.
+pub(crate) fn image(
+    entry: ImageEntry,
+    sampler: &ImageSampler,
+    to_page: Affine,
+) -> Option<Vec<f32>> {
+    let mut record = inverse(to_page)?.as_coeffs().map(|c| c as f32).to_vec();
+    record.extend_from_slice(&[4.0, 0.0]);
+    record.extend_from_slice(&[
+        entry.x as f32,
+        entry.y as f32,
+        entry.width as f32,
+        entry.height as f32,
+    ]);
+    let bilinear = sampler.quality != ImageQuality::Low;
+    record.extend_from_slice(&[
+        extend(sampler.x_extend),
+        extend(sampler.y_extend),
+        if bilinear { 1.0 } else { 0.0 },
+        0.0,
+    ]);
+    Some(record)
 }
 
 #[cfg(test)]

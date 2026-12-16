@@ -2,10 +2,14 @@
 
 pub(crate) mod atlas;
 pub(crate) mod gpu;
+pub(crate) mod images;
 pub(crate) mod masks;
 pub(crate) mod paints;
 pub(crate) mod scene;
 pub(crate) mod shadows;
+
+use images::ImageCache;
+use masks::MaskCache;
 
 /// Floats per instance (eight `vec4<f32>` in the shader).
 pub(crate) const INSTANCE_FLOATS: usize = 32;
@@ -108,28 +112,47 @@ impl Scene {
     }
 }
 
+/// What is in the atlases.
+pub(crate) struct Caches {
+    pub masks: MaskCache,
+    pub images: ImageCache,
+}
+
+impl Caches {
+    pub(crate) fn new(atlas_size: u32) -> Self {
+        Self {
+            masks: MaskCache::new(atlas_size),
+            images: ImageCache::new(),
+        }
+    }
+}
+
 /// What this version draws without its effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unsupported {
     Layer,
-    Image,
+    /// Resources, custom paints and patterns as brushes.
+    CustomPaint,
     Filter,
     MaskLayer,
     GlyphStroke,
     HugeMask,
+    /// An image larger than the largest atlas.
+    HugeImage,
     /// Synthetic bold: the glyphs are drawn regular.
     Embolden,
 }
 
 impl Unsupported {
     #[cfg(test)]
-    pub(crate) const ALL: [Unsupported; 7] = [
+    pub(crate) const ALL: [Unsupported; 8] = [
         Unsupported::Layer,
-        Unsupported::Image,
+        Unsupported::CustomPaint,
         Unsupported::Filter,
         Unsupported::MaskLayer,
         Unsupported::GlyphStroke,
         Unsupported::HugeMask,
+        Unsupported::HugeImage,
         Unsupported::Embolden,
     ];
 }
