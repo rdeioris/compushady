@@ -196,6 +196,7 @@ fn paths() {
 
 #[test]
 fn nested_and_path_clips() {
+    // Measured: max 47, mean 0.059 (Linux) / 0.057 (macOS), far 16, on Vulkan, wgpu and Metal.
     compare(
         "nested clips",
         "<div style='left:10px;top:10px;width:100px;height:100px;overflow:hidden;border-radius:24px;background:#203040'>\
@@ -206,9 +207,9 @@ fn nested_and_path_clips() {
            <div style='left:-20px;top:-20px;width:120px;height:120px;background:#40c060'></div></div>\
          <div style='left:10px;top:125px;width:110px;height:50px;border:4px dashed #ffd040'></div>",
         1.0,
-        56,
-        0.2,
-        60,
+        48,
+        0.07,
+        18,
     );
 }
 
