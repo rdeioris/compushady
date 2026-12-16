@@ -1046,33 +1046,37 @@ class VideoEncoder(object):
         return self.handle.encode(picture.handle, bool(force_idr))
 
 
-def video_info(data):
-    """What the headers in ``data`` (an H.264 stream in Annex B, or its first access unit) say:
-    ``width``, ``height`` and ``max_references`` to create a ``VideoDecoder`` with,
+def video_info(data, codec="h264"):
+    """What the headers in ``data`` (a stream, or its first access unit) say, ``codec`` being
+    "h264" or "h265" (in Annex B, with start codes) or "av1" (the low overhead format of .obu
+    files): ``width``, ``height`` and ``max_references`` to create a ``VideoDecoder`` with,
     ``max_reorder`` (how many pictures can be decoded before one that is shown before them) and
     ``full_range`` (luma from 0 to 255, not 16 to 235)."""
     from compushady._native import video_info as info
 
-    return info(data)
+    return info(data, codec)
 
 
-def video_access_units(stream):
-    """The access units of a whole H.264 stream (Annex B), one for each picture, as bytes."""
+def video_access_units(stream, codec="h264"):
+    """The access units of a whole stream (as ``video_info`` takes it), one for each picture
+    shown, as bytes."""
     from compushady._native import video_access_units as access_units
 
-    return access_units(stream)
+    return access_units(stream, codec)
 
 
 class VideoDecoder(object):
-    """H.264 decoder into NV12 Texture2D pictures, on D3D12, Metal and Vulkan (which needs
-    ``COMPUSHADY_VIDEO=1``, as for ``VideoEncoder``). ``video_info`` gives the arguments for a
-    stream. Raises NotImplementedError where there is no decoder."""
+    """Decoder of a ``codec``, "h264", "h265" or "av1", into NV12 Texture2D pictures, on D3D12,
+    Metal (not AV1) and Vulkan (which needs ``COMPUSHADY_VIDEO=1``, as for ``VideoEncoder``).
+    ``video_info`` gives the arguments for a stream. Raises NotImplementedError where there is no
+    decoder."""
 
-    def __init__(self, width, height, max_references=16, device=None):
+    def __init__(self, width, height, max_references=16, device=None, codec="h264"):
         self.device = device if device else get_current_device()
         self.width = width
         self.height = height
-        self.handle = self.device.create_video_decoder(width, height, max_references)
+        self.codec = codec
+        self.handle = self.device.create_video_decoder(width, height, max_references, codec)
 
     def picture(self):
         """An NV12 Texture2D of this decoder's size, on its device."""
@@ -1081,7 +1085,7 @@ class VideoDecoder(object):
         return Texture2D(self.width, self.height, NV12, device=self.device)
 
     def decode(self, access_unit, picture):
-        """Decode the stream's next access unit (Annex B bytes) into ``picture``. Returns
+        """Decode the stream's next access unit (bytes, as ``video_access_units`` gives them) into ``picture``. Returns
         ``(order, key)``: ``order`` grows from a picture to the next one shown (with B frames
         pictures are not decoded in that order), ``key`` is True where decoding can start.
         After an error, go on from a key frame."""

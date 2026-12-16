@@ -1681,10 +1681,10 @@ class Device(_Handle):
         desc = _VideoEncoderDesc(0, width, height, fps, bitrate, gop)
         return VideoEncoder(_create(_lib.compushady_device_create_video_encoder, self, ctypes.byref(desc)))
 
-    def create_video_decoder(self, width, height, max_references):
-        """An H.264 decoder (NotImplementedError where the device has none: on Vulkan the
-        video queue needs ``COMPUSHADY_VIDEO=1`` in the environment)."""
-        desc = _VideoDecoderDesc(0, width, height, max_references)
+    def create_video_decoder(self, width, height, max_references, codec="h264"):
+        """A decoder of "h264", "h265" or "av1" (NotImplementedError where the device has none: on
+        Vulkan the video queue needs ``COMPUSHADY_VIDEO=1`` in the environment)."""
+        desc = _VideoDecoderDesc(_video_codec(codec), width, height, max_references)
         return VideoDecoder(_create(_lib.compushady_device_create_video_decoder, self, ctypes.byref(desc)))
 
     def get_debug_messages(self):
@@ -3371,20 +3371,30 @@ VideoInfo = collections.namedtuple("VideoInfo", ["width", "height", "max_referen
 VideoPicture = collections.namedtuple("VideoPicture", ["order", "key"])
 
 
-def video_info(data):
+_VIDEO_CODECS = {"h264": 0, "h265": 1, "av1": 2}
+
+
+def _video_codec(name):
+    if name not in _VIDEO_CODECS:
+        raise ValueError("unknown video codec %r (expected one of %s)" % (name, ", ".join(sorted(_VIDEO_CODECS))))
+    return _VIDEO_CODECS[name]
+
+
+def video_info(data, codec="h264"):
     info = _VideoInfo()
     pointer, length, keep = _readable(data)
-    _check(_lib.compushady_video_info(0, pointer, length, ctypes.byref(info)))
+    _check(_lib.compushady_video_info(_video_codec(codec), pointer, length, ctypes.byref(info)))
     return VideoInfo(info.width, info.height, info.max_references, info.max_reorder, bool(info.full_range))
 
 
-def video_access_units(stream):
+def video_access_units(stream, codec="h264"):
     stream = bytes(stream)
+    codec = _video_codec(codec)
     count = _usize()
-    _check(_lib.compushady_video_access_units(0, stream, len(stream), None, None, 0, ctypes.byref(count)))
+    _check(_lib.compushady_video_access_units(codec, stream, len(stream), None, None, 0, ctypes.byref(count)))
     n = count.value
     offsets, sizes = (_usize * n)(), (_usize * n)()
-    _check(_lib.compushady_video_access_units(0, stream, len(stream), offsets, sizes, n, ctypes.byref(count)))
+    _check(_lib.compushady_video_access_units(codec, stream, len(stream), offsets, sizes, n, ctypes.byref(count)))
     return [stream[o:o + s] for o, s in zip(offsets, sizes)]
 
 

@@ -115,6 +115,26 @@ class VideoDecoderTests(unittest.TestCase):
             shown.append((order, fnv1a(read_picture(picture))))
         self.assertEqual([h for _, h in sorted(shown)], frames)
 
+    def test_other_codecs_are_exact(self):
+        for name, codec, hashes in (("b_pyramid.h265", "h265", "b_pyramid_265.txt"), ("hidden.obu", "av1", "hidden_av1.txt")):
+            with self.subTest(codec=codec):
+                with open(os.path.join(FIXTURES, name), "rb") as f:
+                    stream = f.read()
+                with open(os.path.join(FIXTURES, hashes)) as f:
+                    frames = f.read().split()
+                info = video_info(stream, codec)
+                units = video_access_units(stream, codec)
+                self.assertEqual(b"".join(units), stream)
+                decoder = self.make(info.width, info.height, info.max_references, codec=codec)
+                picture = decoder.picture()
+                shown = []
+                for unit in units:
+                    order = decoder.decode(unit, picture).order
+                    shown.append((order, fnv1a(read_picture(picture))))
+                self.assertEqual([h for _, h in sorted(shown)], frames)
+        with self.assertRaises(ValueError):
+            video_info(b"", "mpeg2")
+
     def test_errors(self):
         for args in ((321, 240), (0, 240), (320, 240, 17)):
             with self.assertRaises(ValueError):

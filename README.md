@@ -90,7 +90,8 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | [Fragment density maps](#foveated-rendering-density-maps) (`device.has_density_map`) | ❌ | ✅ (`VK_EXT_fragment_density_map`) | ❌ | ❌ |
 | [Frame pacing](#frame-pacing) (`device.has_frame_pacing`) | ✅ | ✅ (`VK_KHR_present_wait`) | ✅ | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
-| [H.264 video encoding and decoding](#video-encoding-and-decoding) | ✅ | ✅ (`COMPUSHADY_VIDEO=1`) | ✅ | ❌ |
+| [H.264 video encoding, H.264 and H.265 decoding](#video-encoding-and-decoding) | ✅ | ✅ (`COMPUSHADY_VIDEO=1`) | ✅ | ❌ |
+| [AV1 video decoding](#video-encoding-and-decoding) | ✅ | ✅ (`COMPUSHADY_VIDEO=1`) | ❌ | ❌ |
 | [Cluster acceleration structures](#cluster-acceleration-structures) (`device.has_cluster_acceleration`) | ❌ | ✅ (`VK_NV_cluster_acceleration_structure`) | ❌ | ❌ |
 | [Shader Execution Reordering](#shader-execution-reordering-on-d3d12) (`device.has_shader_execution_reordering`) | ✅ (SM 6.9: the Agility SDK) | ✅ (`VK_EXT_ray_tracing_invocation_reorder`, or the NV one) | ❌ (the call does nothing) | ❌ |
 | Per-pipeline bindless | ✅ | ✅ | ✅ | ❌ |
@@ -1966,8 +1967,8 @@ Rust (`QueueKind`, `Device::queue`, `create_command_list_for`, `wait_idle`), C
 
 ### Video encoding and decoding
 
-The GPU's video engines encode and decode H.264 (High profile, 8-bit 4:2:0) from and to `NV12`
-textures. `VideoEncoder` and `VideoDecoder` raise `NotImplementedError` where there is none. On
+The GPU's video engines encode H.264 from `NV12` textures, and decode H.264 (High profile), H.265
+(Main) and AV1 (profile 0), all of 8 bits and 4:2:0, to them. `VideoEncoder` and `VideoDecoder` raise `NotImplementedError` where there is none. On
 Vulkan the device opens its video queues only when asked: set `COMPUSHADY_VIDEO=1`
 (`BackendOptions::video` in Rust) before the first device is made.
 
@@ -1987,19 +1988,33 @@ for access_unit in video_access_units(stream):
     # sample picture.view(plane=PLANE_Y) and picture.view(plane=PLANE_UV)
 ```
 
+`video_info`, `video_access_units` and `VideoDecoder` take `codec="h265"` or `codec="av1"` for the
+other two:
+
+```python
+stream = open('movie.obu', 'rb').read()     # ffmpeg -i movie.mkv -c copy movie.obu (or movie.h265)
+info = video_info(stream, 'av1')
+decoder = VideoDecoder(info.width, info.height, info.max_references, codec='av1')
+```
+
 * `decode` returns once the picture is in the texture. The decoder keeps the pictures it needs for
   the next ones itself, so the texture is free to use, change or swap for another every time.
 * Pictures come in the order they are decoded. A stream with B frames shows them in another:
   `order` grows with it, so keep `info.max_reorder + 1` pictures and show the one of the lowest
   `order`. Without B frames (`info.max_reorder` 0) every picture is the next to show.
 * Streams start at a key frame (`key` is `True`). After a picture that does not decode (it is an
-  error, and counts as never given), go on from the next one.
+  error, and counts as never given), go on from the next one. In an H.265 stream joined at a key
+  frame, pictures that lead it can refer to what came before: a `ValueError` each, skip them.
+* Every AV1 access unit (a temporal unit: what an MP4 or WebM file calls a sample) shows one
+  picture, in order, however many it decodes. Film grain, which a stream can ask a player to add,
+  is left out. AV1 needs a recent GPU (GeForce RTX 30, Radeon RX 6000, Intel Xe or newer); there is
+  none on the Metal backend.
 * Interlaced video, more than 8 bits a sample and chroma other than 4:2:0 are `NotImplementedError`.
   Colours stay as they are in the stream, YCbCr, with luma from 16 to 235 unless `info.full_range`.
 * A stream that changes its size is a `ValueError`: make another decoder for it.
 * A device adopted from another copy of compushady encodes but does not decode on Vulkan.
 
-In Rust: `Device::create_video_encoder`, `Device::create_video_decoder`, `VideoCodec::info` and
+In Rust: `Device::create_video_encoder`, `Device::create_video_decoder`, `VideoDecoderDesc::codec`, `VideoCodec::info` and
 `VideoCodec::access_units`; `utils::video::Mp4Writer` writes MP4 files of what the encoder gives. In
 C: `compushady_device_create_video_decoder`, `compushady_video_decoder_decode`,
 `compushady_video_info` and `compushady_video_access_units`.

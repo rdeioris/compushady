@@ -15,6 +15,11 @@ fn bad(what: &str) -> Error {
     Error::Value(format!("H.264 stream: {what}"))
 }
 
+/// What [`Reader`] finds wrong, in a stream of either codec.
+fn wrong(what: &str) -> Error {
+    Error::Value(format!("video stream: {what}"))
+}
+
 fn unsupported(what: &str) -> Error {
     Error::Unsupported(format!("H.264 streams with {what}"))
 }
@@ -76,18 +81,18 @@ pub(crate) fn access_units(data: &[u8]) -> Vec<&[u8]> {
     units
 }
 
-/// Reads an RBSP: emulation prevention removed, MSB first.
-struct Reader {
+/// Reads an RBSP (of H.264 or H.265): emulation prevention removed, MSB first.
+pub(crate) struct Reader {
     bytes: Vec<u8>,
     at: usize,
 }
 
 impl Reader {
-    /// The payload of a NAL unit, after its header byte.
-    fn new(nal: &[u8]) -> Self {
+    /// The payload of a NAL unit, after its header of `header` bytes.
+    pub(crate) fn new(nal: &[u8], header: usize) -> Self {
         let mut bytes = Vec::with_capacity(nal.len());
         let mut zeros = 0;
-        for &b in &nal[1..] {
+        for &b in nal.iter().skip(header) {
             if zeros >= 2 && b == 3 {
                 zeros = 0;
                 continue;
@@ -98,14 +103,24 @@ impl Reader {
         Self { bytes, at: 0 }
     }
 
-    fn bit(&mut self) -> Result<bool> {
-        let byte = *self.bytes.get(self.at / 8).ok_or_else(|| bad("it ends inside a header"))?;
+    /// Bits read so far.
+    pub(crate) fn at(&self) -> usize {
+        self.at
+    }
+
+    pub(crate) fn skip(&mut self, bits: usize) -> Result<()> {
+        self.at += bits;
+        if self.at > self.bytes.len() * 8 { Err(wrong("it ends inside a header")) } else { Ok(()) }
+    }
+
+    pub(crate) fn bit(&mut self) -> Result<bool> {
+        let byte = *self.bytes.get(self.at / 8).ok_or_else(|| wrong("it ends inside a header"))?;
         let bit = byte >> (7 - self.at % 8) & 1;
         self.at += 1;
         Ok(bit != 0)
     }
 
-    fn u(&mut self, n: u32) -> Result<u32> {
+    pub(crate) fn u(&mut self, n: u32) -> Result<u32> {
         let mut v = 0u32;
         for _ in 0..n {
             v = v << 1 | self.bit()? as u32;
@@ -113,24 +128,30 @@ impl Reader {
         Ok(v)
     }
 
-    fn ue(&mut self) -> Result<u32> {
+    pub(crate) fn ue(&mut self) -> Result<u32> {
         let mut zeros = 0;
         while !self.bit()? {
             zeros += 1;
             if zeros > 31 {
-                return Err(bad("an impossible number"));
+                return Err(wrong("an impossible number"));
             }
         }
         Ok(((1u64 << zeros) - 1 + self.u(zeros)? as u64) as u32)
     }
 
     /// ue(v) of at most `max`.
-    fn ue_to(&mut self, max: u32, what: &str) -> Result<u32> {
+    pub(crate) fn ue_to(&mut self, max: u32, what: &str) -> Result<u32> {
         let v = self.ue()?;
-        if v > max { Err(bad(&format!("{what} of {v}"))) } else { Ok(v) }
+        if v > max { Err(wrong(&format!("{what} of {v}"))) } else { Ok(v) }
     }
 
-    fn se(&mut self) -> Result<i32> {
+    /// se(v) from `min` to `max`.
+    pub(crate) fn se_in(&mut self, min: i32, max: i32, what: &str) -> Result<i32> {
+        let v = self.se()?;
+        if (min..=max).contains(&v) { Ok(v) } else { Err(wrong(&format!("{what} value of {v}"))) }
+    }
+
+    pub(crate) fn se(&mut self) -> Result<i32> {
         let k = self.ue()? as i64;
         Ok(if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) } as i32)
     }
@@ -261,7 +282,7 @@ impl Sps {
     }
 
     fn parse(nal: &[u8]) -> Result<Self> {
-        let r = &mut Reader::new(nal);
+        let r = &mut Reader::new(nal, 1);
         let (profile_idc, constraints, level_idc) = (r.u(8)? as u8, r.u(8)? as u8, r.u(8)? as u8);
         let id = r.ue_to(31, "an SPS id")?;
         let mut scaling = None;
@@ -434,7 +455,7 @@ pub struct Pps {
 
 impl Pps {
     fn parse(nal: &[u8], spss: &BTreeMap<u32, Sps>) -> Result<Self> {
-        let r = &mut Reader::new(nal);
+        let r = &mut Reader::new(nal, 1);
         let id = r.ue_to(255, "a PPS id")?;
         let sps = r.ue_to(31, "an SPS id")?;
         let cabac = r.bit()?;
@@ -512,7 +533,7 @@ impl Slice {
     fn parse(nal: &[u8], spss: &BTreeMap<u32, Sps>, ppss: &BTreeMap<u32, Pps>) -> Result<Self> {
         let (ref_idc, idr) = (nal[0] >> 5 & 3, nal[0] & 31 == 5);
         // Only the header is read: no need to unescape a whole slice.
-        let r = &mut Reader::new(&nal[..nal.len().min(2048)]);
+        let r = &mut Reader::new(&nal[..nal.len().min(2048)], 1);
         r.ue()?; // first_mb_in_slice
         let kind = r.ue_to(9, "a slice type")? % 5;
         if kind > 2 {

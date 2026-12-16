@@ -16,7 +16,7 @@ use ash::vk::native as std_video;
 use super::resource::{Kind, VulkanResource};
 use super::{Logical, lost_or, vkerr};
 use crate::backend::{HeapType, ResourceImpl, VideoEncoderImpl};
-use crate::{Error, Result, VideoCodec, VideoEncoderDesc};
+use crate::{Error, Result, VideoEncoderDesc};
 
 /// The device's video encode queue (a family of its own, with H.264 encode).
 pub(crate) struct VideoQueue {
@@ -145,7 +145,6 @@ pub(super) unsafe fn allocate(logical: &Logical, req: vk::MemoryRequirements, he
 
 impl VulkanVideoEncoder {
     pub fn new(logical: Arc<Logical>, desc: &VideoEncoderDesc) -> Result<Self> {
-        let VideoCodec::H264 = desc.codec;
         let vq = video(&logical)?;
         let d = &logical.device;
         let mut h264 = h264_profile();

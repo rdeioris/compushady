@@ -1004,6 +1004,11 @@ pub enum VideoCodec {
     /// H.264 (AVC), High profile, 8-bit 4:2:0. Encoded with I and P frames; decoded with any
     /// (B frames and long-term references included), but not interlaced.
     H264,
+    /// H.265 (HEVC), Main profile, 8-bit 4:2:0. Decoded only.
+    H265,
+    /// AV1, profile 0, 8-bit 4:2:0. Decoded only, without the film grain a stream may ask to
+    /// add to what is shown. Not on the Metal backend.
+    Av1,
 }
 
 /// What a video stream's headers say ([`VideoCodec::info`]).

@@ -2594,7 +2594,7 @@ pub struct CompushadyVideoInfo {
 
 #[repr(C)]
 pub struct CompushadyVideoDecoderDesc {
-    /// 0 = H.264.
+    /// 0 = H.264, 1 = H.265, 2 = AV1.
     pub codec: u32,
     pub width: u32,
     pub height: u32,
@@ -2603,14 +2603,17 @@ pub struct CompushadyVideoDecoderDesc {
 }
 
 fn video_codec(codec: u32) -> Result<cs::VideoCodec, i32> {
-    if codec != 0 {
-        return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("unknown video codec {codec}")));
-    }
-    Ok(cs::VideoCodec::H264)
+    Ok(match codec {
+        0 => cs::VideoCodec::H264,
+        1 => cs::VideoCodec::H265,
+        2 => cs::VideoCodec::Av1,
+        _ => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("unknown video codec {codec}"))),
+    })
 }
 
 /// The size and the references of a stream, from `data`, a part of it with its headers (its
-/// first access unit, say): what to create its decoder with.
+/// first access unit, say): what to create its decoder with. `codec` as in
+/// `CompushadyVideoDecoderDesc`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_video_info(codec: u32, data: *const u8, size: usize, info: *mut CompushadyVideoInfo) -> i32 {
     guard(|| {
@@ -2621,7 +2624,7 @@ pub unsafe extern "C" fn compushady_video_info(codec: u32, data: *const u8, size
     })
 }
 
-/// The access units of a whole stream (Annex B): their number goes to `*count`, and the offset
+/// The access units of a whole stream (Annex B; AV1's low overhead format): their number goes to `*count`, and the offset
 /// and size of the first `capacity` of them to `offsets` and `sizes` (NULL with `capacity` 0).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_video_access_units(codec: u32, data: *const u8, size: usize, offsets: *mut usize, sizes: *mut usize, capacity: usize, count: *mut usize) -> i32 {
@@ -2642,7 +2645,7 @@ pub unsafe extern "C" fn compushady_video_access_units(codec: u32, data: *const 
     })
 }
 
-/// An H.264 decoder into NV12 textures of `desc->width` x `desc->height` (even). UNSUPPORTED
+/// A decoder of `desc->codec` into NV12 textures of `desc->width` x `desc->height` (even). UNSUPPORTED
 /// where the device has no decoder (Vulkan needs video enabled: COMPUSHADY_VIDEO=1).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_create_video_decoder(device: *const CompushadyDevice, desc: *const CompushadyVideoDecoderDesc, decoder: *mut *mut CompushadyVideoDecoder) -> i32 {
@@ -2655,7 +2658,7 @@ pub unsafe extern "C" fn compushady_device_create_video_decoder(device: *const C
     })
 }
 
-/// Decodes the stream's next access unit (Annex B) into `picture`, an NV12 texture of the
+/// Decodes the stream's next access unit (Annex B; a temporal unit for AV1) into `picture`, an NV12 texture of the
 /// decoder's size. `order` grows from a picture to the next one shown, `key` is nonzero where
 /// decoding can start; both may be NULL.
 #[unsafe(no_mangle)]

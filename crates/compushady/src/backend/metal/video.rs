@@ -23,7 +23,7 @@ use objc2_video_toolbox::*;
 use super::Gpu;
 use super::resource::MetalResource;
 use crate::backend::{ResourceImpl, VideoEncoderImpl};
-use crate::{Error, Plane, Result, VideoCodec, VideoEncoderDesc};
+use crate::{Error, Plane, Result, VideoEncoderDesc};
 
 /// What the output callback hands to `encode`: the frame's sample, or the failure.
 type Slot = Mutex<Option<std::result::Result<CFRetained<CMSampleBuffer>, i32>>>;
@@ -73,7 +73,6 @@ fn set(session: &VTCompressionSession, key: &CFString, value: &CFType) -> i32 {
 
 impl MetalVideoEncoder {
     pub fn new(gpu: Arc<Gpu>, desc: &VideoEncoderDesc) -> Result<Self> {
-        let VideoCodec::H264 = desc.codec;
         let (w, h) = (desc.width, desc.height);
         unsafe {
             // The hardware encoder or nothing: a software fallback would not keep up.

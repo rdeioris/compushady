@@ -1146,11 +1146,11 @@ pub trait VideoEncoderImpl: Send + Sync {
 }
 
 pub trait VideoDecoderImpl: Send + Sync {
-    /// Decode `picture`, the next of `stream`, and copy the part it shows into `target` (an NV12
-    /// texture of the decoder's size, settled by the core) on the main queue; done on return.
-    /// The picture stays in its slot for the next ones. The core checked its size and number of
-    /// references.
-    fn decode(&self, stream: &crate::h264_decode::Stream, picture: &crate::h264_decode::Picture, target: &dyn ResourceImpl) -> Result<()>;
+    /// Decode the pictures of `unit`, the next of `stream`, and copy the part shown of the one it
+    /// shows into `target` (an NV12 texture of the decoder's size, settled by the core) on the
+    /// main queue; done on return. The pictures stay in their slots (0 to `max_references`) for
+    /// the next ones. The core checked the size shown and the number of references.
+    fn decode(&self, stream: &crate::video_stream::Stream, unit: &crate::video_stream::Unit, target: &dyn ResourceImpl) -> Result<()>;
 }
 
 /// What a resource is, as seen by the core (bounds checks, Python properties).

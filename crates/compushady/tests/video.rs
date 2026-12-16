@@ -133,6 +133,8 @@ fn video_encode_checks_sizes() {
         assert!(matches!(enc.encode(&wrong), Err(Error::Value(_))), "{:?}", device.backend());
         // Odd sizes are refused by the core; tiny ones by the encoder, or encoded.
         assert!(matches!(device.create_video_encoder(VideoEncoderDesc { width: 321, height: 240, ..Default::default() }), Err(Error::Value(_))));
+        // H.264 is the one codec encoded.
+        assert!(matches!(device.create_video_encoder(VideoEncoderDesc { codec: VideoCodec::H265, width: 320, height: 240, ..Default::default() }), Err(Error::Unsupported(_))));
         match device.create_video_encoder(VideoEncoderDesc { width: 16, height: 16, ..Default::default() }) {
             Ok(_) | Err(Error::Unsupported(_)) => {}
             Err(e) => panic!("{:?}: {e}", device.backend()),

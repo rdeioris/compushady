@@ -1073,7 +1073,7 @@ macro_rules! chosen {
             pub video_family: Option<u32>,
             /// The video decode family, and whether it answers result status queries (creator
             /// only).
-            pub decode_family: Option<(u32, bool)>,
+            pub decode_family: Option<crate::backend::vulkan::video_decode::DecodeFamily>,
         }
 
         impl Chosen {
@@ -1545,13 +1545,17 @@ impl VulkanDevice {
                 None
             };
             // Decoding likewise; on the encode family's queue where one family does both.
+            let decode_codecs = video_decode::CODECS.iter().filter(|(n, _)| has(n));
             let decode_family = if self.video && vulkan12 && video_decode::EXTENSIONS.iter().all(|n| has(n)) && has(ash::khr::synchronization2::NAME) {
-                video_decode::decode_family(i, self.physical).filter(|(f, _)| !self.plan.families().contains(f))
+                let codecs = decode_codecs.clone().fold(vk::VideoCodecOperationFlagsKHR::NONE, |all, (_, c)| all | *c);
+                video_decode::decode_family(i, self.physical, codecs).filter(|f| !self.plan.families().contains(&f.index))
             } else {
                 None
             };
-            let names = |wanted: bool, names: [&'static CStr; 3]| names.into_iter().chain([ash::khr::synchronization2::NAME]).filter(move |_| wanted);
-            for name in names(video_family.is_some(), video::EXTENSIONS).chain(names(decode_family.is_some(), video_decode::EXTENSIONS)) {
+            let encode = video::EXTENSIONS.into_iter().filter(|_| video_family.is_some());
+            let decode = video_decode::EXTENSIONS.into_iter().chain(decode_codecs.map(|(n, _)| *n)).filter(|_| decode_family.is_some());
+            let both = [ash::khr::synchronization2::NAME].into_iter().filter(|_| video_family.is_some() || decode_family.is_some());
+            for name in encode.chain(decode).chain(both) {
                 if !extensions.contains(&name) {
                     extensions.push(name);
                 }
@@ -1745,7 +1749,7 @@ impl VulkanDevice {
             if let Some(f) = c.video_family {
                 queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&priorities[..1]));
             }
-            if let Some((f, _)) = c.decode_family.filter(|(f, _)| Some(*f) != c.video_family) {
+            if let Some(f) = c.decode_family.map(|f| f.index).filter(|f| Some(*f) != c.video_family) {
                 queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&priorities[..1]));
             }
             let mut mutable_features = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
@@ -2086,11 +2090,12 @@ impl VulkanDevice {
                 fns: ash::khr::video_queue::Device::new(i, &device),
                 encode_fns: ash::khr::video_encode_queue::Device::new(i, &device),
             });
-            let video_decode = chosen.decode_family.map(|(f, status)| video_decode::DecodeQueue {
-                queue: device.get_device_queue(f, 0),
-                family: f,
-                lock: video.as_ref().filter(|v| v.family == f).map(|v| v.lock.clone()).unwrap_or_default(),
-                status,
+            let video_decode = chosen.decode_family.map(|f| video_decode::DecodeQueue {
+                queue: device.get_device_queue(f.index, 0),
+                family: f.index,
+                lock: video.as_ref().filter(|v| v.family == f.index).map(|v| v.lock.clone()).unwrap_or_default(),
+                status: f.status,
+                codecs: f.codecs,
                 instance_fns: ash::khr::video_queue::Instance::new(&self.instance.entry, i),
                 fns: ash::khr::video_queue::Device::new(i, &device),
                 decode_fns: ash::khr::video_decode_queue::Device::new(i, &device),

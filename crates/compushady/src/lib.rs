@@ -42,7 +42,13 @@ mod groups;
 #[cfg(any(test, all(windows, feature = "d3d12")))]
 mod h264;
 #[allow(dead_code)] // each backend reads a part of it
+mod av1_decode;
+#[allow(dead_code)]
 mod h264_decode;
+#[allow(dead_code)]
+mod h265_decode;
+#[allow(dead_code)]
+mod video_stream;
 pub mod format;
 mod raster_state;
 mod rasterizer;
@@ -1266,6 +1272,9 @@ impl Device {
         if desc.fps == 0 || desc.bitrate == 0 || desc.gop == 0 {
             return Err(Error::Value("video encoder fps, bitrate and gop must be non zero".into()));
         }
+        if desc.codec != VideoCodec::H264 {
+            return Err(Error::Unsupported(format!("{:?} encoding (H.264 only)", desc.codec)));
+        }
         let inner = self.observe(self.inner.create_video_encoder(&desc))?;
         Ok(VideoEncoder { inner, device: self.clone(), desc, frames: std::sync::Mutex::new((0, false)) })
     }
@@ -1330,17 +1339,16 @@ impl VideoEncoder {
 impl VideoCodec {
     /// What the headers in `data` say of the stream: the size and the references to create a
     /// decoder for. `data` is a part of the stream holding them, such as its first access unit
-    /// (H.264: an Annex B stream with an SPS).
+    /// (H.264 and H.265: an Annex B stream with an SPS; AV1: units with a sequence header).
     pub fn info(self, data: &[u8]) -> Result<VideoInfo> {
-        let VideoCodec::H264 = self;
-        h264_decode::stream_info(data)
+        video_stream::stream_info(self, data)
     }
 
-    /// The access units of a whole stream, each of which [`VideoDecoder::decode`] takes (H.264:
-    /// an Annex B stream).
+    /// The access units of a whole stream, each of which [`VideoDecoder::decode`] takes (H.264
+    /// and H.265: an Annex B stream; AV1: its low overhead format, as in .obu files, whose
+    /// temporal units these are).
     pub fn access_units(self, stream: &[u8]) -> Vec<&[u8]> {
-        let VideoCodec::H264 = self;
-        h264_decode::access_units(stream)
+        video_stream::access_units(self, stream)
     }
 }
 
@@ -1349,7 +1357,7 @@ impl Device {
     /// `BackendOptions::video`), D3D12 Video Decode on the D3D12 backend, the VideoToolbox
     /// hardware decoder on the Metal backend. [`VideoCodec::info`] gives a stream's size and
     /// number of references.
-    pub fn create_video_decoder(&self, desc: VideoDecoderDesc) -> Result<VideoDecoder> {
+    pub fn create_video_decoder(&self, mut desc: VideoDecoderDesc) -> Result<VideoDecoder> {
         self.alive()?;
         if desc.width == 0 || desc.height == 0 || desc.width % 2 != 0 || desc.height % 2 != 0 {
             return Err(Error::Value("video decoder size must be even and non zero".into()));
@@ -1357,8 +1365,14 @@ impl Device {
         if !(1..=h264_decode::MAX_REFERENCES as u32).contains(&desc.max_references) {
             return Err(Error::Value("a video decoder keeps from 1 to 16 references".into()));
         }
+        // What the codec has at most.
+        desc.max_references = match desc.codec {
+            VideoCodec::H264 => desc.max_references,
+            VideoCodec::H265 => desc.max_references.min(h265_decode::MAX_REFERENCES as u32),
+            VideoCodec::Av1 => av1_decode::MAX_REFERENCES as u32,
+        };
         let inner = self.observe(self.inner.create_video_decoder(&desc))?;
-        Ok(VideoDecoder { inner, device: self.clone(), desc, stream: Default::default() })
+        Ok(VideoDecoder { inner, device: self.clone(), desc, stream: std::sync::Mutex::new(video_stream::Stream::new(desc.codec)) })
     }
 }
 
@@ -1367,7 +1381,7 @@ pub struct VideoDecoder {
     inner: Arc<dyn backend::VideoDecoderImpl>,
     device: Device,
     desc: VideoDecoderDesc,
-    stream: std::sync::Mutex<h264_decode::Stream>,
+    stream: std::sync::Mutex<video_stream::Stream>,
 }
 
 impl VideoDecoder {
@@ -1375,8 +1389,9 @@ impl VideoDecoder {
         &self.desc
     }
 
-    /// Decode one access unit (H.264: Annex B, as [`VideoEncoder::encode`] returns it or
-    /// [`VideoCodec::access_units`] splits it) into `picture`, an NV12 texture of the decoder's
+    /// Decode one access unit (as [`VideoEncoder::encode`] returns it, [`VideoCodec::access_units`]
+    /// splits it, or a container holds it: H.264 and H.265 in Annex B, with start codes; AV1 a
+    /// temporal unit) into `picture`, an NV12 texture of the decoder's
     /// size, after the work submitted so far that uses it; the picture is there on return.
     /// Access units go in their stream's order from a key frame on, and pictures come in the
     /// order they are decoded, which [`VideoPicture::order`] turns into the one they are shown
@@ -1392,8 +1407,8 @@ impl VideoDecoder {
             return Err(Error::Value(format!("Expected an NV12 Texture2D of {}x{}", self.desc.width, self.desc.height)));
         }
         let mut stream = self.stream.lock().unwrap();
-        let coded = stream.picture(access_unit)?;
-        let info = coded.sps.info();
+        let unit = stream.unit(access_unit)?;
+        let info = unit.info;
         if (info.width, info.height) != (self.desc.width, self.desc.height) {
             return Err(Error::Value(format!("the video is {}x{} and its decoder {}x{}", info.width, info.height, self.desc.width, self.desc.height)));
         }
@@ -1418,9 +1433,9 @@ impl VideoDecoder {
                 state.record_write(key, stamps::MAIN, value);
             },
         )?;
-        self.device.lost.observe(self.inner.decode(&stream, &coded, picture.inner.as_ref()))?;
-        let out = VideoPicture { order: coded.order, key: coded.idr };
-        stream.decoded(coded);
+        self.device.lost.observe(self.inner.decode(&stream, &unit, picture.inner.as_ref()))?;
+        let out = VideoPicture { order: unit.order, key: unit.key };
+        stream.decoded(unit);
         Ok(out)
     }
 }

@@ -1,7 +1,7 @@
-//! H.264 decoding through VideoToolbox (a hardware `VTDecompressionSession`).
+//! H.264 and H.265 decoding through VideoToolbox (a hardware `VTDecompressionSession`).
 //!
 //! VideoToolbox keeps the references itself: it takes the parameter sets as a format description
-//! and each picture's slices as AVCC (length-prefixed NAL units), and gives an IOSurface-backed
+//! and each picture's slices as length-prefixed NAL units, and gives an IOSurface-backed
 //! 4:2:0 pixel buffer before `decode_frame` returns (no asynchronous or temporal processing is
 //! asked for). The main queue copies its two planes into the caller's NV12 texture, which is two
 //! textures here (as the encoder's).
@@ -22,7 +22,7 @@ use super::Gpu;
 use super::resource::MetalResource;
 use super::video::vt_error;
 use crate::backend::{ResourceImpl, VideoDecoderImpl};
-use crate::h264_decode::{Picture, Stream};
+use crate::video_stream::{Picture, Stream, Unit};
 use crate::{Error, Plane, Result, VideoCodec, VideoDecoderDesc};
 
 /// What the output callback hands to `decode`: the picture, or the failure.
@@ -71,10 +71,15 @@ unsafe impl Sync for MetalVideoDecoder {}
 
 impl MetalVideoDecoder {
     pub fn new(gpu: Arc<Gpu>, desc: &VideoDecoderDesc) -> Result<Self> {
-        let VideoCodec::H264 = desc.codec;
         unsafe {
-            if !VTIsHardwareDecodeSupported(kCMVideoCodecType_H264) {
-                return Err(Error::Unsupported("hardware H.264 decoding on this device (VideoToolbox)".into()));
+            // AV1 needs an M3 and a sample description of another kind.
+            let supported = match desc.codec {
+                VideoCodec::H264 => VTIsHardwareDecodeSupported(kCMVideoCodecType_H264),
+                VideoCodec::H265 => VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC),
+                VideoCodec::Av1 => false,
+            };
+            if !supported {
+                return Err(Error::Unsupported(format!("hardware {:?} decoding on this device (VideoToolbox)", desc.codec)));
             }
             let mut cache: *mut CVMetalTextureCache = std::ptr::null_mut();
             let status = CVMetalTextureCache::create(None, None, &gpu.device, None, NonNull::from(&mut cache));
@@ -86,21 +91,26 @@ impl MetalVideoDecoder {
         }
     }
 
-    /// The format description of the picture's SPS with every PPS of it.
+    /// The format description of the picture's SPS with every PPS of it (and H.265's VPS).
     unsafe fn format(stream: &Stream, p: &Picture) -> Result<CFRetained<CMFormatDescription>> {
-        let sets: Vec<&[u8]> = std::iter::once(&p.sps.nal[..]).chain(stream.pictures_of(p.sps.id).map(|s| &s.nal[..])).collect();
+        let mixed = || Error::Backend("a picture of another codec".into());
+        let sets: Vec<&[u8]> = match (stream, p) {
+            (Stream::H264(stream), Picture::H264(p)) => std::iter::once(&p.sps.nal[..]).chain(stream.pictures_of(p.sps.id).map(|s| &s.nal[..])).collect(),
+            (Stream::H265(stream), Picture::H265(p)) => {
+                let vps = stream.vps(p.sps.vps).ok_or_else(|| Error::Value("H.265 stream: no VPS".into()))?;
+                [vps, &p.sps.nal].into_iter().chain(stream.pictures_of(p.sps.id).map(|s| &s.nal[..])).collect()
+            }
+            _ => return Err(mixed()),
+        };
         let mut pointers: Vec<NonNull<u8>> = sets.iter().map(|s| NonNull::from(&s[0])).collect();
         let mut sizes: Vec<usize> = sets.iter().map(|s| s.len()).collect();
         let mut format: *const CMFormatDescription = std::ptr::null();
         unsafe {
-            let status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                None,
-                sets.len(),
-                NonNull::new_unchecked(pointers.as_mut_ptr()),
-                NonNull::new_unchecked(sizes.as_mut_ptr()),
-                4,
-                NonNull::from(&mut format),
-            );
+            let (pointers, sizes) = (NonNull::new_unchecked(pointers.as_mut_ptr()), NonNull::new_unchecked(sizes.as_mut_ptr()));
+            let status = match p {
+                Picture::H265(_) => CMVideoFormatDescriptionCreateFromHEVCParameterSets(None, sets.len(), pointers, sizes, 4, None, NonNull::from(&mut format)),
+                _ => CMVideoFormatDescriptionCreateFromH264ParameterSets(None, sets.len(), pointers, sizes, 4, NonNull::from(&mut format)),
+            };
             match NonNull::new(format as *mut CMFormatDescription) {
                 Some(f) if status == 0 => Ok(CFRetained::from_raw(f)),
                 _ => Err(vt_error("unable to read the video's parameter sets", status)),
@@ -110,14 +120,19 @@ impl MetalVideoDecoder {
 
     /// The session for `p`, kept where it takes the picture's parameter sets.
     unsafe fn prepare(&self, current: &mut Option<Session>, stream: &Stream, p: &Picture) -> Result<()> {
-        let holds = (stream.version(), p.sps.id);
+        let (id, full_range) = match p {
+            Picture::H264(p) => (p.sps.id, p.sps.full_range),
+            Picture::H265(p) => (p.sps.id, p.sps.full_range),
+            Picture::Av1(_) => (0, false),
+        };
+        let holds = (stream.version(), id);
         if current.as_ref().is_some_and(|s| s.holds == holds) {
             return Ok(());
         }
         unsafe {
             let format = Self::format(stream, p)?;
             if let Some(s) = current.as_mut()
-                && s.full_range == p.sps.full_range
+                && s.full_range == full_range
                 && s.session.can_accept_format_description(&format)
             {
                 (s.format, s.holds) = (format, holds);
@@ -127,7 +142,7 @@ impl MetalVideoDecoder {
             // The hardware decoder or nothing.
             let spec = CFDictionary::<CFString, CFType>::from_slices(&[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder], &[CFBoolean::new(true).as_ref()]);
             // NV12 Metal can read, of the stream's own range: any other converts the samples.
-            let kind = if p.sps.full_range { kCVPixelFormatType_420YpCbCr8BiPlanarFullRange } else { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange };
+            let kind = if full_range { kCVPixelFormatType_420YpCbCr8BiPlanarFullRange } else { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange };
             let kind = CFNumber::new_i32(kind as i32);
             let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
             let attributes = CFDictionary::<CFString, CFType>::from_slices(
@@ -139,20 +154,25 @@ impl MetalVideoDecoder {
             let status = VTDecompressionSession::create(None, &format, Some(spec.as_opaque()), Some(attributes.as_opaque()), &callback, NonNull::from(&mut session));
             let session = match NonNull::new(session) {
                 Some(s) if status == 0 => CFRetained::from_raw(s),
-                _ => return Err(Error::Unsupported(format!("a {}x{} hardware H.264 decoder (VideoToolbox status {status})", self.desc.width, self.desc.height))),
+                _ => return Err(Error::Unsupported(format!("a {}x{} hardware {:?} decoder (VideoToolbox status {status})", self.desc.width, self.desc.height, self.desc.codec))),
             };
-            *current = Some(Session { session, format, holds, full_range: p.sps.full_range });
+            *current = Some(Session { session, format, holds, full_range });
         }
         Ok(())
     }
 
     /// The picture's slices as VideoToolbox takes them.
     unsafe fn sample(format: &CMFormatDescription, p: &Picture) -> Result<CFRetained<CMSampleBuffer>> {
+        let (data, slices) = match p {
+            Picture::H264(p) => (&p.data, &p.slices),
+            Picture::H265(p) => (&p.data, &p.slices),
+            Picture::Av1(_) => return Err(Error::Unsupported("AV1 decoding (VideoToolbox)".into())),
+        };
         // Each start code (3 bytes) makes room for a length (4 bytes).
-        let mut avcc = Vec::with_capacity(p.data.len() + p.slices.len());
-        let ends = p.slices[1..].iter().copied().chain([p.data.len() as u32]);
-        for (start, end) in p.slices.iter().zip(ends) {
-            let nal = &p.data[*start as usize + 3..end as usize];
+        let mut avcc = Vec::with_capacity(data.len() + slices.len());
+        let ends = slices[1..].iter().copied().chain([data.len() as u32]);
+        for (start, end) in slices.iter().zip(ends) {
+            let nal = &data[*start as usize + 3..end as usize];
             avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             avcc.extend_from_slice(nal);
         }
@@ -189,7 +209,7 @@ impl MetalVideoDecoder {
     }
 
     /// Copy the part of `pixels` shown into the NV12 texture's planes and wait for it.
-    unsafe fn copy_out(&self, p: &Picture, pixels: &CVPixelBuffer, dst: &MetalResource) -> Result<()> {
+    unsafe fn copy_out(&self, unit: &Unit, pixels: &CVPixelBuffer, dst: &MetalResource) -> Result<()> {
         let (dy, duv) = (dst.plane_texture(Plane::Y), dst.plane_texture(Plane::Uv));
         let (Some(dy), Some(duv)) = (dy, duv) else {
             return Err(Error::Value("Expected an NV12 Texture".into()));
@@ -197,7 +217,7 @@ impl MetalVideoDecoder {
         let (w, h) = (self.desc.width as usize, self.desc.height as usize);
         let (pw, ph) = (CVPixelBufferGetWidth(pixels), CVPixelBufferGetHeight(pixels));
         // VideoToolbox crops the picture itself, or gives all of the coded one.
-        let (x, y) = if (pw, ph) == (w, h) { (0, 0) } else { (p.sps.crop[0] as usize, p.sps.crop[2] as usize) };
+        let (x, y) = if (pw, ph) == (w, h) { (0, 0) } else { (unit.origin.0 as usize, unit.origin.1 as usize) };
         if pw < x + w || ph < y + h {
             return Err(Error::Backend(format!("VideoToolbox gave a picture of {pw}x{ph} for one of {w}x{h}")));
         }
@@ -245,8 +265,10 @@ impl MetalVideoDecoder {
 }
 
 impl VideoDecoderImpl for MetalVideoDecoder {
-    fn decode(&self, stream: &Stream, p: &Picture, target: &dyn ResourceImpl) -> Result<()> {
+    fn decode(&self, stream: &Stream, unit: &Unit, target: &dyn ResourceImpl) -> Result<()> {
         let dst = target.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Texture object".into()))?;
+        // One picture an access unit, for these codecs.
+        let [p] = &unit.pictures[..] else { return Err(Error::Backend("not one picture".into())) };
         let mut current = self.session.lock().unwrap();
         unsafe {
             self.prepare(&mut current, stream, p)?;
@@ -262,7 +284,7 @@ impl VideoDecoderImpl for MetalVideoDecoder {
                 Some(Err(status)) => return Err(vt_error("the video picture failed to decode", status)),
                 None => return Err(Error::Backend("VideoToolbox dropped the video picture".into())),
             };
-            self.copy_out(p, &pixels, dst)
+            self.copy_out(unit, &pixels, dst)
         }
     }
 }
