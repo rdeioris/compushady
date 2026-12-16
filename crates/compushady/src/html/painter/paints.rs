@@ -94,7 +94,8 @@ pub(crate) fn gradient(gradient: &Gradient, to_page: Affine) -> Option<GradientP
     ];
     let mut last = f32::NEG_INFINITY;
     for (i, stop) in gradient.stops.iter().enumerate() {
-        // CSS: a stop before the previous one is moved to it.
+        // CSS: a stop before the previous one is moved to it. Offsets outside 0..1 and offsets
+        // going down are drawn as CSS says; the CPU reference paints the first stop flat.
         last = last.max(stop.offset);
         let [r, g, b, a] = colour(i).components;
         record.extend_from_slice(&[last, 0.0, 0.0, 0.0, r * a, g * a, b * a, a]);
@@ -191,6 +192,31 @@ pub(crate) mod tests {
         let r = record(&g, Affine::IDENTITY);
         near(sample(&r, [0.0, 1.0]), [0.75, 0.0, 0.25, 1.0]);
         near(sample(&r, [-1.0, 0.0]), [0.5, 0.0, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn stops_outside_zero_to_one_or_going_down_follow_css() {
+        let line = |stops: [(f32, Color); 2]| {
+            Gradient::new_linear((0.0, 0.0), (100.0, 0.0)).with_stops(stops)
+        };
+        // [red@0, blue@1.5]: at x = 50, t = 0.5 is a third of the way; at x = 100, two thirds.
+        let r = record(&line([(0.0, RED), (1.5, BLUE)]), Affine::IDENTITY);
+        near(sample(&r, [50.0, 0.0]), [2.0 / 3.0, 0.0, 1.0 / 3.0, 1.0]);
+        near(sample(&r, [100.0, 0.0]), [1.0 / 3.0, 0.0, 2.0 / 3.0, 1.0]);
+        // [red@0, green@0.6, blue@0.4]: blue is moved to 0.6, so it starts there.
+        let green = Color::from_rgb8(0, 255, 0);
+        let g = Gradient::new_linear((0.0, 0.0), (100.0, 0.0)).with_stops([
+            (0.0, RED),
+            (0.6, green),
+            (0.4, BLUE),
+        ]);
+        let r = record(&g, Affine::IDENTITY);
+        near(sample(&r, [30.0, 0.0]), [0.5, 0.5, 0.0, 1.0]);
+        // Just before 0.6 the ramp is still green, from 0.6 on it is blue (x = 60 itself is
+        // the float edge of two stops at one offset).
+        near(sample(&r, [59.0, 0.0]), [0.0166667, 0.983333, 0.0, 1.0]);
+        near(sample(&r, [61.0, 0.0]), [0.0, 0.0, 1.0, 1.0]);
+        near(sample(&r, [90.0, 0.0]), [0.0, 0.0, 1.0, 1.0]);
     }
 
     #[test]
