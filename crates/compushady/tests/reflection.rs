@@ -197,7 +197,8 @@ fn blobs_that_are_not_reflected() {
 }
 
 /// The push constants packed from the reflection reach the shader, and a pipeline given fewer
-/// resources than its shader reads is refused, for sources and for the blobs of each device.
+/// resources than its shader reads is refused, for sources and for the blobs that are reflected
+/// (SPIR-V and DXIL).
 #[test]
 fn packed_push_constants_and_missing_resources() {
     let dxc = shaders::dxc::available();
@@ -251,7 +252,10 @@ fn packed_push_constants_and_missing_resources() {
             for (cbv, srv, uav, missing) in cases {
                 let desc = || ComputeDesc { cbv, srv, uav, push_size: push.size, ..Default::default() };
                 refused(device.create_compute(&shader, desc()), missing, "source");
-                refused(device.create_compute(&*blob, desc()), missing, "blob");
+                // MSL text has no reflection: what it reads is not known.
+                if target != ShaderBinaryType::Msl {
+                    refused(device.create_compute(&*blob, desc()), missing, "blob");
+                }
             }
             // The blob with everything still works.
             let compute = device.create_compute(&*blob, ComputeDesc { cbv: &[&params], srv: &[&input], uav: &[&output, &extra], push_size: push.size, ..Default::default() }).expect(&what);

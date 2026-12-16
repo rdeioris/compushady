@@ -1052,6 +1052,7 @@ compute.dispatch(32, 32, 1, shader.pack_push(tint=(1, 0.5, 0.5, 1), frame=7))
   `uint3`, `float4[2]`) whatever the source language.
 * A pipeline given fewer resources than its shader reads is refused with a `ValueError` that
   names them, for example `no resource for u0 ('target'): the shader reads it but none is bound`.
+  Not one made from MSL bytes, which are not reflected.
 
 What can be reflected:
 
