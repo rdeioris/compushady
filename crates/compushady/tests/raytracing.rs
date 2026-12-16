@@ -77,7 +77,7 @@ fn ray_query_hits() {
         eprintln!("DXC not available, skipping");
         return;
     }
-    for backend in BackendKind::available() {
+    for backend in BackendKind::for_tests() {
         let Ok(device) = Device::best(backend) else { continue };
         if !device.capabilities().raytracing {
             eprintln!("{}: no ray tracing, skipping", backend.name());
@@ -145,7 +145,7 @@ fn ray_tracing_pipeline() {
         eprintln!("DXC not available, skipping");
         return;
     }
-    for backend in BackendKind::available() {
+    for backend in BackendKind::for_tests() {
         let Ok(device) = Device::best(backend) else { continue };
         if !device.capabilities().raytracing_pipeline {
             eprintln!("{}: no ray tracing pipelines, skipping", backend.name());
@@ -221,7 +221,7 @@ fn callable_shaders() {
     if !shaders::dxc::available() {
         return;
     }
-    for backend in BackendKind::available() {
+    for backend in BackendKind::for_tests() {
         let Ok(device) = Device::best(backend) else { continue };
         if !device.capabilities().raytracing_pipeline {
             continue;
@@ -308,7 +308,7 @@ fn procedural_hit_groups() {
     if !shaders::dxc::available() {
         return;
     }
-    for backend in BackendKind::available() {
+    for backend in BackendKind::for_tests() {
         let Ok(device) = Device::best(backend) else { continue };
         if !device.capabilities().raytracing_pipeline {
             continue;
@@ -365,7 +365,7 @@ fn library_compile_options() {
         return;
     }
     let options = shaders::CompileOptions::default().define("SCALE", "10").includes(shaders::IncludeMap::new([("params.hlsl", "struct Params { float value; };\n")]));
-    // Spec §6: tests that dispatch honour COMPUSHADY_TEST_BACKEND (the older tests here don't).
+    // Spec §6: tests that dispatch honour COMPUSHADY_TEST_BACKEND.
     let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
     let debug = std::env::var("COMPUSHADY_TEST_DEBUG").is_ok_and(|v| v == "1");
     for backend in BackendKind::available().into_iter().filter(|b| only.is_none_or(|o| o == *b)) {

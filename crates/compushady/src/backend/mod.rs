@@ -84,6 +84,15 @@ impl BackendKind {
         v
     }
 
+    /// The available backends the tests may open: only `COMPUSHADY_TEST_BACKEND`'s when it names
+    /// one (so a test run can keep away from a GPU, for instance with
+    /// `COMPUSHADY_TEST_BACKEND=d3d12 COMPUSHADY_D3D12_WARP=1`).
+    #[doc(hidden)]
+    pub fn for_tests() -> Vec<BackendKind> {
+        let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| Self::from_name(&b));
+        Self::available().into_iter().filter(|b| only.is_none_or(|o| o == *b)).collect()
+    }
+
     /// The platform's preferred backend among the available ones.
     pub fn platform_default() -> BackendKind {
         let available = Self::available();

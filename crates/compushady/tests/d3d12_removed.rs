@@ -22,7 +22,7 @@ fn works(device: &Device) {
 #[test]
 fn a_removed_device_is_replaced() {
     for round in 0..3 {
-        let Ok(device) = Device::best(BackendKind::D3D12) else {
+        let Some(device) = BackendKind::for_tests().contains(&BackendKind::D3D12).then(|| Device::best(BackendKind::D3D12).ok()).flatten() else {
             println!("skipped: no D3D12");
             return;
         };

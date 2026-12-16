@@ -164,7 +164,9 @@ fn run(app: &mut App, device: &Device) {
 fn kms() {
     use compushady::raw_window_handle::{DrmDisplayHandle, DrmWindowHandle, RawDisplayHandle, RawWindowHandle};
     if std::env::var("COMPUSHADY_TEST_KMS").is_ok_and(|v| v == "1") {
-        let Ok(device) = Device::best(BackendKind::Vulkan) else { return println!("kms: skipped, no vulkan device") };
+        let Some(device) = BackendKind::for_tests().contains(&BackendKind::Vulkan).then(|| Device::best(BackendKind::Vulkan).ok()).flatten() else {
+            return println!("kms: skipped, no vulkan device");
+        };
         let (display, window) = (RawDisplayHandle::Drm(DrmDisplayHandle::new(-1)), RawWindowHandle::Drm(DrmWindowHandle::new(0)));
         let pairs = unsafe { device.surface_formats(display, window) }.unwrap();
         println!("kms: surface formats {pairs:?}");

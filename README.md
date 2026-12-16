@@ -2601,6 +2601,7 @@ the buffer otherwise (vertices, indices, indirect arguments, copies) stays allow
 | `COMPUSHADY_PIPELINE_CACHE` | `1` keeps the driver pipeline caches (Vulkan, D3D12) on disk for every device |
 | `COMPUSHADY_D3D12_SDK` | folder with the [Agility SDK](#shader-execution-reordering-on-d3d12)'s `D3D12Core.dll` (and optionally WARP's `d3d10warp.dll`): every D3D12 device is created on that runtime (Shader Model 6.9) |
 | `COMPUSHADY_D3D12_WARP` | `1` makes D3D12 list only WARP, the software adapter (no GPU is probed or opened) |
+| `COMPUSHADY_TEST_BACKEND` | (Rust tests) the only backend the tests open (`d3d12`, `vulkan`, `metal`, `wgpu`); with `d3d12`, `COMPUSHADY_D3D12_WARP=1` keeps them on the CPU |
 | `COMPUSHADY_TEST_DEBUG` | (Rust tests) `1` runs the tests on debug devices, with the validation layers (on Vulkan, synchronization validation included) |
 
 ## Building from source

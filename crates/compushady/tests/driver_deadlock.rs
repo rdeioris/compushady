@@ -63,7 +63,7 @@ fn stress(round: impl Fn(usize) + Send + Sync + 'static) {
 }
 
 fn has(backends: &[BackendKind]) -> bool {
-    let available = BackendKind::available();
+    let available = BackendKind::for_tests();
     let all = backends.iter().all(|b| available.contains(b));
     if !all {
         println!("skipped: needs {backends:?}");

@@ -4,7 +4,7 @@
 use compushady::*;
 
 fn discovered(kind: BackendKind) -> Vec<Device> {
-    if !BackendKind::available().contains(&kind) {
+    if !BackendKind::for_tests().contains(&kind) {
         return Vec::new();
     }
     Device::discover(kind).unwrap_or_default()
@@ -66,7 +66,7 @@ fn d3d12_luid_is_the_adapter_luid() {
 /// neither pays the driver's first load for the other.
 #[test]
 fn open_one_adapter() {
-    for kind in BackendKind::available() {
+    for kind in BackendKind::for_tests() {
         let all = discovered(kind);
         for (index, d) in all.iter().enumerate() {
             let info = d.info();
