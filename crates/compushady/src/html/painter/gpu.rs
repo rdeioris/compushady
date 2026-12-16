@@ -140,7 +140,7 @@ fn vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32
     let i = instance_at(index);
     // Room for the stroke and for one pixel of anti-aliasing; masks are exact.
     var grow = i.misc.z * 0.5 + 1.0 / max(scale_of(i), 0.000001);
-    if (i.misc.w > 1.5) { grow = 0.0; }
+    if (i.misc.w > 1.5 && i.misc.w < 2.5) { grow = 0.0; }
     let local = mix(i.rect.xy - vec2<f32>(grow), i.rect.zw + vec2<f32>(grow), corners[vertex]);
     let page = vec2<f32>(i.lin.x * local.x + i.lin.z * local.y + i.misc.x, i.lin.y * local.x + i.lin.w * local.y + i.misc.y);
     let p = page + push.origin;
@@ -228,12 +228,50 @@ fn paint_at(at: u32, page: vec2<f32>) -> vec4<f32> {
     return gradient_at(at, more.z, more.w, p);
 }
 
+// vello's approximation of the error function.
+fn erf7(v: f32) -> f32 {
+    let x = clamp(v, -10.0, 10.0) * 1.1283791671;
+    let xx = x * x;
+    let y = x + (0.24295 + (0.03395 + 0.0104 * xx) * xx) * (x * xx);
+    return y / sqrt(1.0 + y * y);
+}
+
+fn shape_coverage(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>, scale: f32) -> f32 {
+    let centre = (rect.xy + rect.zw) * 0.5;
+    return clamp(0.5 - rounded(p - centre, (rect.zw - rect.xy) * 0.5, radii) * scale, 0.0, 1.0);
+}
+
+// A box shadow record (see shadows.rs); mode 0: outside the box, 1: everywhere, 2: inside.
+fn shadow_coverage(at: u32, mode: f32, p: vec2<f32>, scale: f32) -> f32 {
+    let rect = record(at);
+    let a = record(at + 2u);
+    let b = record(at + 3u);
+    var shadow = 0.0;
+    if (b.w > 0.0) {
+        let q = abs(p - (rect.xy + rect.zw) * 0.5) - a.xy * 0.5 + vec2<f32>(a.w);
+        let o = max(q, vec2<f32>(0.0));
+        // The p-norm, by its larger part: `pow` of a small base underflows.
+        let big = max(o.x, o.y);
+        var d = min(max(q.x, q.y), 0.0) - a.w;
+        if (big > 0.0) { d = d + big * pow(1.0 + pow(min(o.x, o.y) / big, a.z), 1.0 / a.z); }
+        shadow = b.x * (erf7(b.y * (b.z + d)) - erf7(b.y * d));
+    } else {
+        shadow = shape_coverage(p, rect, record(at + 1u), scale);
+    }
+    let inside = shape_coverage(p, record(at + 4u), record(at + 5u), scale);
+    if (mode > 1.5) { return (1.0 - shadow) * inside; }
+    if (mode > 0.5) { return shadow; }
+    return shadow * (1.0 - inside);
+}
+
 @fragment
 fn ps(in: Varyings) -> @location(0) vec4<f32> {
     let i = instance_at(in.index);
     let page = in.position.xy - push.origin;
     var coverage = 1.0;
-    if (i.misc.w > 1.5) {
+    if (i.misc.w > 2.5) {
+        coverage = shadow_coverage(u32(i.refs.z), i.mask.x, in.local, scale_of(i));
+    } else if (i.misc.w > 1.5) {
         let texel = vec2<i32>(floor(page - i.rect.xy) + i.mask.xy);
         coverage = mask_coverage(texel, i.mask.z);
     } else {

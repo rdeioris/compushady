@@ -45,7 +45,7 @@
 //!
 //! - opacity and blend modes (layers): ignored, so a panel with `opacity: 0.5` is drawn
 //!   opaque (translucent colours such as `rgba()` are drawn translucent);
-//! - box shadows, images, CSS filters and backdrop filters, mask layers: not drawn;
+//! - images, CSS filters and backdrop filters, mask layers: not drawn;
 //! - stroked text: filled;
 //! - synthetic bold (a bold weight the font does not have): drawn regular.
 

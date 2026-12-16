@@ -5,6 +5,7 @@ pub(crate) mod gpu;
 pub(crate) mod masks;
 pub(crate) mod paints;
 pub(crate) mod scene;
+pub(crate) mod shadows;
 
 /// Floats per instance (eight `vec4<f32>` in the shader).
 pub(crate) const INSTANCE_FLOATS: usize = 32;
@@ -15,6 +16,8 @@ pub(crate) const KIND_FILL: f32 = 0.0;
 pub(crate) const KIND_STROKE: f32 = 1.0;
 /// Coverage read from the mask atlas.
 pub(crate) const KIND_MASK: f32 = 2.0;
+/// A CSS box shadow: a blurred rounded rectangle in closed form.
+pub(crate) const KIND_SHADOW: f32 = 3.0;
 
 /// One drawn primitive. The layout is the `Instance` struct of the page shader.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,7 +113,6 @@ impl Scene {
 pub(crate) enum Unsupported {
     Layer,
     Image,
-    Shadow,
     Filter,
     MaskLayer,
     GlyphStroke,
@@ -121,10 +123,9 @@ pub(crate) enum Unsupported {
 
 impl Unsupported {
     #[cfg(test)]
-    pub(crate) const ALL: [Unsupported; 8] = [
+    pub(crate) const ALL: [Unsupported; 7] = [
         Unsupported::Layer,
         Unsupported::Image,
-        Unsupported::Shadow,
         Unsupported::Filter,
         Unsupported::MaskLayer,
         Unsupported::GlyphStroke,

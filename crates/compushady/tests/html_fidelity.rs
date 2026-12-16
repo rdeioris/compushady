@@ -263,6 +263,21 @@ fn gradients() {
     );
 }
 
+#[test]
+fn shadows() {
+    compare(
+        "shadows",
+        "<div style='left:20px;top:20px;width:80px;height:50px;background:#e8e8e8;border-radius:8px;box-shadow:0 4px 12px rgba(0,0,0,0.8)'></div>\
+         <div style='left:140px;top:20px;width:80px;height:50px;background:rgba(64,192,255,0.4);box-shadow:6px 6px 10px 2px #ffd040'></div>\
+         <div style='left:20px;top:110px;width:80px;height:50px;background:#40c060;border-radius:12px;box-shadow:inset 0 0 14px #000'></div>\
+         <div style='left:140px;top:110px;width:80px;height:50px;background:#203040;border-radius:10px;box-shadow:0 0 0 4px #e04040, inset 3px 3px 0 #fff'></div>",
+        1.0,
+        56,
+        0.4,
+        80,
+    );
+}
+
 /// `count` opaque 8 x 8 boxes from `first` on, 25 to a row, each its own colour: one fill
 /// instance each. Mirrored by the headless `the_growth_document_crosses_256_instances`.
 fn boxes(first: usize, count: usize) -> String {

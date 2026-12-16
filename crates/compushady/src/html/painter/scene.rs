@@ -12,7 +12,9 @@ use peniko::{BlendMode, Color, Compose, Fill, FontData, StyleRef};
 
 use super::masks::{self, Entry, Key, MaskCache};
 use super::paints::{self, GradientPaint};
-use super::{Instance, KIND_FILL, KIND_MASK, KIND_STROKE, Scene, Unsupported, Warned};
+use super::{
+    Instance, KIND_FILL, KIND_MASK, KIND_SHADOW, KIND_STROKE, Scene, Unsupported, Warned, shadows,
+};
 use crate::html::Page;
 
 /// Masks wider or taller than this are not made (they would not fit any atlas).
@@ -630,15 +632,34 @@ impl PaintScene for SceneBuilder<'_> {
 
     fn draw_box_shadow(
         &mut self,
-        _transform: Affine,
-        _box_shape: &NonUniformRoundedRect,
-        _offset: Vec2,
-        _spread: f64,
-        _std_dev: f64,
-        _color: Color,
-        _kind: BoxShadowKind,
+        transform: Affine,
+        box_shape: &NonUniformRoundedRect,
+        offset: Vec2,
+        spread: f64,
+        std_dev: f64,
+        color: Color,
+        kind: BoxShadowKind,
     ) {
-        self.warned.once(Unsupported::Shadow);
+        let Some(shadow) = shadows::shadow(box_shape, offset, spread, std_dev, kind) else {
+            return;
+        };
+        let Some(painted) = self.paint(PaintRef::Solid(color), 1.0, transform) else {
+            return;
+        };
+        let extra = self.scene.record(&shadow.record);
+        self.push(Instance {
+            rect: shadow.quad,
+            radii: [0.0; 4],
+            transform: coeffs(transform),
+            stroke: 0.0,
+            kind: KIND_SHADOW,
+            color: painted.color,
+            clip: [0.0; 4],
+            mask: [shadow.mode, 0.0, 0.0, 0.0],
+            paint: 0.0,
+            clips: 0.0,
+            extra,
+        });
     }
 }
 
