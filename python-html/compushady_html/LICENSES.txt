@@ -1,0 +1,25 @@
+The native library in lib/ is compushady (MIT, see LICENSE) with HTML pages. These are drawn
+through Blitz (https://github.com/DioxusLabs/blitz, MIT or Apache-2.0) and the crates it uses,
+which are under MIT, Apache-2.0, 0BSD, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, BSL-1.0, IJG,
+Unicode-3.0 or Unlicense (many of them as one of several licences to choose from), except:
+
+Mozilla Public License 2.0 (https://mozilla.org/MPL/2.0/). Unmodified; the source code of each
+version is at https://crates.io/crates/<name>/<version>.
+
+    app_units 0.7.8
+    cssparser 0.38.0
+    cssparser-macros 0.7.1
+    dtoa-short 0.3.5
+    selectors 0.43.0
+    stylo 0.25.0
+    stylo_atoms 0.25.0
+    stylo_derive 0.25.0
+    stylo_dom 0.25.0
+    stylo_static_prefs 0.25.0
+    stylo_traits 0.25.0
+    to_shmem 0.8.0
+    to_shmem_derive 0.3.0
+    uluru 3.1.0
+
+The exact versions of every crate are in Cargo.lock of the compushady release of the same
+version: https://github.com/rdeioris/compushady

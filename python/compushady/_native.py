@@ -14,6 +14,7 @@ import types
 import platform
 import struct as _struct
 import sys
+import warnings
 
 __all__ = [
     "Backend",
@@ -47,11 +48,39 @@ def _library_name():
     return "libcompushady_native.so"
 
 
+def _version_in(directory):
+    """What setup.py wrote next to a packaged library; None in a source checkout."""
+    try:
+        with open(os.path.join(directory, "VERSION")) as f:
+            return f.read().strip()
+    except (IOError, OSError):
+        return None
+
+
+def _html_library(name):
+    """The library of the compushady-html package (this one, with HTML pages added), or None."""
+    version = _version_in(lib_dir)
+    if version is None:
+        return None
+    try:
+        import compushady_html
+    except ImportError:
+        return None
+    other = _version_in(compushady_html.lib_dir)
+    if other != version:
+        warnings.warn("compushady-html {0} is not for compushady {1} and is not used: pip install compushady[html]".format(other, version))
+        return None
+    return os.path.join(compushady_html.lib_dir, name)
+
+
 def _load():
     name = _library_name()
     candidates = []
     if os.environ.get("COMPUSHADY_NATIVE_LIB"):
         candidates.append(os.environ["COMPUSHADY_NATIVE_LIB"])
+    html = _html_library(name)
+    if html:
+        candidates.append(html)
     candidates.append(os.path.join(lib_dir, name))
     # source checkouts: the cargo build output
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
