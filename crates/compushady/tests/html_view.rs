@@ -467,3 +467,76 @@ fn images_stay_in_the_atlas_and_survive_invalidate() {
         clean(&device);
     }
 }
+
+/// One repaint, three targets: the second and third draws reuse the groups. White at 0.5 over
+/// black is 128 encoded; blended linearly it is 0.5, which sRGB stores as 188; on the float
+/// target it is 0.5 x 2. After `invalidate` the groups are drawn again.
+#[test]
+fn groups_are_kept_between_repaints_on_every_kind_of_target() {
+    for device in devices() {
+        let mut view = HtmlView::new(
+            &device,
+            HtmlDesc {
+                width: 64,
+                height: 32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        view.load_html(
+            "<style>body{margin:0}div{position:absolute}</style>\
+             <div style='left:0;top:0;width:64px;height:32px;opacity:0.5'>\
+             <div style='left:0;top:0;width:40px;height:32px;background:#fff'></div>\
+             <div style='left:24px;top:0;width:40px;height:32px;background:#fff'></div></div>",
+        );
+        view.update(Duration::ZERO);
+        let clear = Some([0.0, 0.0, 0.0, 1.0]);
+        for (format, expected) in [
+            (Format::R8G8B8A8_UNORM, 128u8),
+            (Format::R8G8B8A8_UNORM_SRGB, 188),
+        ] {
+            let Some(texture) = target_format(&device, 64, 32, format) else {
+                continue;
+            };
+            let desc = DrawDesc {
+                clear,
+                ..Default::default()
+            };
+            view.render_to(&texture, desc).unwrap();
+            let image = read(&device, &texture);
+            for x in [10, 32, 54] {
+                let p = pixel(&image, 64, x, 16);
+                assert!(
+                    near(p, [expected, expected, expected, 255], 1),
+                    "{:?} {format:?}: {p:?}",
+                    device.backend()
+                );
+            }
+        }
+        if let Some(texture) = target_format(&device, 64, 32, Format::R16G16B16A16_FLOAT) {
+            let desc = DrawDesc {
+                clear,
+                white_scale: 2.0,
+                ..Default::default()
+            };
+            view.render_to(&texture, desc).unwrap();
+            let bytes = read_bytes(&device, &texture, 8);
+            for x in [10usize, 32, 54] {
+                let at = (16 * 64 + x) * 8;
+                let red = half([bytes[at], bytes[at + 1]]);
+                assert!((red - 1.0).abs() < 0.01, "{red}");
+            }
+        }
+        view.invalidate();
+        let texture = target(&device, 64, 32);
+        let desc = DrawDesc {
+            clear,
+            ..Default::default()
+        };
+        view.render_to(&texture, desc).unwrap();
+        let image = read(&device, &texture);
+        let p = pixel(&image, 64, 32, 16);
+        assert!(near(p, [128, 128, 128, 255], 1), "{:?} invalidated: {p:?}", device.backend());
+        clean(&device);
+    }
+}

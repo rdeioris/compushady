@@ -327,6 +327,23 @@ fn shadows() {
     );
 }
 
+#[test]
+fn opacity() {
+    compare(
+        "opacity",
+        "<div style='left:10px;top:10px;width:110px;height:70px;opacity:0.5'>\
+           <div style='left:0;top:0;width:70px;height:70px;background:#e04040'></div>\
+           <div style='left:40px;top:20px;width:70px;height:50px;background:#40c0ff'></div></div>\
+         <div style='left:130px;top:10px;width:110px;height:70px;opacity:0.7;background:#203040'>\
+           <div style='left:10px;top:10px;width:90px;height:50px;opacity:0.5;background:#ffd040;color:#fff'>Nested</div></div>\
+         <div style='left:10px;top:100px;width:230px;height:40px;opacity:0.8;color:#fff;font-size:24px'>Altitude 10400</div>",
+        1.0,
+        8,
+        0.2,
+        0,
+    );
+}
+
 /// `count` opaque 8 x 8 boxes from `first` on, 25 to a row, each its own colour: one fill
 /// instance each. Mirrored by the headless `the_growth_document_crosses_256_instances`.
 fn boxes(first: usize, count: usize) -> String {

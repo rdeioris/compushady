@@ -13,8 +13,8 @@ use peniko::{BlendMode, Color, Compose, Fill, FontData, StyleRef};
 use super::masks::{self, Entry, Key};
 use super::paints::{self, GradientPaint};
 use super::{
-    Caches, Instance, KIND_FILL, KIND_MASK, KIND_SHADOW, KIND_STROKE, Scene, Unsupported, Warned,
-    shadows,
+    Caches, INSTANCE_FLOATS, Instance, KIND_FILL, KIND_LAYER, KIND_MASK, KIND_SHADOW, KIND_STROKE,
+    Scene, Surface, Unsupported, Warned, shadows,
 };
 use crate::html::Page;
 
@@ -27,6 +27,8 @@ struct Clip {
     rect: [f32; 4],
     /// The innermost of its clip records (see `Scene::record`), 0 for none.
     chain: f32,
+    /// What the groups that could not be isolated fade their contents by.
+    alpha: f32,
 }
 
 /// What colours an instance: a premultiplied colour, times a record's when there is one.
@@ -36,11 +38,28 @@ struct Painted {
     paint: f32,
 }
 
+/// A surface being painted: the page, or an opacity group inside it.
+#[derive(Default)]
+struct Open {
+    instances: Vec<f32>,
+    /// The whole page pixels the group covers.
+    bounds: [i32; 4],
+    /// Its place in the layer atlas.
+    place: [i32; 2],
+    alpha: f32,
+}
+
 struct SceneBuilder<'a> {
     caches: &'a mut Caches,
     warned: &'a mut Warned,
     scene: &'a mut Scene,
     clips: Vec<Clip>,
+    /// The surfaces being painted: the page, then the groups open inside it.
+    open: Vec<Open>,
+    /// Finished groups: depth, origin, instances.
+    done: Vec<(u32, [i32; 2], Vec<f32>)>,
+    /// For each pushed layer, whether it is a group.
+    stack: Vec<bool>,
 }
 
 /// Paints `page` into `scene`.
@@ -54,14 +73,39 @@ pub(crate) fn build(
     let whole = Clip {
         rect: [0.0, 0.0, desc.width as f32, desc.height as f32],
         chain: 0.0,
+        alpha: 1.0,
     };
+    for layers in &mut caches.layers {
+        layers.begin_build();
+    }
     let mut builder = SceneBuilder {
         caches,
         warned,
         scene,
         clips: vec![whole],
+        open: vec![Open::default()],
+        done: Vec::new(),
+        stack: Vec::new(),
     };
     page.paint(&mut builder);
+    let SceneBuilder {
+        mut open,
+        mut done,
+        scene,
+        ..
+    } = builder;
+    done.sort_by_key(|(depth, ..)| std::cmp::Reverse(*depth));
+    let page = open.drain(..).next().expect("the page");
+    done.push((0, [0, 0], page.instances));
+    for (depth, origin, instances) in done {
+        scene.surfaces.push(Surface {
+            first: scene.count(),
+            count: (instances.len() / INSTANCE_FLOATS) as u32,
+            depth,
+            origin,
+        });
+        scene.instances.extend_from_slice(&instances);
+    }
 }
 
 fn coeffs(transform: Affine) -> [f32; 6] {
@@ -183,6 +227,7 @@ impl SceneBuilder<'_> {
 
     /// `to_page` takes the brush's space to page pixels. `None` for what is not drawn.
     fn paint(&mut self, paint: PaintRef<'_>, alpha: f32, to_page: Affine) -> Option<Painted> {
+        let alpha = alpha * self.clip().alpha;
         if alpha <= 0.0 {
             return None;
         }
@@ -252,7 +297,7 @@ impl SceneBuilder<'_> {
         }
         instance.clip = clip.rect;
         instance.clips = clip.chain;
-        instance.write(&mut self.scene.instances);
+        instance.write(&mut self.open.last_mut().expect("the page").instances);
     }
 
     fn rounded_rect(
@@ -437,6 +482,73 @@ impl SceneBuilder<'_> {
         self.clips.push(Clip {
             rect: [0.0; 4],
             chain: 0.0,
+            alpha: 1.0,
+        });
+        self.stack.push(false);
+    }
+
+    /// Starts a group in the current clip. False when it cannot be isolated: its contents are
+    /// then faded one by one.
+    fn push_group(&mut self, alpha: f32) -> bool {
+        let r = self.clip().rect;
+        let bounds = [r[0].floor(), r[1].floor(), r[2].ceil(), r[3].ceil()].map(|v| v as i32);
+        let (width, height) = (bounds[2] - bounds[0], bounds[3] - bounds[1]);
+        let atlas = &mut self.caches.layers[self.open.len() % 2];
+        // A group of alpha 0 shows nothing: it takes no place.
+        let visible = width > 0 && height > 0 && alpha > 0.0;
+        let place = if visible {
+            atlas.alloc(width as u32, height as u32)
+        } else {
+            None
+        };
+        let Some((x, y)) = place else {
+            if visible && atlas.full {
+                self.warned.once(Unsupported::HugeLayer);
+            }
+            self.clips.last_mut().expect("just pushed").alpha *= alpha;
+            return false;
+        };
+        self.open.push(Open {
+            instances: Vec::new(),
+            bounds,
+            place: [x as i32, y as i32],
+            alpha,
+        });
+        // The group is clipped when it is composited; its contents only stay in its place.
+        self.clips.push(Clip {
+            rect: bounds.map(|v| v as f32),
+            chain: 0.0,
+            alpha: 1.0,
+        });
+        true
+    }
+
+    /// Ends the innermost group and composites it as one instance.
+    fn pop_group(&mut self) {
+        self.clips.pop();
+        let depth = (self.open.len() - 1) as u32;
+        let group = self.open.pop().expect("a group is open");
+        if group.instances.is_empty() {
+            return;
+        }
+        let origin = [
+            group.place[0] - group.bounds[0],
+            group.place[1] - group.bounds[1],
+        ];
+        self.done.push((depth, origin, group.instances));
+        let alpha = group.alpha * self.clip().alpha;
+        self.push(Instance {
+            rect: group.bounds.map(|v| v as f32),
+            radii: [0.0; 4],
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            stroke: 0.0,
+            kind: KIND_LAYER,
+            color: [alpha; 4],
+            clip: [0.0; 4],
+            mask: [group.place[0] as f32, group.place[1] as f32, 0.0, 0.0],
+            paint: 0.0,
+            clips: 0.0,
+            extra: 0.0,
         });
     }
 }
@@ -447,6 +559,13 @@ impl PaintScene for SceneBuilder<'_> {
     fn reset(&mut self) {
         self.scene.clear();
         self.clips.truncate(1);
+        self.open.truncate(1);
+        self.open[0].instances.clear();
+        self.done.clear();
+        self.stack.clear();
+        for layers in &mut self.caches.layers {
+            layers.begin_build();
+        }
     }
 
     fn push_layer(
@@ -460,21 +579,25 @@ impl PaintScene for SceneBuilder<'_> {
         backdrop_filter: Option<Arc<Filter>>,
     ) {
         let blend: BlendMode = blend.into();
-        if alpha < 1.0 - f32::EPSILON || blend != BlendMode::default() {
-            self.warned.once(Unsupported::Layer);
+        if blend != BlendMode::default() {
+            self.warned.once(Unsupported::Blend);
         }
         if filter.is_some() || backdrop_filter.is_some() {
             self.warned.once(Unsupported::Filter);
         }
         if blend.compose != Compose::SrcOver {
             self.hide();
-        } else {
-            self.push_clip(fill, transform, clip);
+            return;
         }
+        self.push_clip(fill, transform, clip);
+        // `isolation: isolate` comes as an opacity one step below 1.
+        let group = alpha < 1.0 - f32::EPSILON && self.push_group(alpha.max(0.0));
+        self.stack.push(group);
     }
 
     fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl Shape) {
         self.push_clip(fill, transform, clip);
+        self.stack.push(false);
     }
 
     fn push_mask_layer(
@@ -489,9 +612,13 @@ impl PaintScene for SceneBuilder<'_> {
     }
 
     fn pop_layer(&mut self) {
-        if self.clips.len() > 1 {
-            self.clips.pop();
+        let Some(group) = self.stack.pop() else {
+            return;
+        };
+        if group {
+            self.pop_group();
         }
+        self.clips.pop();
     }
 
     fn stroke<'a>(
@@ -747,6 +874,101 @@ mod tests {
 
     const BASE: &str = "<style>html,body{margin:0}div{position:absolute}</style>";
 
+    const GROUP: &str = "<div style='left:10px;top:10px;width:100px;height:50px;opacity:0.5'>\
+        <div style='left:0;top:0;width:60px;height:50px;background:#f00'></div>\
+        <div style='left:40px;top:0;width:60px;height:50px;background:#00f'></div></div>";
+
+    /// As `paint`, with layer atlases of `size`.
+    fn paint_layers(html: &str, size: u32, full: bool) -> (Scene, Warned) {
+        let mut page = Page::new(PageDesc {
+            width: 400,
+            height: 300,
+            scale: 1.0,
+        });
+        page.load_html(html);
+        page.update(Duration::ZERO);
+        let mut caches = Caches::new(1024, 8192);
+        for layers in &mut caches.layers {
+            layers.reset(size);
+            layers.full = full;
+        }
+        let (mut warned, mut scene) = (Warned::default(), Scene::default());
+        caches.masks.begin_frame();
+        build(&mut page, &mut caches, &mut warned, &mut scene);
+        (scene, warned)
+    }
+
+    fn surface(scene: &Scene, s: &Surface) -> Vec<Instance> {
+        (s.first..s.first + s.count)
+            .map(|i| Instance::read(&scene.instances, i as usize))
+            .collect()
+    }
+
+    fn depths(scene: &Scene) -> Vec<u32> {
+        scene.surfaces.iter().map(|s| s.depth).collect()
+    }
+
+    #[test]
+    fn an_opacity_group_is_a_surface_composited_once() {
+        let (scene, _) = paint_layers(&format!("{BASE}{GROUP}"), 256, false);
+        assert_eq!(depths(&scene), [1, 0]);
+        let group = surface(&scene, &scene.surfaces[0]);
+        assert_eq!(group.len(), 2);
+        assert!(
+            group.iter().all(|i| i.color[3] == 1.0),
+            "opaque inside the group"
+        );
+        let page = surface(&scene, &scene.surfaces[1]);
+        let composite = page.iter().find(|i| i.kind == KIND_LAYER).unwrap();
+        assert_eq!(composite.rect, [10.0, 10.0, 110.0, 60.0]);
+        assert_eq!(composite.color, [0.5; 4]);
+        let origin = scene.surfaces[0].origin;
+        assert_eq!(
+            [origin[0] as f32 + 10.0, origin[1] as f32 + 10.0],
+            [composite.mask[0], composite.mask[1]]
+        );
+    }
+
+    #[test]
+    fn nested_groups_come_deepest_first() {
+        let (scene, _) = paint_layers(
+            &format!(
+                "{BASE}<div style='left:0;top:0;width:200px;height:200px;opacity:0.5'>{GROUP}</div>"
+            ),
+            256,
+            false,
+        );
+        assert_eq!(depths(&scene), [2, 1, 0]);
+    }
+
+    #[test]
+    fn an_empty_group_costs_nothing() {
+        let (scene, _) = paint_layers(
+            &format!("{BASE}<div style='left:0;top:0;width:100px;height:100px;opacity:0.5'></div>"),
+            256,
+            false,
+        );
+        assert_eq!(depths(&scene), [0]);
+    }
+
+    #[test]
+    fn a_group_of_alpha_zero_draws_nothing() {
+        let group = GROUP.replace("opacity:0.5", "opacity:0");
+        let (scene, warned) = paint_layers(&format!("{BASE}{group}"), 256, false);
+        assert_eq!(depths(&scene), [0]);
+        assert_eq!(scene.count(), 0);
+        assert!(warned.kinds().is_empty());
+    }
+
+    #[test]
+    fn a_group_too_large_for_any_atlas_fades_its_contents() {
+        let (scene, warned) = paint_layers(&format!("{BASE}{GROUP}"), 64, true);
+        assert_eq!(depths(&scene), [0]);
+        let page = surface(&scene, &scene.surfaces[0]);
+        assert_eq!(page.iter().filter(|i| i.color[3] == 0.5).count(), 2);
+        assert_eq!(warned.kinds(), [Unsupported::HugeLayer]);
+    }
+
     #[test]
     fn an_image_is_one_fill_with_a_paint() {
         let mut page = Page::new(PageDesc {
@@ -952,8 +1174,14 @@ mod tests {
             clips: vec![Clip {
                 rect: [0.0, 0.0, 400.0, 300.0],
                 chain: 0.0,
+                alpha: 1.0,
             }],
+            open: vec![Open::default()],
+            done: Vec::new(),
+            stack: Vec::new(),
         };
+        // What the page surface holds so far.
+        let count = |b: &SceneBuilder| b.open[0].instances.len() / INSTANCE_FLOATS;
         builder.push_clip_layer(
             Fill::NonZero,
             Affine::IDENTITY,
@@ -979,7 +1207,7 @@ mod tests {
             aa,
         );
         builder.fill(Fill::NonZero, Affine::IDENTITY, red, None, &ellipse, aa);
-        assert_eq!(builder.scene.count(), 0);
+        assert_eq!(count(&builder), 0);
         // Inside it, and a stroke whose outer half reaches in, are kept.
         builder.fill(
             Fill::NonZero,
@@ -997,7 +1225,7 @@ mod tests {
             &Rect::new(51.0, 10.0, 80.0, 20.0),
             aa,
         );
-        assert_eq!(builder.scene.count(), 2);
+        assert_eq!(count(&builder), 2);
         assert!(caches.masks.segments.is_empty(), "the ellipse made no mask");
     }
 
@@ -1341,11 +1569,16 @@ mod tests {
         assert!(!page.has_pending_changes());
 
         let mut caches = Caches::new(2048, 8192);
+        // As large as a view grows them for this page.
+        for layers in &mut caches.layers {
+            layers.reset(2048);
+        }
         let (mut warned, mut scene) = (Warned::default(), Scene::default());
         caches.masks.begin_frame();
         build(&mut page, &mut caches, &mut warned, &mut scene);
         let count = scene.count();
         assert!(!caches.masks.overflow);
+        assert!(caches.layers.iter().all(|layers| !layers.overflow));
         let instances: Vec<_> = (0..count as usize)
             .map(|i| Instance::read(&scene.instances, i))
             .collect();
@@ -1353,26 +1586,28 @@ mod tests {
         let (glyph_masks, path_masks) = caches.masks.counts();
         println!(
             "hud: {count} instances, {mask_instances} mask instances, {glyph_masks} glyph masks, \
-             {path_masks} path masks, unsupported {:?}",
+             {path_masks} path masks, surfaces {:?}, unsupported {:?}",
+            depths(&scene),
             warned.kinds()
         );
-        // Measured: 454 instances, 413 of them glyph mask instances, no path mask; 91 glyph
-        // masks on Windows, 78 on Linux, 75 on macOS (the machines' fonts).
+        // Measured: 462 instances (8 of them composite opacity groups), 413 of them glyph mask
+        // instances, no path mask; 91 glyph masks on Windows, 78 on Linux, 75 on macOS (the
+        // machines' fonts).
         assert!(count > 300 && mask_instances > 250, "the HUD is mostly text");
         assert_eq!(scene.instances.len(), count as usize * INSTANCE_FLOATS);
         assert_eq!(path_masks, 0, "no path masks other than glyphs");
-        // What this stage knowingly leaves out: the opacity of `.label` and `.unit` (layers).
         // Synthetic bold depends on the machine's fonts: `.big` and `.warn` are bold.
-        let skipped = [
-            Unsupported::Layer,
-            Unsupported::Embolden,
-        ];
         let kinds = warned.kinds();
         assert!(
-            kinds.iter().all(|kind| skipped.contains(kind)),
+            kinds.is_empty() || kinds == [Unsupported::Embolden],
             "unexpected: {kinds:?}"
         );
-        assert!(kinds.contains(&Unsupported::Layer));
+        // `.label` and `.unit` are opacity groups, none inside another.
+        let depths = depths(&scene);
+        assert!(
+            depths.contains(&1) && depths.iter().all(|d| *d <= 1),
+            "{depths:?}"
+        );
     }
 
     /// The document of `repaints_into_caller_lists_and_growth` (tests/html_fidelity.rs), with

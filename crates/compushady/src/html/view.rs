@@ -168,9 +168,10 @@ impl Pending {
 
 /// A page drawn by the GPU. It derefs to [`Page`] for the document, input and events.
 ///
-/// This version leaves some CSS out (`opacity` is ignored, filters and mask layers are not
-/// drawn, an image larger than the largest atlas is not drawn, stroked text is filled, synthetic
-/// bold is regular); each kind is logged once with `log::warn!`.
+/// This version leaves some CSS out (blend modes are blended normally, an opacity group larger
+/// than the largest atlas fades its parts one by one, filters and mask layers are not drawn,
+/// an image larger than the largest atlas is not drawn, stroked text is filled, synthetic bold
+/// is regular); each kind is logged once with `log::warn!`.
 /// The [module documentation](crate::html) has the details, and the colour behaviour of
 /// each target format.
 pub struct HtmlView {
@@ -216,13 +217,17 @@ impl HtmlView {
         let caches = &mut self.pending.caches;
         caches.masks.begin_frame();
         caches.images.begin_frame();
+        for layers in &mut caches.layers {
+            layers.full = false;
+        }
         let mut masks_reset = false;
         let mut count;
         loop {
             self.scene.clear();
             scene::build(&mut self.page, caches, &mut self.warned, &mut self.scene);
             count = self.scene.count();
-            if !caches.masks.overflow && !caches.images.overflow {
+            let layers_overflow = caches.layers.iter().any(|layers| layers.overflow);
+            if !caches.masks.overflow && !caches.images.overflow && !layers_overflow {
                 break;
             }
             if caches.masks.overflow {
@@ -250,6 +255,18 @@ impl HtmlView {
                         caches.images.reset(size);
                     }
                     None => caches.images.full = true,
+                }
+            }
+            // `build` empties the layer atlases itself: one that overflows grows.
+            for k in 0..2 {
+                if caches.layers[k].overflow {
+                    match next_size(caches.layers[k].size(), max, true) {
+                        Some(size) => {
+                            self.gpu.resize_layers(k, size)?;
+                            caches.layers[k].reset(size);
+                        }
+                        None => caches.layers[k].full = true,
+                    }
                 }
             }
         }
@@ -295,13 +312,18 @@ impl HtmlView {
             self.repaint()?;
         }
         let (staged, clear_atlas) = self.pending.to_record();
+        let surfaces = if self.pending.count > 0 {
+            &self.scene.surfaces[..]
+        } else {
+            &[]
+        };
         self.gpu.record(
             list,
             target,
             [desc.x, desc.y],
             desc.clear,
             sane_white_scale(desc.white_scale),
-            self.pending.count,
+            surfaces,
             staged,
             clear_atlas,
         )?;

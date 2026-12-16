@@ -36,15 +36,18 @@
 //! in sRGB-encoded space, as a browser does. On their sRGB variants and on
 //! `R16G16B16A16_FLOAT` the shader writes linear colours, multiplied by
 //! [`DrawDesc::white_scale`] (the paper white of an HDR target), and the blending is linear:
-//! translucent colours and anti-aliased edges come out differently from a browser's.
+//! translucent colours and anti-aliased edges come out differently from a browser's. Inside
+//! an opacity group the colours are blended as they are encoded, whatever the target.
 //!
 //! # Not drawn in this version
 //!
 //! What is left out is drawn without the effect, and each kind is logged once per view through
 //! `log::warn!`:
 //!
-//! - opacity and blend modes (layers): ignored, so a panel with `opacity: 0.5` is drawn
-//!   opaque (translucent colours such as `rgba()` are drawn translucent);
+//! - blend modes (`mix-blend-mode`): blended normally;
+//! - an opacity group larger than the largest atlas (the device's texture limit, at most
+//!   8192): its parts are faded one by one, so where they overlap they show through each
+//!   other;
 //! - CSS filters and backdrop filters, mask layers: not drawn;
 //! - an image larger than the largest atlas (the device's texture limit, at most 8192): not
 //!   drawn, and logged;

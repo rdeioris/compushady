@@ -3,12 +3,14 @@
 pub(crate) mod atlas;
 pub(crate) mod gpu;
 pub(crate) mod images;
+pub(crate) mod layers;
 pub(crate) mod masks;
 pub(crate) mod paints;
 pub(crate) mod scene;
 pub(crate) mod shadows;
 
 use images::ImageCache;
+use layers::LayerAtlas;
 use masks::MaskCache;
 
 /// Floats per instance (eight `vec4<f32>` in the shader).
@@ -22,6 +24,9 @@ pub(crate) const KIND_STROKE: f32 = 1.0;
 pub(crate) const KIND_MASK: f32 = 2.0;
 /// A CSS box shadow: a blurred rounded rectangle in closed form.
 pub(crate) const KIND_SHADOW: f32 = 3.0;
+/// An opacity group: `rect` in whole page pixels, `mask[0..2]` its place in the layer atlas,
+/// `color` its alpha four times.
+pub(crate) const KIND_LAYER: f32 = 4.0;
 
 /// One drawn primitive. The layout is the `Instance` struct of the page shader.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,18 +86,33 @@ impl Instance {
     }
 }
 
+/// The instances drawn in one pass: the page, or an opacity group drawn into the layer atlas
+/// of its depth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Surface {
+    pub first: u32,
+    pub count: u32,
+    /// 0 for the page; a group inside a group of depth `d` has depth `d + 1`.
+    pub depth: u32,
+    /// Added to page pixels to land in the target (whole pixels).
+    pub origin: [i32; 2],
+}
+
 /// A painted page: what goes to the GPU buffer, the instances first and then the records
 /// they point to.
 #[derive(Default)]
 pub(crate) struct Scene {
     pub instances: Vec<f32>,
     pub records: Vec<f32>,
+    /// Deepest first; the page (depth 0, origin 0) last.
+    pub surfaces: Vec<Surface>,
 }
 
 impl Scene {
     pub(crate) fn clear(&mut self) {
         self.instances.clear();
         self.records.clear();
+        self.surfaces.clear();
     }
 
     pub(crate) fn count(&self) -> u32 {
@@ -116,6 +136,8 @@ impl Scene {
 pub(crate) struct Caches {
     pub masks: MaskCache,
     pub images: ImageCache,
+    /// Indexed by the depth of the groups modulo 2.
+    pub layers: [LayerAtlas; 2],
 }
 
 impl Caches {
@@ -124,6 +146,7 @@ impl Caches {
         Self {
             masks: MaskCache::new(atlas_size),
             images: ImageCache::new(max_size),
+            layers: [LayerAtlas::new(), LayerAtlas::new()],
         }
     }
 }
@@ -131,7 +154,8 @@ impl Caches {
 /// What this version draws without its effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unsupported {
-    Layer,
+    /// Blend modes other than the default: blended normally.
+    Blend,
     /// Resources, custom paints and patterns as brushes.
     CustomPaint,
     Filter,
@@ -140,20 +164,23 @@ pub(crate) enum Unsupported {
     HugeMask,
     /// An image larger than the largest atlas.
     HugeImage,
+    /// An opacity group larger than the largest layer atlas: its parts are faded one by one.
+    HugeLayer,
     /// Synthetic bold: the glyphs are drawn regular.
     Embolden,
 }
 
 impl Unsupported {
     #[cfg(test)]
-    pub(crate) const ALL: [Unsupported; 8] = [
-        Unsupported::Layer,
+    pub(crate) const ALL: [Unsupported; 9] = [
+        Unsupported::Blend,
         Unsupported::CustomPaint,
         Unsupported::Filter,
         Unsupported::MaskLayer,
         Unsupported::GlyphStroke,
         Unsupported::HugeMask,
         Unsupported::HugeImage,
+        Unsupported::HugeLayer,
         Unsupported::Embolden,
     ];
 }

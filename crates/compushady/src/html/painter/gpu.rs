@@ -11,7 +11,7 @@ use crate::{
 
 use super::images::{ImageEntry, ImageUpload};
 use super::masks::SEGMENT_FLOATS;
-use super::{INSTANCE_FLOATS, Scene};
+use super::{INSTANCE_FLOATS, Scene, Surface};
 
 /// The CPU writes a staging buffer that an earlier, still running frame may be copying from:
 /// the staging buffers rotate, so that takes more frames in flight than there are buffers.
@@ -20,6 +20,9 @@ const RING: usize = 3;
 /// An atlas never grows past this side, whatever the device takes (8192 x 8192 x 2 bytes is
 /// 128 MiB for the masks, and 256 MiB for the images at 4 bytes).
 const ATLAS_CAP: u32 = 8192;
+
+/// Opacity groups are blended as they are encoded.
+const LAYER_FORMAT: Format = Format::R8G8B8A8_UNORM;
 
 const MASK_WGSL: &str = r#"
 struct Push { atlas: vec2<f32>, pad: vec2<f32> }
@@ -105,6 +108,7 @@ struct Instance {
 @group(0) @binding(0) var<storage, read> data: array<vec4<f32>>;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var images: texture_2d<f32>;
+@group(0) @binding(3) var layers: texture_2d<f32>;
 
 fn instance_at(index: u32) -> Instance {
     let at = index * 8u;
@@ -142,7 +146,7 @@ fn vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32
     let i = instance_at(index);
     // Room for the stroke and for one pixel of anti-aliasing; masks are exact.
     var grow = i.misc.z * 0.5 + 1.0 / max(scale_of(i), 0.000001);
-    if (i.misc.w > 1.5 && i.misc.w < 2.5) { grow = 0.0; }
+    if (i.misc.w > 3.5 || (i.misc.w > 1.5 && i.misc.w < 2.5)) { grow = 0.0; }
     let local = mix(i.rect.xy - vec2<f32>(grow), i.rect.zw + vec2<f32>(grow), corners[vertex]);
     let page = vec2<f32>(i.lin.x * local.x + i.lin.z * local.y + i.misc.x, i.lin.y * local.x + i.lin.w * local.y + i.misc.y);
     let p = page + push.origin;
@@ -300,7 +304,9 @@ fn ps(in: Varyings) -> @location(0) vec4<f32> {
     let i = instance_at(in.index);
     let page = in.position.xy - push.origin;
     var coverage = 1.0;
-    if (i.misc.w > 2.5) {
+    if (i.misc.w > 3.5) {
+        coverage = 1.0;
+    } else if (i.misc.w > 2.5) {
         coverage = shadow_coverage(u32(i.refs.z), i.mask.x, in.local, scale_of(i));
     } else if (i.misc.w > 1.5) {
         let texel = vec2<i32>(floor(page - i.rect.xy) + i.mask.xy);
@@ -327,7 +333,11 @@ fn ps(in: Varyings) -> @location(0) vec4<f32> {
     if (coverage > 0.0) { coverage = coverage * clip_chain(u32(i.refs.y), page); }
     var source = i.color;
     let paint = u32(i.refs.x);
-    if (paint != 0u) { source = source * paint_at(paint, page); }
+    if (i.misc.w > 3.5) {
+        source = source * textureLoad(layers, vec2<i32>(floor(page - i.rect.xy) + i.mask.xy), 0);
+    } else if (paint != 0u) {
+        source = source * paint_at(paint, page);
+    }
     var color = source * coverage;
     if (push.linear > 0.5 && color.a > 0.0) {
         color = vec4<f32>(to_linear(color.rgb / color.a) * push.white * color.a, color.a);
@@ -347,9 +357,12 @@ pub(crate) struct Gpu {
     max_texture_size: u32,
     /// New images of the last upload: staged here, then copied to `images` by `record`.
     image_uploads: Vec<(Buffer, Texture, ImageEntry)>,
+    /// The two layer atlases (see `Caches::layers`); 1 x 1 until a group is drawn in one.
+    layers: [Texture; 2],
     shaders: [Shader; 4],
     mask_pipeline: Rasterizer,
-    page_pipelines: HashMap<Format, Rasterizer>,
+    /// By the target's format and the layer atlas they read.
+    page_pipelines: HashMap<(Format, usize), Rasterizer>,
     data: Buffer,
     data_staging: Vec<Buffer>,
     data_capacity: usize,
@@ -463,6 +476,10 @@ impl Gpu {
         let atlas_size = atlas_size.clamp(1, max_texture_size);
         let atlas = device.create_texture(TextureDesc::d2(atlas_size, atlas_size, mask_format))?;
         let images = device.create_texture(TextureDesc::d2(1, 1, Format::R8G8B8A8_UNORM))?;
+        let layers = [
+            device.create_texture(TextureDesc::d2(1, 1, LAYER_FORMAT))?,
+            device.create_texture(TextureDesc::d2(1, 1, LAYER_FORMAT))?,
+        ];
         let capacity = 256 * INSTANCE_FLOATS / 4;
         let (data, data_staging) = buffers(device, 4, capacity)?;
         let (segments, segment_staging) = buffers(device, SEGMENT_FLOATS, 4096)?;
@@ -476,6 +493,7 @@ impl Gpu {
             images,
             max_texture_size,
             image_uploads: Vec::new(),
+            layers,
             shaders,
             mask_pipeline,
             page_pipelines: HashMap::new(),
@@ -521,6 +539,16 @@ impl Gpu {
             .device
             .create_texture(TextureDesc::d2(size, size, Format::R8G8B8A8_UNORM))?;
         self.images = images;
+        self.page_pipelines.clear();
+        Ok(())
+    }
+
+    /// A new, empty layer atlas `index` of another size. On an error nothing changes.
+    pub(crate) fn resize_layers(&mut self, index: usize, size: u32) -> crate::Result<()> {
+        let layers = self
+            .device
+            .create_texture(TextureDesc::d2(size, size, LAYER_FORMAT))?;
+        self.layers[index] = layers;
         self.page_pipelines.clear();
         Ok(())
     }
@@ -596,9 +624,9 @@ impl Gpu {
         Ok(())
     }
 
-    /// Makes the page pipeline for targets of `format`, once.
-    fn ensure_page_pipeline(&mut self, format: Format) -> crate::Result<()> {
-        if !self.page_pipelines.contains_key(&format) {
+    /// Makes the page pipeline for targets of `format` that reads layer atlas `source`, once.
+    fn ensure_page_pipeline(&mut self, format: Format, source: usize) -> crate::Result<()> {
+        if !self.page_pipelines.contains_key(&(format, source)) {
             let over = BlendComponent {
                 src: BlendFactor::One,
                 dst: BlendFactor::OneMinusSrcAlpha,
@@ -609,7 +637,7 @@ impl Gpu {
                 &self.shaders[3],
                 RasterizerDesc {
                     rtv_formats: &[format],
-                    srv: &[&self.data, &self.atlas, &self.images],
+                    srv: &[&self.data, &self.atlas, &self.images, &self.layers[source]],
                     push_size: 32,
                     blend: &[BlendState {
                         color: over,
@@ -620,14 +648,36 @@ impl Gpu {
                     ..Default::default()
                 },
             )?;
-            self.page_pipelines.insert(format, pipeline);
+            self.page_pipelines.insert((format, source), pipeline);
         }
         Ok(())
     }
 
+    /// The push constants of a draw of the page shader.
+    fn push(
+        &self,
+        size: [f32; 2],
+        origin: [i32; 2],
+        linear: bool,
+        white: f32,
+        base: u32,
+    ) -> [f32; 8] {
+        [
+            size[0],
+            size[1],
+            origin[0] as f32,
+            origin[1] as f32,
+            if linear { 1.0 } else { 0.0 },
+            white,
+            f32::from_bits(base),
+            f32::from_bits(self.records),
+        ]
+    }
+
     /// Records one frame. `staged` is what `upload` staged and has not been copied yet:
-    /// `(data floats, segment floats)`, the data being the instances and the records; `clear_atlas` empties the atlas before its pass;
-    /// `white_scale` multiplies the linear colour (sRGB and float targets).
+    /// `(data floats, segment floats)`, the data being the instances and the records;
+    /// `clear_atlas` empties the atlas before its pass; `surfaces` are the scene's (none to
+    /// draw nothing); `white_scale` multiplies the linear colour (sRGB and float targets).
     /// Nothing is recorded when the target is refused.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
@@ -637,7 +687,7 @@ impl Gpu {
         origin: [i32; 2],
         clear: Option<[f32; 4]>,
         white_scale: f32,
-        instance_count: u32,
+        surfaces: &[Surface],
         staged: Option<(usize, usize)>,
         clear_atlas: bool,
     ) -> crate::Result<()> {
@@ -651,7 +701,7 @@ impl Gpu {
             crate::Error::Value(format!("compushady::html does not draw to {format:?}"))
         })?;
         let (width, height) = (info.width() as f32, info.height() as f32);
-        self.ensure_page_pipeline(format)?;
+        self.ensure_page_pipeline(format, 1)?;
 
         let mut segment_count = 0u32;
         if let Some((data_floats, segment_floats)) = staged {
@@ -717,7 +767,39 @@ impl Gpu {
             list.end_render()?;
         }
 
-        let pipeline = &self.page_pipelines[&format];
+        // One pass per depth, the deepest first; the atlases keep the groups until the next
+        // repaint. The page pass makes them linear when the target wants it.
+        if staged.is_some() {
+            let mut cleared = [false; 2];
+            let mut rest = &surfaces[..surfaces.len().saturating_sub(1)];
+            while let Some(first) = rest.first() {
+                let depth = first.depth;
+                let same = rest.iter().take_while(|s| s.depth == depth).count();
+                let (now, later) = rest.split_at(same);
+                rest = later;
+                let into = depth as usize % 2;
+                self.ensure_page_pipeline(LAYER_FORMAT, 1 - into)?;
+                let pipeline = &self.page_pipelines[&(LAYER_FORMAT, 1 - into)];
+                let size = self.layers[into].info().width() as f32;
+                let load = if cleared[into] {
+                    Load::Load
+                } else {
+                    Load::Clear([0.0; 4])
+                };
+                cleared[into] = true;
+                list.begin_render(&RenderPassDesc {
+                    color: &[ColorTarget::new(&self.layers[into], load, true)],
+                    depth: None,
+                })?;
+                for s in now {
+                    let push = self.push([size, size], s.origin, false, 1.0, s.first);
+                    list.draw(pipeline, 6, s.count, 0, 0, bytemuck::cast_slice(&push))?;
+                }
+                list.end_render()?;
+            }
+        }
+
+        let pipeline = &self.page_pipelines[&(format, 1)];
         let load = match clear {
             Some(color) => Load::Clear(color),
             None => Load::Load,
@@ -726,25 +808,9 @@ impl Gpu {
             color: &[ColorTarget::new(target, load, true)],
             depth: None,
         })?;
-        if instance_count > 0 {
-            let push: [f32; 8] = [
-                width,
-                height,
-                origin[0] as f32,
-                origin[1] as f32,
-                if linear { 1.0 } else { 0.0 },
-                white_scale,
-                f32::from_bits(0),
-                f32::from_bits(self.records),
-            ];
-            list.draw(
-                pipeline,
-                6,
-                instance_count,
-                0,
-                0,
-                bytemuck::cast_slice(&push),
-            )?;
+        if let Some(page) = surfaces.last().filter(|page| page.count > 0) {
+            let push = self.push([width, height], origin, linear, white_scale, page.first);
+            list.draw(pipeline, 6, page.count, 0, 0, bytemuck::cast_slice(&push))?;
         }
         list.end_render()?;
         if staged.is_some() {
