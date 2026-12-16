@@ -2458,6 +2458,8 @@ pub struct WgpuSwapchain {
     space: ColorSpace,
     present_mode: crate::PresentMode,
     config: Mutex<wgpu::SurfaceConfiguration>,
+    /// The window's size by `set_size`, where the window is not asked (`window_size`).
+    told: Mutex<Option<(u32, u32)>>,
     blit: Mutex<Option<Blit>>,
     /// The surface texture `acquire` gave, until `present_acquired`.
     frame: Mutex<Option<wgpu::SurfaceTexture>>,
@@ -2477,7 +2479,7 @@ struct Blit {
 }
 
 /// Current size of a native window, where the window system can be asked directly (Win32);
-/// elsewhere the size given at creation is kept.
+/// elsewhere the swapchain keeps the size given at creation, then those of `set_size`.
 fn window_size(window: &raw_window_handle::RawWindowHandle) -> Option<(u32, u32)> {
     match window {
         #[cfg(all(windows, feature = "d3d12"))]
@@ -2513,6 +2515,12 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 ";
 
 impl WgpuSwapchain {
+    /// The window's size as far as it is known, `None` before any `set_size` where the window
+    /// is not asked.
+    fn window_size(&self) -> Option<(u32, u32)> {
+        window_size(&self.window).or_else(|| *self.told.lock().unwrap())
+    }
+
     fn new(gpu: Arc<Gpu>, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle, desc: &SwapchainDesc) -> Result<Self> {
         let (width, height) = match (desc.width, desc.height, window_size(&window)) {
             (0, _, Some(size)) | (_, 0, Some(size)) => size,
@@ -2574,7 +2582,7 @@ impl WgpuSwapchain {
         config.desired_maximum_frame_latency = desc.num_buffers.saturating_sub(1).max(1);
         surface.configure(&gpu.device, &config);
         let format = if wanted == Some(config.format) { desc.format } else { formats_of(config.format).next().unwrap_or(desc.format) };
-        Ok(Self { gpu, window, surface, format, space, present_mode: desc.present_mode, config: Mutex::new(config), blit: Mutex::new(None), frame: Mutex::new(None), generation: Mutex::new(((0, 0), 0)) })
+        Ok(Self { gpu, window, surface, format, space, present_mode: desc.present_mode, config: Mutex::new(config), told: Mutex::new(None), blit: Mutex::new(None), frame: Mutex::new(None), generation: Mutex::new(((0, 0), 0)) })
     }
 
     fn blit(&self, format: wgpu::TextureFormat) -> Blit {
@@ -2666,9 +2674,10 @@ impl SwapchainImpl for WgpuSwapchain {
 
     fn size(&self) -> (u32, u32) {
         let mut c = self.config.lock().unwrap();
-        // Follow window resizes, as the native swapchains do.
-        if let Some((w, h)) = window_size(&self.window) {
-            if (w, h) != (c.width, c.height) {
+        // Follow window resizes, as the native swapchains do: not with an acquired texture
+        // still to present, which wgpu refuses.
+        if let Some((w, h)) = self.window_size() {
+            if (w, h) != (c.width, c.height) && self.frame.lock().unwrap().is_none() {
                 c.width = w;
                 c.height = h;
                 self.surface.configure(&self.gpu.device, &c);
@@ -2679,7 +2688,13 @@ impl SwapchainImpl for WgpuSwapchain {
 
     fn out_of_date(&self) -> bool {
         let c = self.config.lock().unwrap();
-        window_size(&self.window).is_some_and(|size| size != (c.width, c.height))
+        self.window_size().is_some_and(|size| size != (c.width, c.height))
+    }
+
+    fn set_size(&self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            *self.told.lock().unwrap() = Some((width, height));
+        }
     }
 
     /// The surface texture, a new texture object each frame (wgpu names no image).

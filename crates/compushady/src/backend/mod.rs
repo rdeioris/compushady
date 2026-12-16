@@ -1098,7 +1098,7 @@ pub trait SwapchainImpl: Send + Sync {
         false
     }
     /// The window's size changed to `width` x `height`: where the surface reports no size of
-    /// its own (Vulkan on Wayland), the images take this one. Elsewhere the images follow the
+    /// its own (Vulkan on Wayland, Metal, wgpu outside Windows), the images take this one. Elsewhere the images follow the
     /// window by themselves.
     fn set_size(&self, _width: u32, _height: u32) {}
     /// The image to draw the next frame into, in the state `present_acquired` leaves images in

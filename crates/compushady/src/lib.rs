@@ -1183,7 +1183,8 @@ impl Swapchain {
     }
 
     /// Tell the swapchain its window now has `width` x `height` pixels. Needed where the surface
-    /// has no size of its own and takes the swapchain's (Vulkan on Wayland): the images are rebuilt
+    /// has no size of its own and takes the swapchain's (Vulkan on Wayland, Metal, wgpu outside
+    /// Windows): the images are rebuilt
     /// at this size ([`Swapchain::out_of_date`] turns true). Elsewhere the images follow the
     /// window by themselves and this does nothing. `utils::window` windows call it on resize.
     pub fn set_size(&self, width: u32, height: u32) {
