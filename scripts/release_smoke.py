@@ -2,7 +2,8 @@
 
 Runs outside the source tree, against whatever `import compushady` finds. Checks that the
 native library and the bundled DXC load, then runs a compute dispatch on every backend given
-on the command line (default: the platform default). Python 3.6 compatible, no numpy.
+on the command line (default: the platform default). With compushady-html installed, also
+draws a page on each. Python 3.6 compatible, no numpy.
 
     python release_smoke.py [backend ...]
 """
@@ -37,7 +38,36 @@ def run_backend():
     expected = tuple(i * 3 + 1 for i in range(16))
     if values != expected:
         sys.exit("wrong results: {0}".format(values))
-    print("  {0}: {1} OK".format(compushady.get_backend().name, device.name))
+    html = run_html() if has_html() else "no compushady-html"
+    print("  {0}: {1} OK, {2}".format(compushady.get_backend().name, device.name, html))
+
+
+def has_html():
+    try:
+        import compushady_html  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def run_html():
+    """A page with a red box on a blue texture; an ImportError here is a failure."""
+    from compushady import Buffer, Texture2D, HEAP_READBACK
+    from compushady.formats import R8G8B8A8_UNORM
+    from compushady.html import HtmlView
+
+    view = HtmlView(32, 16)
+    view.load_html("<body style='margin:0'><div style='width:8px;height:8px;background:#f00'></div>")
+    view.update()
+    target = Texture2D(32, 16, R8G8B8A8_UNORM)
+    view.render_to(target, clear=(0, 0, 1, 1))
+    readback = Buffer(target.size, HEAP_READBACK)
+    target.copy_to(readback)
+    data = readback.readback()
+    inside, outside = data[4 * 4:5 * 4], data[20 * 4:21 * 4]
+    if inside != b"\xff\x00\x00\xff" or outside != b"\x00\x00\xff\xff":
+        sys.exit("wrong HTML pixels: {0!r} {1!r}".format(inside, outside))
+    return "HTML OK"
 
 
 def installed_version():

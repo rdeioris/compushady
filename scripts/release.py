@@ -8,10 +8,13 @@ Wheels are built from a git commit (not the working tree):
 
     python scripts/release.py dxc     [--only linux,linux-arm64,macos]   (once per DXC version)
     python scripts/release.py build   [--ref HEAD] [--only windows,linux,linux-arm64,macos] [--allow-dirty]
+                                      [--packages compushady,compushady_html]
     python scripts/release.py test    [--only ...]
     python scripts/release.py publish --pypi testpypi|pypi
     python scripts/release.py publish --crate [--dry-run]
 
+Two wheels per platform: compushady, and compushady_html (the native library built with HTML
+pages, what `pip install compushady[html]` adds; it needs Rust 1.96 on the build host).
 Wheels land in dist/release/<version>/. The hosts come from scripts/release.local.json
 (gitignored; see DEFAULT_CONFIG for the keys). Publishing uses your own credentials:
 ~/.pypirc or TWINE_* variables for twine, `cargo login` for crates.io.
@@ -32,6 +35,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(ROOT, "scripts", "release.local.json")
 BUILD = os.path.join(ROOT, "build", "release")
 PLATFORMS = ("windows", "linux", "linux-arm64", "macos")
+# Wheel name: (cargo arguments of its native library, COMPUSHADY_PACKAGE of its setup.py).
+PACKAGES = {"compushady": ("", ""), "compushady_html": ("--features html", "html")}
 
 DEFAULT_CONFIG = {
     # Windows (this machine)
@@ -165,7 +170,7 @@ def send_source(host, remote_dir, source, extra_dirs):
 # ---- build ---------------------------------------------------------------------------------
 
 
-def build_windows(config, source, out):
+def build_windows(config, source, out, packages):
     if sys.platform != "win32":
         sys.exit("the windows wheel is built on this machine, which must be Windows")
     src = os.path.join(BUILD, "windows", "src")
@@ -177,12 +182,16 @@ def build_windows(config, source, out):
     if not os.path.isfile(os.path.join(dxc, "dxcompiler.dll")):
         sys.exit("no DXC in {0}: run python scripts/fetch_dxc.py windows-x64".format(dxc))
     env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(BUILD, "windows", "target"))
-    run(["cargo", "build", "--release", "--locked", "-p", "compushady-capi"], cwd=src, env=env)
     native = os.path.join(env["CARGO_TARGET_DIR"], "release", "compushady_native.dll")
     env.update(COMPUSHADY_NATIVE_LIB=native, COMPUSHADY_DXC_DIR=dxc)
     wheels = os.path.join(BUILD, "windows", "wheels")
     shutil.rmtree(wheels, ignore_errors=True)
-    run(config["windows_build_python"] + ["setup.py", "-q", "bdist_wheel", "-d", wheels], cwd=src, env=env)
+    # Both builds write the same file: each is packaged before the next.
+    for package in packages:
+        features, variant = PACKAGES[package]
+        run(["cargo", "build", "--release", "--locked", "-p", "compushady-capi"] + features.split(), cwd=src, env=env)
+        run(config["windows_build_python"] + ["setup.py", "-q", "bdist_wheel", "-d", wheels], cwd=src,
+            env=dict(env, COMPUSHADY_PACKAGE=variant))
     for wheel in glob.glob(os.path.join(wheels, "*.whl")):
         shutil.copy(wheel, out)
         log("built", os.path.basename(wheel))
@@ -217,7 +226,7 @@ def linux_dxc(config, name):
     return dxc, config["linux_plat"] or "manylinux_2_38_x86_64"
 
 
-def build_linux(config, source, out, name="linux"):
+def build_linux(config, source, out, packages, name="linux"):
     host, remote = require(config, LINUX[name]["key"] + "_host"), linux_conf(config, name, "dir")
     dxc, plat = linux_dxc(config, name)
     send_source(host, remote, source, [(dxc, "third_party/dxc/linux")])
@@ -228,30 +237,39 @@ def build_linux(config, source, out, name="linux"):
     -v {remote}:/work -v "$HOME/.rustup:/rustup" -v "$HOME/.cargo:/cargo" \
     -e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/work/target -w /work/src \
     {image}""".format(remote=remote, image=linux_conf(config, name, "image"))
-    ssh(host, """
+    # Both builds write the same file: each is packaged before the next.
+    for package in packages:
+        features, variant = PACKAGES[package]
+        ssh(host, """
 set -e
-{docker} bash -ec 'PATH=/cargo/bin:$PATH cargo build --release --locked -p compushady-capi'
+{docker} bash -ec 'PATH=/cargo/bin:$PATH cargo build --release --locked -p compushady-capi {features}'
 cd {remote}/src
 rm -rf {remote}/raw {remote}/wheels
 COMPUSHADY_NATIVE_LIB={remote}/target/release/libcompushady_native.so \
-COMPUSHADY_DXC_DIR={remote}/src/third_party/dxc/linux \
+COMPUSHADY_DXC_DIR={remote}/src/third_party/dxc/linux COMPUSHADY_PACKAGE={variant} \
     {python} setup.py -q bdist_wheel -d {remote}/raw
 {docker} bash -ec 'auditwheel show /work/raw/*.whl && auditwheel repair --plat {plat} -w /work/wheels /work/raw/*.whl'
-""".format(docker=docker, remote=remote, python=linux_conf(config, name, "build_python"), plat=plat))
-    fetch(host, remote + "/wheels/*.whl", out)
+""".format(docker=docker, remote=remote, python=linux_conf(config, name, "build_python"), plat=plat,
+           features=features, variant=variant))
+        fetch(host, remote + "/wheels/*.whl", out)
 
 
-def build_macos(config, source, out):
+def build_macos(config, source, out, packages):
     host, remote = require(config, "mac_host"), config["mac_dir"]
     dxc = config["mac_dxc_dir"] or mac_dxc_out(config)
     send_source(host, remote, source, [])
+    for package in packages:
+        build_macos_package(config, out, host, remote, dxc, *PACKAGES[package])
+
+
+def build_macos_package(config, out, host, remote, dxc, features, variant):
     ssh(host, """
 set -e
 export PATH="$HOME/.cargo/bin:$PATH" MACOSX_DEPLOYMENT_TARGET={target}
 export CARGO_TARGET_DIR="$HOME/{remote}/target"
 cd "$HOME/{remote}/src"
 for arch in aarch64 x86_64; do
-    cargo build --release --locked -p compushady-capi --target $arch-apple-darwin
+    cargo build --release --locked -p compushady-capi {features} --target $arch-apple-darwin
 done
 lipo -create -output "$HOME/{remote}/libcompushady_native.dylib" \\
     "$CARGO_TARGET_DIR"/aarch64-apple-darwin/release/libcompushady_native.dylib \\
@@ -266,10 +284,11 @@ rm -rf "$HOME/{remote}/wheels"
 PY={python}
 case "$PY" in /*) ;; */*) PY="$HOME/$PY" ;; esac  # a relative path is relative to the home
 COMPUSHADY_NATIVE_LIB="$HOME/{remote}/libcompushady_native.dylib" COMPUSHADY_DXC_DIR="$DXC" \\
-COMPUSHADY_WHEEL_PLAT=macosx_{plat_target}_universal2 \\
+COMPUSHADY_WHEEL_PLAT=macosx_{plat_target}_universal2 COMPUSHADY_PACKAGE={variant} \\
     "$PY" setup.py -q bdist_wheel -d "$HOME/{remote}/wheels"
 """.format(target=config["mac_deployment_target"], plat_target=config["mac_deployment_target"].replace(".", "_"),
-           remote=remote, dxc=shlex.quote(dxc), python=shlex.quote(config["mac_build_python"])))
+           remote=remote, dxc=shlex.quote(dxc), python=shlex.quote(config["mac_build_python"]),
+           features=features, variant=variant))
     fetch(host, remote + "/wheels/*.whl", out)
 
 
@@ -279,9 +298,10 @@ def command_build(args, config):
     os.makedirs(out, exist_ok=True)
     for name in args.only:
         log("building", name)
-        for old in glob.glob(os.path.join(out, "*" + WHEEL_SUFFIX[name])):
-            os.remove(old)
-        BUILDERS[name](config, source, out)
+        for package in args.packages:
+            for old in wheels_of(out, package, name):
+                os.remove(old)
+        BUILDERS[name](config, source, out, args.packages)
     log("wheels in", out)
     for wheel in sorted(os.listdir(out)):
         print("  ", wheel)
@@ -386,14 +406,21 @@ def command_dxc(args, config):
 # ---- test ----------------------------------------------------------------------------------
 
 
-def wheel_for(name, pep440):
-    found = glob.glob(os.path.join(dist_dir(pep440), "*" + WHEEL_SUFFIX[name]))
-    if not found:
-        sys.exit("no {0} wheel in {1}: run build first".format(name, dist_dir(pep440)))
-    return found[0]
+def wheels_of(directory, package, name):
+    return glob.glob(os.path.join(directory, package + "-*" + WHEEL_SUFFIX[name]))
 
 
-def test_windows(config, wheel):
+def wheels_for(name, pep440):
+    """The compushady wheel, then the compushady_html one if it was built."""
+    out = dist_dir(pep440)
+    if not wheels_of(out, "compushady", name):
+        sys.exit("no {0} wheel in {1}: run build first".format(name, out))
+    if not wheels_of(out, "compushady_html", name):
+        log("no compushady_html wheel for", name + ": HTML pages are not tested")
+    return [w for package in PACKAGES for w in wheels_of(out, package, name)[:1]]
+
+
+def test_windows(config, wheels):
     smoke = os.path.join(ROOT, "scripts", "release_smoke.py")
     for python in config["windows_test_pythons"]:
         tag = "".join(c for c in "-".join(python) if c.isalnum() or c == ".")
@@ -401,34 +428,34 @@ def test_windows(config, wheel):
         shutil.rmtree(venv, ignore_errors=True)
         run(python + ["-m", "venv", venv])
         exe = os.path.join(venv, "Scripts", "python.exe")
-        run([exe, "-m", "pip", "install", "-q", "--no-index", wheel])
+        run([exe, "-m", "pip", "install", "-q", "--no-index"] + wheels)
         # run from the venv, away from the sources in python/
         run([exe, smoke] + config["windows_backends"], cwd=venv)
 
 
-def remote_test(host, remote, python, backends, wheel):
+def remote_test(host, remote, python, backends, wheels):
     smoke = os.path.join(ROOT, "scripts", "release_smoke.py")
     ssh(host, "set -e; rm -rf {0}/test; mkdir -p {0}/test".format(remote))
-    run(["scp", wheel, smoke, "{0}:{1}/test/".format(host, remote)])
+    run(["scp"] + wheels + [smoke, "{0}:{1}/test/".format(host, remote)])
     ssh(host, """
 set -e
 PY={python}
 case "$PY" in /*) ;; */*) PY="$HOME/$PY" ;; esac
 cd {remote}/test
 "$PY" -m venv venv
-venv/bin/python -m pip install -q --no-index {wheel}
+venv/bin/python -m pip install -q --no-index {wheels}
 venv/bin/python release_smoke.py {backends}
-""".format(remote=remote, python=shlex.quote(python), wheel=shlex.quote(os.path.basename(wheel)), backends=" ".join(backends)))
+""".format(remote=remote, python=shlex.quote(python), wheels=" ".join(shlex.quote(os.path.basename(w)) for w in wheels), backends=" ".join(backends)))
 
 
-def test_linux(config, wheel, name="linux"):
+def test_linux(config, wheels, name="linux"):
     remote_test(require(config, LINUX[name]["key"] + "_host"), linux_conf(config, name, "dir"),
-                linux_conf(config, name, "test_python"), linux_conf(config, name, "backends"), wheel)
+                linux_conf(config, name, "test_python"), linux_conf(config, name, "backends"), wheels)
 
 
-def test_macos(config, wheel):
+def test_macos(config, wheels):
     remote_test(require(config, "mac_host"), config["mac_dir"], config["mac_test_python"],
-                config["mac_backends"], wheel)
+                config["mac_backends"], wheels)
 
 
 def command_test(args, config):
@@ -437,7 +464,7 @@ def command_test(args, config):
     for name in args.only:
         log("testing", name)
         try:
-            TESTERS[name](config, wheel_for(name, pep440))
+            TESTERS[name](config, wheels_for(name, pep440))
         except subprocess.CalledProcessError as e:
             print(e)
             failed.append(name)
@@ -462,7 +489,8 @@ def command_publish(args, config):
         sys.exit("pass --pypi testpypi|pypi and/or --crate")
     if args.pypi:
         wheels = sorted(glob.glob(os.path.join(dist_dir(pep440), "*.whl")))
-        missing = [name for name in PLATFORMS if not any(w.endswith(WHEEL_SUFFIX[name]) for w in wheels)]
+        missing = [package + " " + name for package in PACKAGES for name in PLATFORMS
+                   if not wheels_of(dist_dir(pep440), package, name)]
         if missing and not args.allow_missing:
             sys.exit("no wheel for {0} (build it, or pass --allow-missing)".format(", ".join(missing)))
         run([sys.executable, "-m", "twine", "check"] + wheels)
@@ -488,9 +516,9 @@ DXC_LIBS = ["libdxcompiler.so"]
 WHEEL_SUFFIX = {"windows": "-win_amd64.whl", "linux": "_x86_64.whl", "linux-arm64": "_aarch64.whl",
                 "macos": "_universal2.whl"}
 BUILDERS = {"windows": build_windows, "linux": build_linux, "macos": build_macos,
-            "linux-arm64": lambda config, source, out: build_linux(config, source, out, "linux-arm64")}
+            "linux-arm64": lambda config, source, out, packages: build_linux(config, source, out, packages, "linux-arm64")}
 TESTERS = {"windows": test_windows, "linux": test_linux, "macos": test_macos,
-           "linux-arm64": lambda config, wheel: test_linux(config, wheel, "linux-arm64")}
+           "linux-arm64": lambda config, wheels: test_linux(config, wheels, "linux-arm64")}
 
 
 def main():
@@ -502,6 +530,7 @@ def main():
     p.add_argument("--ref", default="HEAD", help="git commit/tag to build (default HEAD)")
     p.add_argument("--only", **only)
     p.add_argument("--allow-dirty", action="store_true", help="with --ref HEAD, include uncommitted tracked changes")
+    p.add_argument("--packages", type=only["type"], default=list(PACKAGES), help="comma separated subset of " + ",".join(PACKAGES))
     p = sub.add_parser("dxc", help="build DXC from source (Linux: in the manylinux image; macOS: universal)")
     p.add_argument("--only", type=only["type"], default=["linux", "linux-arm64", "macos"], help="linux,linux-arm64,macos")
     p = sub.add_parser("test", help="install each wheel in a fresh venv and smoke test it")
@@ -519,6 +548,9 @@ def main():
     for name in getattr(args, "only", []):
         if name not in PLATFORMS:
             sys.exit("unknown platform {0!r}".format(name))
+    for package in getattr(args, "packages", []):
+        if package not in PACKAGES:
+            sys.exit("unknown package {0!r}".format(package))
     {"build": command_build, "dxc": command_dxc, "test": command_test,
      "publish": command_publish}[args.command](args, config)
 
