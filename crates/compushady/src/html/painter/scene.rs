@@ -34,7 +34,12 @@ struct SceneBuilder<'a> {
 }
 
 /// Paints `page` into `scene`.
-pub(crate) fn build(page: &mut Page, masks: &mut MaskCache, warned: &mut Warned, scene: &mut Scene) {
+pub(crate) fn build(
+    page: &mut Page,
+    masks: &mut MaskCache,
+    warned: &mut Warned,
+    scene: &mut Scene,
+) {
     let desc = page.desc();
     let whole = Clip {
         rect: [0.0, 0.0, desc.width as f32, desc.height as f32],
@@ -838,7 +843,10 @@ mod tests {
     fn a_path_clip_that_is_a_rectangle_needs_no_record() {
         let clipped = |html: &str| {
             let (instances, _, scene) = paint(html);
-            assert_eq!(scene.records.is_empty(), instances.iter().all(|i| i.clips == 0.0));
+            assert_eq!(
+                scene.records.is_empty(),
+                instances.iter().all(|i| i.clips == 0.0)
+            );
             !scene.records.is_empty()
         };
         // Each dashed side is clipped to its trapezoid: a rectangle when the sides next to it
