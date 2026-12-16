@@ -7,7 +7,9 @@
 //! function of compushady's:
 //! - SPIR-V: `OpReorderThreadWithHintEXT` (SPV_EXT_shader_invocation_reorder), which the
 //!   Vulkan backend keeps, turns into its NV twin or removes, as the device allows
-//!   ([`patch`]); SPIRV-Cross (Metal) gets it removed.
+//!   ([`patch`]); SPIRV-Cross gets it removed.
+//! - Metal's ray tracing pipelines (`shaders::rt_emulation`, one compute shader): its prelude
+//!   makes the call do nothing, since DXC allows it only in ray tracing stages.
 //! - DXIL below 6.9: an empty function. Reordering only changes which threads run together,
 //!   never a result, so doing nothing is always correct.
 //!

@@ -323,6 +323,10 @@ fn type_index(types: &mut Vec<String>, ty: &str) -> usize {
 const PRELUDE: &str = r#"
 // ---- compushady: ray tracing pipeline emulated with inline ray queries
 cbuffer cs_rt_dispatch : register(b1023) { uint3 cs_rt_dimensions; uint cs_rt_padding; };
+// Shader Execution Reordering's hint: DXC allows it only in ray tracing stages, and reordering
+// never changes a result, so here (one compute shader) it does nothing.
+namespace dx { static void cs_rt_MaybeReorderThread(uint hint, uint bits) {} }
+#define MaybeReorderThread cs_rt_MaybeReorderThread
 
 struct cs_rt_State
 {
@@ -778,7 +782,7 @@ mod tests {
     }
 
     // Every generated path: miss, triangle and procedural hit groups (intersection, any hit,
-    // ReportHit), a callable shader and TraceRay.
+    // ReportHit), a callable shader, TraceRay and the reordering hint.
     const EMULATED_LIBRARY: &str = r#"
 RaytracingAccelerationStructure scene : register(t0);
 RWStructuredBuffer<float> result : register(u0);
@@ -797,6 +801,7 @@ void raygen()
     Payload payload;
     payload.value = 0;
     TraceRay(scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, payload);
+    dx::MaybeReorderThread(payload.value > 0 ? 1 : 0, 1);
     Params p;
     p.value = payload.value;
     CallShader(0, p);
