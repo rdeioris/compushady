@@ -130,9 +130,8 @@ view.resize(width, height, scale);
 - **Failures**: when `draw` returns an error the caller discards that list (it may hold part of
   the frame); the next draw records the whole frame again. When a list from `draw` is dropped
   or its submission fails, the caller calls `invalidate()`: every mask and image is forgotten
-  and the
-  page is painted again at the next draw that may paint it (`render_to` does this itself);
-  until then nothing is drawn.
+  and the page is painted again at the next draw that may paint it (`render_to` does this
+  itself); until then nothing is drawn.
 - **Errors**: `compushady::html::Error`; compushady's errors (`compushady::Error`) arrive as `Error::Gpu`.
 
 ## Painter
@@ -195,9 +194,9 @@ Image atlas. One `R8G8B8A8_UNORM` texture of premultiplied pixels with a shelf a
 the device's 2D texture limit, at most 8192. An image is uploaded once and found again by the
 id of its pixels. An image wider or taller than the largest atlas is refused up front and not
 drawn (logged). When a repaint needs more room, the atlas is emptied if it holds images not
-used so far in this repaint, otherwise it grows (doubling, up to the maximum); at the maximum with every
-image in use, what does not fit is not drawn (logged) and the atlas is not emptied, so the
-images are not uploaded again at every repaint. A raster image inside an SVG is decoded again
+used so far in this repaint, otherwise it grows (doubling, up to the maximum); at the maximum
+with every image in use, what does not fit is not drawn (logged) and the atlas is not emptied,
+so the images are not uploaded again at every repaint. A raster image inside an SVG is decoded again
 at every paint, with new pixels (a new id) each time, so it is uploaded at every repaint.
 
 ### Mask atlas (GPU)
@@ -347,11 +346,12 @@ with node handles as integers and events as a polled array. The Python module is
 - **Fidelity of stage 3** (`tests/html_fidelity.rs`): one document per primitive, each against
   `vello_cpu` on Vulkan and wgpu (Linux) and Metal, Vulkan and wgpu (Mac); the backends of a
   machine agree. Max is the largest channel difference of any pixel, far the number of pixels
-  more than 32 away:
+  more than 32 away. The rectangles document has bars thinner than a pixel and boxes of no
+  width; the images document tiles a 41 x 41 image across its seams:
 
   | document | max | mean (Linux / Mac) | far |
   |---|---|---|---|
-  | rectangles | 1 | 0.002 | 0 |
+  | rectangles | 1 | 0.005 | 0 |
   | rounded rectangles | 39 | 0.269 | 20 |
   | borders | 49 | 0.091 | 64 |
   | clips | 52 | 0.056 | 40 |
@@ -368,15 +368,16 @@ with node handles as integers and events as a polled array. The Python module is
   Every pixel that is far off lies on an arc (a corner, a bar end, a ring). The reference
   flattens arcs to chords with a tolerance of 0.25 px, so its edge pixels are up to about a
   quarter of a pixel of coverage inside the exact circle that the shader evaluates (35 to 55
-  levels; 0.24 at the HUD's worst pixel); the
-  worst HUD pixel is on the crosshair's ring: the exact coverage there is 0.57 (130 of 230,
-  as drawn) and the reference has 0.33 (76). The images document's worst pixel is also a
-  corner arc. Opacity: the reference rounds a group composite up by one level, so the
-  difference is 1 or 2 over the groups, which lifts the mean. HUD: the mean on Linux (0.257,
-  against 0.036 on the Mac) is the panels: 23% of the pixels are 1 to 4 off, the reference
-  rounding each of two translucent layers up in 8 bits where the exact result of a bar's white
-  over a panel is 35.4, 45.1, 40.3, 154.0; Linux draws 35, 45, 40, 154, the Mac 36, 46, 40,
-  154, the reference 37, 46, 41, 154. The text of the HUD has no pixel more than 32 away.
+  levels; 0.24 at the HUD's worst pixel); the worst HUD pixel is on the crosshair's ring: the
+  exact coverage there is 0.57 (130 of 230, as drawn) and the reference has 0.33 (76). The
+  images document's worst pixel is also a corner arc. Opacity: the reference rounds a group
+  composite up by one level, so the difference is 1 or 2 over the groups, which lifts the
+  mean. HUD: the mean on Linux (0.257, against 0.036 on the Mac) is the panels. Their
+  premultiplied colour, `rgba(10,30,20,0.55)`, is exactly 5.5, 16.5, 11, 140.25; the Linux GPU
+  resolves the .5 ties down (5, 16, 11, 140 at a bare panel pixel), the Mac and the reference
+  up (6, 17, 11, 140), so the panels' pixels are one level lower on Linux. The test bounds the
+  mean at 0.05 on macOS and 0.27 elsewhere. The text of the HUD has no pixel more than 32
+  away.
 - **Redraw cost** (HUD, 1920 x 1080, 24 rows, mean of 20 frames; `update` is CPU time,
   *draw and wait* is `render_to`, which includes recording, submission and the wait for the GPU,
   so it is not CPU time alone). *Changed* sets a new speed before each frame, which repaints

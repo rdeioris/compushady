@@ -154,7 +154,9 @@ const TILE41: &[u8] = include_bytes!("fixtures/html/tile41.png");
 // Measured on Vulkan and wgpu (Linux), Metal, Vulkan and wgpu (Mac): max 12, mean 0.140 (0.139
 // on the Mac), far 0. The worst pixel is (143, 90): gpu [54, 69, 83] against reference
 // [45, 58, 71], in the top left corner (radius 16) of the rounded `contain` box, so rounded
-// corner anti-aliasing and not an image pixel.
+// corner anti-aliasing and not an image pixel. The 41 x 41 tiles (bottom row, nearest and
+// bilinear) cross seams at multiples of 41 texels; before `wrap` corrected its inexact
+// division they read the last row for the first at y = 176 (max 191, far 346 on Linux).
 #[test]
 fn images() {
     compare_with(
@@ -174,6 +176,12 @@ fn images() {
     );
 }
 
+// The yellow bars are thinner than a pixel ([20.3, 20.7], [30.25, 30.75], [40.8, 41.2] and
+// y [100.3, 100.7]) and two boxes have no width (at x = 50.5, and `scaleX(0)`), which draws
+// nothing. Measured on Vulkan and wgpu (Linux), Metal, Vulkan and wgpu (Mac): max 1, mean
+// 0.005, far 0. Before plain rectangles were covered by area, the bars inside one pixel drew
+// 0.7 and 0.75 for 0.4 and 0.5, and the boxes without width a line of half coverage at
+// x = 50.5 and 60.5 (max 119, mean 0.540, far 300 on Linux).
 #[test]
 fn rectangles() {
     compare(
@@ -188,8 +196,8 @@ fn rectangles() {
          <div style='left:60px;top:100px;width:10px;height:60px;background:#ffd040;transform-origin:0 0;transform:translateX(0.5px) scaleX(0)'></div>\
          <div style='left:80px;top:100px;width:60px;height:10px;background:#ffd040;transform-origin:0 0;transform:translateY(0.3px) scaleY(0.04)'></div>",
         1.0,
-        3,
-        0.05,
+        2,
+        0.01,
         0,
     );
 }
