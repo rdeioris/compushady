@@ -324,10 +324,10 @@ fn texture_usage(logical: &Logical, desc: &TextureDesc) -> Result<(vk::ImageUsag
         return Err(Error::Unsupported(format!("{} textures on this device (no imageViewFormatReinterpretation for plane views)", desc.format.name().unwrap_or("?"))));
     }
     let mut usage = if desc.format.is_planar() {
-        // NV12 is sampled, written and copied through its R8 and R8G8 plane views.
+        // Sampled, written and copied through its plane views.
         flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
         let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-        if [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM].iter().all(|f| logical.format_features(*f).contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
+        if super::format::plane_formats(desc.format).iter().all(|f| logical.format_features(*f).contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
             usage |= vk::ImageUsageFlags::STORAGE;
         }
         usage
@@ -375,7 +375,7 @@ pub(crate) fn sample_counts(logical: &Logical, format: crate::Format) -> u32 {
 }
 
 /// The views `new_texture` makes of `image` (also those of an adopted texture): the default
-/// view (NV12: plane 0 as R8_UNORM; depth-stencil: DEPTH | STENCIL), mip 0 alone for textures
+/// view (NV12 and P010: plane 0 alone; depth-stencil: DEPTH | STENCIL), mip 0 alone for textures
 /// with mipmaps (null otherwise), and the image's usage when it has EXTENDED_USAGE.
 fn texture_views(logical: &Logical, image: vk::Image, desc: &TextureDesc, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags) -> Result<(vk::ImageView, vk::ImageView, Option<vk::ImageUsageFlags>)> {
     let d = &logical.device;
@@ -386,10 +386,10 @@ fn texture_views(logical: &Logical, image: vk::Image, desc: &TextureDesc, usage:
         TextureDimension::D2 => if desc.slices > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D },
         TextureDimension::D3 => vk::ImageViewType::TYPE_3D,
     };
-    // NV12: the default view is plane 0 as R8_UNORM (never bound: the core refuses binding
+    // Planar: the default view is plane 0 (never bound: the core refuses binding
     // the whole texture). Depth-stencil: the image's own format with DEPTH | STENCIL.
     let (view_format, view_range) = if desc.format.is_planar() {
-        (vk::Format::R8_UNORM, range(format, 0, desc.slices).aspect_mask(plane_aspect(format, crate::Plane::Y)))
+        (super::format::plane_formats(desc.format)[0], range(format, 0, desc.slices).aspect_mask(plane_aspect(format, crate::Plane::Y)))
     } else {
         (format, range(format, 0, desc.slices).level_count(desc.mips.max(1)))
     };

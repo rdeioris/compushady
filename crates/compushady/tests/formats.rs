@@ -320,6 +320,18 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 "#;
 
+/// Writes values P010 holds exactly: Y = 600, UV = (100, 900), of 10 bits in the high ones.
+const P010_WRITE: &str = r#"
+RWTexture2D<float> y : register(u0);
+RWTexture2D<float2> uv : register(u1);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    y[id.xy] = 600 * 64 / 65535.0;
+    if (id.x < 4 && id.y < 4) uv[id.xy] = float2(100, 900) * 64 / 65535.0;
+}
+"#;
+
 /// `out[0] = Y at (0, 0)`, `out[1..3] = UV at (0, 0)`.
 const NV12_READ: &str = r#"
 Texture2D<float> y : register(t0);
@@ -369,6 +381,51 @@ fn nv12() {
             assert_eq!(download(&device, &t, 0, Plane::Uv), [51, 204].repeat(16), "{b:?}: UV");
         } else {
             println!("skipped: {b:?}: NV12 storage");
+        }
+        clean(&device);
+    }
+}
+
+fn bytes16(v: &[u16]) -> Vec<u8> {
+    v.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// As `nv12` and `nv12_plane_texture_copies`, with planes of 16 bits.
+#[test]
+fn p010() {
+    for device in devices() {
+        let b = device.backend();
+        assert!(value(device.create_texture(TextureDesc::d2(7, 8, Format::P010))), "{b:?}: odd width");
+        if lacks(&device, Format::P010, |c| c.sampled && c.copy) {
+            clean(&device);
+            continue;
+        }
+        let t = device.create_texture(TextureDesc::d2(8, 8, Format::P010)).unwrap();
+        let (y, uv): (Vec<u16>, Vec<u16>) = ((0..64).map(|v| (v * 16 + 3) << 6).collect(), (0..32).map(|v| (v * 32 + 1) << 6).collect());
+        upload(&device, &t, 0, Plane::Y, &bytes16(&y));
+        upload(&device, &t, 0, Plane::Uv, &bytes16(&uv));
+        let r16 = device.create_texture(TextureDesc::d2(8, 8, Format::R16_UNORM)).unwrap();
+        let rg16 = device.create_texture(TextureDesc::d2(4, 4, Format::R16G16_UNORM)).unwrap();
+        t.copy_to(&r16, &CopyRegion { src_plane: Plane::Y, ..Default::default() }).unwrap();
+        t.copy_to(&rg16, &CopyRegion { src_plane: Plane::Uv, ..Default::default() }).unwrap();
+        assert_eq!(download(&device, &r16, 0, Plane::All), bytes16(&y), "{b:?}: Y into R16_UNORM");
+        assert_eq!(download(&device, &rg16, 0, Plane::All), bytes16(&uv), "{b:?}: UV into R16G16_UNORM");
+        let r8 = device.create_texture(TextureDesc::d2(8, 8, Format::R8_UNORM)).unwrap();
+        assert!(t.copy_to(&r8, &CopyRegion { src_plane: Plane::Y, ..Default::default() }).is_err(), "{b:?}: Y into R8_UNORM");
+        if shaders::dxc::available() {
+            let (vy, vuv) = (t.view(&ViewDesc::new().with_plane(Plane::Y)).unwrap(), t.view(&ViewDesc::new().with_plane(Plane::Uv)).unwrap());
+            let out = device.create_buffer(BufferDesc { size: 12, stride: 4, ..Default::default() }).unwrap();
+            let read = device.create_compute(&shaders::hlsl(NV12_READ, "main", "cs_6_0"), ComputeDesc { srv: &[&vy, &vuv], uav: &[&out], ..Default::default() }).unwrap();
+            read.dispatch(1, 1, 1, &[]).unwrap();
+            let r: Vec<u16> = floats(&device, &out, 3).iter().map(|f| (f * 65535.0).round() as u16).collect();
+            assert_eq!(r, [y[0], uv[0], uv[1]], "{b:?}: sampled planes");
+            if device.format_caps(Format::P010).storage {
+                device.create_compute(&shaders::hlsl(P010_WRITE, "main", "cs_6_0"), ComputeDesc { uav: &[&vy, &vuv], ..Default::default() }).unwrap().dispatch(1, 1, 1, &[]).unwrap();
+                assert_eq!(download(&device, &t, 0, Plane::Y), bytes16(&[600 << 6; 64]), "{b:?}: written Y");
+                assert_eq!(download(&device, &t, 0, Plane::Uv), bytes16(&[100 << 6, 900 << 6].repeat(16)), "{b:?}: written UV");
+            } else {
+                println!("skipped: {b:?}: P010 storage");
+            }
         }
         clean(&device);
     }

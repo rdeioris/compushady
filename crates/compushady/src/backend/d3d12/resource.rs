@@ -115,7 +115,7 @@ pub(crate) fn format_support(logical: &Logical, format: DXGI_FORMAT) -> (i32, i3
 }
 
 /// Spec §5.2 from Support1/Support2. Depth-stencil formats sample through their depth-plane
-/// SRV format; NV12 reports what both of its plane views can do (spec §5.1).
+/// SRV format; NV12 and P010 report what both of their plane views can do (spec §5.1).
 pub(crate) fn format_caps(logical: &Logical, format: Format) -> FormatCaps {
     let Some(dxgi) = dxgi_format(format) else { return FormatCaps::default() };
     let (s1, s2) = format_support(logical, dxgi);
@@ -123,9 +123,9 @@ pub(crate) fn format_caps(logical: &Logical, format: Format) -> FormatCaps {
         return FormatCaps::default();
     }
     if format.is_planar() {
-        let (y, uv) = (single_caps(logical, Format::R8_UNORM), single_caps(logical, Format::R8G8_UNORM));
+        let [y, uv] = [0, 1].map(|i| format_caps(logical, format.planes()[i].format));
         let sampled = y.sampled && uv.sampled;
-        // UAVs of the planes need the resource to allow them, which NV12's own support gates.
+        // UAVs of the planes need the resource to allow them, which the format's own support gates.
         let storage = y.storage && uv.storage && s1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
         return FormatCaps {
             sampled,
@@ -171,12 +171,7 @@ pub(crate) fn can_resolve(logical: &Logical, format: Format) -> bool {
     dxgi_format(format).is_some_and(|f| format_support1(logical, f) & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE.0 != 0)
 }
 
-/// The caps of a single-plane format (the plane views of NV12).
-fn single_caps(logical: &Logical, format: Format) -> FormatCaps {
-    format_caps(logical, format)
-}
-
-/// D3D12 planar formats: NV12 and the depth-stencil formats (a plane per aspect). The D3D12
+/// D3D12 planar formats: NV12, P010 and the depth-stencil formats (a plane per aspect). The D3D12
 /// runtime's GetCopyableFootprints gives their planes 512-byte rows, as it aligns plane offsets
 /// to 512; copies use the core's 256-byte rows, which the placed-footprint rules allow.
 fn d3d12_planar(f: Format) -> bool {

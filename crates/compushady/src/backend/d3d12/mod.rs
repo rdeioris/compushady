@@ -128,6 +128,8 @@ pub(crate) fn plane_srv_format(f: Format, plane: Plane) -> Option<DXGI_FORMAT> {
         (Format::D32_FLOAT_S8X24_UINT, Plane::Stencil) => 22,
         (Format::NV12, Plane::Y) => 61,  // R8_UNORM
         (Format::NV12, Plane::Uv) => 49, // R8G8_UNORM
+        (Format::P010, Plane::Y) => 56,  // R16_UNORM
+        (Format::P010, Plane::Uv) => 35, // R16G16_UNORM
         _ => return None,
     }))
 }

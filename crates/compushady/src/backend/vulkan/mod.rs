@@ -2320,7 +2320,7 @@ impl Logical {
         unsafe { self.instance.instance.get_physical_device_format_properties(self.physical, format) }.optimal_tiling_features
     }
 
-    /// Spec §5.2: optimal-tiling features of the format (of its planes for NV12). A family
+    /// Spec §5.2: optimal-tiling features of the format (of its planes for NV12 and P010). A family
     /// whose feature is not enabled reports nothing.
     pub fn format_caps(&self, format: Format) -> FormatCaps {
         let feature_on = match format {
@@ -2328,7 +2328,7 @@ impl Logical {
             f if (0x1000..=0x1009).contains(&f.0) => self.features.texture_compression_etc2 != 0,
             f if (0x1100..=0x1136).contains(&f.0) && f.0 % 4 == 2 => self.astc_hdr,
             f if (0x1100..=0x1136).contains(&f.0) => self.features.texture_compression_astc_ldr != 0,
-            Format::NV12 => self.ycbcr && self.view_reinterpretation,
+            Format::NV12 | Format::P010 => self.ycbcr && self.view_reinterpretation,
             _ => true,
         };
         let Some(vk) = format::vk_format(format).filter(|_| feature_on) else { return FormatCaps::default() };
@@ -2345,9 +2345,9 @@ impl Logical {
         };
         let own = self.format_features(vk);
         if format.is_planar() {
-            // Sampled and written through R8 and R8G8 plane views: both must allow it, and the
+            // Sampled and written through its plane views: both must allow it, and the
             // image must be creatable with MUTABLE_FORMAT | EXTENDED_USAGE for that usage.
-            let (y, uv) = (caps_of(self.format_features(vk::Format::R8_UNORM)), caps_of(self.format_features(vk::Format::R8G8_UNORM)));
+            let [y, uv] = format::plane_formats(format).map(|f| caps_of(self.format_features(f)));
             let creatable = |usage| self.image_format_ok(vk, usage, vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE);
             let copy = own.contains(vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST);
             let sampled = y.sampled && uv.sampled && creatable(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST);

@@ -151,7 +151,7 @@ fn pic_params_265(p: &h265_decode::Picture, feedback: u32) -> PicParams265 {
     let pack = |fields: &[(u32, u32)]| fields.iter().fold((0u32, 0u32), |(v, at), (value, bits)| (v | value << at, at + bits)).0;
     out.width_in_min_cbs = (sps.width >> sps.log2_min_cb) as u16;
     out.height_in_min_cbs = (sps.height >> sps.log2_min_cb) as u16;
-    out.format = pack(&[(1, 2), (0, 1), (0, 3), (0, 3), (sps.log2_max_poc_lsb - 4, 4)]) as u16;
+    out.format = pack(&[(1, 2), (0, 1), (sps.bits - 8, 3), (sps.bits - 8, 3), (sps.log2_max_poc_lsb - 4, 4)]) as u16;
     out.curr_pic = p.slot as u8;
     out.max_dec_pic_buffering_minus1 = sps.highest()[0] as u8;
     out.log2_min_cb_minus3 = (sps.log2_min_cb - 3) as u8;
@@ -335,7 +335,7 @@ fn pic_params_av1(p: &av1_decode::Picture, feedback: u32) -> PicParamsAv1 {
     (out.max_width, out.max_height) = (s.width, s.height);
     out.curr_pic = p.slot as u8;
     out.superres_denom = f.superres_denom;
-    out.bit_depth = 8;
+    out.bit_depth = s.bits as u8;
     let sizes = |at: &[u16]| std::array::from_fn(|i| if i + 1 < at.len() { at[i + 1] - at[i] } else { 0 });
     (out.tile_columns, out.tile_rows) = ((f.tiles.columns.len() - 1) as u8, (f.tiles.rows.len() - 1) as u8);
     out.context_update_id = f.tiles.context_update_id;
@@ -548,10 +548,11 @@ pub struct D3d12VideoDecoder {
 unsafe impl Send for D3d12VideoDecoder {}
 unsafe impl Sync for D3d12VideoDecoder {}
 
-fn configuration(codec: VideoCodec) -> D3D12_VIDEO_DECODE_CONFIGURATION {
+fn configuration(desc: &VideoDecoderDesc) -> D3D12_VIDEO_DECODE_CONFIGURATION {
     D3D12_VIDEO_DECODE_CONFIGURATION {
-        DecodeProfile: match codec {
+        DecodeProfile: match desc.codec {
             VideoCodec::H264 => D3D12_VIDEO_DECODE_PROFILE_H264,
+            VideoCodec::H265 if desc.bits == 10 => D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10,
             VideoCodec::H265 => D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN,
             VideoCodec::Av1 => D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0,
         },
@@ -566,7 +567,8 @@ fn upload_buffer(logical: &Logical, size: u64) -> Result<ID3D12Resource> {
 
 impl D3d12VideoDecoder {
     pub fn new(logical: Arc<Logical>, desc: &VideoDecoderDesc) -> Result<Self> {
-        let configuration = configuration(desc.codec);
+        let configuration = configuration(desc);
+        let format = super::dxgi_format(desc.format()).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
         let video: ID3D12VideoDevice = match super::video_device(&logical.device) {
             Ok(v) => v.cast(),
             Err(_) => logical.device.cast(),
@@ -581,13 +583,13 @@ impl D3d12VideoDecoder {
                 Configuration: configuration,
                 Width: w,
                 Height: h,
-                DecodeFormat: DXGI_FORMAT_NV12,
+                DecodeFormat: format,
                 FrameRate: DXGI_RATIONAL { Numerator: 30, Denominator: 1 },
                 ..Default::default()
             };
             let asked = video.CheckFeatureSupport(D3D12_FEATURE_VIDEO_DECODE_SUPPORT, &mut support as *mut _ as *mut _, size_of_val(&support) as u32);
             if asked.is_err() || !support.SupportFlags.contains(D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED) || support.DecodeTier == D3D12_VIDEO_DECODE_TIER_NOT_SUPPORTED {
-                return Err(Error::Unsupported(format!("{:?} decoding of {}x{} on this device (D3D12 video decode)", desc.codec, desc.width, desc.height)));
+                return Err(Error::Unsupported(format!("{:?} {}-bit decoding of {}x{} on this device (D3D12 video decode)", desc.codec, desc.bits, desc.width, desc.height)));
             }
             let flags = support.ConfigurationFlags;
             if flags.contains(D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_HEIGHT_ALIGNMENT_MULTIPLE_32_REQUIRED) {
@@ -605,7 +607,7 @@ impl D3d12VideoDecoder {
                     Configuration: configuration,
                     DecodeWidth: w,
                     DecodeHeight: h,
-                    Format: DXGI_FORMAT_NV12,
+                    Format: format,
                     MaxDecodePictureBufferCount: slots,
                     ..Default::default()
                 })
@@ -625,7 +627,7 @@ impl D3d12VideoDecoder {
                     Height: h,
                     DepthOrArraySize: slices as u16,
                     MipLevels: 1,
-                    Format: DXGI_FORMAT_NV12,
+                    Format: format,
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
                     Flags: flags,

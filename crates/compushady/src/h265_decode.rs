@@ -1,7 +1,8 @@
 //! The host's side of H.265 decoding, as `h264_decode` for H.264: parameter sets, slice segment
 //! headers, picture order counts and reference picture sets (ITU-T H.265 7.3, 8.3.1 and 8.3.2).
 //!
-//! 8-bit 4:2:0 streams of one layer: what decoders of the Main profile take. Pictures come out
+//! 8-bit and 10-bit 4:2:0 streams of one layer: what decoders of the Main and Main 10 profiles
+//! take. Pictures come out
 //! as they are decoded, so the decoded picture buffer here holds references only.
 use std::collections::BTreeMap;
 
@@ -256,6 +257,8 @@ pub struct Sps {
     pub strong_intra_smoothing: bool,
     /// Luma of 0 to 255 and not 16 to 235.
     pub full_range: bool,
+    /// Of a sample, luma and chroma: 8 or 10.
+    pub bits: u32,
 }
 
 impl Sps {
@@ -276,6 +279,7 @@ impl Sps {
             max_references: references.max(1),
             max_reorder: reorder,
             full_range: self.full_range,
+            bits: self.bits,
         }
     }
 
@@ -292,7 +296,7 @@ impl Sps {
         let high_tier = r.bit()?;
         let profile = r.u(5)?;
         let compatible = r.u(32)?;
-        // Main, Main 10 (of 8 bits here) and Main Still Picture.
+        // Main, Main 10 and Main Still Picture.
         if !(1..=3).contains(&profile) && !(1..=3).any(|p| compatible >> (31 - p) & 1 != 0) {
             return Err(unsupported("a profile other than Main"));
         }
@@ -323,9 +327,11 @@ impl Sps {
         if crop[0] + crop[1] >= width || crop[2] + crop[3] >= height {
             return Err(bad("nothing left by its crop"));
         }
-        if r.ue()? != 0 || r.ue()? != 0 {
-            return Err(unsupported("more than 8 bits a sample"));
-        }
+        let bits = match (r.ue()?, r.ue()?) {
+            (0, 0) => 8,
+            (2, 2) => 10,
+            _ => return Err(unsupported("samples of other than 8 or 10 bits")),
+        };
         let log2_max_poc_lsb = r.ue_to(12, "log2_max_pic_order_cnt_lsb_minus4")? + 4;
         let mut buffering = [[0; 3]; 7];
         let last = max_sub_layers as usize - 1;
@@ -403,6 +409,7 @@ impl Sps {
             temporal_mvp,
             strong_intra_smoothing,
             full_range,
+            bits,
         })
     }
 }

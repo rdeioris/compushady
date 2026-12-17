@@ -565,6 +565,7 @@ class _VideoInfo(ctypes.Structure):
         ("max_references", ctypes.c_uint32),
         ("max_reorder", ctypes.c_uint32),
         ("full_range", ctypes.c_uint32),
+        ("bits", ctypes.c_uint32),
     ]
 
 
@@ -574,6 +575,7 @@ class _VideoDecoderDesc(ctypes.Structure):
         ("width", ctypes.c_uint32),
         ("height", ctypes.c_uint32),
         ("max_references", ctypes.c_uint32),
+        ("bits", ctypes.c_uint32),
     ]
 
 
@@ -1736,10 +1738,10 @@ class Device(_Handle):
         desc = _VideoEncoderDesc(0, width, height, fps, bitrate, gop)
         return VideoEncoder(_create(_lib.compushady_device_create_video_encoder, self, ctypes.byref(desc)))
 
-    def create_video_decoder(self, width, height, max_references, codec="h264"):
+    def create_video_decoder(self, width, height, max_references, codec="h264", bits=8):
         """A decoder of "h264", "h265" or "av1" (NotImplementedError where the device has none: on
         Vulkan the video queue needs ``COMPUSHADY_VIDEO=1`` in the environment)."""
-        desc = _VideoDecoderDesc(_video_codec(codec), width, height, max_references)
+        desc = _VideoDecoderDesc(_video_codec(codec), width, height, max_references, bits)
         return VideoDecoder(_create(_lib.compushady_device_create_video_decoder, self, ctypes.byref(desc)))
 
     def get_debug_messages(self):
@@ -3422,7 +3424,7 @@ class VideoEncoder(_Handle):
             _lib.compushady_bytes_free(data, size.value)
 
 
-VideoInfo = collections.namedtuple("VideoInfo", ["width", "height", "max_references", "max_reorder", "full_range"])
+VideoInfo = collections.namedtuple("VideoInfo", ["width", "height", "max_references", "max_reorder", "full_range", "bits"])
 VideoPicture = collections.namedtuple("VideoPicture", ["order", "key"])
 
 
@@ -3439,7 +3441,7 @@ def video_info(data, codec="h264"):
     info = _VideoInfo()
     pointer, length, keep = _readable(data)
     _check(_lib.compushady_video_info(_video_codec(codec), pointer, length, ctypes.byref(info)))
-    return VideoInfo(info.width, info.height, info.max_references, info.max_reorder, bool(info.full_range))
+    return VideoInfo(info.width, info.height, info.max_references, info.max_reorder, bool(info.full_range), info.bits)
 
 
 def video_access_units(stream, codec="h264"):

@@ -1355,8 +1355,8 @@ impl VideoCodec {
 impl Device {
     /// Create a hardware video decoder: Vulkan Video on the Vulkan backend (open the device with
     /// `BackendOptions::video`), D3D12 Video Decode on the D3D12 backend, the VideoToolbox
-    /// hardware decoder on the Metal backend. [`VideoCodec::info`] gives a stream's size and
-    /// number of references.
+    /// hardware decoder on the Metal backend. [`VideoCodec::info`] gives a stream's size,
+    /// number of references and bits.
     pub fn create_video_decoder(&self, mut desc: VideoDecoderDesc) -> Result<VideoDecoder> {
         self.alive()?;
         if desc.width == 0 || desc.height == 0 || desc.width % 2 != 0 || desc.height % 2 != 0 {
@@ -1364,6 +1364,12 @@ impl Device {
         }
         if !(1..=h264_decode::MAX_REFERENCES as u32).contains(&desc.max_references) {
             return Err(Error::Value("a video decoder keeps from 1 to 16 references".into()));
+        }
+        if desc.bits != 8 && desc.bits != 10 {
+            return Err(Error::Value("a video decoder's samples have 8 or 10 bits".into()));
+        }
+        if desc.bits == 10 && desc.codec == VideoCodec::H264 {
+            return Err(Error::Unsupported("H.264 decoding of 10 bits a sample".into()));
         }
         // What the codec has at most.
         desc.max_references = match desc.codec {
@@ -1376,7 +1382,7 @@ impl Device {
     }
 }
 
-/// Decodes a video bitstream into NV12 textures.
+/// Decodes a video bitstream into NV12 textures, or P010 ones for 10 bits a sample.
 pub struct VideoDecoder {
     inner: Arc<dyn backend::VideoDecoderImpl>,
     device: Device,
@@ -1391,26 +1397,30 @@ impl VideoDecoder {
 
     /// Decode one access unit (as [`VideoEncoder::encode`] returns it, [`VideoCodec::access_units`]
     /// splits it, or a container holds it: H.264 and H.265 in Annex B, with start codes; AV1 a
-    /// temporal unit) into `picture`, an NV12 texture of the decoder's
-    /// size, after the work submitted so far that uses it; the picture is there on return.
+    /// temporal unit) into `picture`, a texture of the decoder's size and format
+    /// ([`VideoDecoderDesc::format`]), after the work submitted so far that uses it; the picture is there on return.
     /// Access units go in their stream's order from a key frame on, and pictures come in the
     /// order they are decoded, which [`VideoPicture::order`] turns into the one they are shown
     /// in. One picture at a time: calls from several threads take turns.
     ///
     /// After an error the picture counts as never given: the next one may miss a reference, so
-    /// go on from a key frame. A stream that changes its size needs another decoder.
+    /// go on from a key frame. A stream that changes its size or bits needs another decoder.
     pub fn decode(&self, access_unit: &[u8], picture: &Resource) -> Result<VideoPicture> {
+        let format = self.desc.format();
         let ok = picture.info().texture.is_some_and(|t| {
-            t.dimension == TextureDimension::D2 && t.format == Format::NV12 && t.width == self.desc.width && t.height == self.desc.height
+            t.dimension == TextureDimension::D2 && t.format == format && t.width == self.desc.width && t.height == self.desc.height
         });
         if !ok {
-            return Err(Error::Value(format!("Expected an NV12 Texture2D of {}x{}", self.desc.width, self.desc.height)));
+            return Err(Error::Value(format!("Expected a {} Texture2D of {}x{}", format.name().unwrap_or("?"), self.desc.width, self.desc.height)));
         }
         let mut stream = self.stream.lock().unwrap();
         let unit = stream.unit(access_unit)?;
         let info = unit.info;
         if (info.width, info.height) != (self.desc.width, self.desc.height) {
             return Err(Error::Value(format!("the video is {}x{} and its decoder {}x{}", info.width, info.height, self.desc.width, self.desc.height)));
+        }
+        if info.bits != self.desc.bits {
+            return Err(Error::Value(format!("the video has {} bits a sample and its decoder {}", info.bits, self.desc.bits)));
         }
         if info.max_references > self.desc.max_references {
             return Err(Error::Value(format!("the video uses {} references and its decoder keeps {}", info.max_references, self.desc.max_references)));

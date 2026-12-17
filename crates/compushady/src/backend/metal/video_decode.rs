@@ -3,7 +3,7 @@
 //! VideoToolbox keeps the references itself: it takes the parameter sets as a format description
 //! and each picture's slices as length-prefixed NAL units, and gives an IOSurface-backed
 //! 4:2:0 pixel buffer before `decode_frame` returns (no asynchronous or temporal processing is
-//! asked for). The main queue copies its two planes into the caller's NV12 texture, which is two
+//! asked for). The main queue copies its two planes into the caller's texture, which is two
 //! textures here (as the encoder's).
 
 use std::ffi::c_void;
@@ -141,8 +141,13 @@ impl MetalVideoDecoder {
             *current = None;
             // The hardware decoder or nothing.
             let spec = CFDictionary::<CFString, CFType>::from_slices(&[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder], &[CFBoolean::new(true).as_ref()]);
-            // NV12 Metal can read, of the stream's own range: any other converts the samples.
-            let kind = if full_range { kCVPixelFormatType_420YpCbCr8BiPlanarFullRange } else { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange };
+            // NV12 or P010 Metal can read, of the stream's own range: any other converts the samples.
+            let kind = match (self.desc.bits, full_range) {
+                (10, true) => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+                (10, false) => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                (_, true) => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                (_, false) => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            };
             let kind = CFNumber::new_i32(kind as i32);
             let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
             let attributes = CFDictionary::<CFString, CFType>::from_slices(
@@ -208,11 +213,11 @@ impl MetalVideoDecoder {
         }
     }
 
-    /// Copy the part of `pixels` shown into the NV12 texture's planes and wait for it.
+    /// Copy the part of `pixels` shown into the texture's planes and wait for it.
     unsafe fn copy_out(&self, unit: &Unit, pixels: &CVPixelBuffer, dst: &MetalResource) -> Result<()> {
         let (dy, duv) = (dst.plane_texture(Plane::Y), dst.plane_texture(Plane::Uv));
         let (Some(dy), Some(duv)) = (dy, duv) else {
-            return Err(Error::Value("Expected an NV12 Texture".into()));
+            return Err(Error::Value("Expected an NV12 or P010 Texture".into()));
         };
         let (w, h) = (self.desc.width as usize, self.desc.height as usize);
         let (pw, ph) = (CVPixelBufferGetWidth(pixels), CVPixelBufferGetHeight(pixels));
@@ -221,9 +226,10 @@ impl MetalVideoDecoder {
         if pw < x + w || ph < y + h {
             return Err(Error::Backend(format!("VideoToolbox gave a picture of {pw}x{ph} for one of {w}x{h}")));
         }
-        let plane = |index: usize, format: MTLPixelFormat| -> Result<(CFRetained<CVMetalTexture>, Retained<ProtocolObject<dyn MTLTexture>>)> {
+        let plane = |index: usize, plane: Plane| -> Result<(CFRetained<CVMetalTexture>, Retained<ProtocolObject<dyn MTLTexture>>)> {
             let mut t: *mut CVMetalTexture = std::ptr::null_mut();
             let half = index + 1;
+            let format = super::mtl_plane_format(self.desc.format(), plane).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
             let status = unsafe { CVMetalTextureCache::create_texture_from_image(None, &self.cache, pixels, None, format, pw.div_ceil(half), ph.div_ceil(half), index, NonNull::from(&mut t)) };
             let t = match NonNull::new(t) {
                 Some(t) if status == 0 => unsafe { CFRetained::from_raw(t) },
@@ -232,8 +238,8 @@ impl MetalVideoDecoder {
             let texture = CVMetalTextureGetTexture(&t).ok_or_else(|| Error::Backend("unable to wrap the decoded picture for Metal".into()))?;
             Ok((t, texture))
         };
-        let (_y, sy) = plane(0, MTLPixelFormat::R8Unorm)?;
-        let (_uv, suv) = plane(1, MTLPixelFormat::RG8Unorm)?;
+        let (_y, sy) = plane(0, Plane::Y)?;
+        let (_uv, suv) = plane(1, Plane::Uv)?;
         let copied = self.gpu.submit(|cb| {
             let blit = cb.blitCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal blit encoder".into()))?;
             // After the command lists' work on heap-placed (untracked) textures.

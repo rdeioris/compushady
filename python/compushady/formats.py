@@ -62,6 +62,7 @@ BC6H_SF16 = 96
 BC7_UNORM = 98
 BC7_UNORM_SRGB = 99
 NV12 = 103
+P010 = 104
 ETC2_R8G8B8_UNORM = 0x1000
 ETC2_R8G8B8_UNORM_SRGB = 0x1001
 ETC2_R8G8B8A1_UNORM = 0x1002
@@ -187,7 +188,7 @@ def get_pixel_size(format):
 
 
 def get_block_size(format):
-    """Bytes per block (per texel for uncompressed formats); NV12 has none (it is planar)."""
+    """Bytes per block (per texel for uncompressed formats); NV12 and P010 have none (planar)."""
     if format in _blocks:
         return _blocks[format][0]
     return _pixel_size[format]

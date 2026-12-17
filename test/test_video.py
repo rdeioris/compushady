@@ -116,16 +116,18 @@ class VideoDecoderTests(unittest.TestCase):
         self.assertEqual([h for _, h in sorted(shown)], frames)
 
     def test_other_codecs_are_exact(self):
-        for name, codec, hashes in (("b_pyramid.h265", "h265", "b_pyramid_265.txt"), ("hidden.obu", "av1", "hidden_av1.txt")):
-            with self.subTest(codec=codec):
+        for name, codec, hashes in (("b_pyramid.h265", "h265", "b_pyramid_265.txt"), ("hidden.obu", "av1", "hidden_av1.txt"),
+                                    ("ten_bits.h265", "h265", "ten_bits_265.txt"), ("ten_bits.obu", "av1", "ten_bits_av1.txt")):
+            with self.subTest(name=name):
                 with open(os.path.join(FIXTURES, name), "rb") as f:
                     stream = f.read()
                 with open(os.path.join(FIXTURES, hashes)) as f:
                     frames = f.read().split()
                 info = video_info(stream, codec)
+                self.assertEqual(info.bits, 10 if name.startswith("ten_bits") else 8)
                 units = video_access_units(stream, codec)
                 self.assertEqual(b"".join(units), stream)
-                decoder = self.make(info.width, info.height, info.max_references, codec=codec)
+                decoder = self.make(info.width, info.height, info.max_references, codec=codec, bits=info.bits)
                 picture = decoder.picture()
                 shown = []
                 for unit in units:

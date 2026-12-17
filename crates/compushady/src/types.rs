@@ -1004,9 +1004,9 @@ pub enum VideoCodec {
     /// H.264 (AVC), High profile, 8-bit 4:2:0. Encoded with I and P frames; decoded with any
     /// (B frames and long-term references included), but not interlaced.
     H264,
-    /// H.265 (HEVC), Main profile, 8-bit 4:2:0. Decoded only.
+    /// H.265 (HEVC), Main and Main 10 profiles: 8-bit and 10-bit 4:2:0. Decoded only.
     H265,
-    /// AV1, profile 0, 8-bit 4:2:0. Decoded only, without the film grain a stream may ask to
+    /// AV1, profile 0: 8-bit and 10-bit 4:2:0. Decoded only, without the film grain a stream may ask to
     /// add to what is shown. Not on the Metal backend.
     Av1,
 }
@@ -1022,25 +1022,37 @@ pub struct VideoInfo {
     /// Pictures that can be decoded before one that is shown before them: 0 when the pictures
     /// are shown in the order they are decoded. See [`VideoPicture::order`].
     pub max_reorder: u32,
-    /// Luma from 0 to 255 (the usual range is 16 to 235).
+    /// Luma from 0 to 255 (the usual range is 16 to 235; four times these with 10 bits).
     pub full_range: bool,
+    /// Bits of a sample: 8 or 10.
+    pub bits: u32,
 }
 
 /// Options of a video decoder ([`crate::Device::create_video_decoder`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoDecoderDesc {
     pub codec: VideoCodec,
-    /// Size of the pictures shown; pictures decode into NV12 textures of this size.
+    /// Size of the pictures shown; pictures decode into textures of this size.
     pub width: u32,
     pub height: u32,
     /// The most references a stream's picture may have (1 to 16): the decoder keeps as many
     /// pictures, plus one.
     pub max_references: u32,
+    /// Bits of the stream's samples: 8, whose pictures are NV12 textures, or 10 (H.265 and
+    /// AV1), whose are P010 ones.
+    pub bits: u32,
+}
+
+impl VideoDecoderDesc {
+    /// The format of the textures pictures decode into.
+    pub fn format(&self) -> crate::Format {
+        if self.bits == 10 { crate::Format::P010 } else { crate::Format::NV12 }
+    }
 }
 
 impl Default for VideoDecoderDesc {
     fn default() -> Self {
-        Self { codec: VideoCodec::H264, width: 0, height: 0, max_references: 16 }
+        Self { codec: VideoCodec::H264, width: 0, height: 0, max_references: 16, bits: 8 }
     }
 }
 

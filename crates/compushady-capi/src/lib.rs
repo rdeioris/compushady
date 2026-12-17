@@ -2592,6 +2592,8 @@ pub struct CompushadyVideoInfo {
     pub max_references: u32,
     pub max_reorder: u32,
     pub full_range: u32,
+    /// Bits of a sample: 8 or 10.
+    pub bits: u32,
 }
 
 #[repr(C)]
@@ -2602,6 +2604,8 @@ pub struct CompushadyVideoDecoderDesc {
     pub height: u32,
     /// 1 to 16.
     pub max_references: u32,
+    /// Bits of a sample: 8 (or 0), for NV12 pictures, or 10 (H.265 and AV1), for P010 ones.
+    pub bits: u32,
 }
 
 fn video_codec(codec: u32) -> Result<cs::VideoCodec, i32> {
@@ -2613,7 +2617,7 @@ fn video_codec(codec: u32) -> Result<cs::VideoCodec, i32> {
     })
 }
 
-/// The size and the references of a stream, from `data`, a part of it with its headers (its
+/// The size, the references and the bits of a stream, from `data`, a part of it with its headers (its
 /// first access unit, say): what to create its decoder with. `codec` as in
 /// `CompushadyVideoDecoderDesc`.
 #[unsafe(no_mangle)]
@@ -2621,7 +2625,7 @@ pub unsafe extern "C" fn compushady_video_info(codec: u32, data: *const u8, size
     guard(|| {
         let i = video_codec(codec)?.info(unsafe { bytes_arg(data, size) }).check()?;
         let info = unsafe { info.as_mut() }.ok_or_else(|| value_error("unexpected NULL output pointer".into()))?;
-        *info = CompushadyVideoInfo { width: i.width, height: i.height, max_references: i.max_references, max_reorder: i.max_reorder, full_range: i.full_range as u32 };
+        *info = CompushadyVideoInfo { width: i.width, height: i.height, max_references: i.max_references, max_reorder: i.max_reorder, full_range: i.full_range as u32, bits: i.bits };
         Ok(())
     })
 }
@@ -2647,21 +2651,21 @@ pub unsafe extern "C" fn compushady_video_access_units(codec: u32, data: *const 
     })
 }
 
-/// A decoder of `desc->codec` into NV12 textures of `desc->width` x `desc->height` (even). UNSUPPORTED
+/// A decoder of `desc->codec` into NV12 (P010 for 10 bits) textures of `desc->width` x `desc->height` (even). UNSUPPORTED
 /// where the device has no decoder (Vulkan needs video enabled: COMPUSHADY_VIDEO=1).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_create_video_decoder(device: *const CompushadyDevice, desc: *const CompushadyVideoDecoderDesc, decoder: *mut *mut CompushadyVideoDecoder) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
         let c = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL video decoder desc".into()))?;
-        let desc = cs::VideoDecoderDesc { codec: video_codec(c.codec)?, width: c.width, height: c.height, max_references: c.max_references };
+        let desc = cs::VideoDecoderDesc { codec: video_codec(c.codec)?, width: c.width, height: c.height, max_references: c.max_references, bits: if c.bits == 0 { 8 } else { c.bits } };
         let v = d.0.create_video_decoder(desc).check()?;
         unsafe { out(decoder, CompushadyVideoDecoder(v)) }
     })
 }
 
-/// Decodes the stream's next access unit (Annex B; a temporal unit for AV1) into `picture`, an NV12 texture of the
-/// decoder's size. `order` grows from a picture to the next one shown, `key` is nonzero where
+/// Decodes the stream's next access unit (Annex B; a temporal unit for AV1) into `picture`, a texture of the
+/// decoder's size and format. `order` grows from a picture to the next one shown, `key` is nonzero where
 /// decoding can start; both may be NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_video_decoder_decode(

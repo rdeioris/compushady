@@ -554,7 +554,7 @@ compressed = texture.compress(format)     # a quarter of the memory of RGBA8 (BC
 In Rust: `Device::compress_texture(&source, format)`; in C: `compushady_device_compress_texture`.
 
 `texture.view(...)` binds part of a texture: a mip range, a slice range, one plane of a
-depth-stencil or NV12 texture, or the texture in another format of its family (create it with
+depth-stencil, NV12 or P010 texture, or the texture in another format of its family (create it with
 `mutable_format=True`). A view used as a render target or a UAV covers one mip; as a render
 target, one slice too.
 
@@ -582,7 +582,7 @@ a region:
 * `width`, `height`, `depth`: the extent of the texture region
 * `src_x/y/z`, `dst_x/y/z`: texel offsets
 * `src_slice`, `dst_slice`, `src_mip`, `dst_mip`: array slice and mip level
-* `src_plane`, `dst_plane`: the plane (`PLANE_*`) of a depth-stencil or NV12 texture
+* `src_plane`, `dst_plane`: the plane (`PLANE_*`) of a depth-stencil, NV12 or P010 texture
 
 Block-compressed textures (BC, ETC2/EAC, ASTC) copy in whole blocks: origins and sizes are
 multiples of the block size, except where a region reaches the edge of the mip. In buffers,
@@ -593,7 +593,7 @@ Buffer offsets of buffer-texture copies are multiples of the plane's texel (or b
 of 4 for depth and stencil planes; on D3D12 devices without unrestricted buffer-texture copies
 they are also multiples of 512 (other offsets are refused as unsupported there). A texture-to-texture copy involving a depth or stencil format
 needs the same format on both sides and copies a whole mip: origins 0 and the full extent, on
-mips of the same size. On D3D12, the planes of `NV12`, `D24_UNORM_S8_UINT` and `D32_FLOAT_S8X24_UINT` have
+mips of the same size. On D3D12, the planes of `NV12`, `P010`, `D24_UNORM_S8_UINT` and `D32_FLOAT_S8X24_UINT` have
 256-byte rows in buffers (always check `row_pitch`).
 
 ### Sharing GPU memory: CUDA and other devices
@@ -751,7 +751,7 @@ the shader reads and writes.
 `compushady.formats` has the DXGI-numbered formats plus BC1–7, ETC2/EAC, ASTC (every block size,
 `_UNORM`, `_UNORM_SRGB` and `_HDR`), `R9G9B9E5_SHAREDEXP`, `R11G11B10_FLOAT`, the depth-stencil
 formats `D24_UNORM_S8_UINT` and `D32_FLOAT_S8X24_UINT`, `D16_UNORM` (0x1200: its DXGI value, 55,
-has always been compushady's `R16_UNORM`), and the planar `NV12`. Support varies
+has always been compushady's `R16_UNORM`), and the planar `NV12` and `P010`. Support varies
 with the device: ask before using a format.
 
 ```py
@@ -762,7 +762,8 @@ if caps.sampled:                    # render, blend, depth, copy
 
 Creating a texture in a format with no capabilities fails with `NotImplementedError`. Expect BC
 on desktop GPUs; ETC2/EAC and ASTC on Apple GPUs (Metal and MoltenVK); `D24_UNORM_S8_UINT`
-nowhere on Apple silicon and AMD Vulkan; `NV12` everywhere but wgpu.
+nowhere on Apple silicon and AMD Vulkan; `NV12` and `P010` everywhere but
+wgpu.
 
 The older formats now take their capabilities from the device too: on Vulkan, D3D12 and wgpu the
 sRGB formats (and, on Vulkan, the 3-channel ones) cannot be storage textures. Metal keeps sRGB
@@ -1970,7 +1971,8 @@ Rust (`QueueKind`, `Device::queue`, `create_command_list_for`, `wait_idle`), C
 ### Video encoding and decoding
 
 The GPU's video engines encode H.264 from `NV12` textures, and decode H.264 (High profile), H.265
-(Main) and AV1 (profile 0), all of 8 bits and 4:2:0, to them. `VideoEncoder` and `VideoDecoder` raise `NotImplementedError` where there is none. On
+(Main and Main 10) and AV1 (profile 0), all 4:2:0: to `NV12` textures, or to `P010` ones from streams of
+10 bits a sample. `VideoEncoder` and `VideoDecoder` raise `NotImplementedError` where there is none. On
 Vulkan the device opens its video queues only when asked: set `COMPUSHADY_VIDEO=1`
 (`BackendOptions::video` in Rust) before the first device is made.
 
@@ -1996,7 +1998,7 @@ other two:
 ```python
 stream = open('movie.obu', 'rb').read()     # ffmpeg -i movie.mkv -c copy movie.obu (or movie.h265)
 info = video_info(stream, 'av1')
-decoder = VideoDecoder(info.width, info.height, info.max_references, codec='av1')
+decoder = VideoDecoder(info.width, info.height, info.max_references, codec='av1', bits=info.bits)
 ```
 
 * `decode` returns once the picture is in the texture. The decoder keeps the pictures it needs for
@@ -2011,9 +2013,13 @@ decoder = VideoDecoder(info.width, info.height, info.max_references, codec='av1'
   picture, in order, however many it decodes. Film grain, which a stream can ask a player to add,
   is left out. AV1 needs a recent GPU (GeForce RTX 30, Radeon RX 6000, Intel Xe or newer); there is
   none on the Metal backend.
-* Interlaced video, more than 8 bits a sample and chroma other than 4:2:0 are `NotImplementedError`.
+* With `bits=10` (H.265 and AV1) pictures are `P010` textures: planes of `R16_UNORM` and
+  `R16G16_UNORM` with each sample in the high 10 bits, so what a shader reads is (nearly) the
+  same 0 to 1 as from `NV12`. HDR video is such a stream, its colours usually PQ or HLG and BT.2020:
+  turning them into what a display takes is the shader's work.
+* Interlaced video, H.264 of more than 8 bits a sample, 12 bits and chroma other than 4:2:0 are `NotImplementedError`.
   Colours stay as they are in the stream, YCbCr, with luma from 16 to 235 unless `info.full_range`.
-* A stream that changes its size is a `ValueError`: make another decoder for it.
+* A stream that changes its size or bits is a `ValueError`: make another decoder for it.
 * A device adopted from another copy of compushady encodes but does not decode on Vulkan.
 
 In Rust: `Device::create_video_encoder`, `Device::create_video_decoder`, `VideoDecoderDesc::codec`, `VideoCodec::info` and
@@ -2624,7 +2630,7 @@ the buffer otherwise (vertices, indices, indirect arguments, copies) stays allow
 * texture rows are 256-byte aligned (check `row_pitch`)
 * READBACK buffers can only be copied into
 * push constants only where the adapter supports them, never in browsers
-* no `D24_UNORM_S8_UINT` or `NV12`; views change format only to the sRGB twin; the depth plane of
+* no `D24_UNORM_S8_UINT`, `NV12` or `P010`; views change format only to the sRGB twin; the depth plane of
   `D32_FLOAT_S8X24_UINT` cannot be uploaded; border colours only where the adapter has them
   (never in browsers), otherwise the sampler is refused as unsupported
 * a pipeline that samples a depth view (`D32_FLOAT`, or the depth plane of a depth-stencil

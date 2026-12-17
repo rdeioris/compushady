@@ -28,7 +28,7 @@ fn decoder(device: &Device, desc: VideoDecoderDesc) -> Option<VideoDecoder> {
 
 fn decoder_for(device: &Device, codec: VideoCodec, stream: &[u8]) -> Option<VideoDecoder> {
     let info = codec.info(stream).unwrap();
-    decoder(device, VideoDecoderDesc { codec, width: info.width, height: info.height, max_references: info.max_references, ..Default::default() })
+    decoder(device, VideoDecoderDesc { codec, width: info.width, height: info.height, max_references: info.max_references, bits: info.bits })
 }
 
 /// Nothing from the debug layer (run with `COMPUSHADY_TEST_DEBUG=1`).
@@ -78,6 +78,10 @@ const FIXTURES: &[Fixture] = fixtures![
     H265 "b_pyramid" "b_pyramid.h265" "b_pyramid_265.txt",
     // The default scaling lists, lossless blocks, transform skip, temporal sub-layers.
     H265 "matrices" "matrices.h265" "matrices_265.txt",
+    // 10 bits: weighted prediction, scaling lists, key frames referred across; then a full range
+    // stream fine enough to use the low bits.
+    H265 "ten_bits" "ten_bits.h265" "ten_bits_265.txt",
+    H265 "ten_bits_full" "ten_bits_full.h265" "ten_bits_full_265.txt",
     // Hidden pictures shown later, global motion, four tiles, a width that is no multiple of 8.
     Av1 "hidden" "hidden.obu" "hidden_av1.txt",
     // Superblocks of 128, quantizer matrices, quantizer and loop filter deltas.
@@ -88,6 +92,9 @@ const FIXTURES: &[Fixture] = fixtures![
     Av1 "superres" "superres.obu" "superres_av1.txt",
     // Film grain, which decoding leaves out.
     Av1 "grain" "grain.obu" "grain_av1.txt",
+    // 10 bits: hidden pictures and quantizer matrices; super-resolution and film grain.
+    Av1 "ten_bits" "ten_bits.obu" "ten_bits_av1.txt",
+    Av1 "ten_bits_superres" "ten_bits_superres.obu" "ten_bits_superres_av1.txt",
 ];
 
 fn fixture(codec: VideoCodec, name: &str) -> &'static Fixture {
@@ -111,7 +118,7 @@ fn streams_decode_exactly() {
         for Fixture { name, codec, stream, expected } in FIXTURES {
             let Some(d) = decoder_for(&device, *codec, stream) else { continue };
             let name = format!("{:?} {codec:?} {name}", device.backend());
-            let picture = device.create_texture(TextureDesc::d2(d.desc().width, d.desc().height, Format::NV12)).unwrap();
+            let picture = device.create_texture(TextureDesc::d2(d.desc().width, d.desc().height, d.desc().format())).unwrap();
             let reorder = codec.info(stream).unwrap().max_reorder as usize;
             // Show them as a player would: the lowest order of those waiting.
             let (mut waiting, mut shown) = (Vec::<(i64, String)>::new(), Vec::new());
@@ -179,8 +186,8 @@ fn encoded_pictures_come_back() {
 }
 
 /// A short stream of each codec whose pictures are shown as they are decoded.
-fn plain() -> [&'static Fixture; 2] {
-    [fixture(VideoCodec::H264, "baseline"), fixture(VideoCodec::Av1, "segments")]
+fn plain() -> [&'static Fixture; 3] {
+    [fixture(VideoCodec::H264, "baseline"), fixture(VideoCodec::Av1, "segments"), fixture(VideoCodec::H265, "ten_bits_full")]
 }
 
 /// The decoded texture is an ordinary one: here a copy on the GPU follows every picture, and the
@@ -189,7 +196,7 @@ fn plain() -> [&'static Fixture; 2] {
 fn decoded_textures_are_used_at_once() {
     for (device, Fixture { codec, stream, expected, .. }) in video_devices().flat_map(|d| plain().map(|f| (d.clone(), f))) {
         let Some(d) = decoder_for(&device, *codec, stream) else { continue };
-        let desc = TextureDesc::d2(d.desc().width, d.desc().height, Format::NV12);
+        let desc = TextureDesc::d2(d.desc().width, d.desc().height, d.desc().format());
         let picture = device.create_texture(desc).unwrap();
         let mut kept = Vec::new();
         for unit in codec.access_units(stream) {
@@ -235,6 +242,32 @@ fn what_does_not_decode_is_an_error() {
         let d = decoder_for(&device, *codec, stream).unwrap();
         let second = (1..units.len()).find(|i| d.decode(units[*i], &picture).is_ok()).unwrap();
         assert_eq!((second, hash(&read(&device, &picture)).as_str()), (6, expected[6]), "{name}");
+        quiet(&device);
+    }
+}
+
+/// The bits of a decoder are its stream's, and its pictures of their format.
+#[test]
+fn bits_must_match() {
+    for device in video_devices() {
+        let desc = VideoDecoderDesc { width: 320, height: 176, ..Default::default() };
+        assert!(matches!(device.create_video_decoder(VideoDecoderDesc { bits: 12, codec: VideoCodec::H265, ..desc }), Err(Error::Value(_))));
+        assert!(matches!(device.create_video_decoder(VideoDecoderDesc { bits: 10, ..desc }), Err(Error::Unsupported(_))), "H.264 has no 10 bits");
+        let (eight, ten) = (fixture(VideoCodec::H265, "matrices"), fixture(VideoCodec::H265, "ten_bits_full"));
+        let (info8, info10) = (eight.codec.info(eight.stream).unwrap(), ten.codec.info(ten.stream).unwrap());
+        assert_eq!((info8.bits, info10.bits, info8.full_range, info10.full_range), (8, 10, false, true));
+        assert_eq!((info8.width, info8.height), (info10.width, info10.height));
+        let Some(d) = decoder_for(&device, ten.codec, ten.stream) else { continue };
+        assert_eq!(d.desc().format(), Format::P010);
+        let texture = |format| device.create_texture(TextureDesc::d2(320, 176, format)).unwrap();
+        let (nv12, p010) = (texture(Format::NV12), texture(Format::P010));
+        let first = ten.codec.access_units(ten.stream)[0];
+        assert!(matches!(d.decode(first, &nv12), Err(Error::Value(_))), "{:?}: an NV12 texture", device.backend());
+        assert!(matches!(d.decode(eight.codec.access_units(eight.stream)[0], &p010), Err(Error::Value(_))), "{:?}: an 8-bit stream", device.backend());
+        d.decode(first, &p010).unwrap();
+        let samples = read(&device, &p010);
+        let samples: Vec<u16> = samples.chunks_exact(2).map(|s| u16::from_le_bytes([s[0], s[1]])).collect();
+        assert!(samples.iter().all(|s| s & 63 == 0) && samples.iter().any(|s| s >> 6 & 3 != 0), "{:?}: the high 10 bits", device.backend());
         quiet(&device);
     }
 }

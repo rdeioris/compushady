@@ -278,6 +278,7 @@ impl Sps {
             max_references: self.max_num_ref_frames.max(1),
             max_reorder: self.max_reorder,
             full_range: self.full_range,
+            bits: 8,
         }
     }
 
@@ -958,7 +959,7 @@ mod tests {
     fn the_encoders_own_parameter_sets() {
         let p = crate::h264::Params { width: 1918, height: 1078, level_idc: 41, log2_max_frame_num: 16, fps: 30, cabac: true, transform_8x8: true };
         let headers = crate::h264::parameter_sets(&p);
-        assert_eq!(stream_info(&headers).unwrap(), VideoInfo { width: 1918, height: 1078, max_references: 1, max_reorder: 0, full_range: false });
+        assert_eq!(stream_info(&headers).unwrap(), VideoInfo { width: 1918, height: 1078, max_references: 1, max_reorder: 0, full_range: false, bits: 8 });
         let units = nal_units(&headers);
         let s = Sps::parse(units[0]).unwrap();
         assert_eq!((s.profile_idc, s.level_idc, s.log2_max_frame_num, s.poc_type), (100, 41, 16, 2));

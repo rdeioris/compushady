@@ -1050,8 +1050,9 @@ def video_info(data, codec="h264"):
     """What the headers in ``data`` (a stream, or its first access unit) say, ``codec`` being
     "h264" or "h265" (in Annex B, with start codes) or "av1" (the low overhead format of .obu
     files): ``width``, ``height`` and ``max_references`` to create a ``VideoDecoder`` with,
-    ``max_reorder`` (how many pictures can be decoded before one that is shown before them) and
-    ``full_range`` (luma from 0 to 255, not 16 to 235)."""
+    ``max_reorder`` (how many pictures can be decoded before one that is shown before them),
+    ``full_range`` (luma from 0 to 255, not 16 to 235) and ``bits`` (of a sample, 8 or 10, for
+    ``VideoDecoder`` too)."""
     from compushady._native import video_info as info
 
     return info(data, codec)
@@ -1066,23 +1067,24 @@ def video_access_units(stream, codec="h264"):
 
 
 class VideoDecoder(object):
-    """Decoder of a ``codec``, "h264", "h265" or "av1", into NV12 Texture2D pictures, on D3D12,
-    Metal (not AV1) and Vulkan (which needs ``COMPUSHADY_VIDEO=1``, as for ``VideoEncoder``).
+    """Decoder of a ``codec``, "h264", "h265" or "av1", into NV12 Texture2D pictures (P010 for
+    streams of 10 ``bits``, which are H.265 or AV1), on D3D12, Metal (not AV1) and Vulkan (which needs ``COMPUSHADY_VIDEO=1``, as for ``VideoEncoder``).
     ``video_info`` gives the arguments for a stream. Raises NotImplementedError where there is no
     decoder."""
 
-    def __init__(self, width, height, max_references=16, device=None, codec="h264"):
+    def __init__(self, width, height, max_references=16, device=None, codec="h264", bits=8):
         self.device = device if device else get_current_device()
         self.width = width
         self.height = height
         self.codec = codec
-        self.handle = self.device.create_video_decoder(width, height, max_references, codec)
+        self.bits = bits
+        self.handle = self.device.create_video_decoder(width, height, max_references, codec, bits)
 
     def picture(self):
-        """An NV12 Texture2D of this decoder's size, on its device."""
-        from compushady.formats import NV12
+        """An NV12 Texture2D of this decoder's size (P010 for 10 bits), on its device."""
+        from compushady.formats import NV12, P010
 
-        return Texture2D(self.width, self.height, NV12, device=self.device)
+        return Texture2D(self.width, self.height, P010 if self.bits == 10 else NV12, device=self.device)
 
     def decode(self, access_unit, picture):
         """Decode the stream's next access unit (bytes, as ``video_access_units`` gives them) into ``picture``. Returns

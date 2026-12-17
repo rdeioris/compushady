@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 use ash::vk;
 use ash::vk::native as std_video;
 
+use super::format::vk_format;
 use super::resource::{Kind, VulkanResource};
-use super::video::{NV12, align, allocate, at, image_barrier};
+use super::video::{align, allocate, at, image_barrier};
 use super::{Logical, lost_or};
 use crate::backend::{HeapType, ResourceImpl, VideoDecoderImpl};
 use crate::h264_decode::{Pps, ScalingLists, Sps};
@@ -80,36 +81,42 @@ pub(crate) unsafe fn decode_family(i: &ash::Instance, physical: vk::PhysicalDevi
 /// The codecs' parts of a video profile, for one of them to be chained into it.
 struct Profiles {
     codec: VideoCodec,
+    depth: vk::VideoComponentBitDepthFlagsKHR,
     h264: vk::VideoDecodeH264ProfileInfoKHR<'static>,
     h265: vk::VideoDecodeH265ProfileInfoKHR<'static>,
     av1: vk::VideoDecodeAV1ProfileInfoKHR<'static>,
 }
 
 impl Profiles {
-    fn new(codec: VideoCodec) -> Self {
+    fn new(codec: VideoCodec, bits: u32) -> Self {
         Self {
             codec,
+            depth: if bits == 10 { vk::VideoComponentBitDepthFlagsKHR::TYPE_10 } else { vk::VideoComponentBitDepthFlagsKHR::TYPE_8 },
             h264: vk::VideoDecodeH264ProfileInfoKHR::default()
                 .std_profile_idc(std_video::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH)
                 .picture_layout(vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE),
-            h265: vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(std_video::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN),
+            h265: vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(profile_265(bits)),
             av1: vk::VideoDecodeAV1ProfileInfoKHR::default().std_profile(std_video::StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_MAIN).film_grain_support(false),
         }
     }
 
-    /// The codec's profile of 8-bit 4:2:0 pictures.
+    /// The codec's profile of 4:2:0 pictures.
     fn get(&mut self) -> vk::VideoProfileInfoKHR<'_> {
         let profile = vk::VideoProfileInfoKHR::default()
             .video_codec_operation(operation(self.codec))
             .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
-            .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
-            .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8);
+            .luma_bit_depth(self.depth)
+            .chroma_bit_depth(self.depth);
         match self.codec {
             VideoCodec::H264 => profile.push_next(&mut self.h264),
             VideoCodec::H265 => profile.push_next(&mut self.h265),
             VideoCodec::Av1 => profile.push_next(&mut self.av1),
         }
     }
+}
+
+fn profile_265(bits: u32) -> std_video::StdVideoH265ProfileIdc {
+    if bits == 10 { std_video::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10 } else { std_video::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN }
 }
 
 fn operation(codec: VideoCodec) -> vk::VideoCodecOperationFlagsKHR {
@@ -234,7 +241,7 @@ impl Sps265 {
         out.level.flags.set_general_interlaced_source_flag(sps.source_flags >> 2 & 1);
         out.level.flags.set_general_non_packed_constraint_flag(sps.source_flags >> 1 & 1);
         out.level.flags.set_general_frame_only_constraint_flag(sps.source_flags & 1);
-        out.level.general_profile_idc = std_video::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN;
+        out.level.general_profile_idc = profile_265(sps.bits);
         out.level.general_level_idc = (level_265(sps.level_idc) as u32).min(max_level) as std_video::StdVideoH265LevelIdc;
         for (i, [references, reorder, latency]) in sps.buffering.into_iter().enumerate() {
             out.buffering.max_dec_pic_buffering_minus1[i] = references as u8;
@@ -288,6 +295,7 @@ impl Sps265 {
         s.sps_video_parameter_set_id = sps.vps as u8;
         s.sps_max_sub_layers_minus1 = (sps.max_sub_layers - 1) as u8;
         s.sps_seq_parameter_set_id = sps.id as u8;
+        (s.bit_depth_luma_minus8, s.bit_depth_chroma_minus8) = ((sps.bits - 8) as u8, (sps.bits - 8) as u8);
         s.log2_max_pic_order_cnt_lsb_minus4 = (sps.log2_max_poc_lsb - 4) as u8;
         s.log2_min_luma_coding_block_size_minus3 = (sps.log2_min_cb - 3) as u8;
         s.log2_diff_max_min_luma_coding_block_size = sps.log2_diff_cb as u8;
@@ -410,7 +418,7 @@ fn std_color(s: &av1_decode::Sequence) -> std_video::StdVideoAV1ColorConfig {
     c.flags.set_color_range(s.full_range as u32);
     c.flags.set_separate_uv_delta_q(s.separate_uv_delta_q as u32);
     c.flags.set_color_description_present_flag(s.color_described as u32);
-    (c.BitDepth, c.subsampling_x, c.subsampling_y) = (8, 1, 1);
+    (c.BitDepth, c.subsampling_x, c.subsampling_y) = (s.bits as u8, 1, 1);
     c.color_primaries = s.color[0] as std_video::StdVideoAV1ColorPrimaries;
     c.transfer_characteristics = s.color[1] as std_video::StdVideoAV1TransferCharacteristics;
     c.matrix_coefficients = s.color[2] as std_video::StdVideoAV1MatrixCoefficients;
@@ -520,7 +528,8 @@ impl VulkanVideoDecoder {
     pub fn new(logical: Arc<Logical>, desc: &VideoDecoderDesc) -> Result<Self> {
         let vq = video(&logical, desc.codec)?;
         let d = &logical.device;
-        let mut profiles = Profiles::new(desc.codec);
+        let format = vk_format(desc.format()).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+        let mut profiles = Profiles::new(desc.codec, desc.bits);
         let profiles = [profiles.get()];
         let mut caps_h264 = vk::VideoDecodeH264CapabilitiesKHR::default();
         let mut caps_h265 = vk::VideoDecodeH265CapabilitiesKHR::default();
@@ -534,7 +543,7 @@ impl VulkanVideoDecoder {
         };
         unsafe { (vq.instance_fns.fp().get_physical_device_video_capabilities_khr)(logical.physical, &profiles[0], &mut caps) }
             .result()
-            .map_err(|e| Error::Unsupported(format!("{:?} 8-bit 4:2:0 decoding: {e}", desc.codec)))?;
+            .map_err(|e| Error::Unsupported(format!("{:?} {}-bit 4:2:0 decoding: {e}", desc.codec, desc.bits)))?;
         let (granularity, min, max) = (caps.picture_access_granularity, caps.min_coded_extent, caps.max_coded_extent);
         let alignment = caps.min_bitstream_buffer_offset_alignment.max(caps.min_bitstream_buffer_size_alignment).max(1);
         let (max_slots, mut max_refs, header_version) = (caps.max_dpb_slots, caps.max_active_reference_pictures, caps.std_header_version);
@@ -576,8 +585,8 @@ impl VulkanVideoDecoder {
             unsafe { get(logical.physical, &info, &mut n, ptr::null_mut()) }.result().map_err(no)?;
             let mut formats = vec![vk::VideoFormatPropertiesKHR::default(); n as usize];
             unsafe { get(logical.physical, &info, &mut n, formats.as_mut_ptr()) }.result().map_err(no)?;
-            if !formats.iter().any(|f| f.format == NV12 && f.image_tiling == vk::ImageTiling::OPTIMAL) {
-                return Err(Error::Unsupported(format!("NV12 pictures for {usage:?}")));
+            if !formats.iter().any(|f| f.format == format && f.image_tiling == vk::ImageTiling::OPTIMAL) {
+                return Err(Error::Unsupported(format!("{} pictures for {usage:?}", desc.format().name().unwrap_or("?"))));
             }
         }
 
@@ -617,9 +626,9 @@ impl VulkanVideoDecoder {
             let info = vk::VideoSessionCreateInfoKHR::default()
                 .queue_family_index(vq.family)
                 .video_profile(&profiles[0])
-                .picture_format(NV12)
+                .picture_format(format)
                 .max_coded_extent(coded)
-                .reference_picture_format(NV12)
+                .reference_picture_format(format)
                 .max_dpb_slots(slots)
                 .max_active_reference_pictures(active)
                 .std_header_version(&header_version);
@@ -644,7 +653,7 @@ impl VulkanVideoDecoder {
                 let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
                 let mut info = vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
-                    .format(NV12)
+                    .format(format)
                     .extent(vk::Extent3D { width: coded.width.next_multiple_of(granularity.width.max(1)), height: coded.height.next_multiple_of(granularity.height.max(1)), depth: 1 })
                     .mip_levels(1)
                     .array_layers(layers)
@@ -671,7 +680,7 @@ impl VulkanVideoDecoder {
             }
             let view = |image, view_type, layers| {
                 let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(layers);
-                d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(NV12).subresource_range(range), None).map_err(at("create_image_view"))
+                d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(format).subresource_range(range), None).map_err(at("create_image_view"))
             };
             dec.dpb_view = view(dec.dpb, vk::ImageViewType::TYPE_2D_ARRAY, slots)?;
             if !coincide {
@@ -679,7 +688,7 @@ impl VulkanVideoDecoder {
             }
 
             if vq.status {
-                let mut qprofiles = Profiles::new(desc.codec);
+                let mut qprofiles = Profiles::new(desc.codec, desc.bits);
                 let mut qprofile = qprofiles.get();
                 let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::RESULT_STATUS_ONLY_KHR).query_count(1).push_next(&mut qprofile);
                 dec.query_pool = d.create_query_pool(&info, None).map_err(at("create_query_pool"))?;
@@ -702,7 +711,7 @@ impl VulkanVideoDecoder {
     unsafe fn grow(&self, frame: &mut Frame, size: u64) -> Result<()> {
         let d = &self.logical.device;
         let size = align(size.next_multiple_of(65536), self.alignment);
-        let mut profiles = Profiles::new(self.desc.codec);
+        let mut profiles = Profiles::new(self.desc.codec, self.desc.bits);
         let profiles = [profiles.get()];
         let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
         let info = vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR).push_next(&mut list);

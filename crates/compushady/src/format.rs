@@ -14,7 +14,7 @@ use crate::{Error, Result};
 pub struct Format(pub u32);
 
 /// A plane of a texture: the whole texel (`All`), the depth or stencil of a depth-stencil
-/// format, or the luma (`Y`) and chroma (`Uv`) of NV12.
+/// format, or the luma (`Y`) and chroma (`Uv`) of NV12 and P010.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u32)]
 pub enum Plane {
@@ -47,7 +47,7 @@ pub struct PlaneInfo {
     /// What the plane reads and copies as. The depth plane of `D24_UNORM_S8_UINT` copies as
     /// 4 bytes (24 bits of depth in the low bits, 8 unused) and reads as float.
     pub format: Format,
-    /// Divisor of the texture size: (1, 1), or (2, 2) for the NV12 chroma.
+    /// Divisor of the texture size: (1, 1), or (2, 2) for the NV12 and P010 chroma.
     pub subsampling: (u32, u32),
 }
 
@@ -59,6 +59,11 @@ const DEPTH_STENCIL_PLANES: &[PlaneInfo] = &[
 const NV12_PLANES: &[PlaneInfo] = &[
     PlaneInfo { plane: Plane::Y, format: Format::R8_UNORM, subsampling: (1, 1) },
     PlaneInfo { plane: Plane::Uv, format: Format::R8G8_UNORM, subsampling: (2, 2) },
+];
+
+const P010_PLANES: &[PlaneInfo] = &[
+    PlaneInfo { plane: Plane::Y, format: Format::R16_UNORM, subsampling: (1, 1) },
+    PlaneInfo { plane: Plane::Uv, format: Format::R16G16_UNORM, subsampling: (2, 2) },
 ];
 
 /// `NAME = value, bytes per block, block width, block height;` (bytes 0: planar).
@@ -174,6 +179,8 @@ formats! {
     BC7_UNORM_SRGB = 99, 16, 4, 4;
     // Planar: Y R8_UNORM (1, 1) and UV R8G8_UNORM (2, 2).
     NV12 = 103, 0, 1, 1;
+    // Planar: Y R16_UNORM (1, 1) and UV R16G16_UNORM (2, 2), 10 bits in the high ones.
+    P010 = 104, 0, 1, 1;
     // ETC2/EAC.
     ETC2_R8G8B8_UNORM = 0x1000, 8, 4, 4;
     ETC2_R8G8B8_UNORM_SRGB = 0x1001, 8, 4, 4;
@@ -257,7 +264,7 @@ impl Format {
     }
 
     pub const fn is_planar(self) -> bool {
-        self.0 == 103
+        matches!(self.0, 103 | 104)
     }
 
     const fn is_astc(self) -> bool {
@@ -287,6 +294,7 @@ impl Format {
         match self.0 {
             20 | 45 => DEPTH_STENCIL_PLANES,
             103 => NV12_PLANES,
+            104 => P010_PLANES,
             _ => &[],
         }
     }
@@ -351,6 +359,7 @@ mod tests {
         (Format::BC7_UNORM, 98, (4, 4), Some(16), false, 98),
         (Format::BC7_UNORM_SRGB, 99, (4, 4), Some(16), true, 98),
         (Format::NV12, 103, (1, 1), None, false, 103),
+        (Format::P010, 104, (1, 1), None, false, 104),
         (Format::ETC2_R8G8B8_UNORM, 0x1000, (4, 4), Some(8), false, 0x1000),
         (Format::ETC2_R8G8B8_UNORM_SRGB, 0x1001, (4, 4), Some(8), true, 0x1000),
         (Format::ETC2_R8G8B8A1_UNORM, 0x1002, (4, 4), Some(8), false, 0x1002),
@@ -415,7 +424,7 @@ mod tests {
 
     #[test]
     fn names_round_trip_and_values_are_unique() {
-        assert_eq!(Format::ALL.len(), 117);
+        assert_eq!(Format::ALL.len(), 118);
         for f in Format::ALL {
             let n = f.name().unwrap();
             assert_eq!(Format::ALL.iter().filter(|g| g.name() == Some(n)).count(), 1, "{n}");
@@ -435,6 +444,10 @@ mod tests {
         let nv = Format::NV12.planes();
         assert_eq!((nv[0].plane, nv[0].format, nv[0].subsampling), (Plane::Y, Format::R8_UNORM, (1, 1)));
         assert_eq!((nv[1].plane, nv[1].format, nv[1].subsampling), (Plane::Uv, Format::R8G8_UNORM, (2, 2)));
+        let p010 = Format::P010.planes();
+        assert_eq!((p010[0].plane, p010[0].format, p010[0].subsampling), (Plane::Y, Format::R16_UNORM, (1, 1)));
+        assert_eq!((p010[1].plane, p010[1].format, p010[1].subsampling), (Plane::Uv, Format::R16G16_UNORM, (2, 2)));
+        assert!(Format::P010.is_planar() && Format::P010.plane_count() == 2);
         assert!(Format::D32_FLOAT.planes().is_empty());
         assert_eq!(Format::NV12.plane_count(), 2);
         assert_eq!(Format::BC1_UNORM.plane_count(), 1);

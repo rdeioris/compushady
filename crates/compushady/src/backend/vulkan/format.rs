@@ -2,6 +2,11 @@ use ash::vk;
 
 use crate::Format;
 
+/// What the views of a planar format's Y and UV planes are of.
+pub fn plane_formats(f: Format) -> [vk::Format; 2] {
+    if f == Format::P010 { [vk::Format::R16_UNORM, vk::Format::R16G16_UNORM] } else { [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM] }
+}
+
 pub fn vk_format(f: Format) -> Option<vk::Format> {
     Some(match f {
         Format::R32G32B32A32_FLOAT => vk::Format::R32G32B32A32_SFLOAT,
@@ -121,6 +126,7 @@ pub fn vk_format(f: Format) -> Option<vk::Format> {
         Format::D24_UNORM_S8_UINT => vk::Format::D24_UNORM_S8_UINT,
         Format::D32_FLOAT_S8X24_UINT => vk::Format::D32_SFLOAT_S8_UINT,
         Format::NV12 => vk::Format::G8_B8R8_2PLANE_420_UNORM,
+        Format::P010 => vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
         _ => return None,
     })
 }

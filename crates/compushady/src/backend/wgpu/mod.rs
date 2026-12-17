@@ -611,7 +611,7 @@ pub fn wgpu_format(f: Format) -> Option<wgpu::TextureFormat> {
         Format::R9G9B9E5_SHAREDEXP => T::Rgb9e5Ufloat,
         Format::R11G11B10_FLOAT => T::Rg11b10Ufloat,
         Format::D32_FLOAT_S8X24_UINT => T::Depth32FloatStencil8,
-        // D24_UNORM_S8_UINT (Depth24Plus is not byte-addressable for copies) and NV12: none.
+        // D24_UNORM_S8_UINT (Depth24Plus is not byte-addressable for copies), NV12 and P010: none.
         _ => return None,
     })
 }

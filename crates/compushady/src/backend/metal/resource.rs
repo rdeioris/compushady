@@ -54,7 +54,7 @@ pub struct MetalResource {
     pub(crate) buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     /// A texture, or the texture-buffer view of a typed buffer.
     pub(crate) texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
-    /// The chroma plane of an NV12 texture (`texture` holds the Y plane).
+    /// The chroma plane of an NV12 or P010 texture (`texture` holds the Y plane).
     uv: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     info: ResourceInfo,
     _heap: Option<Arc<dyn HeapImpl>>,
@@ -169,7 +169,7 @@ impl MetalResource {
         })
     }
 
-    /// A texture of another copy sharing this device; NV12 comes with its chroma texture.
+    /// A texture of another copy sharing this device; NV12 and P010 come with their chroma texture.
     ///
     /// # Safety
     /// `native.handles` are a live `MTLTexture` of this device (and its chroma `MTLTexture`).
@@ -177,11 +177,11 @@ impl MetalResource {
         if desc.sparse {
             return Err(Error::Unsupported("adopting a sparse Metal texture".into()));
         }
-        let nv12 = desc.format == Format::NV12;
-        let format = if nv12 { super::mtl_plane_format(desc.format, Plane::Y) } else { mtl_format(desc.format) };
+        let planar = desc.format.is_planar();
+        let format = if planar { super::mtl_plane_format(desc.format, Plane::Y) } else { mtl_format(desc.format) };
         let format = format.ok_or_else(|| Error::Value("invalid pixel format".into()))?;
         let texture: Retained<ProtocolObject<dyn MTLTexture>> = unsafe { retain(native.handles[0], "MTLTexture")? };
-        let uv: Option<Retained<ProtocolObject<dyn MTLTexture>>> = if nv12 { Some(unsafe { retain(native.handles[1], "chroma MTLTexture")? }) } else { None };
+        let uv: Option<Retained<ProtocolObject<dyn MTLTexture>>> = if planar { Some(unsafe { retain(native.handles[1], "chroma MTLTexture")? }) } else { None };
         let (layers, depth) = match desc.dimension {
             TextureDimension::D3 => (1, desc.depth),
             _ => (desc.slices, 1),
@@ -340,9 +340,9 @@ impl MetalResource {
         if desc.sparse {
             return Err(Error::Value("sparse resources are not supported".into()));
         }
-        // NV12 is two textures: Y (R8Unorm) at w×h and UV (RG8Unorm) at w/2×h/2.
-        let nv12 = desc.format == Format::NV12;
-        let format = if nv12 { super::mtl_plane_format(desc.format, Plane::Y) } else { mtl_format(desc.format) };
+        // NV12 and P010 are two textures: Y at w×h and UV at w/2×h/2.
+        let planar = desc.format.is_planar();
+        let format = if planar { super::mtl_plane_format(desc.format, Plane::Y) } else { mtl_format(desc.format) };
         let format = format.ok_or_else(|| Error::Value("invalid pixel format".into()))?;
         let multisampled = desc.samples > 1;
         let texture_type = match (desc.dimension, desc.slices > 1) {
@@ -389,8 +389,8 @@ impl MetalResource {
             usage |= MTLTextureUsage::PixelFormatView;
         }
         tdesc.setUsage(usage);
-        let uv_desc = nv12.then(|| {
-            let d = descriptor(MTLPixelFormat::RG8Unorm, desc.width / 2, desc.height / 2);
+        let uv_desc = super::mtl_plane_format(desc.format, Plane::Uv).map(|format| {
+            let d = descriptor(format, desc.width / 2, desc.height / 2);
             d.setUsage(usage);
             d
         });
@@ -526,7 +526,7 @@ impl MetalResource {
         Ok(())
     }
 
-    /// The texture holding `plane`: the UV texture of NV12, the texture otherwise.
+    /// The texture holding `plane`: the UV texture of NV12 and P010, the texture otherwise.
     pub(crate) fn plane_texture(&self, plane: Plane) -> Option<&Retained<ProtocolObject<dyn MTLTexture>>> {
         if plane == Plane::Uv { self.uv.as_ref() } else { self.texture.as_ref() }
     }
@@ -606,7 +606,7 @@ impl ResourceImpl for MetalResource {
 
     fn view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedView) -> Result<Arc<dyn ResourceImpl>> {
         let t = self.info.texture.ok_or_else(|| Error::Value("views are views of textures".into()))?;
-        // An NV12 plane is its own texture.
+        // An NV12 or P010 plane is its own texture.
         let source = self.plane_texture(v.plane).ok_or_else(|| Error::Value("views are views of textures".into()))?;
         let format = super::mtl_plane_format(t.format, v.plane).or_else(|| mtl_format(v.format)).ok_or_else(|| Error::Value("invalid view format".into()))?;
         let texture_type = match (t.dimension, v.array) {

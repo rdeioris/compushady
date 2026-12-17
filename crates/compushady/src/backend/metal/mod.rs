@@ -116,7 +116,7 @@ pub(crate) fn mtl_format(f: Format) -> Option<MTLPixelFormat> {
         Format::R11G11B10_FLOAT => P::RG11B10Float,
         Format::D24_UNORM_S8_UINT => P::Depth24Unorm_Stencil8,
         Format::D32_FLOAT_S8X24_UINT => P::Depth32Float_Stencil8,
-        // NV12 has no Metal format: two textures, R8Unorm and RG8Unorm (plan Task 14)
+        // NV12 and P010 have no Metal format: two textures (mtl_plane_format)
         _ => return None,
     })
 }
@@ -145,7 +145,7 @@ const ASTC: [[MTLPixelFormat; 3]; 14] = {
 /// The view format of a plane (`None` for single-plane formats and `Plane::All`). A depth
 /// view keeps the texture's own pixel format (Metal does not view `Depth32Float_Stencil8` as
 /// `Depth32Float`, and sampling a depth-stencil format reads its depth); a stencil view takes
-/// the `X*_Stencil8` format (allowed under `PixelFormatView`). An NV12 plane is its own texture.
+/// the `X*_Stencil8` format (allowed under `PixelFormatView`). An NV12 or P010 plane is its own texture.
 pub(crate) fn mtl_plane_format(format: Format, plane: crate::Plane) -> Option<MTLPixelFormat> {
     use crate::Plane;
     use MTLPixelFormat as P;
@@ -156,6 +156,8 @@ pub(crate) fn mtl_plane_format(format: Format, plane: crate::Plane) -> Option<MT
         (Format::D32_FLOAT_S8X24_UINT, Plane::Stencil) => P::X32_Stencil8,
         (Format::NV12, Plane::Y) => P::R8Unorm,
         (Format::NV12, Plane::Uv) => P::RG8Unorm,
+        (Format::P010, Plane::Y) => P::R16Unorm,
+        (Format::P010, Plane::Uv) => P::RG16Unorm,
         _ => return None,
     })
 }
@@ -201,8 +203,8 @@ pub(crate) fn format_caps(device: &MtlDevice, format: Format) -> FormatCaps {
         Format::D24_UNORM_S8_UINT => {
             if mac2 && device.isDepth24Stencil8PixelFormatSupported() { FormatCaps { depth: true, ..sampled(false) } } else { FormatCaps::default() }
         }
-        // the plane textures, R8Unorm and RG8Unorm: sampled, filtered, written everywhere
-        Format::NV12 => FormatCaps { storage: true, ..sampled(true) },
+        // the plane textures, of 8 or 16 bits UNORM: sampled, filtered, written everywhere
+        Format::NV12 | Format::P010 => FormatCaps { storage: true, ..sampled(true) },
         f => crate::backend::legacy_caps(f),
     }
 }
@@ -1026,7 +1028,7 @@ impl DeviceImpl for MetalDevice {
     /// the counts the device supports.
     fn sample_counts(&self, format: Format) -> u32 {
         let caps = self::format_caps(&self.gpu.device, format);
-        if !(caps.render || caps.depth) || format == Format::NV12 {
+        if !(caps.render || caps.depth) || format.is_planar() {
             return 0;
         }
         [2u32, 4, 8].into_iter().filter(|&n| self.gpu.device.supportsTextureSampleCount(n as usize)).fold(0, |m, n| m | n)

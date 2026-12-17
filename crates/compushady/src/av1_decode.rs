@@ -212,6 +212,8 @@ pub struct Sequence {
     pub film_grain: bool,
     /// Luma of 0 to 255 and not 16 to 235.
     pub full_range: bool,
+    /// Of a sample: 8 or 10.
+    pub bits: u32,
     /// color_primaries, transfer_characteristics and matrix_coefficients, 2 where not said.
     pub color: [u8; 3],
     pub color_described: bool,
@@ -229,7 +231,7 @@ pub struct Sequence {
 impl Sequence {
     pub fn info(&self) -> VideoInfo {
         // Each temporal unit shows one picture, in order.
-        VideoInfo { width: self.width, height: self.height, max_references: MAX_REFERENCES as u32, max_reorder: 0, full_range: self.full_range }
+        VideoInfo { width: self.width, height: self.height, max_references: MAX_REFERENCES as u32, max_reorder: 0, full_range: self.full_range, bits: self.bits }
     }
 
     fn parse(payload: &[u8]) -> Result<Self> {
@@ -306,9 +308,7 @@ impl Sequence {
         }
         (s.superres, s.cdef, s.restoration) = (r.bit()?, r.bit()?, r.bit()?);
         // color_config()
-        if r.bit()? {
-            return Err(unsupported("more than 8 bits a sample"));
-        }
+        s.bits = if r.bit()? { 10 } else { 8 };
         if r.bit()? {
             return Err(unsupported("no chroma"));
         }
