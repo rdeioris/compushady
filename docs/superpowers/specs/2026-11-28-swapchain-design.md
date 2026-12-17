@@ -264,7 +264,7 @@ impl Swapchain {
 
 ## 6. Testing
 
-Swapchain tests need a real window, so they live in `crates/compushady/tests/swapchain.rs` with `harness = false`. The binary has its own `main`, which runs on the main thread, as Mac windowing requires. It uses `winit` as a dev-dependency to open a 256×256 window. Each case prints `ok` or `skipped: <reason>`, and the binary fails on the first failure. It runs on Windows (D3D12, Vulkan), Linux (Vulkan, under the desktop session on 192.168.173.111) and Mac (Metal, MoltenVK).
+Swapchain tests need a real window, so they live in `crates/compushady/tests/swapchain.rs` with `harness = false`. The binary has its own `main`, which runs on the main thread, as Mac windowing requires. It uses `winit` as a dev-dependency to open a 256×256 window. Each case prints `ok` or `skipped: <reason>`, and the binary fails on the first failure. It runs on Windows (D3D12, Vulkan), Linux (Vulkan, under the desktop session on <linux>) and Mac (Metal, MoltenVK).
 
 1. **Render into the image.**
    - Acquire; begin a render pass that clears the image to (0.25, 0.5, 0.75, 1); `submit_present`.

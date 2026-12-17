@@ -234,7 +234,7 @@ Rust in `crates/compushady/tests/raytracing.rs` and `tests/command_list.rs`, Pyt
 8. **Drivers check the barriers.** Tests 1 and 3 run under `VK_LAYER_KHRONOS_validation` with synchronization validation, and under the D3D12 debug layer with GPU-based validation, as step 1 §8 test 9 does. Any reported hazard fails the test.
 9. **Front ends.** Python mirrors tests 1, 4 and 6. C covers `compushady_command_list_dispatch_rays_indirect` and `compushady_raytracer_dispatch_rays_indirect_submit` with test 1's coverage check.
 
-Everything runs on Windows (D3D12, Vulkan), Linux (Vulkan, on 192.168.173.111) and Mac (Metal). MoltenVK has no `VK_KHR_ray_tracing_pipeline`, so Vulkan on Mac skips.
+Everything runs on Windows (D3D12, Vulkan), Linux (Vulkan, on <linux>) and Mac (Metal). MoltenVK has no `VK_KHR_ray_tracing_pipeline`, so Vulkan on Mac skips.
 
 ## 9. Out of scope
 

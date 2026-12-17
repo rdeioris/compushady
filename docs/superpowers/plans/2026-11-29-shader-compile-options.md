@@ -34,8 +34,8 @@
 - **GPU check (no lock file any more):** before any local GPU run, read `nvidia-smi --query-gpu=memory.free,utilization.gpu --format=csv,noheader,nounits`. Run only with at least 2048 MiB free and under 30% utilisation. If it is busier, wait and check again. Run one GPU job at a time.
 - **Platforms:** test on all three:
   - Windows: D3D12, Vulkan, wgpu (over DX12 and Vulkan; `WGPU_BACKEND=dx12` / `vulkan` picks the one wgpu uses).
-  - Linux: `ssh 192.168.173.111`, Vulkan and wgpu; sources under `/var/tmp/roberto-br/compushady-shaderopts` (not the step 2/3 directories). Never WSL.
-  - Mac: `ssh roberta@192.168.173.5`, Metal, Vulkan through MoltenVK, wgpu; sources under `~/compushady-shaderopts`.
+  - Linux: `ssh <linux>`, Vulkan and wgpu; sources under `/var/tmp/<you>-br/compushady-shaderopts` (not the step 2/3 directories). Never WSL.
+  - Mac: `ssh <mac>`, Metal, Vulkan through MoltenVK, wgpu; sources under `~/compushady-shaderopts`.
   - Both the Rust suite (`crates/compushady/tests`, plus unit tests) and the Python suite (`test/`) run on every platform.
 - **Copying sources:** `git -c core.autocrlf=false archive HEAD | ssh … "mkdir -p <dir> && tar -x -C <dir> && cd <dir> && find . -exec touch {} +"`. Without the touch, cargo reuses stale objects.
 - **Running tests:**
@@ -63,7 +63,7 @@
     ```
 
   - **WASM (Windows, no DXC):** `cargo build -j 8 --target wasm32-unknown-unknown -p compushady-wasm`. This is the cargo build that `node js/build.mjs` wraps; the wasm crate builds compushady with only `wgpu` and `naga`, so it catches code that assumes `dxc`. It must build with no new warnings. No JS file changes in this step, so `node js/build.mjs` and the JS tests are not part of the gate.
-  - **L (Linux):** fresh `git archive` and touch into `/var/tmp/roberto-br/compushady-shaderopts`, then:
+  - **L (Linux):** fresh `git archive` and touch into `/var/tmp/<you>-br/compushady-shaderopts`, then:
 
     ```bash
     for b in vulkan wgpu; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady 2>&1 | grep -E "^test result|FAILED|panicked"; done
@@ -223,7 +223,7 @@ fn default_blobs_are_unchanged() {
 
 Write the fixtures before any other change:
 - On Windows: `COMPUSHADY_WRITE_BLOB_FIXTURES=1 CARGO_TARGET_DIR=R:/cs-shaderopts-target cargo test -j 8 -p compushady --test default_blobs` writes `spirv.bin` and `dxil.bin`.
-- On the Mac: the same command writes `msl.bin`. Copy only that file back with `scp roberta@192.168.173.5:compushady-shaderopts/crates/compushady/tests/fixtures/default-blobs/msl.bin crates/compushady/tests/fixtures/default-blobs/`.
+- On the Mac: the same command writes `msl.bin`. Copy only that file back with `scp <mac>:compushady-shaderopts/crates/compushady/tests/fixtures/default-blobs/msl.bin crates/compushady/tests/fixtures/default-blobs/`.
 - Then run the test without the variable on Windows, Linux and the Mac. Expected: it passes everywhere. If Linux's SPIR-V differs from Windows', DXC isn't deterministic across hosts. Stop and report; don't keep per-host fixtures silently.
 
 Commit the test and fixtures on their own, so later diffs show they never change:

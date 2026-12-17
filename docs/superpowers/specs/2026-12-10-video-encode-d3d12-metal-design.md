@@ -417,7 +417,7 @@ Per backend:
   `COMPUSHADY_BACKEND=d3d12` and the D3D12 debug layer on during development (it validates
   video encode states). The driver is flaky under load: on a device-removed error, rerun once
   before investigating. AMD and Intel are untested until hardware is available.
-- **Metal**: the Mac (`ssh roberta@192.168.173.5`, run under
+- **Metal**: the Mac (`ssh <mac>`, run under
   `perl -e 'alarm 1800; exec @ARGV' --`, since it has no `timeout`). Same tests with
   `COMPUSHADY_BACKEND=metal`. ffmpeg on the Mac for decode checks if installed (else
   VideoToolbox decode via a small Swift/C check, or skip).

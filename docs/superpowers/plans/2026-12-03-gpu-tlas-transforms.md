@@ -66,7 +66,7 @@
 - **Windows builds:** `CARGO_TARGET_DIR=X:/cs-tg-target`, `CARGO_INCREMENTAL=0`, one cargo job of yours at a time, `-j 8`. Rust suites run with `-- --test-threads=1 --no-fail-fast`, one backend at a time.
 - **GPU check, platforms, copying sources, commit before every remote run, validation runs, the full gate (W, W2, WASM, JS, L, M):**
   - Exactly as in the timestamps plan's Global Constraints (`docs/superpowers/plans/2026-12-01-timestamps-debugging.md`) and the reusable-lists `constraints.md`, including its "Gate notes learned in Task 1".
-  - Substitute this worktree, `X:/cs-tg-target`, `/var/tmp/roberto-br/compushady-tlasgpu` (Linux, `ssh roberto@192.168.173.111`) and `~/compushady-tlasgpu` (Mac, `ssh roberta@192.168.173.5`).
+  - Substitute this worktree, `X:/cs-tg-target`, `/var/tmp/<you>-br/compushady-tlasgpu` (Linux, `ssh <linux>`) and `~/compushady-tlasgpu` (Mac, `ssh <mac>`).
   - The machines: Windows RTX 3070 (D3D12, Vulkan, wgpu over both), Linux RX 6650 XT (RADV: Vulkan, wgpu), Mac M2 Pro (Metal, MoltenVK, wgpu).
   - `$NEW` is `--test reusable_tlas --test tlas_transforms` from Task 2 on (Task 2 creates `tlas_transforms` with the `write_range` test).
   - Before each GPU leg on a machine, also look for `cargo test` processes of other plans' worktrees and target dirs (`compushady-[a-z0-9-]+`, `cs-[a-z0-9]+-target`, other than this plan's), and wait for them: every 60 s, at most 30 minutes. Note any wait.
@@ -120,7 +120,7 @@ Task order: 1 (baseline and spikes, no commits), 2 (core on the fake, every back
 
 ### Task 1: Baseline and research spikes (no commits)
 
-**Files:** none committed. Scratch crates under `X:/cs-tg-spike`, `/var/tmp/roberto-br/cs-tg-spike` and `~/cs-tg-spike`, with a path dependency on this worktree's crate or on `windows`/`ash`/`objc2-metal` directly.
+**Files:** none committed. Scratch crates under `X:/cs-tg-spike`, `/var/tmp/<you>-br/cs-tg-spike` and `~/cs-tg-spike`, with a path dependency on this worktree's crate or on `windows`/`ash`/`objc2-metal` directly.
 
 - [ ] **Step 1: Record the baseline** at `c9f3c0b`: the full gate (W; W2 with `NEW="--test reusable_tlas"`; WASM; JS; L; M). Write every backend's `test result` lines and the Python totals into the report.
 - [ ] **Step 2: D3D12 custom heap (Q4)**, on the RTX 3070 with the debug layer and GPU-based validation on:

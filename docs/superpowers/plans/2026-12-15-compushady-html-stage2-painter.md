@@ -14,7 +14,7 @@
 
 - Blitz crates stay pinned exactly at `=0.3.0-beta.7`; do not use APIs from Blitz's git main.
 - The crate keeps `rust-version = "1.96"` and stays out of the workspace `default-members`.
-- **No GPU work on the Windows development machine.** Every test that creates a `compushady::Device` returns immediately unless the environment variable `COMPUSHADY_HTML_GPU=1` is set. Never set it on the Windows machine. GPU tests run on Linux (`ssh roberto@192.168.173.111`, Vulkan/RADV, work dir `/var/tmp/roberto-compushady-html`, GPU runs under `flock ~/refcheck/.measure.lock`) and macOS (`ssh roberta@192.168.173.5`, Metal, work dir `~/compushady-work/html`, no `timeout` command: use `perl -e "alarm shift; exec @ARGV" <secs> cmd`).
+- **No GPU work on the Windows development machine.** Every test that creates a `compushady::Device` returns immediately unless the environment variable `COMPUSHADY_HTML_GPU=1` is set. Never set it on the Windows machine. GPU tests run on Linux (`ssh <linux>`, Vulkan/RADV, work dir `/var/tmp/<you>-compushady-html`, GPU runs under `flock ~/refcheck/.measure.lock`) and macOS (`ssh <mac>`, Metal, work dir `~/compushady-work/html`, no `timeout` command: use `perl -e "alarm shift; exec @ARGV" <secs> cmd`).
 - On Windows build with `CARGO_TARGET_DIR=F:/cs-html-target`.
 - Never run `cargo fmt` on `crates/compushady` (hand-formatted). `cargo fmt -p compushady-html` is allowed and expected before each commit.
 - Coordinates in the public API are view pixels (physical). Blitz's paint commands already arrive in physical pixels.
@@ -165,16 +165,16 @@ git commit -m "Float target additive blend test"
 
 ```bash
 git bundle create F:/cs-html-stage2.bundle HEAD
-scp F:/cs-html-stage2.bundle roberto@192.168.173.111:/var/tmp/
-ssh roberto@192.168.173.111 'set -e; mkdir -p /var/tmp/roberto-compushady-html && cd /var/tmp/roberto-compushady-html && (test -d src || git clone /var/tmp/cs-html-stage2.bundle src) && cd src && git fetch /var/tmp/cs-html-stage2.bundle HEAD && git checkout -q FETCH_HEAD && rustc --version && flock ~/refcheck/.measure.lock cargo test -p compushady --test float_blend -- --nocapture'
+scp F:/cs-html-stage2.bundle <linux>:/var/tmp/
+ssh <linux> 'set -e; mkdir -p /var/tmp/<you>-compushady-html && cd /var/tmp/<you>-compushady-html && (test -d src || git clone /var/tmp/cs-html-stage2.bundle src) && cd src && git fetch /var/tmp/cs-html-stage2.bundle HEAD && git checkout -q FETCH_HEAD && rustc --version && flock ~/refcheck/.measure.lock cargo test -p compushady --test float_blend -- --nocapture'
 ```
 Expected: lines `float_blend: Vulkan R16_FLOAT: ok` and `float_blend: Vulkan R32_FLOAT: ok`, test passes. Copy the `float_blend:` lines into the report.
 
 - [ ] **Step 5: Run it on macOS (Metal)**
 
 ```bash
-scp F:/cs-html-stage2.bundle roberta@192.168.173.5:/tmp/
-ssh roberta@192.168.173.5 'set -e; mkdir -p ~/compushady-work/html && cd ~/compushady-work/html && (test -d src || git clone /tmp/cs-html-stage2.bundle src) && cd src && git fetch /tmp/cs-html-stage2.bundle HEAD && git checkout -q FETCH_HEAD && . ~/.cargo/env 2>/dev/null; rustc --version && perl -e "alarm shift; exec @ARGV" 1800 cargo test -p compushady --test float_blend -- --nocapture'
+scp F:/cs-html-stage2.bundle <mac>:/tmp/
+ssh <mac> 'set -e; mkdir -p ~/compushady-work/html && cd ~/compushady-work/html && (test -d src || git clone /tmp/cs-html-stage2.bundle src) && cd src && git fetch /tmp/cs-html-stage2.bundle HEAD && git checkout -q FETCH_HEAD && . ~/.cargo/env 2>/dev/null; rustc --version && perl -e "alarm shift; exec @ARGV" 1800 cargo test -p compushady --test float_blend -- --nocapture'
 ```
 Expected: `float_blend: Metal R16_FLOAT: ok`. `R32_FLOAT` may print "not blendable" on older GPUs; that is a result, not a failure.
 
@@ -2221,8 +2221,8 @@ cargo fmt -p compushady-html
 git add crates/compushady-html
 git commit -m "compushady-html: HtmlView draws pages with the GPU"
 git bundle create F:/cs-html-stage2.bundle HEAD
-scp F:/cs-html-stage2.bundle roberto@192.168.173.111:/var/tmp/
-ssh roberto@192.168.173.111 'set -e; cd /var/tmp/roberto-compushady-html/src && git fetch /var/tmp/cs-html-stage2.bundle HEAD && git checkout -q FETCH_HEAD && rustc --version && COMPUSHADY_HTML_GPU=1 flock ~/refcheck/.measure.lock cargo test -p compushady-html --test view -- --test-threads=1 --nocapture'
+scp F:/cs-html-stage2.bundle <linux>:/var/tmp/
+ssh <linux> 'set -e; cd /var/tmp/<you>-compushady-html/src && git fetch /var/tmp/cs-html-stage2.bundle HEAD && git checkout -q FETCH_HEAD && rustc --version && COMPUSHADY_HTML_GPU=1 flock ~/refcheck/.measure.lock cargo test -p compushady-html --test view -- --test-threads=1 --nocapture'
 ```
 
 If `rustc --version` there is older than 1.96: stop and report NEEDS_CONTEXT (installing a toolchain on that machine is the user's call).
@@ -2232,8 +2232,8 @@ Expected: the 5 tests pass on Vulkan. Failures here are the first time the shade
 - [ ] **Step 5: Run on macOS**
 
 ```bash
-scp F:/cs-html-stage2.bundle roberta@192.168.173.5:/tmp/
-ssh roberta@192.168.173.5 'set -e; cd ~/compushady-work/html/src && git fetch /tmp/cs-html-stage2.bundle HEAD && git checkout -q FETCH_HEAD && . ~/.cargo/env 2>/dev/null; rustc --version && COMPUSHADY_HTML_GPU=1 perl -e "alarm shift; exec @ARGV" 3000 cargo test -p compushady-html --test view -- --test-threads=1 --nocapture'
+scp F:/cs-html-stage2.bundle <mac>:/tmp/
+ssh <mac> 'set -e; cd ~/compushady-work/html/src && git fetch /tmp/cs-html-stage2.bundle HEAD && git checkout -q FETCH_HEAD && . ~/.cargo/env 2>/dev/null; rustc --version && COMPUSHADY_HTML_GPU=1 perl -e "alarm shift; exec @ARGV" 3000 cargo test -p compushady-html --test view -- --test-threads=1 --nocapture'
 ```
 Expected: the 5 tests pass on Metal (and on wgpu, if it has push constants there).
 
@@ -2404,8 +2404,8 @@ cargo fmt -p compushady-html
 git add crates/compushady-html
 git commit -m "compushady-html: fidelity tests against the CPU reference"
 git bundle create F:/cs-html-stage2.bundle HEAD
-scp F:/cs-html-stage2.bundle roberto@192.168.173.111:/var/tmp/
-ssh roberto@192.168.173.111 'set -e; cd /var/tmp/roberto-compushady-html/src && git fetch /var/tmp/cs-html-stage2.bundle HEAD && git checkout -q FETCH_HEAD && COMPUSHADY_HTML_GPU=1 flock ~/refcheck/.measure.lock cargo test -p compushady-html --features reference -- --test-threads=1 --nocapture --no-fail-fast 2>&1 | grep -E "^fidelity:|^test |panicked|test result"'
+scp F:/cs-html-stage2.bundle <linux>:/var/tmp/
+ssh <linux> 'set -e; cd /var/tmp/<you>-compushady-html/src && git fetch /var/tmp/cs-html-stage2.bundle HEAD && git checkout -q FETCH_HEAD && COMPUSHADY_HTML_GPU=1 flock ~/refcheck/.measure.lock cargo test -p compushady-html --features reference -- --test-threads=1 --nocapture --no-fail-fast 2>&1 | grep -E "^fidelity:|^test |panicked|test result"'
 ```
 
 - [ ] **Step 3: Close the gaps**
@@ -2421,8 +2421,8 @@ A tolerance may be raised only for anti-aliasing differences that remain after t
 - [ ] **Step 4: macOS**
 
 ```bash
-scp F:/cs-html-stage2.bundle roberta@192.168.173.5:/tmp/
-ssh roberta@192.168.173.5 'set -e; cd ~/compushady-work/html/src && git fetch /tmp/cs-html-stage2.bundle HEAD && git checkout -q FETCH_HEAD && . ~/.cargo/env 2>/dev/null; COMPUSHADY_HTML_GPU=1 perl -e "alarm shift; exec @ARGV" 3000 cargo test -p compushady-html --features reference -- --test-threads=1 --nocapture --no-fail-fast 2>&1 | grep -E "^fidelity:|^test |panicked|test result"'
+scp F:/cs-html-stage2.bundle <mac>:/tmp/
+ssh <mac> 'set -e; cd ~/compushady-work/html/src && git fetch /tmp/cs-html-stage2.bundle HEAD && git checkout -q FETCH_HEAD && . ~/.cargo/env 2>/dev/null; COMPUSHADY_HTML_GPU=1 perl -e "alarm shift; exec @ARGV" 3000 cargo test -p compushady-html --features reference -- --test-threads=1 --nocapture --no-fail-fast 2>&1 | grep -E "^fidelity:|^test |panicked|test result"'
 ```
 The reference uses the machine's system fonts, so both painters use the same fonts on each machine; the numbers differ between machines but the bounds hold on each.
 

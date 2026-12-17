@@ -16,7 +16,7 @@
 - Commit by path: `git commit -m "<short message>" -- <paths>`. Never a bare `git commit`, `git add -A` or `git stash`. Short, human commit messages with no trailers. Never run `cargo fmt` (it reformats whole files); keep the surrounding style by hand. Ask before pushing.
 - Windows builds: one cargo job at a time, `-j 8`, `CARGO_TARGET_DIR=R:/cs-cmdlist-target`.
 - Before any local GPU run, take the GPU slot lock atomically: `set -o noclobber; echo "compushady command lists" > R:/gpu-slot.lock` (fails if held; wait and retry). Remove it when the run ends: `rm -f R:/gpu-slot.lock`.
-- Test on Windows (D3D12, Vulkan, wgpu), Linux (`ssh 192.168.173.111`, Vulkan and wgpu; sources under `/var/tmp/roberto-br/compushady-cmdlist`) and Mac (`ssh roberta@192.168.173.5`, Metal, Vulkan through MoltenVK, wgpu). Copy sources with `git archive` (`git -c core.autocrlf=false archive HEAD | ssh … tar -x -C …`), then `find . -exec touch {} +` on the far side so cargo doesn't reuse stale objects.
+- Test on Windows (D3D12, Vulkan, wgpu), Linux (`ssh <linux>`, Vulkan and wgpu; sources under `/var/tmp/<you>-br/compushady-cmdlist`) and Mac (`ssh <mac>`, Metal, Vulkan through MoltenVK, wgpu). Copy sources with `git archive` (`git -c core.autocrlf=false archive HEAD | ssh … tar -x -C …`), then `find . -exec touch {} +` on the far side so cargo doesn't reuse stale objects.
 - RADV: no ray query inside a loop that `continue`s (relevant to new test shaders).
 - No new dependencies.
 - Rust tests run per backend with `COMPUSHADY_TEST_BACKEND=vulkan|d3d12|metal|wgpu`. Python tests run from `test/` with `COMPUSHADY_BACKEND=…` (see `run_tests.bat`, `run_tests_mac.sh`).
@@ -75,10 +75,10 @@ Expected: `OK` (with skips) per backend. Record the counts. If the library loade
 - [ ] **Step 3: Same on Linux and Mac**
 
 ```bash
-git -c core.autocrlf=false archive HEAD | ssh 192.168.173.111 "mkdir -p /var/tmp/roberto-br/compushady-cmdlist && tar -x -C /var/tmp/roberto-br/compushady-cmdlist && cd /var/tmp/roberto-br/compushady-cmdlist && find . -exec touch {} +"
-ssh 192.168.173.111 "cd /var/tmp/roberto-br/compushady-cmdlist && for b in vulkan wgpu; do COMPUSHADY_TEST_BACKEND=\$b cargo test -j 8 -p compushady 2>&1 | grep -E '^test result|FAILED'; done"
-git -c core.autocrlf=false archive HEAD | ssh roberta@192.168.173.5 "mkdir -p ~/compushady-cmdlist && tar -x -C ~/compushady-cmdlist && cd ~/compushady-cmdlist && find . -exec touch {} +"
-ssh roberta@192.168.173.5 "cd ~/compushady-cmdlist && for b in metal vulkan wgpu; do COMPUSHADY_TEST_BACKEND=\$b cargo test -p compushady 2>&1 | grep -E '^test result|FAILED'; done"
+git -c core.autocrlf=false archive HEAD | ssh <linux> "mkdir -p /var/tmp/<you>-br/compushady-cmdlist && tar -x -C /var/tmp/<you>-br/compushady-cmdlist && cd /var/tmp/<you>-br/compushady-cmdlist && find . -exec touch {} +"
+ssh <linux> "cd /var/tmp/<you>-br/compushady-cmdlist && for b in vulkan wgpu; do COMPUSHADY_TEST_BACKEND=\$b cargo test -j 8 -p compushady 2>&1 | grep -E '^test result|FAILED'; done"
+git -c core.autocrlf=false archive HEAD | ssh <mac> "mkdir -p ~/compushady-cmdlist && tar -x -C ~/compushady-cmdlist && cd ~/compushady-cmdlist && find . -exec touch {} +"
+ssh <mac> "cd ~/compushady-cmdlist && for b in metal vulkan wgpu; do COMPUSHADY_TEST_BACKEND=\$b cargo test -p compushady 2>&1 | grep -E '^test result|FAILED'; done"
 ```
 Expected: all ok. Record counts. Known pre-existing failures, if any, are written down now so later tasks are not blamed for them.
 
@@ -1248,8 +1248,8 @@ Design:
 - [ ] **Step 1: Copy the branch to the Mac, run `command_list.rs` on Metal with `record` returning `Unsupported`; see it fail**
 
 ```bash
-git -c core.autocrlf=false archive HEAD | ssh roberta@192.168.173.5 "rm -rf ~/compushady-cmdlist && mkdir -p ~/compushady-cmdlist && tar -x -C ~/compushady-cmdlist && cd ~/compushady-cmdlist && find . -exec touch {} +"
-ssh roberta@192.168.173.5 "cd ~/compushady-cmdlist && COMPUSHADY_TEST_BACKEND=metal cargo test -p compushady --test command_list 2>&1 | tail -20"
+git -c core.autocrlf=false archive HEAD | ssh <mac> "rm -rf ~/compushady-cmdlist && mkdir -p ~/compushady-cmdlist && tar -x -C ~/compushady-cmdlist && cd ~/compushady-cmdlist && find . -exec touch {} +"
+ssh <mac> "cd ~/compushady-cmdlist && COMPUSHADY_TEST_BACKEND=metal cargo test -p compushady --test command_list 2>&1 | tail -20"
 ```
 
 - [ ] **Step 2: Implement; pass on Metal; add a heap-placed variant of `storage_after_storage_on_the_same_buffer` (create the buffer with `create_buffer_placed` in a `Heap`) and pass it**
@@ -1257,7 +1257,7 @@ ssh roberta@192.168.173.5 "cd ~/compushady-cmdlist && COMPUSHADY_TEST_BACKEND=me
 - [ ] **Step 4: Full Rust suite on the Mac for `metal` and `vulkan` (MoltenVK)**
 
 ```bash
-ssh roberta@192.168.173.5 "cd ~/compushady-cmdlist && for b in metal vulkan; do COMPUSHADY_TEST_BACKEND=\$b cargo test -p compushady 2>&1 | grep -E '^test result|FAILED'; done"
+ssh <mac> "cd ~/compushady-cmdlist && for b in metal vulkan; do COMPUSHADY_TEST_BACKEND=\$b cargo test -p compushady 2>&1 | grep -E '^test result|FAILED'; done"
 ```
 Expected: the Mac baseline plus the new tests.
 

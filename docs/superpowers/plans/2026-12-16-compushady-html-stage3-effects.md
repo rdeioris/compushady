@@ -16,7 +16,7 @@
 - Change only `src/html/`, `tests/html_*.rs`, `tests/fixtures/html/`, the README's `html` row and the spec. Nothing else in compushady.
 - NEVER run `cargo fmt`. Write new code by hand in the style of the file.
 - NEVER create a GPU device on the Windows machine: its GPU is in use. Never set `COMPUSHADY_HTML_GPU` there. Tests there use `CARGO_TARGET_DIR=F:/cs-html-target` and `-j 3`.
-- GPU tests run on Linux `roberto@192.168.173.111`, `/var/tmp/roberto-compushady-html/src`, under `flock ~/refcheck/.measure.lock`, and on the Mac `roberta@192.168.173.5`, `~/compushady-work/html/src`, with `perl -e "alarm shift; exec @ARGV" <secs> cmd` in place of `timeout`. No installs, no sudo, only those directories. Transfer with `git bundle create F:/cs-html-stage3.bundle HEAD`, scp, then `git fetch <bundle> HEAD && git checkout -q FETCH_HEAD`.
+- GPU tests run on Linux `<linux>`, `/var/tmp/<you>-compushady-html/src`, under `flock ~/refcheck/.measure.lock`, and on the Mac `<mac>`, `~/compushady-work/html/src`, with `perl -e "alarm shift; exec @ARGV" <secs> cmd` in place of `timeout`. No installs, no sudo, only those directories. Transfer with `git bundle create F:/cs-html-stage3.bundle HEAD`, scp, then `git fetch <bundle> HEAD && git checkout -q FETCH_HEAD`.
 - Commits: short human subjects, no `Co-Authored-By`, no `Generated with`, no AI line. Never push.
 - `html` stays off by default and off wasm32. No new dependency. The public API does not change in this stage.
 - Every draw uses `first_vertex` 0 and `first_instance` 0 (`SV_InstanceID` differs between backends): ranges are chosen with a push constant. Push constants stay 32 bytes.

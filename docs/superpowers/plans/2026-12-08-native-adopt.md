@@ -48,9 +48,9 @@
 - **Builds:** `CARGO_TARGET_DIR=X:/cs-adopt-target`, `CARGO_INCREMENTAL=0`, one cargo job at a time, `-j 8`. Rust suites run with `-- --test-threads=1 --no-fail-fast`.
 - **Machines:**
   - **W** (local Windows, RTX 3070): D3D12 and Vulkan. The driver is flaky under load: a single `DXGI_ERROR_DEVICE_REMOVED` or `VK_ERROR_DEVICE_LOST` in an unrelated test is rerun once before it counts.
-  - **V** (remote Vulkan Linux, `ssh root@65.108.138.89`): work under `/root/strata/cs-adopt`. **Every GPU run goes through `/root/gpurun.sh <command>`** (for example `/root/gpurun.sh cargo test -p compushady --test native -- --test-threads=1`). Do not install packages without asking.
-  - **L** (Linux RADV, `ssh roberto@192.168.173.111`, `/var/tmp/roberto-compushady-adopt`): Vulkan, second vendor.
-  - **M** (Mac, `ssh roberta@192.168.173.5`, `~/compushady-adopt`): Metal. Metal compiles only here. No `timeout` binary: use `perl -e 'alarm 1800; exec @ARGV' -- <cmd>`.
+  - **V** (remote Vulkan Linux, `ssh <vulkan-box>`): work under `~/work/cs-adopt`. **Every GPU run goes through `~/gpurun.sh <command>`** (for example `~/gpurun.sh cargo test -p compushady --test native -- --test-threads=1`). Do not install packages without asking.
+  - **L** (Linux RADV, `ssh <linux>`, `/var/tmp/<you>-compushady-adopt`): Vulkan, second vendor.
+  - **M** (Mac, `ssh <mac>`, `~/compushady-adopt`): Metal. Metal compiles only here. No `timeout` binary: use `perl -e 'alarm 1800; exec @ARGV' -- <cmd>`.
   - Pi 5 and Android are not gated by this plan (no adopt code is platform specific there beyond Vulkan, covered by V and L).
   - Copy sources to a remote with `git bundle` or `rsync` of a commit: commit before every remote run.
 - **Validation runs:** `COMPUSHADY_TEST_DEBUG=1` for every new test. D3D12 also with `COMPUSHADY_SYNC_VALIDATION=1`. Mac with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`. Grep the output for `VUID`, `SYNC-HAZARD`, `D3D12 ERROR`, `CORRUPTION`: each must be absent (the tests also assert it through `debug_common::clean`).
@@ -915,7 +915,7 @@ pub(crate) unsafe fn adopt(native: &crate::NativeDevice) -> Result<Arc<dyn Devic
   `COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_TEST_BACKEND=vulkan cargo test -p compushady --features vulkan,dxc --test native -- --test-threads=1 --no-fail-fast 2>&1 | tee X:/cs-adopt-target/vk-native.log`, then `grep -E "VUID|SYNC-HAZARD|CORRUPTION" X:/cs-adopt-target/vk-native.log` → no match. Expected: 5 passed (`wgpu_refuses` trivially).
   `cargo test -p compushady --features vulkan --lib queue_lock_tests` → 1 passed.
 
-- [ ] **Step 9: Full Vulkan suite on W, V and L.** W: `COMPUSHADY_TEST_BACKEND=vulkan cargo test -p compushady --features vulkan,dxc -- --test-threads=1 --no-fail-fast`. V (after committing and copying): `cd /root/strata/cs-adopt && /root/gpurun.sh cargo test -p compushady --features vulkan,dxc -- --test-threads=1 --no-fail-fast`, then `/root/gpurun.sh env COMPUSHADY_TEST_DEBUG=1 cargo test -p compushady --features vulkan,dxc --test native -- --test-threads=1`. L: the same two runs without `gpurun.sh`. Expected: no new failures against the `58034f3` baseline; the native suite passes with no `VUID`/`SYNC-HAZARD`.
+- [ ] **Step 9: Full Vulkan suite on W, V and L.** W: `COMPUSHADY_TEST_BACKEND=vulkan cargo test -p compushady --features vulkan,dxc -- --test-threads=1 --no-fail-fast`. V (after committing and copying): `cd ~/work/cs-adopt && ~/gpurun.sh cargo test -p compushady --features vulkan,dxc -- --test-threads=1 --no-fail-fast`, then `~/gpurun.sh env COMPUSHADY_TEST_DEBUG=1 cargo test -p compushady --features vulkan,dxc --test native -- --test-threads=1`. L: the same two runs without `gpurun.sh`. Expected: no new failures against the `58034f3` baseline; the native suite passes with no `VUID`/`SYNC-HAZARD`.
 
 - [ ] **Step 10: Commit.**
 
@@ -1401,7 +1401,7 @@ class VideoEncoder(object):
 
   (`Device.create_video_encoder` in `_native.py` builds the desc and calls `_create`.) Use the real NV12 format constant name from `compushady.formats`.
 
-- [ ] **Step 5: Run.** On W: `COMPUSHADY_VIDEO=1 COMPUSHADY_BACKEND=vulkan python -m unittest test.test_video -v` → 3 passed if the RTX 3070's Vulkan driver exposes H.264 encode, else 2 skipped and `test_bad_desc` passed. `COMPUSHADY_BACKEND=d3d12 python -m unittest test.test_video -v` → skipped/passed per the D3D12 encoder's presence (`Unsupported` → skip). On V: `/root/gpurun.sh env COMPUSHADY_VIDEO=1 python3 -m unittest test.test_video -v`. Record which machines actually encoded in the task report.
+- [ ] **Step 5: Run.** On W: `COMPUSHADY_VIDEO=1 COMPUSHADY_BACKEND=vulkan python -m unittest test.test_video -v` → 3 passed if the RTX 3070's Vulkan driver exposes H.264 encode, else 2 skipped and `test_bad_desc` passed. `COMPUSHADY_BACKEND=d3d12 python -m unittest test.test_video -v` → skipped/passed per the D3D12 encoder's presence (`Unsupported` → skip). On V: `~/gpurun.sh env COMPUSHADY_VIDEO=1 python3 -m unittest test.test_video -v`. Record which machines actually encoded in the task report.
 
 - [ ] **Step 6: Commit.**
 
@@ -1596,7 +1596,7 @@ pub extern "C" fn adopt_test_close() {
 
   Use the crate's real names for `Resource::write`, the readback read, `CommandList::copy` and `BackendKind` variants (the same ones the Rust tests use). Pick features by target if the workspace's convention is to gate them (`d3d12` is a no-op off Windows and `metal` off Apple through the `cfg`s in `backend/mod.rs`, so listing all three is fine).
 
-- [ ] **Step 4: Run on W.** `cargo build -p compushady-adopt-test` (into the same `CARGO_TARGET_DIR`), rebuild `compushady-capi`, then `COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_BACKEND=vulkan python -m unittest test.test_native -v` and `COMPUSHADY_BACKEND=d3d12 python -m unittest test.test_native -v` → `test_other_copy_buffer` passed on both, no validation messages on stderr. On V: `/root/gpurun.sh python3 -m unittest test.test_native -v` (after `cargo build -p compushady-adopt-test -p compushady-capi --release`). On M: `python3 -m unittest test.test_native -v` → passed on Metal.
+- [ ] **Step 4: Run on W.** `cargo build -p compushady-adopt-test` (into the same `CARGO_TARGET_DIR`), rebuild `compushady-capi`, then `COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_BACKEND=vulkan python -m unittest test.test_native -v` and `COMPUSHADY_BACKEND=d3d12 python -m unittest test.test_native -v` → `test_other_copy_buffer` passed on both, no validation messages on stderr. On V: `~/gpurun.sh python3 -m unittest test.test_native -v` (after `cargo build -p compushady-adopt-test -p compushady-capi --release`). On M: `python3 -m unittest test.test_native -v` → passed on Metal.
 
 - [ ] **Step 5: Commit.**
 

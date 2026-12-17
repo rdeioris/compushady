@@ -37,8 +37,8 @@
   - Never run `cargo fmt`. Never push.
   - Committed text never names a simulator.
 - **Reports:** `task-N-report.md` in `C:\Users\rober\compushady-queues\.superpowers\sdd\2026-12-02-async-queues\`. Return only the status, the commits, a one-line gate summary and concerns. Never dispatch subagents.
-- **Builds:** `CARGO_TARGET_DIR=X:/cs-aq-target`, `CARGO_INCREMENTAL=0`, one cargo job of yours at a time, `-j 8`, Rust suites with `-- --test-threads=1 --no-fail-fast`. Scratch under `X:/cs-aq-*`, `/var/tmp/roberto-br/cs-aq-*` and `~/cs-aq-*`.
-- **GPU check, platforms, copying sources, commit before every remote run, validation runs, the full gate (W, W2, WASM, JS, L, M):** as in `C:\Users\rober\compushady-reuse\.superpowers\sdd\2026-12-02-reusable-command-lists\constraints.md`. Substitute this worktree, `X:/cs-aq-target`, `/var/tmp/roberto-br/compushady-queues` and `~/compushady-queues`. `$NEW` is `--test queues`.
+- **Builds:** `CARGO_TARGET_DIR=X:/cs-aq-target`, `CARGO_INCREMENTAL=0`, one cargo job of yours at a time, `-j 8`, Rust suites with `-- --test-threads=1 --no-fail-fast`. Scratch under `X:/cs-aq-*`, `/var/tmp/<you>-br/cs-aq-*` and `~/cs-aq-*`.
+- **GPU check, platforms, copying sources, commit before every remote run, validation runs, the full gate (W, W2, WASM, JS, L, M):** as in `C:\Users\rober\compushady-reuse\.superpowers\sdd\2026-12-02-reusable-command-lists\constraints.md`. Substitute this worktree, `X:/cs-aq-target`, `/var/tmp/<you>-br/compushady-queues` and `~/compushady-queues`. `$NEW` is `--test queues`.
 - **Baseline:** Task 2 Step 0 records the full gate at the branch point.
 - **Compatibility:**
   - Nothing that ran before changes. Programs using only `Device::submit` with main lists see the same order, fences and barriers, except the barriers B-3 adds where a list traces through a TLAS and then builds or refits one of its BLASes (Task 3 lists them).

@@ -100,8 +100,8 @@ Decided 2026-12-04: every question takes its recommended default, as written bel
 - **Baseline:** before Task 2, record pass/fail counts of `cargo test -p compushady --lib`, `--test heap`, `--test bindless`, `--test reusable`, `--test reusable_tlas` and `--test sync_validation` on each machine. Each task gates on "baseline + new tests, no regressions".
 - **Machines:**
   - **W:** Windows 11, RTX 3070, D3D12 and Vulkan. Local, `C:\Users\rober\compushady`.
-  - **L:** Linux RADV, `ssh roberto@192.168.173.111`, checkout under `/var/tmp/roberto-br/...`.
-  - **M:** Mac M2 Pro Metal, `ssh roberta@192.168.173.5`.
+  - **L:** Linux RADV, `ssh <linux>`, checkout under `/var/tmp/<you>-br/...`.
+  - **M:** Mac M2 Pro Metal, `ssh <mac>`.
   - **wgpu:** over dx12 and vulkan (on W) and metal (on M), with `--features wgpu` and `COMPUSHADY_BACKEND=wgpu` plus `WGPU_BACKEND=dx12|vulkan|metal`, exactly as in the TLAS-transforms plan.
 - **Core tasks** (2-4) are verified with the fake backend (`crates/compushady/src/fake.rs`) and `cargo test --lib` on all three machines, plus a compile check of every backend (`cargo check --features wgpu` on W/L/M).
 

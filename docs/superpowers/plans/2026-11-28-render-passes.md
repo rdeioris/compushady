@@ -40,8 +40,8 @@ Read `crates/compushady/src/command_list.rs` and `crates/compushady/src/tracker.
 - **GPU lock:** before any local GPU run, take the slot lock atomically with `set -o noclobber; echo "compushady render passes" > R:/gpu-slot.lock`. It fails if held; wait and retry. Remove it when the run ends: `rm -f R:/gpu-slot.lock`.
 - **Platforms:** test on all three:
   - Windows: D3D12, Vulkan, wgpu.
-  - Linux: `ssh 192.168.173.111`, Vulkan and wgpu; sources under `/var/tmp/roberto-br/compushady-cmdlist`.
-  - Mac: `ssh roberta@192.168.173.5`, Metal, Vulkan through MoltenVK, wgpu.
+  - Linux: `ssh <linux>`, Vulkan and wgpu; sources under `/var/tmp/<you>-br/compushady-cmdlist`.
+  - Mac: `ssh <mac>`, Metal, Vulkan through MoltenVK, wgpu.
 - **Copying sources:** use `git archive` (`git -c core.autocrlf=false archive HEAD | ssh … tar -x -C …`), then `find . -exec touch {} +` on the far side so cargo doesn't reuse stale objects.
 - **Shaders:** RADV: no ray query inside a loop that `continue`s (relevant to new test shaders).
 - **Dependencies:** no new dependencies.
@@ -1675,10 +1675,10 @@ Expected: 10 passed. On a failure, check the pixel coordinates against the geome
 Run the Task 1 Step 8 loop on Windows. Then on Linux:
 
 ```bash
-git -c core.autocrlf=false archive HEAD | ssh 192.168.173.111 "mkdir -p /var/tmp/roberto-br/compushady-cmdlist && tar -x -C /var/tmp/roberto-br/compushady-cmdlist && cd /var/tmp/roberto-br/compushady-cmdlist && find . -exec touch {} + && COMPUSHADY_TEST_BACKEND=vulkan cargo test -p compushady 2>&1 | grep -E '^test result|FAILED|panicked'"
+git -c core.autocrlf=false archive HEAD | ssh <linux> "mkdir -p /var/tmp/<you>-br/compushady-cmdlist && tar -x -C /var/tmp/<you>-br/compushady-cmdlist && cd /var/tmp/<you>-br/compushady-cmdlist && find . -exec touch {} + && COMPUSHADY_TEST_BACKEND=vulkan cargo test -p compushady 2>&1 | grep -E '^test result|FAILED|panicked'"
 ```
 
-Run the same with `ssh roberta@192.168.173.5` and `~/compushady-cmdlist` on the Mac. Archive the committed tree: commit first (Step 10), then archive.
+Run the same with `ssh <mac>` and `~/compushady-cmdlist` on the Mac. Archive the committed tree: commit first (Step 10), then archive.
 
 - [ ] **Step 10: Commit**
 
@@ -1930,7 +1930,7 @@ Mappings:
 Commit any local work first. Then run:
 
 ```bash
-git -c core.autocrlf=false archive HEAD | ssh roberta@192.168.173.5 "mkdir -p ~/compushady-cmdlist && tar -x -C ~/compushady-cmdlist && cd ~/compushady-cmdlist && find . -exec touch {} + && COMPUSHADY_TEST_BACKEND=metal cargo test -p compushady --test render_pass 2>&1 | grep -E '^test result|FAILED|panicked'"
+git -c core.autocrlf=false archive HEAD | ssh <mac> "mkdir -p ~/compushady-cmdlist && tar -x -C ~/compushady-cmdlist && cd ~/compushady-cmdlist && find . -exec touch {} + && COMPUSHADY_TEST_BACKEND=metal cargo test -p compushady --test render_pass 2>&1 | grep -E '^test result|FAILED|panicked'"
 ```
 
 Do the edits on Windows and re-archive each time, or edit on the Mac and copy the changed files back before committing on Windows. Either way, commits happen in the Windows worktree. Delete the `require_legacy` calls; expect failures.
@@ -1972,7 +1972,7 @@ The cache is `Mutex<HashMap<(CompareOp, bool), Retained<…>>>` on the Metal dev
 - [ ] **Step 4: Run the file and the full suite on Metal, then Vulkan through MoltenVK and wgpu on the Mac**
 
 ```bash
-ssh roberta@192.168.173.5 "cd ~/compushady-cmdlist && for b in metal vulkan wgpu; do COMPUSHADY_TEST_BACKEND=\$b cargo test -p compushady 2>&1 | grep -E '^test result|FAILED|panicked'; done"
+ssh <mac> "cd ~/compushady-cmdlist && for b in metal vulkan wgpu; do COMPUSHADY_TEST_BACKEND=\$b cargo test -p compushady 2>&1 | grep -E '^test result|FAILED|panicked'; done"
 ```
 
 Expected: Metal and Vulkan all pass. wgpu still skips its pass tests until Task 7. If dual-source blending fails on Metal, print the MSL that SPIRV-Cross produces for `ps_dual` (temporarily, in `metal/rasterizer.rs`) and check it has `[[color(0), index(1)]]` before touching the blend code.

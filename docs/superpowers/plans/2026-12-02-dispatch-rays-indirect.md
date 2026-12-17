@@ -86,12 +86,12 @@ None needs the user: the one user decision in the spec (Q6, tightening `dispatch
 - **GPU check:** before each local GPU run, read `nvidia-smi --query-gpu=memory.free,utilization.gpu --format=csv,noheader,nounits` (strip `\r` and spaces). Run only with at least 2048 MiB free and under 30% utilisation. If it's busier, check again every 30 s for at most 10 minutes, then run anyway and say so in the report. Never wait for "no cargo running": other projects build all the time. Bound every background wait: give up after 15 minutes and report.
 - **Platforms** (every task):
   - **Windows:** D3D12, Vulkan, and wgpu over DX12 and over Vulkan (`COMPUSHADY_TEST_BACKEND=wgpu` with `WGPU_BACKEND=dx12` or `WGPU_BACKEND=vulkan`; there is no "wgpu-dx12" backend name). One backend per `cargo test` run: all-backend runs hit "GPU device instance has been suspended" (0x887A0005) on D3D12 on this machine, which is environmental (seen on unmodified main).
-  - **Linux:** `ssh roberto@192.168.173.111`, Vulkan and wgpu. Sources in `/var/tmp/roberto-br/compushady-rays-indirect`; Python `/var/tmp/roberto-br/cmdlist-venv/bin/python` (system python3 lacks numpy). The box has no `nvidia-smi`. Never WSL.
-  - **Mac:** `ssh roberta@192.168.173.5`, Metal, Vulkan (MoltenVK) and wgpu. Sources in `~/compushady-rays-indirect`. Every remote command starts with `. ~/.cargo/env`. Build with `-p compushady -p compushady-capi`: the workspace needs cmake for sdl3-sys. MoltenVK has no `VK_KHR_ray_tracing_pipeline`: Mac Vulkan skips every ray-tracing test.
+  - **Linux:** `ssh <linux>`, Vulkan and wgpu. Sources in `/var/tmp/<you>-br/compushady-rays-indirect`; Python `/var/tmp/<you>-br/cmdlist-venv/bin/python` (system python3 lacks numpy). The box has no `nvidia-smi`. Never WSL.
+  - **Mac:** `ssh <mac>`, Metal, Vulkan (MoltenVK) and wgpu. Sources in `~/compushady-rays-indirect`. Every remote command starts with `. ~/.cargo/env`. Build with `-p compushady -p compushady-capi`: the workspace needs cmake for sdl3-sys. MoltenVK has no `VK_KHR_ray_tracing_pipeline`: Mac Vulkan skips every ray-tracing test.
 - **Copying sources** (Linux shown; the Mac is the same with its host and directory). Re-exporting into an existing tree is fine; don't delete the remote target dir:
 
   ```bash
-  git -c core.autocrlf=false archive HEAD | ssh roberto@192.168.173.111 "mkdir -p /var/tmp/roberto-br/compushady-rays-indirect && tar -x -C /var/tmp/roberto-br/compushady-rays-indirect && find /var/tmp/roberto-br/compushady-rays-indirect -path '*/target' -prune -o -exec touch {} +"
+  git -c core.autocrlf=false archive HEAD | ssh <linux> "mkdir -p /var/tmp/<you>-br/compushady-rays-indirect && tar -x -C /var/tmp/<you>-br/compushady-rays-indirect && find /var/tmp/<you>-br/compushady-rays-indirect -path '*/target' -prune -o -exec touch {} +"
   ```
 
   The archive is of `HEAD`, so commit first: every remote run, including a "see it fail" run, is of a commit. A test goes in with whatever stub makes it compile everywhere; WIP commits by path are fine, amending is not. Without the `touch`, cargo reuses stale objects.
@@ -132,18 +132,18 @@ None needs the user: the one user decision in the spec (Q6, tightening `dispatch
   - **L (Linux),** after a fresh copy:
 
     ```bash
-    ssh roberto@192.168.173.111 'cd /var/tmp/roberto-br/compushady-rays-indirect && export CARGO_INCREMENTAL=0 &&
+    ssh <linux> 'cd /var/tmp/<you>-br/compushady-rays-indirect && export CARGO_INCREMENTAL=0 &&
       for b in vulkan wgpu; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked"; done;
       COMPUSHADY_TEST_DEBUG=1 VK_LAYER_VALIDATE_SYNC=1 VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1 COMPUSHADY_TEST_BACKEND=vulkan cargo test -j 8 -p compushady --no-fail-fast --test command_list --test raytracing --test indirect -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked|VUID|SYNC-HAZARD";
       for b in vulkan wgpu; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady-capi --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED"; done; cargo build -j 8 --release -p compushady-capi &&
       export COMPUSHADY_DXC_PATH=$(find target -type d -name linux-x64 -path "*compushady-dxc*" | head -1 | xargs realpath) &&
-      cd test && for b in vulkan wgpu; do COMPUSHADY_NATIVE_LIB=../target/release/libcompushady_native.so COMPUSHADY_BACKEND=$b PYTHONPATH=../python /var/tmp/roberto-br/cmdlist-venv/bin/python -m unittest 2>&1 | grep -E "^(OK|FAILED|Ran)"; done'
+      cd test && for b in vulkan wgpu; do COMPUSHADY_NATIVE_LIB=../target/release/libcompushady_native.so COMPUSHADY_BACKEND=$b PYTHONPATH=../python /var/tmp/<you>-br/cmdlist-venv/bin/python -m unittest 2>&1 | grep -E "^(OK|FAILED|Ran)"; done'
     ```
 
   - **M (Mac),** after a fresh copy:
 
     ```bash
-    ssh roberta@192.168.173.5 '. ~/.cargo/env && cd ~/compushady-rays-indirect && export CARGO_INCREMENTAL=0 &&
+    ssh <mac> '. ~/.cargo/env && cd ~/compushady-rays-indirect && export CARGO_INCREMENTAL=0 &&
       for b in metal vulkan wgpu; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked"; done;
       MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_TEST_BACKEND=metal cargo test -j 8 -p compushady --no-fail-fast --test command_list --test raytracing --test indirect -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked";
       for b in metal vulkan wgpu; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady-capi --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED"; done; cargo build -j 8 --release -p compushady -p compushady-capi &&
@@ -1273,7 +1273,7 @@ Then print what the drivers report (Q1), and paste the lines into the report:
 
 ```bash
 vulkaninfo 2>/dev/null | grep -iE "rayTracingPipeline(TraceRaysIndirect)? *=" | sort -u
-ssh roberto@192.168.173.111 'vulkaninfo 2>/dev/null | grep -iE "rayTracingPipeline(TraceRaysIndirect)? *=" | sort -u'
+ssh <linux> 'vulkaninfo 2>/dev/null | grep -iE "rayTracingPipeline(TraceRaysIndirect)? *=" | sort -u'
 ```
 
 If `vulkaninfo` is missing on a machine, say so; the tests passing on that machine already show the feature is there (without it `raytracing_pipeline` is false and the tests skip: check the skip lines).
@@ -1296,7 +1296,7 @@ git checkout -- crates/compushady/src/command_list.rs
 git diff --stat                     # empty
 ```
 
-Expected: test 1 FAILS (the fetch reads the zeros, or partial coverage). Write the outcome and the assertion message into the report. If it passes, write "the barrier is untested on Vulkan by test 1" in the report and change nothing else. Run the same on Linux Vulkan only if the Windows run passed: apply the same `sed` in `/var/tmp/roberto-br/compushady-rays-indirect` after a fresh copy, run the test there, then undo it with a fresh copy of `HEAD`.
+Expected: test 1 FAILS (the fetch reads the zeros, or partial coverage). Write the outcome and the assertion message into the report. If it passes, write "the barrier is untested on Vulkan by test 1" in the report and change nothing else. Run the same on Linux Vulkan only if the Windows run passed: apply the same `sed` in `/var/tmp/<you>-br/compushady-rays-indirect` after a fresh copy, run the test there, then undo it with a fresh copy of `HEAD`.
 
 - [ ] **Step 9: The full gate**
 
@@ -1911,7 +1911,7 @@ git commit -m "Run dispatch_rays_indirect on Metal" -- crates/compushady/src/bac
 Copy the sources to the Mac, then:
 
 ```bash
-ssh roberta@192.168.173.5 '. ~/.cargo/env && cd ~/compushady-rays-indirect && export CARGO_INCREMENTAL=0 &&
+ssh <mac> '. ~/.cargo/env && cd ~/compushady-rays-indirect && export CARGO_INCREMENTAL=0 &&
   cargo test -j 8 -p compushady --lib rays_patch 2>&1 | grep -E "^test result|FAILED|panicked|error" ;
   MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_TEST_BACKEND=metal cargo test -j 8 -p compushady --no-fail-fast --test command_list --test raytracing rays_indirect -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked|skipped"'
 ```
@@ -1923,7 +1923,7 @@ Expected: `rays_patch_tests` PASS; the 8 GPU tests PASS on Metal, `rays_indirect
 On the Mac's copy of the committed tree, drop the argument buffer's use with the same one-line `sed` (never committed: it is applied to the remote tree only), run test 1, then restore the tree with a fresh copy of `HEAD`:
 
 ```bash
-ssh roberta@192.168.173.5 '. ~/.cargo/env && cd ~/compushady-rays-indirect && export CARGO_INCREMENTAL=0 &&
+ssh <mac> '. ~/.cargo/env && cd ~/compushady-rays-indirect && export CARGO_INCREMENTAL=0 &&
   sed -i "" "s/^        self.resource_use(&mut uses, args, access, stages)?;\$/        let _ = (access, stages); \/\/ negative check: no barrier for args/" crates/compushady/src/command_list.rs &&
   grep -c "negative check: no barrier for args" crates/compushady/src/command_list.rs &&
   COMPUSHADY_TEST_BACKEND=metal cargo test -j 8 -p compushady --no-fail-fast --test command_list rays_indirect_args_written_by_a_dispatch -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked|left:|right:"'

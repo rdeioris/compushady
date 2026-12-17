@@ -115,7 +115,7 @@ Per-submit data comes from buffers the application rewrites between submits, inc
   - Temporary files stay in your scratch area or under `X:/cs-rl-*`. List what you leave on X: and on the remotes in your report.
 - **Reports:** write the full report to `task-N-report.md` in `C:\Users\rober\compushady-reuse\.superpowers\sdd\2026-12-02-reusable-command-lists\`. Return only the status, the commits, a one-line gate summary and concerns. Never dispatch subagents.
 - **Windows builds:** `CARGO_TARGET_DIR=X:/cs-rl-target`, `CARGO_INCREMENTAL=0`, one cargo job of yours at a time, `-j 8`. Rust suites run with `-- --test-threads=1`.
-- **GPU check, platforms, copying sources, commit before every remote run, validation runs, the full gate (W, W2, WASM, JS, L, M):** exactly as in the timestamps plan's Global Constraints (`docs/superpowers/plans/2026-12-01-timestamps-debugging.md`). Substitute this worktree, `X:/cs-rl-target`, `/var/tmp/roberto-br/compushady-reuse` (Linux) and `~/compushady-reuse` (Mac). `$NEW` is this plan's test binaries: `reusable` (Task 2) and `reusable_tlas` (Task 6).
+- **GPU check, platforms, copying sources, commit before every remote run, validation runs, the full gate (W, W2, WASM, JS, L, M):** exactly as in the timestamps plan's Global Constraints (`docs/superpowers/plans/2026-12-01-timestamps-debugging.md`). Substitute this worktree, `X:/cs-rl-target`, `/var/tmp/<you>-br/compushady-reuse` (Linux) and `~/compushady-reuse` (Mac). `$NEW` is this plan's test binaries: `reusable` (Task 2) and `reusable_tlas` (Task 6).
 - **Baseline:** Task 1 records it at `8f116fa`. Later tasks compare with it: new tests add to the passed count, and nothing else may change.
 - **Compatibility:**
   - Nothing existing changes behaviour.

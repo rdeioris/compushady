@@ -43,8 +43,8 @@ Read `crates/compushady/src/tracker.rs`, `command_list.rs`, `copy.rs`, `format.r
 - **GPU check:** there is no lock file. Before any local GPU run, check `nvidia-smi --query-gpu=memory.free,utilization.gpu --format=csv,noheader,nounits`. Start only with at least 2048 MiB free and under 30% utilisation; otherwise wait and check again. Run one GPU test process at a time.
 - **Platforms:**
   - Windows: D3D12, Vulkan, and wgpu over DX12 and over Vulkan (`WGPU_BACKEND=dx12` / `WGPU_BACKEND=vulkan`).
-  - Linux: `ssh 192.168.173.111`, Vulkan and wgpu. Sources go under `/var/tmp/roberto-br/compushady-cmdlist`. Never WSL.
-  - Mac: `ssh roberta@192.168.173.5`, Metal, Vulkan through MoltenVK, and wgpu. Sources go under `~/compushady-cmdlist`. The Metal backend compiles only there.
+  - Linux: `ssh <linux>`, Vulkan and wgpu. Sources go under `/var/tmp/<you>-br/compushady-cmdlist`. Never WSL.
+  - Mac: `ssh <mac>`, Metal, Vulkan through MoltenVK, and wgpu. Sources go under `~/compushady-cmdlist`. The Metal backend compiles only there.
   - The Rust suite (`crates/compushady/tests` plus unit tests) and the Python suite (`test/`) both run on every platform.
 - **Copying sources to Linux and the Mac before a commit:** the gate runs before the task's commit, so copy the working tree, not `HEAD`:
 
@@ -96,7 +96,7 @@ Read `crates/compushady/src/tracker.rs`, `command_list.rs`, `copy.rs`, `format.r
     ```
 
   - **WASM (Windows):** `cargo build -j 8 --target wasm32-unknown-unknown -p compushady-wasm`. This is the cargo build that `node js/build.mjs` wraps. The wasm crate builds compushady with only `wgpu` and `naga`, so it catches code that assumes `dxc` or a native backend. It must build with no new warnings. Tasks 2, 3 and 5 edit the wasm crate's struct literals, so they need this build too. The JS browser suite joins the gate from Task 21 (JS) on.
-  - **L (Linux):** copy the sources (above) into `/var/tmp/roberto-br/compushady-cmdlist`, then:
+  - **L (Linux):** copy the sources (above) into `/var/tmp/<you>-br/compushady-cmdlist`, then:
 
     ```bash
     COMPUSHADY_TEST_DEBUG=1 VK_LAYER_VALIDATE_SYNC=1 COMPUSHADY_TEST_BACKEND=vulkan cargo test -j 8 -p compushady -- --test-threads=1 --nocapture 2>&1 | grep -E "^test result|skipped|FAILED|panicked"
@@ -4148,7 +4148,7 @@ git commit -m "D3D12 samplers, stencil clears and depth-stencil formats" -- crat
 The Metal backend compiles only on the Mac. Edit on Windows, copy the working tree there (Global Constraints) and build there. The quick loop:
 
 ```bash
-ssh roberta@192.168.173.5 "cd ~/compushady-cmdlist && MTL_DEBUG_LAYER=1 COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_TEST_BACKEND=metal cargo test -p compushady --test formats --test views --test samplers -- --nocapture --test-threads=1 2>&1 | grep -E '^test result|skipped|FAILED|panicked'"
+ssh <mac> "cd ~/compushady-cmdlist && MTL_DEBUG_LAYER=1 COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_TEST_BACKEND=metal cargo test -p compushady --test formats --test views --test samplers -- --nocapture --test-threads=1 2>&1 | grep -E '^test result|skipped|FAILED|panicked'"
 ```
 
 Format map (`mtl_format`, `MTLPixelFormat::…`):
@@ -6689,7 +6689,7 @@ Check that every Python name in the README exists: `python -c "import compushady
 
 - [ ] **Step 4: The full gate, with the skip list checked**
 
-Run the full gate: W, WASM (with the browser suite), L and M (Global Constraints). Do not commit until it is green. This is the final run, so keep its output: add `| tee <log>` before each Rust line's `grep`, one log per platform and backend (`R:/cs-final-d3d12.log`, `R:/cs-final-wgpu-dx12.log`, and so on; on Linux and the Mac under `/var/tmp/roberto-br/` and `~/`). Python's wgpu runs on Linux and the Mac (`COMPUSHADY_BACKEND=wgpu`) are part of it.
+Run the full gate: W, WASM (with the browser suite), L and M (Global Constraints). Do not commit until it is green. This is the final run, so keep its output: add `| tee <log>` before each Rust line's `grep`, one log per platform and backend (`R:/cs-final-d3d12.log`, `R:/cs-final-wgpu-dx12.log`, and so on; on Linux and the Mac under `/var/tmp/<you>-br/` and `~/`). Python's wgpu runs on Linux and the Mac (`COMPUSHADY_BACKEND=wgpu`) are part of it.
 
 Then compare the skips with what each backend should lack: `grep -h "skipped:" R:/cs-final-*.log | sort | uniq -c`, and the same on the Linux and Mac logs. Python's skips (`python -m unittest -v`, the `skipped` lines of `test_formats_views` and `test_capi`) follow the same table.
 

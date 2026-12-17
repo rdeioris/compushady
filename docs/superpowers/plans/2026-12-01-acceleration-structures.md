@@ -53,12 +53,12 @@ The user ruled on Q1 on 2026-12-01; the other answers stand as recommended, and 
 - **GPU check:** before each local GPU run, read `nvidia-smi --query-gpu=memory.free,utilization.gpu --format=csv,noheader,nounits`. Run only with at least 2048 MiB free and under 30% utilisation. If busier, check again every 30 s for at most 10 minutes, then run anyway and say so in the report. Never wait for "no cargo running" (other projects build all the time). Bound every background wait (`timeout`).
 - **Platforms** (all three, every task):
   - Windows: D3D12, Vulkan, wgpu over DX12 and over Vulkan (`WGPU_BACKEND=dx12|vulkan`).
-  - Linux: `ssh roberto@192.168.173.111`, Vulkan and wgpu, sources in `/var/tmp/roberto-br/compushady-accel`, Python `/var/tmp/roberto-br/cmdlist-venv/bin/python`. Never WSL.
-  - Mac: `ssh roberta@192.168.173.5`, Metal, Vulkan (MoltenVK) and wgpu, sources in `~/compushady-accel`; every remote command starts with `. ~/.cargo/env`.
+  - Linux: `ssh <linux>`, Vulkan and wgpu, sources in `/var/tmp/<you>-br/compushady-accel`, Python `/var/tmp/<you>-br/cmdlist-venv/bin/python`. Never WSL.
+  - Mac: `ssh <mac>`, Metal, Vulkan (MoltenVK) and wgpu, sources in `~/compushady-accel`; every remote command starts with `. ~/.cargo/env`.
 - **Copying sources** (Linux shown; Mac the same with its host and directory):
 
   ```bash
-  git -c core.autocrlf=false archive HEAD | ssh roberto@192.168.173.111 "rm -rf /var/tmp/roberto-br/compushady-accel && mkdir -p /var/tmp/roberto-br/compushady-accel && tar -x -C /var/tmp/roberto-br/compushady-accel && cd /var/tmp/roberto-br/compushady-accel && find . -exec touch {} +"
+  git -c core.autocrlf=false archive HEAD | ssh <linux> "rm -rf /var/tmp/<you>-br/compushady-accel && mkdir -p /var/tmp/<you>-br/compushady-accel && tar -x -C /var/tmp/<you>-br/compushady-accel && cd /var/tmp/<you>-br/compushady-accel && find . -exec touch {} +"
   ```
 
   The archive is of `HEAD`: commit first (the gate runs after the task's commit step on the remotes, or archive a temporary commit — never ship uncommitted work by other means). Without the `touch`, cargo reuses stale objects.
@@ -93,11 +93,11 @@ The user ruled on Q1 on 2026-12-01; the other answers stand as recommended, and 
   - **L (Linux),** after a fresh copy (from Task 2 on, its `COMPUSHADY_TEST_DEBUG` line also gets `--test scratch_cap`):
 
     ```bash
-    ssh roberto@192.168.173.111 'cd /var/tmp/roberto-br/compushady-accel && export CARGO_INCREMENTAL=0 &&
+    ssh <linux> 'cd /var/tmp/<you>-br/compushady-accel && export CARGO_INCREMENTAL=0 &&
       for b in vulkan wgpu; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked"; done &&
       COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_TEST_BACKEND=vulkan cargo test -j 8 -p compushady --test accel --test command_list --test raytracing -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked";
       cargo test -j 8 -p compushady-capi -- --test-threads=1 2>&1 | grep -E "^test result|FAILED"; cargo build -j 8 --release -p compushady-capi &&
-      cd test && for b in vulkan wgpu; do COMPUSHADY_NATIVE_LIB=../target/release/libcompushady_native.so COMPUSHADY_BACKEND=$b PYTHONPATH=../python /var/tmp/roberto-br/cmdlist-venv/bin/python -m unittest 2>&1 | tail -3; done'
+      cd test && for b in vulkan wgpu; do COMPUSHADY_NATIVE_LIB=../target/release/libcompushady_native.so COMPUSHADY_BACKEND=$b PYTHONPATH=../python /var/tmp/<you>-br/cmdlist-venv/bin/python -m unittest 2>&1 | tail -3; done'
     ```
 
   - **M (Mac),** after a fresh copy, the same as L with `. ~/.cargo/env &&` first, `for b in metal vulkan wgpu` for Rust and Python, `libcompushady_native.dylib`, `python3`, and `export COMPUSHADY_DXC_PATH="$(find target -type d -name macos-universal | head -1)"` before the Python loop. No `COMPUSHADY_TEST_DEBUG` line on the Mac.
@@ -1297,7 +1297,7 @@ fn blas_descriptor(descs: &[GeometryDesc], flags: AccelFlags, geometry: Option<&
 3. `fn new_blas` takes `desc: &BlasDesc<'_>`, sizes with `blas_descriptor(desc.geometry, desc.flags, None)` and stores the descriptions and flags; `fn record_build_blas` uses `blas_descriptor(&self.descs, self.flags, Some(geometry))`. `fn new_tlas` takes `desc: &TlasDesc` and stores `desc.flags`; `fn tlas_descriptor` gains a `flags: AccelFlags` parameter and calls `desc.setUsage(usage(flags))`. In `fn record_build_tlas`, `options:` becomes `instance_options(inst.flags)`.
 4. `crates/compushady/src/backend/metal/mod.rs`: `fn create_blas`/`fn create_tlas` take the descriptions and pass them on.
 
-Metal compiles only on the Mac. Before the Mac build, check the names against the crate: `ssh roberta@192.168.173.5 'grep -rln "fn setIndexBufferOffset\|fn setAllowDuplicateIntersectionFunctionInvocation\|fn setUsage" ~/.cargo/registry/src/*/objc2-metal-0.3.2/src/generated/'`. The code wins over this plan if a name differs. No new cargo features are expected.
+Metal compiles only on the Mac. Before the Mac build, check the names against the crate: `ssh <mac> 'grep -rln "fn setIndexBufferOffset\|fn setAllowDuplicateIntersectionFunctionInvocation\|fn setUsage" ~/.cargo/registry/src/*/objc2-metal-0.3.2/src/generated/'`. The code wins over this plan if a name differs. No new cargo features are expected.
 
 - [ ] **Step 11: Metal emulation — any-hit on non-opaque triangles (Q9)**
 
@@ -3032,8 +3032,8 @@ Expected: PASS on both (D3D12 and Vulkan already bind TLASes in graphics pipelin
 
 ```bash
 git commit -m "Test ray queries in rasterizers" -- crates/compushady/tests/accel.rs
-git -c core.autocrlf=false archive HEAD | ssh roberta@192.168.173.5 "rm -rf ~/compushady-accel && mkdir -p ~/compushady-accel && tar -x -C ~/compushady-accel && cd ~/compushady-accel && find . -exec touch {} +"
-ssh roberta@192.168.173.5 '. ~/.cargo/env && cd ~/compushady-accel && COMPUSHADY_TEST_BACKEND=metal cargo test -j 8 -p compushady --test accel ray_queries_in_a_rasterizer -- --test-threads=1 2>&1 | grep -E "^test |test result|panicked"'
+git -c core.autocrlf=false archive HEAD | ssh <mac> "rm -rf ~/compushady-accel && mkdir -p ~/compushady-accel && tar -x -C ~/compushady-accel && cd ~/compushady-accel && find . -exec touch {} +"
+ssh <mac> '. ~/.cargo/env && cd ~/compushady-accel && COMPUSHADY_TEST_BACKEND=metal cargo test -j 8 -p compushady --test accel ray_queries_in_a_rasterizer -- --test-threads=1 2>&1 | grep -E "^test |test result|panicked"'
 ```
 
 Expected: FAIL with "acceleration structures cannot be bound to a Rasterizer on Metal".
@@ -3097,7 +3097,7 @@ Expected: FAIL with "acceleration structures cannot be bound to a Rasterizer on 
 
 Commit with Step 7's command, copy (Global Constraints), then:
 
-Run: `ssh roberta@192.168.173.5 '. ~/.cargo/env && cd ~/compushady-accel && for b in metal vulkan; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady --test accel -- --test-threads=1 2>&1 | grep -E "^test |test result|panicked"; done'`
+Run: `ssh <mac> '. ~/.cargo/env && cd ~/compushady-accel && for b in metal vulkan; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady --test accel -- --test-threads=1 2>&1 | grep -E "^test |test result|panicked"; done'`
 Expected: every `accel` test passes on Metal; on MoltenVK the tests pass or print `skipped:` (no ray queries there).
 
 - [ ] **Step 6: The full gate**

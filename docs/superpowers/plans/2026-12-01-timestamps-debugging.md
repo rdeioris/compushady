@@ -124,7 +124,7 @@ Q15 was the only one for the user, who ruled on it on 2026-12-01. The other answ
   - These tests hang the GPU until the OS resets it. On the Windows RTX 3070 (TDR) or the Mac, that would disturb other work.
   - **The ruling:**
     - The tests stay `#[ignore]`.
-    - They run only on the Linux box (`ssh roberto@192.168.173.111`), explicitly with `-- --ignored <filter> --test-threads=1`, one test at a time.
+    - They run only on the Linux box (`ssh <linux>`), explicitly with `-- --ignored <filter> --test-threads=1`, one test at a time.
     - Each run records the GPU state before and after. The box has no `nvidia-smi`, so note the `lspci` and `dmesg` lines if a reset shows.
     - They never run on Windows or the Mac.
   - **In the plan:**
@@ -189,12 +189,12 @@ Q15 was the only one for the user, who ruled on it on 2026-12-01. The other answ
 - **GPU check:** before each local GPU run, read `nvidia-smi --query-gpu=memory.free,utilization.gpu --format=csv,noheader,nounits` (strip `\r` and spaces). Run only with at least 2048 MiB free and under 30% utilisation. If it's busier, check again every 30 s for at most 10 minutes, then run anyway and say so in the report. Never wait for "no cargo running": other projects build all the time. Bound every background wait: give up after 15 minutes and report.
 - **Platforms** (every task):
   - **Windows:** D3D12, Vulkan, and wgpu over DX12 and over Vulkan (`WGPU_BACKEND=dx12|vulkan`).
-  - **Linux:** `ssh roberto@192.168.173.111`, Vulkan and wgpu. Sources in `/var/tmp/roberto-br/compushady-timestamps`; Python `/var/tmp/roberto-br/cmdlist-venv/bin/python` (system python3 lacks numpy). The box has no `nvidia-smi`. Never WSL.
-  - **Mac:** `ssh roberta@192.168.173.5`, Metal, Vulkan (MoltenVK) and wgpu. Sources in `~/compushady-timestamps`. Every remote command starts with `. ~/.cargo/env`. Build with `-p compushady -p compushady-capi`: the workspace needs cmake for sdl3-sys.
+  - **Linux:** `ssh <linux>`, Vulkan and wgpu. Sources in `/var/tmp/<you>-br/compushady-timestamps`; Python `/var/tmp/<you>-br/cmdlist-venv/bin/python` (system python3 lacks numpy). The box has no `nvidia-smi`. Never WSL.
+  - **Mac:** `ssh <mac>`, Metal, Vulkan (MoltenVK) and wgpu. Sources in `~/compushady-timestamps`. Every remote command starts with `. ~/.cargo/env`. Build with `-p compushady -p compushady-capi`: the workspace needs cmake for sdl3-sys.
 - **Copying sources** (Linux shown; the Mac is the same with its host and directory). Re-exporting into an existing tree is fine; don't delete the remote target dir:
 
   ```bash
-  git -c core.autocrlf=false archive HEAD | ssh roberto@192.168.173.111 "mkdir -p /var/tmp/roberto-br/compushady-timestamps && tar -x -C /var/tmp/roberto-br/compushady-timestamps && find /var/tmp/roberto-br/compushady-timestamps -path '*/target' -prune -o -exec touch {} +"
+  git -c core.autocrlf=false archive HEAD | ssh <linux> "mkdir -p /var/tmp/<you>-br/compushady-timestamps && tar -x -C /var/tmp/<you>-br/compushady-timestamps && find /var/tmp/<you>-br/compushady-timestamps -path '*/target' -prune -o -exec touch {} +"
   ```
 
   The archive is of `HEAD`, so commit first: the remote part of the gate runs after the task's commit step. Never ship uncommitted work by other means. Without the `touch`, cargo reuses stale objects.
@@ -204,7 +204,7 @@ Q15 was the only one for the user, who ruled on it on 2026-12-01. The other answ
   - WIP commits by path are fine; amending is not.
 - **Real device-loss tests (user ruling of 2026-12-01, Q15; constraints.md "Real device-loss tests"):**
   - `device_lost_real.rs` stays `#[ignore]`.
-  - It runs only on the Linux box (`ssh roberto@192.168.173.111`), explicitly with `-- --ignored <filter> --test-threads=1`, one test at a time.
+  - It runs only on the Linux box (`ssh <linux>`), explicitly with `-- --ignored <filter> --test-threads=1`, one test at a time.
   - Record the GPU state before and after: `lspci -k | grep -A3 -iE "vga|3d"` and `dmesg | tail -50` (the box has no nvidia-smi). Note the lines if a reset shows.
   - Never run it on Windows or the Mac. The gates' plain `cargo test` only lists it as ignored.
 - **Tests that create devices** use the debug-aware `devices()` and the `clean(&device)` of `tests/debug_common/mod.rs` (Task 1 creates it, copied from `tests/accel_common/mod.rs`). Skips print `println!("skipped: …")`.
@@ -242,18 +242,18 @@ Q15 was the only one for the user, who ruled on it on 2026-12-01. The other answ
   - **L (Linux),** after a fresh copy:
 
     ```bash
-    ssh roberto@192.168.173.111 'cd /var/tmp/roberto-br/compushady-timestamps && export CARGO_INCREMENTAL=0 &&
+    ssh <linux> 'cd /var/tmp/<you>-br/compushady-timestamps && export CARGO_INCREMENTAL=0 &&
       for b in vulkan wgpu; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked"; done;
       COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_TEST_BACKEND=vulkan cargo test -j 8 -p compushady --test command_list '"$NEW"' -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked|VUID|SYNC-HAZARD";
       cargo test -j 8 -p compushady-capi -- --test-threads=1 2>&1 | grep -E "^test result|FAILED"; cargo build -j 8 --release -p compushady-capi &&
       export COMPUSHADY_DXC_PATH=$(find target -type d -name linux-x64 -path "*compushady-dxc*" | head -1 | xargs realpath) &&
-      cd test && for b in vulkan wgpu; do COMPUSHADY_NATIVE_LIB=../target/release/libcompushady_native.so COMPUSHADY_BACKEND=$b PYTHONPATH=../python /var/tmp/roberto-br/cmdlist-venv/bin/python -m unittest 2>&1 | grep -E "^(OK|FAILED|Ran)"; done'
+      cd test && for b in vulkan wgpu; do COMPUSHADY_NATIVE_LIB=../target/release/libcompushady_native.so COMPUSHADY_BACKEND=$b PYTHONPATH=../python /var/tmp/<you>-br/cmdlist-venv/bin/python -m unittest 2>&1 | grep -E "^(OK|FAILED|Ran)"; done'
     ```
 
   - **M (Mac),** after a fresh copy:
 
     ```bash
-    ssh roberta@192.168.173.5 '. ~/.cargo/env && cd ~/compushady-timestamps && export CARGO_INCREMENTAL=0 &&
+    ssh <mac> '. ~/.cargo/env && cd ~/compushady-timestamps && export CARGO_INCREMENTAL=0 &&
       for b in metal vulkan wgpu; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked"; done;
       MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 COMPUSHADY_TEST_BACKEND=metal cargo test -j 8 -p compushady '"$NEW"' -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked";
       cargo test -j 8 -p compushady-capi -- --test-threads=1 2>&1 | grep -E "^test result|FAILED"; cargo build -j 8 --release -p compushady -p compushady-capi &&
@@ -3775,10 +3775,10 @@ If a fix is needed, commit it by path, copy again, rerun.
 
 - [ ] **Step 7: The real device-loss test, on Linux only (Q15)**
 
-Only on `ssh roberto@192.168.173.111`, never on Windows or the Mac, after the copy of this task's commit:
+Only on `ssh <linux>`, never on Windows or the Mac, after the copy of this task's commit:
 
 ```bash
-ssh roberto@192.168.173.111 'cd /var/tmp/roberto-br/compushady-timestamps && lspci -k | grep -A3 -iE "vga|3d"; dmesg 2>&1 | tail -50;
+ssh <linux> 'cd /var/tmp/<you>-br/compushady-timestamps && lspci -k | grep -A3 -iE "vga|3d"; dmesg 2>&1 | tail -50;
   COMPUSHADY_TEST_BACKEND=vulkan timeout 600 cargo test -j 8 -p compushady --test device_lost_real -- --ignored a_hung_dispatch_reports_its_groups --test-threads=1 --nocapture 2>&1 | tail -60;
   lspci -k | grep -A3 -iE "vga|3d"; dmesg 2>&1 | tail -50'
 ```
@@ -4624,7 +4624,7 @@ Put a table of every count into the report.
 
 - [ ] **Step 6: The real device-loss test, on Linux only (Q15)**
 
-The docs commit (Step 7) changes no code, so this runs on the code the gate just tested. Run Task 8 Step 7's command on `ssh roberto@192.168.173.111` once more:
+The docs commit (Step 7) changes no code, so this runs on the code the gate just tested. Run Task 8 Step 7's command on `ssh <linux>` once more:
 - with `--ignored a_hung_dispatch_reports_its_groups --test-threads=1`, one test at a time;
 - with the `lspci`/`dmesg` lines before and after;
 - never on Windows or the Mac.
