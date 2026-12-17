@@ -401,7 +401,7 @@ class _RasterizerDesc(ctypes.Structure):
 
 class _RasterizerDesc2(ctypes.Structure):
     _fields_ = [("struct_size", ctypes.c_size_t), ("desc", _RasterizerDesc), ("dynamic_cbv", ctypes.POINTER(ctypes.c_uint32)), ("dynamic_cbv_count", ctypes.c_uint32), ("samples", ctypes.c_uint32), ("views", ctypes.c_uint32)]
-    _fields_ += [(name, ctypes.c_uint32) for name in ("reserved", "alpha_to_coverage", "depth_clamp", "depth_bounds", "density_map")]
+    _fields_ += [(name, ctypes.c_uint32) for name in ("reserved", "alpha_to_coverage", "depth_clamp", "depth_bounds", "density_map", "conservative", "reserved2")]
 
 
 class _ComputeDesc(ctypes.Structure):
@@ -890,6 +890,7 @@ _sig("compushady_rasterizer_draw_shaded", [_vp, _u32, _vp, _u32, _u32, _u32, _u3
 _sig("compushady_command_list_set_shading_rate", [_vp, _u32])
 _sig("compushady_command_list_set_shading_rate_image", [_vp, _vp])
 _sig("compushady_device_has_depth_clamp", [_vp], _u32)
+_sig("compushady_device_has_conservative_rasterization", [_vp], _u32)
 _sig("compushady_device_has_depth_bounds", [_vp], _u32)
 _sig("compushady_command_list_set_depth_bounds", [_vp, ctypes.c_float, ctypes.c_float])
 _sig("compushady_resource_generate_mips", [_vp, _vp])
@@ -1902,6 +1903,7 @@ class Device(_Handle):
         depth_clamp=False,
         depth_bounds=False,
         density_map=False,
+        conservative=False,
         hs=None,
         ds=None,
         control_points=0,
@@ -1967,6 +1969,7 @@ class Device(_Handle):
         desc2.depth_clamp = 1 if depth_clamp else 0
         desc2.depth_bounds = 1 if depth_bounds else 0
         desc2.density_map = 1 if density_map else 0
+        desc2.conservative = 1 if conservative else 0
         if hs or ds:
             stages = tuple(vs_args + hs_args + ds_args + ps_args)
             rasterizer = Rasterizer(_create(_lib.compushady_device_create_tessellation_rasterizer, self, *(stages + (control_points, ctypes.byref(desc2)))))
@@ -1978,7 +1981,7 @@ class Device(_Handle):
 
     def create_mesh_rasterizer(
         self, amplification, ms, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0, heap=None, dynamic_cbv=(), samples=0,
-        alpha_to_coverage=False, depth_clamp=False, depth_bounds=False, density_map=False
+        alpha_to_coverage=False, depth_clamp=False, depth_bounds=False, density_map=False, conservative=False
     ):
         """A mesh pipeline: ``amplification`` (may be None), ``ms`` and ``ps`` shader blobs."""
 
@@ -2026,6 +2029,7 @@ class Device(_Handle):
         desc2.depth_clamp = 1 if depth_clamp else 0
         desc2.depth_bounds = 1 if depth_bounds else 0
         desc2.density_map = 1 if density_map else 0
+        desc2.conservative = 1 if conservative else 0
         handle = _create(_lib.compushady_device_create_mesh_rasterizer2, self, *(tuple(as_args + ms_args + ps_args) + (ctypes.byref(desc2),)))
         rasterizer = Rasterizer(handle)
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
@@ -2206,6 +2210,12 @@ class Device(_Handle):
         """Pipelines can clamp depth instead of clipping at the near and far planes
         (``Capabilities::depth_clamp``)."""
         return bool(_lib.compushady_device_has_depth_clamp(self))
+
+    @property
+    def has_conservative_rasterization(self):
+        """Pipelines can draw every pixel a triangle touches
+        (``Capabilities::conservative_rasterization``)."""
+        return bool(_lib.compushady_device_has_conservative_rasterization(self))
 
     @property
     def has_depth_bounds(self):

@@ -157,6 +157,13 @@ pub struct RasterizerDesc<'a> {
     /// or 1, instead of clipped (shadow maps: casters behind the light's near plane still cast).
     /// Only with [`Capabilities::depth_clamp`](crate::Capabilities::depth_clamp).
     pub depth_clamp: bool,
+    /// Conservative rasterization: every pixel a triangle touches is drawn, not only those whose
+    /// centre (or a sample) it covers, so nothing thin or small is missed: voxelization, GPU
+    /// culling, binning, lightmap baking. Attributes, depth among them, may come from outside
+    /// the triangle at the added pixels. Triangles only (no `wireframe`, no line or point
+    /// topology), and only with
+    /// [`Capabilities::conservative_rasterization`](crate::Capabilities::conservative_rasterization).
+    pub conservative: bool,
     /// The depth bounds test: a fragment is dropped when the depth already in the depth target
     /// at its pixel (not the fragment's own) is outside the range of
     /// [`CommandList::set_depth_bounds`](crate::CommandList::set_depth_bounds), which is the
@@ -658,6 +665,14 @@ impl Device {
             }
             if !targets.is_empty() {
                 return Err(Error::Value("a density map pipeline draws in a render pass: give formats, not baked targets".into()));
+            }
+        }
+        if desc.conservative {
+            if !self.capabilities().conservative_rasterization {
+                return Err(Error::Unsupported(format!("conservative rasterization on this {} device", self.backend().name())));
+            }
+            if desc.wireframe || !matches!(desc.topology, crate::Topology::TriangleList | crate::Topology::TriangleStrip) {
+                return Err(Error::Value("conservative rasterization draws filled triangles: no wireframe, lines or points".into()));
             }
         }
         if desc.depth_clamp && !self.capabilities().depth_clamp {

@@ -690,6 +690,8 @@ pub(crate) struct Logical {
     pub density_map: Option<crate::DensityMapLimits>,
     /// VK_KHR_present_wait (with VK_KHR_present_id): swapchains with a frame latency.
     pub present_wait: Option<ash::khr::present_wait::Device>,
+    /// VK_EXT_conservative_rasterization.
+    pub conservative_raster: bool,
     /// Render passes without render pass objects (VK_KHR_dynamic_rendering; off with
     /// `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1`).
     pub dynamic_rendering: Option<ash::khr::dynamic_rendering::Device>,
@@ -1143,6 +1145,7 @@ chosen!(
     reorder_ext,
     reorder_nv,
     clusters,
+    conservative_raster,
 );
 
 /// What VK_KHR_fragment_shading_rate (present on `physical`) offers: `None` without
@@ -1616,6 +1619,11 @@ impl VulkanDevice {
             if density_map {
                 extensions.push(ash::ext::fragment_density_map::NAME);
             }
+            // Conservative rasterization: an extension without features.
+            let conservative_raster = vulkan11 && has(ash::ext::conservative_rasterization::NAME);
+            if conservative_raster {
+                extensions.push(ash::ext::conservative_rasterization::NAME);
+            }
             // Frame pacing: VK_KHR_present_id and VK_KHR_present_wait.
             let present_wait = swapchain && vulkan11 && has(ash::khr::present_id::NAME) && has(ash::khr::present_wait::NAME) && {
                 let mut id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
@@ -1705,6 +1713,7 @@ impl VulkanDevice {
                 multiview,
                 density_map,
                 density_map_plain,
+                conservative_raster,
                 present_wait,
                 view_reinterpretation,
                 shader_16bit,
@@ -2151,6 +2160,7 @@ impl VulkanDevice {
                 shading_rate,
                 density_map,
                 present_wait,
+                conservative_raster: chosen.conservative_raster,
                 dynamic_rendering,
                 shader_16bit: chosen.shader_16bit,
                 timestamps,
@@ -3258,6 +3268,7 @@ impl DeviceImpl for VulkanDevice {
             shading_rate_image: l.as_ref().is_some_and(|l| l.shading_rate.as_ref().is_some_and(|(_, s)| s.image)),
             vertex_buffers: l.is_some(),
             depth_clamp: l.as_ref().is_some_and(|l| l.features.depth_clamp != 0),
+            conservative_rasterization: l.as_ref().is_some_and(|l| l.conservative_raster),
             depth_bounds: l.as_ref().is_some_and(|l| l.features.depth_bounds != 0),
             density_map: l.as_ref().is_some_and(|l| l.density_map.is_some()),
             frame_pacing: l.as_ref().is_some_and(|l| l.swapchain && l.present_wait.is_some()),

@@ -185,7 +185,8 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
         | wgpu::Features::TIMESTAMP_QUERY
         | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
         | wgpu::Features::MULTIVIEW
-        | wgpu::Features::DEPTH_CLIP_CONTROL;
+        | wgpu::Features::DEPTH_CLIP_CONTROL
+        | wgpu::Features::CONSERVATIVE_RASTERIZATION;
     let desc = wgpu::DeviceDescriptor {
         label: Some("compushady"),
         required_features: adapter.features() & wanted,
@@ -1979,7 +1980,7 @@ impl WgpuRasterizer {
             },
             unclipped_depth: state.depth_clamp,
             polygon_mode: if desc.wireframe { wgpu::PolygonMode::Line } else { wgpu::PolygonMode::Fill },
-            conservative: false,
+            conservative: state.conservative,
         };
 
         let mut vm = module_for(&gpu, vs, &desc.bindings)?;
@@ -2235,6 +2236,7 @@ impl DeviceImpl for WgpuDevice {
             // Both requested whenever the adapter has them (`wanted`).
             max_views: if features.contains(wgpu::Features::MULTIVIEW) { self.max_views() } else { 0 },
             depth_clamp: features.contains(wgpu::Features::DEPTH_CLIP_CONTROL),
+            conservative_rasterization: features.contains(wgpu::Features::CONSERVATIVE_RASTERIZATION),
             ..Default::default()
         }
     }

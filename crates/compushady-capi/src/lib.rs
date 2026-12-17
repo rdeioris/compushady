@@ -3918,6 +3918,7 @@ struct RasterExtra<'a> {
     depth_clamp: bool,
     depth_bounds: bool,
     density_map: bool,
+    conservative: bool,
 }
 
 /// Run `create` with the `cs::RasterizerDesc` of `x` (None: all zero) and `extra`.
@@ -3947,6 +3948,7 @@ unsafe fn with_raster_desc(x: Option<&CompushadyRasterizerDesc>, extra: RasterEx
         depth_clamp: extra.depth_clamp,
         depth_bounds: extra.depth_bounds,
         density_map: extra.density_map,
+        conservative: extra.conservative,
         ..lists.desc(x.push_size, x.wireframe, x.ccw, x.bindless)
     };
     create(desc).check()
@@ -4011,6 +4013,11 @@ pub struct CompushadyRasterizerDesc2 {
     /// (`compushady_command_list_set_density_map`), and only in those
     /// (`compushady_device_has_density_map`).
     pub density_map: u32,
+    /// Non-zero: conservative rasterization, every pixel a triangle touches is drawn
+    /// (`compushady_device_has_conservative_rasterization`; filled triangles only).
+    pub conservative: u32,
+    /// The padding after `conservative`: never read.
+    pub reserved2: u32,
 }
 
 /// The `CompushadyRasterizerDesc` of `desc` (NULL: all zero), with what the struct adds to it.
@@ -4033,9 +4040,10 @@ unsafe fn raster_desc2<'a>(desc: *const CompushadyRasterizerDesc2) -> Result<(Op
     let depth_clamp = flag(std::mem::offset_of!(CompushadyRasterizerDesc2, depth_clamp));
     let depth_bounds = flag(std::mem::offset_of!(CompushadyRasterizerDesc2, depth_bounds));
     let density_map = flag(std::mem::offset_of!(CompushadyRasterizerDesc2, density_map));
+    let conservative = flag(std::mem::offset_of!(CompushadyRasterizerDesc2, conservative));
     let (inner, dynamic_cbv, count) = unsafe { (&(*desc).desc, (*desc).dynamic_cbv, (*desc).dynamic_cbv_count) };
     let dynamic_cbv = unsafe { dynamic_cbv_arg(dynamic_cbv, count)? };
-    Ok((Some(inner), RasterExtra { dynamic_cbv, samples, views, alpha_to_coverage, depth_clamp, depth_bounds, density_map }))
+    Ok((Some(inner), RasterExtra { dynamic_cbv, samples, views, alpha_to_coverage, depth_clamp, depth_bounds, density_map, conservative }))
 }
 
 /// `compushady_device_create_rasterizer2` with a size-prefixed `desc` (NULL: all zero), which
@@ -4699,6 +4707,13 @@ pub unsafe extern "C" fn compushady_command_list_set_shading_rate_image(list: *m
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_has_depth_clamp(device: *const CompushadyDevice) -> u32 {
     unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().depth_clamp) as u32
+}
+
+/// 1 when pipelines can draw every pixel a triangle touches
+/// (`CompushadyRasterizerDesc2.conservative`, `Capabilities::conservative_rasterization`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_conservative_rasterization(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().conservative_rasterization) as u32
 }
 
 /// 1 when the device has the depth bounds test (`CompushadyRasterizerDesc2.depth_bounds`,
@@ -7691,6 +7706,7 @@ float4 ps() : SV_Target0 { return 1; }
             }
             assert_eq!(unsafe { compushady_device_has_depth_clamp(&d) }, caps.depth_clamp as u32);
             assert_eq!(unsafe { compushady_device_has_depth_bounds(&d) }, caps.depth_bounds as u32);
+            assert_eq!(unsafe { compushady_device_has_conservative_rasterization(&d) }, caps.conservative_rasterization as u32);
             assert_eq!(unsafe { compushady_device_has_density_map(&d) }, caps.density_map as u32);
             assert_eq!(unsafe { compushady_device_has_tessellation(&d) }, caps.tessellation as u32);
             let (vs, ps) = (CShader::new(&d, MSAA_EDGE, c"vs", c"vs_6_0"), CShader::new(&d, MSAA_EDGE, c"ps", c"ps_6_0"));
@@ -7722,6 +7738,15 @@ float4 ps() : SV_Target0 { return 1; }
             if !caps.density_map {
                 assert_eq!(pipeline(full, &|d| d.density_map = 1), COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
                 assert_eq!(pipeline(std::mem::offset_of!(CompushadyRasterizerDesc2, density_map), &|d| d.density_map = 1), COMPUSHADY_OK, "{backend:?}: {}", last_error());
+            }
+            // Wireframe is refused with it: the refusal shows the field was read.
+            let wire = |d: &mut CompushadyRasterizerDesc2| (d.conservative, d.desc.wireframe) = (1, 1);
+            let refused = if caps.conservative_rasterization { COMPUSHADY_ERROR_VALUE } else { COMPUSHADY_ERROR_UNSUPPORTED };
+            assert_eq!(pipeline(full, &wire), refused, "{backend:?}: {}", last_error());
+            let before = std::mem::offset_of!(CompushadyRasterizerDesc2, conservative);
+            assert_eq!(pipeline(before, &|d| d.conservative = 1), COMPUSHADY_OK, "{backend:?}: {}", last_error());
+            if caps.conservative_rasterization {
+                assert_eq!(pipeline(full, &|d| d.conservative = 1), COMPUSHADY_OK, "{backend:?}: {}", last_error());
             }
             if !caps.depth_clamp {
                 assert_eq!(pipeline(full, &|d| d.depth_clamp = 1), COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");

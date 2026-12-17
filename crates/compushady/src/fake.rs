@@ -617,6 +617,7 @@ impl DeviceImpl for FakeDevice {
             shading_rate_image: log.shading_rates.is_some_and(|l| l.image),
             max_views: 0,
             depth_clamp: true,
+            conservative_rasterization: true,
             depth_bounds: true,
             occlusion_queries: true,
             pipeline_statistics: true,

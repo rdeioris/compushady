@@ -950,7 +950,7 @@ impl D3d12Compute {
             MultisampleEnable: (state.samples > 1).into(),
             AntialiasedLineEnable: false.into(),
             ForcedSampleCount: 0,
-            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+            ConservativeRaster: if state.conservative { D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON } else { D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF },
         };
         let stencil_op = D3D12_DEPTH_STENCILOP_DESC {
             StencilFailOp: D3D12_STENCIL_OP_KEEP,

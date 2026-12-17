@@ -82,6 +82,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | GPU draw counts (`count_buffer`, `device.has_draw_indirect_count`) | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ | ✅ over Vulkan and DX12 |
 | Alpha-to-coverage | ✅ | ✅ | ✅ | ✅ |
 | Depth clamp (`device.has_depth_clamp`) | ✅ | ✅ (`depthClamp`) | ✅ | ✅ (`DEPTH_CLIP_CONTROL`) |
+| [Conservative rasterization](#conservative-rasterization) (`device.has_conservative_rasterization`) | ✅ (tier 1) | ✅ (`VK_EXT_conservative_rasterization`) | ❌ | ✅ over Vulkan and DX12 |
 | [Depth bounds test](#depth-bounds) (`device.has_depth_bounds`) | ✅ (where `DepthBoundsTestSupported`) | ✅ (`depthBounds`) | ❌ | ❌ |
 | [Multiview](#multiview) (`device.max_views`) | ✅ (view instancing, 4 views) | ✅ (`multiview`) | ✅ (vertex amplification, up to 8) | ✅ (`MULTIVIEW`; over Vulkan the view index is read in the vertex shader only) |
 | [Tessellation](#tessellation) (`device.has_tessellation`) | ✅ | ✅ (`tessellationShader`) | ❌ | ❌ |
@@ -1204,8 +1205,31 @@ rasterizer.draw(num_vertices=36, num_instances=10)
   drawn, at depth 0 or 1, instead of clipped (shadow maps: casters behind the light's near plane
   still cast). `NotImplementedError` without `device.has_depth_clamp`.
 * `depth_bounds=True`: the [depth bounds test](#depth-bounds).
+* `conservative=True`: [conservative rasterization](#conservative-rasterization).
 * `hs=` and `ds=` beside `vs` and `ps` make a [tessellation](#tessellation) pipeline.
 * `views=N`: [multiview](#multiview).
+
+#### Conservative rasterization
+
+A triangle normally draws the pixels whose centre it covers, so one that is thin or small can draw
+none. A pipeline created with `conservative=True` draws every pixel a triangle touches:
+
+```py
+voxelize = Rasterizer(vs, ps, uav=[voxels], rtv_formats=[R8G8B8A8_UNORM], cull=CULL_NONE, conservative=True)
+```
+
+It is for work where a missed pixel is a wrong answer: voxelization, visibility and occlusion
+culling on the GPU, light and decal binning, lightmap baking. It is not antialiasing: edges get
+wider, and pixels along the edge two triangles share are drawn twice. At the pixels it adds the
+centre is outside the triangle, so interpolated values (depth too) can be beyond those of its
+vertices: clamp them where it matters.
+
+Filled triangles only: `wireframe` and line or point topologies are a `ValueError`. Devices may
+draw a little more than what is touched (D3D12's tier 1 up to half a pixel around it, less on the
+later tiers). D3D12 and Vulkan, and wgpu over them; `NotImplementedError` without
+`device.has_conservative_rasterization`, as on Metal. `examples/conservative_rasterization.py`
+draws the same triangles both ways. In Rust: `RasterizerDesc::conservative`; in C:
+`CompushadyRasterizerDesc2.conservative` and `compushady_device_has_conservative_rasterization`.
 
 #### Depth bounds
 
@@ -2518,7 +2542,7 @@ let compressed = device.compress_texture(&texture, Format::BC7_UNORM)?;
 let shader = shaders::wgsl_overrides(source, "main", shaders::WgslOptions::default(), &[("scale", 0.5)])?;
 ```
 
-`RasterizerDesc` (`alpha_to_coverage`, `depth_clamp`, `depth_bounds`, `density_map`),
+`RasterizerDesc` (`alpha_to_coverage`, `depth_clamp`, `conservative`, `depth_bounds`, `density_map`),
 `TextureDesc` and `SamplerDesc` (`subsampled`) and `Capabilities` gained fields for these: full
 struct literals need `..Default::default()`. In the C API the new pipeline fields are at the end
 of `CompushadyRasterizerDesc2`, read only when `struct_size` covers them.

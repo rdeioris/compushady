@@ -86,6 +86,34 @@ class RasterStateTests(unittest.TestCase):
             cl.submit().wait()
             self.assertEqual(set(pixels(target)), {expected}, "depth_clamp={0}".format(depth_clamp))
 
+    def test_conservative_draws_what_is_touched(self):
+        thin = SHADER.replace("float2(-1, -1), float2(-1, 3), float2(3, -1)", "float2(-0.9, 0.01), float2(0.9, 0.01), float2(-0.9, 0.03)")
+        vs, ps = hlsl.compile(thin, "vs", "vs_6_0"), hlsl.compile(thin, "ps", "ps_6_0")
+
+        def raster(**kwargs):
+            return Rasterizer(vs=vs, ps=ps, push_size=32, cull=CULL_NONE, rtv_formats=[R8G8B8A8_UNORM], **kwargs)
+
+        if not self.device.has_conservative_rasterization:
+            with self.assertRaises(NotImplementedError):
+                raster(conservative=True)
+            return
+        with self.assertRaises(ValueError):
+            raster(conservative=True, wireframe=True)
+        target = Texture2D(SIZE, SIZE, R8G8B8A8_UNORM)
+        for conservative in (False, True):
+            cl = CommandList()
+            cl.begin_render(color=[(target, BLACK)])
+            # A sliver just above the middle of the target, off every pixel's centre.
+            cl.draw(raster(conservative=conservative), 3, push=push(GREEN))
+            cl.end_render()
+            cl.submit().wait()
+            green = [p == (0, 255, 0, 255) for p in pixels(target)]
+            if conservative:
+                row = SIZE * (SIZE // 2 - 1)
+                self.assertTrue(all(green[row + 1 : row + SIZE - 1]), "the row it is in")
+            else:
+                self.assertFalse(any(green))
+
     def test_depth_bounds_read_the_depth_target(self):
         if not self.device.has_depth_bounds:
             with self.assertRaises(NotImplementedError):

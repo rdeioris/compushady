@@ -1800,6 +1800,7 @@ class Rasterizer(_NamedBind):
         hs=b"",
         ds=b"",
         control_points=0,
+        conservative=False,
     ):
         """``samples``: samples per pixel of the targets the pipeline draws into; 0 (default)
         takes those of ``rtv``/``dsv``, or 1 for a pipeline of ``rtv_formats``/``dsv_format``. A
@@ -1824,6 +1825,10 @@ class Rasterizer(_NamedBind):
         ``density_map``: the pipeline draws in render passes with a density map
         (``CommandList.set_density_map``), and only in those; with ``rtv_formats`` /
         ``dsv_format`` only (``device.has_density_map``).
+
+        ``conservative``: conservative rasterization: every pixel a triangle touches is drawn,
+        not only those whose centre it covers (voxelization, culling, binning, baking). Filled
+        triangles only (``device.has_conservative_rasterization``: D3D12 and Vulkan).
 
         What a device lacks raises NotImplementedError."""
         if ms and vs:
@@ -1880,6 +1885,7 @@ class Rasterizer(_NamedBind):
             depth_clamp=depth_clamp,
             depth_bounds=depth_bounds,
             density_map=density_map,
+            conservative=conservative,
         )
 
     def draw(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None, shading_rate=None, shading_rate_image=None):

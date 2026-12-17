@@ -217,6 +217,12 @@ pub struct Capabilities {
     /// ([`RasterizerDesc::depth_clamp`](crate::RasterizerDesc::depth_clamp)): D3D12, Metal, Vulkan
     /// with `depthClamp`, wgpu with `DEPTH_CLIP_CONTROL`.
     pub depth_clamp: bool,
+    /// Pipelines can draw every pixel a triangle touches
+    /// ([`RasterizerDesc::conservative`](crate::RasterizerDesc::conservative)): D3D12 with a
+    /// conservative rasterization tier (tier 1 can draw pixels up to half a pixel away from the
+    /// triangle and can drop triangles that are degenerate once snapped to the subpixel grid),
+    /// Vulkan with `VK_EXT_conservative_rasterization`, wgpu over those two. Never on Metal.
+    pub conservative_rasterization: bool,
     /// The depth bounds test ([`RasterizerDesc::depth_bounds`](crate::RasterizerDesc::depth_bounds)
     /// and [`CommandList::set_depth_bounds`](crate::CommandList::set_depth_bounds)): D3D12 with
     /// `DepthBoundsTestSupported`, Vulkan with `depthBounds`.
