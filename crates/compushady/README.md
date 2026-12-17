@@ -2213,7 +2213,7 @@ on a desktop) is `create_texture`'s error. `load_image` and `decode_image` read 
 | DDS | with the DX10 header; not ETC2, EAC or ASTC (no DXGI numbers for them) | DX10 headers (typeless formats as their UNORM or float member), and the legacy `DXT1`-`DXT5`, `ATI1`/`ATI2`, `BC4U`/`BC4S`/`BC5U`/`BC5S` and D3DFORMAT float codes, 8/16/32-bit masked formats (BGRA, BGRX, RGBA, luminance); not 24-bit RGB, palettes, YUV or partial cubemaps |
 | KTX2 | every storable format, no supercompression, with its data format descriptor | no supercompression, Zstandard or zlib; not BasisLZ / UASTC (Basis Universal), nor an orientation other than the default |
 
-Depth-stencil and planar (NV12) formats are not stored in either.
+Depth-stencil and planar (NV12, P010) formats are not stored in either.
 
 ### MP4
 

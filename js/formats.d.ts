@@ -65,6 +65,7 @@ export declare const BC6H_SF16: 96;
 export declare const BC7_UNORM: 98;
 export declare const BC7_UNORM_SRGB: 99;
 export declare const NV12: 103;
+export declare const P010: 104;
 export declare const ETC2_R8G8B8_UNORM: 4096;
 export declare const ETC2_R8G8B8_UNORM_SRGB: 4097;
 export declare const ETC2_R8G8B8A1_UNORM: 4098;

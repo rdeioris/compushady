@@ -65,6 +65,7 @@ export const BC6H_SF16 = 96;
 export const BC7_UNORM = 98;
 export const BC7_UNORM_SRGB = 99;
 export const NV12 = 103;
+export const P010 = 104;
 export const ETC2_R8G8B8_UNORM = 4096;
 export const ETC2_R8G8B8_UNORM_SRGB = 4097;
 export const ETC2_R8G8B8A1_UNORM = 4098;
