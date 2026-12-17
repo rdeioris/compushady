@@ -934,7 +934,9 @@ fn placed_resources_in_a_pass() {
         let Some(r) = raster(&device, &v, St::default()) else { continue };
         let fill = device.create_compute(&shaders::hlsl(FILL_L, "main", "cs_6_0"), ComputeDesc { uav: &[&v, &ib], push_size: 4, ..Default::default() }).unwrap();
         let mut list = device.create_command_list().unwrap();
-        list.dispatch(&fill, 1, 1, 1, &(1u32 << 20).to_le_bytes()).unwrap();
+        // Long enough for the pass to have to wait for it; macOS kills what holds up its screen.
+        let iterations: u32 = if cfg!(target_vendor = "apple") { 1 << 17 } else { 1 << 20 };
+        list.dispatch(&fill, 1, 1, 1, &iterations.to_le_bytes()).unwrap();
         begin(&mut list, &t, Load::Clear(BLACK));
         list.set_index_buffer(&ib, 0, IndexFormat::U32).unwrap();
         // Many instances of one triangle: a pass that takes a while, for the copy after it.

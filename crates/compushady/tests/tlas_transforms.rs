@@ -510,7 +510,7 @@ fn gpu_writes_persist_and_cpu_wins() {
         device.submit_recorded(&build).unwrap().wait().unwrap();
         assert_hits(backend, &hits(&device, &s.out), &PLACED, "the CPU's write");
         // About 50 ms on a desktop GPU, before a list that only writes transforms.
-        let (long, _data) = long_compute(&device, 25 << 20).unwrap();
+        let (long, _data) = long_compute(&device, debug_common::LONG_50_MS).unwrap();
         let mut list = device.create_reusable_command_list().unwrap();
         list.dispatch(&long, 64, 1, 1, &[]).unwrap();
         list.write_tlas_transforms(&s.instances, &src, 0, 0, 1).unwrap();

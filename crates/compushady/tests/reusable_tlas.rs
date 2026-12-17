@@ -207,7 +207,7 @@ fn write_while_in_flight_is_refused() {
         let blas = box_blas(&device);
         let s = scene(&device);
         // About 50 ms on a desktop GPU, before the build.
-        let (long, _data) = long_compute(&device, 25 << 20).unwrap();
+        let (long, _data) = long_compute(&device, debug_common::LONG_50_MS).unwrap();
         let mut list = device.create_reusable_command_list().unwrap();
         list.dispatch(&long, 64, 1, 1, &[]).unwrap();
         list.build_tlas_from(&s.tlas, &s.instances, BuildMode::Build).unwrap();

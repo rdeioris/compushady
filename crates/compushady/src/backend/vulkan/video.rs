@@ -584,7 +584,7 @@ impl Drop for VulkanVideoEncoder {
             if let Some(vq) = self.logical.video.as_ref() {
                 let _queue = vq.lock.lock().unwrap();
                 let _q = self.logical.queue_lock.hold();
-                let _ = d.queue_wait_idle(vq.queue);
+                self.logical.queue_idle(vq.queue);
                 let fns = vq.fns.fp();
                 if self.params != vk::VideoSessionParametersKHR::null() {
                     (fns.destroy_video_session_parameters_khr)(d.handle(), self.params, ptr::null());

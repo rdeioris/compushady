@@ -82,6 +82,10 @@ fn a_hung_dispatch_reports_its_groups() {
             }
         };
         let Error::DeviceLost { reason, report } = e else { panic!("{b:?}: {e:?}") };
+        // Used and freed after the loss: errors, not crashes (the Vulkan validation layer crashed
+        // in queue calls made after it).
+        assert!(hang.dispatch(1, 1, 1, &[]).is_err(), "{b:?}: a dispatch on the lost device");
+        drop(flag);
         let report = report.expect("breadcrumbs are on");
         println!("{b:?} ({}): {reason}\n{report:#?}", device.debug_breadcrumb_kind());
         assert!(device.is_lost());

@@ -738,6 +738,8 @@ pub(crate) struct Logical {
     /// Held by every `name` call: vkSetDebugUtilsObjectNameEXT needs the named handle
     /// externally synchronized, and labels may be set from several threads (review M-8).
     name_lock: Mutex<()>,
+    /// The instance has the validation layer (`BackendOptions::debug`).
+    validation: bool,
     /// A command list was labelled: recycled lists get their names cleared (programs that
     /// never label pay nothing).
     pub(crate) names_used: std::sync::atomic::AtomicBool,
@@ -1898,6 +1900,7 @@ impl VulkanDevice {
             } else {
                 info = info.enabled_features(&features);
             }
+            let _devices = DEVICE_LIST.write().unwrap_or_else(|e| e.into_inner());
             i.create_device(self.physical, &info, None).map_err(|e| format!("Unable to create vulkan device: {e}"))
         }
     }
@@ -1927,6 +1930,7 @@ impl VulkanDevice {
             };
             let destroy_device = |device: &ash::Device| {
                 if owned {
+                    let _devices = DEVICE_LIST.write().unwrap_or_else(|e| e.into_inner());
                     device.destroy_device(None);
                 }
             };
@@ -2185,6 +2189,7 @@ impl VulkanDevice {
                 markers,
                 fault,
                 name_lock: Mutex::new(()),
+                validation: self.instance.debug,
                 names_used: std::sync::atomic::AtomicBool::new(false),
                 owned,
                 queue_lock: lock,
@@ -2245,6 +2250,13 @@ fn mutable_types(device: &ash::Device, accel_update_after_bind: bool) -> Vec<vk:
     types
 }
 
+/// The Vulkan loader's list of devices: written while one is created or destroyed, read while an
+/// object is named. The loader (1.3.280, on macOS) walks that list, every device of the process in
+/// it, in vkSetDebugUtilsObjectNameEXT without a lock: naming an object while another thread
+/// destroyed an unrelated device crashed in `loader_get_icd_and_device`. Vulkan allows both at once.
+/// Always the last lock taken.
+static DEVICE_LIST: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// Records the submit-time fix-ups into a command buffer of their own (see `Logical::submit_list`).
 pub(crate) type Prefix<'a> = &'a mut dyn FnMut(&ash::Device, vk::CommandBuffer);
 
@@ -2270,6 +2282,7 @@ impl Logical {
 
     fn set_name<H: vk::Handle>(&self, du: &ash::ext::debug_utils::Device, handle: H, info: vk::DebugUtilsObjectNameInfoEXT<'_>) {
         let _guard = self.name_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _devices = DEVICE_LIST.read().unwrap_or_else(|e| e.into_inner());
         let _ = unsafe { du.set_debug_utils_object_name(&info.object_handle(handle)) };
     }
 
@@ -2744,13 +2757,29 @@ impl Logical {
         Ok(())
     }
 
+    /// The driver reports the device lost, through any queue's timeline semaphore (never without
+    /// them).
+    pub(crate) fn driver_lost(&self) -> bool {
+        self.queues.iter().filter_map(|q| q.timeline).any(|t| unsafe { self.device.get_semaphore_counter_value(t) } == Err(vk::Result::ERROR_DEVICE_LOST))
+    }
+
+    /// vkQueueWaitIdle (the caller holds the queue and the queue lock), but not on a lost device:
+    /// there is nothing to wait for, and the validation layer (1.3.280) crashes in queue calls
+    /// made after any call returned VK_ERROR_DEVICE_LOST.
+    pub(crate) unsafe fn queue_idle(&self, queue: vk::Queue) {
+        if !self.driver_lost() {
+            // Not `device.queue_wait_idle` elsewhere: see above.
+            let _ = unsafe { self.device.queue_wait_idle(queue) }; // the caller's queue_lock.hold()
+        }
+    }
+
     /// vkQueueWaitIdle on the main queue, with its external synchronization (swapchains and
     /// KMS, which only the main queue uses).
     pub fn wait_idle(&self) {
         let _queue = self.main().cmd.lock().unwrap();
         let _q = self.queue_lock.hold();
         unsafe {
-            let _ = self.device.queue_wait_idle(self.main().queue);
+            self.queue_idle(self.main().queue);
         }
     }
 
@@ -2781,7 +2810,7 @@ impl Logical {
                 _ => {
                     let _q = self.queue_lock.hold();
                     unsafe {
-                        let _ = self.device.queue_wait_idle(q.queue);
+                        self.queue_idle(q.queue);
                     }
                 }
             }
@@ -2797,7 +2826,7 @@ impl Logical {
             {
                 let _q = self.queue_lock.hold();
                 unsafe {
-                    let _ = self.device.queue_wait_idle(q.queue);
+                    self.queue_idle(q.queue);
                 }
             }
             q.inflight.lock().unwrap().external.retain(|&(_, f, _)| f != fence);
@@ -2845,6 +2874,11 @@ impl Logical {
             .wait_semaphores(&wait_semaphores)
             .wait_dst_stage_mask(&wait_stages)
             .push_next(&mut timeline_info)];
+        // As `queue_idle`: the layer crashes on a lost device. Without it the submission reports
+        // the loss itself, and costs no query.
+        if self.validation && self.driver_lost() {
+            return Err(vk::Result::ERROR_DEVICE_LOST);
+        }
         let _q = self.queue_lock.hold();
         unsafe { self.device.queue_submit(queue.queue, &submit, vk::Fence::null()) }
     }
@@ -3106,7 +3140,9 @@ impl Drop for Logical {
         unsafe {
             if self.owned {
                 // Adopters are gone (D15): every queue is this copy's to wait on.
-                let _ = self.device.device_wait_idle();
+                if !self.driver_lost() {
+                    let _ = self.device.device_wait_idle();
+                }
             } else {
                 // Another copy's device (spec 2026-12-08-native-adopt): only this copy's own
                 // submissions, through its timelines. vkDeviceWaitIdle would wait for the other
@@ -3167,6 +3203,7 @@ impl Drop for Logical {
                 self.device.destroy_pipeline_cache(self.pipeline_cache, None);
             }
             if self.owned {
+                let _devices = DEVICE_LIST.write().unwrap_or_else(|e| e.into_inner());
                 self.device.destroy_device(None);
             }
         }
@@ -4026,7 +4063,7 @@ mod queue_lock_tests {
     /// Every queue call holds the queue lock (spec §4.1): within 3 lines after a `hold()`.
     #[test]
     fn every_queue_call_holds_the_lock() {
-        let calls = [".queue_submit(", "queue_bind_sparse(", ".queue_present(", ".queue_wait_idle("];
+        let calls = [".queue_submit(", "queue_bind_sparse(", ".queue_present(", ".queue_idle("];
         for (name, src) in [
             ("mod.rs", include_str!("mod.rs")),
             ("resource.rs", include_str!("resource.rs")),
@@ -4039,6 +4076,7 @@ mod queue_lock_tests {
                 if l.trim_start().starts_with("//") || l.contains("\"") || !calls.iter().any(|c| l.contains(c)) {
                     continue;
                 }
+                assert!(!l.contains(".queue_wait_idle(") || l.contains("the caller's queue_lock"), "{name}:{}: `queue_idle`, which skips a lost device", i + 1);
                 let from = i.saturating_sub(3);
                 assert!(lines[from..i].iter().any(|p| p.contains("queue_lock.hold()")), "{name}:{} calls a queue without the queue lock", i + 1);
             }

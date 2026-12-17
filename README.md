@@ -2649,6 +2649,10 @@ the buffer otherwise (vertices, indices, indirect arguments, copies) stays allow
 
 ### wgpu / WebGPU limits
 
+* On macOS and iOS, wgpu does not report GPU work that Metal gave up on (wgpu-hal 30.0.2 counts a
+  failed command buffer as completed): the fence is signaled, no error is raised, and the results
+  are missing. macOS does that to work that holds up its screen for long, some hundreds of
+  milliseconds in one submission. The `metal` and `vulkan` backends raise `DeviceLost` then.
 * no heaps, sparse resources or bindless
 * typed buffers are emulated
 * texture rows are 256-byte aligned (check `row_pitch`)

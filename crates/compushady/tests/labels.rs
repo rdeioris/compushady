@@ -232,3 +232,44 @@ fn ray_tracing_objects_take_a_label() {
         clean(&device);
     }
 }
+
+/// Labels set while other threads create and destroy devices: Vulkan's loader walks the devices
+/// of the whole process to name an object, and crashed on one being destroyed.
+#[test]
+fn labels_while_devices_come_and_go() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for device in devices() {
+        let backend = device.backend();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    let b = device.create_buffer(BufferDesc { size: 64, ..Default::default() }).unwrap();
+                    let mut i = 0u32;
+                    while !done.load(Ordering::Relaxed) {
+                        b.set_label(&format!("buffer {i}"));
+                        i += 1;
+                    }
+                });
+            }
+            let others: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        for _ in 0..8 {
+                            // Discovery is cheap: opening the device is what the list needs.
+                            let Ok(other) = Device::best(backend) else { return };
+                            let _ = other.create_buffer(BufferDesc { size: 64, ..Default::default() }).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            let results: Vec<_> = others.into_iter().map(|t| t.join()).collect();
+            // Before the checks: the labelling threads end whatever happened.
+            done.store(true, Ordering::Relaxed);
+            for r in results {
+                r.unwrap_or_else(|_| panic!("{backend:?}: opening a device"));
+            }
+        });
+        clean(&device);
+    }
+}

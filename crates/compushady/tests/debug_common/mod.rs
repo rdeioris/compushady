@@ -114,6 +114,18 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 "#;
 
+/// Iterations of `LONG` (64 groups of it) that take about 50 ms: on a desktop GPU, and on an M2
+/// Pro, which needs 400 ms for the desktop's.
+pub const LONG_50_MS: u32 = if cfg!(target_vendor = "apple") { 3 << 20 } else { 25 << 20 };
+
+/// Held by the tests that keep the GPU busy on purpose, for the whole test: run together, their
+/// work adds up, and macOS kills command buffers that hold up its screen ("Impacting
+/// Interactivity": a lost device, or on wgpu results that are silently missing).
+pub fn busy_gpu() -> std::sync::MutexGuard<'static, ()> {
+    static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    BUSY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The long loop and its 64 * 64 uint buffer; `None` without DXC.
 pub fn long_compute(device: &Device, iterations: u32) -> Option<(Compute, Buffer)> {
     if !shaders::dxc::available() {

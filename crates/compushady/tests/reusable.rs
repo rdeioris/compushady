@@ -178,9 +178,10 @@ fn long_on_zeros(device: &Device, iterations: u32) -> (Compute, Buffer) {
 
 #[test]
 fn drop_while_in_flight() {
+    let _busy = busy_gpu();
     for device in reusable_devices() {
         // About 50 ms on a desktop GPU.
-        let (c, data) = long_on_zeros(&device, 25 << 20);
+        let (c, data) = long_on_zeros(&device, LONG_50_MS);
         let mut list = device.create_reusable_command_list().unwrap();
         list.dispatch(&c, 64, 1, 1, &[]).unwrap();
         let recorded = list.finish().unwrap();
@@ -189,7 +190,7 @@ fn drop_while_in_flight() {
         drop(c);
         fence.wait().unwrap();
         // The same work as a one-shot list.
-        let (c2, expected) = long_on_zeros(&device, 25 << 20);
+        let (c2, expected) = long_on_zeros(&device, LONG_50_MS);
         c2.dispatch(64, 1, 1, &[]).unwrap();
         let got = u32s(&device, &data);
         assert!(got.iter().any(|v| *v != 0), "{:?}: nothing ran", device.backend());
@@ -417,6 +418,7 @@ fn native_copies(device: &Device) -> u64 {
 /// with `COMPUSHADY_TEST_DEBUG=1`), and every submission counts once.
 #[test]
 fn two_frames_in_flight() {
+    let _busy = busy_gpu();
     for device in reusable_devices() {
         let (c, data) = counter(&device);
         let (busy, _busy_data) = long_on_zeros(&device, 1 << 20);
@@ -446,8 +448,9 @@ fn two_frames_in_flight() {
 /// everywhere.
 #[test]
 fn three_deep_replays() {
+    let _busy = busy_gpu();
     for device in reusable_devices() {
-        let (c, data) = long_on_zeros(&device, 25 << 20);
+        let (c, data) = long_on_zeros(&device, LONG_50_MS);
         let mut list = device.create_reusable_command_list().unwrap();
         list.dispatch(&c, 64, 1, 1, &[]).unwrap();
         let recorded = list.finish().unwrap();
@@ -467,7 +470,7 @@ fn three_deep_replays() {
         }
         assert_eq!(recorded.debug_submit_count() + recorded.debug_replays(), 3, "{:?}", device.backend());
         // The same work as three one-shot lists.
-        let (c2, expected) = long_on_zeros(&device, 25 << 20);
+        let (c2, expected) = long_on_zeros(&device, LONG_50_MS);
         for _ in 0..3 {
             c2.dispatch(64, 1, 1, &[]).unwrap();
         }
@@ -486,6 +489,7 @@ fn three_deep_replays() {
 /// for a queue reset.
 #[test]
 fn resubmissions_with_breadcrumbs() {
+    let _busy = busy_gpu();
     if !shaders::dxc::available() {
         println!("skipped: DXC not available");
         return;
@@ -519,7 +523,7 @@ fn resubmissions_with_breadcrumbs() {
         assert_eq!(recorded.debug_replays(), 9 - recorded.debug_submit_count(), "{backend:?}");
         // The length of each submission comes from its indirect arguments: none, then 64 groups
         // of about 50 ms.
-        let (long, _long_data) = long_on_zeros(&device, 25 << 20);
+        let (long, _long_data) = long_on_zeros(&device, LONG_50_MS);
         let upload = device.create_buffer(BufferDesc { size: 12, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
         let args = device.create_buffer(BufferDesc { size: 12, ..Default::default() }).unwrap();
         let mut list = device.create_reusable_command_list().unwrap();

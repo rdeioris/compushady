@@ -870,7 +870,7 @@ impl SwapchainImpl for VulkanSwapchain {
                 // `cmd` already guards the queue: `Logical::wait_idle` would lock it again (deadlock).
                 {
                     let _q = self.logical.queue_lock.hold();
-                    let _ = unsafe { d.queue_wait_idle(main.queue) };
+                    unsafe { self.logical.queue_idle(main.queue) };
                 }
                 presented
             }
