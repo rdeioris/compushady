@@ -310,6 +310,25 @@ fn description_flags() {
     }
 }
 
+/// A BLAS reports the memory reserved for its descriptions: nonzero, unchanged by a build, and
+/// larger for room for more triangles.
+#[test]
+fn blas_size() {
+    for device in rt_devices() {
+        let name = format!("{:?}", device.backend());
+        let small = device.create_blas_with(&BlasDesc { geometry: &[stack_desc(true)], flags: AccelFlags::default() }).unwrap();
+        let before = small.size();
+        assert!(before > 0, "{name}: an unbuilt BLAS has a size");
+        let v = stack(&device);
+        small.build(&[stack_geometry(&v)], BuildMode::Build).unwrap();
+        assert_eq!(small.size(), before, "{name}: a build keeps the size");
+        let big = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3 * 4096, index_format: None, max_indices: 0, flags: GeometryFlags::default() };
+        let big = device.create_blas_with(&BlasDesc { geometry: &[big], flags: AccelFlags::default() }).unwrap();
+        assert!(big.size() > before, "{name}: 4096 triangles take more than 4 ({} vs {before})", big.size());
+        clean(&device);
+    }
+}
+
 /// Four triangles stacked at y = 4, 3, 2, 1 (primitives 0 to 3), each covering x = z = 0.25.
 fn stack(device: &Device) -> Buffer {
     let mut v = Vec::new();

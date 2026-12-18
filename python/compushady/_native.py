@@ -943,6 +943,7 @@ _sig("compushady_shader_reflection_glsl", [_cstr, _cstr, _out])
 _sig("compushady_device_create_blas_triangles", [_vp, _vp, _u64, _u32, _u32, _vp, _u32, _out])
 _sig("compushady_device_create_blas_aabbs", [_vp, _vp, _u64, _u32, _u32, _out])
 _sig("compushady_blas_free", [_vp], None)
+_sig("compushady_blas_size", [_vp], _u64)
 _sig("compushady_device_create_tlas", [_vp, _u32, _out])
 _sig("compushady_device_create_blas_with", [_vp, ctypes.POINTER(_BlasDesc), _out])
 _sig("compushady_device_has_opacity_micromap", [_vp], _u32)
@@ -2936,6 +2937,11 @@ class Micromap(_Handle):
 class Blas(_Labelled):
     _free = _lib.compushady_blas_free
     _label_kind = "blas"
+
+    @property
+    def size(self):
+        """Bytes of GPU memory the BLAS takes."""
+        return _lib.compushady_blas_size(self)
 
     def export_native(self):
         """This BLAS as the 40 bytes of a NativeResource, for ``Device.adopt_blas`` in another

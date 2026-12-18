@@ -2279,6 +2279,12 @@ class BLAS(_Labelled):
         self.handle = device.adopt_blas(native, owner)
         return self
 
+    @property
+    def size(self):
+        """Bytes of GPU memory the BLAS takes: the room reserved at creation for its geometry
+        (BLASes are not compacted), the same before and after builds."""
+        return self.handle.size
+
     def export_native(self):
         """This BLAS as the 40 bytes of a NativeResource, for ``BLAS.adopt`` in another copy of
         compushady sharing its device. Vulkan and D3D12."""

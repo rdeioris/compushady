@@ -884,6 +884,12 @@ impl Blas {
         Device::finish(self.device.one_shot(|l| l.build_blas(self, geometry, mode))?)
     }
 
+    /// Bytes of GPU memory the BLAS takes: the room reserved at creation for any build of its
+    /// geometry descriptions (BLASes are not compacted), the same before and after builds.
+    pub fn size(&self) -> u64 {
+        self.inner.info().size
+    }
+
     /// Scratch bytes of one build or update (tests).
     #[doc(hidden)]
     pub fn scratch_size(&self, mode: BuildMode) -> u64 {

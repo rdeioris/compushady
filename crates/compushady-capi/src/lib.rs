@@ -2743,6 +2743,12 @@ pub unsafe extern "C" fn compushady_blas_free(blas: *mut CompushadyBlas) {
     unsafe { free(blas) }
 }
 
+/// Bytes of GPU memory `blas` takes (the room reserved at creation; BLASes are not compacted).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_blas_size(blas: *const CompushadyBlas) -> u64 {
+    unsafe { blas.as_ref() }.map_or(0, |b| b.0.size())
+}
+
 /// Writes `blas` as a NativeResource (40 bytes) for another copy of compushady sharing its
 /// device (`compushady_device_adopt_blas`). Vulkan and D3D12; UNSUPPORTED elsewhere.
 #[unsafe(no_mangle)]
