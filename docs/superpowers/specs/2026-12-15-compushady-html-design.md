@@ -382,9 +382,10 @@ pip to mix versions, to spare 18 MB.
   (`manylinux_2_28`) 25.3 MB, Linux aarch64 (`manylinux_2_28`, built on a Raspberry Pi 5) 25.0 MB,
   macOS universal2 44.1 MB. Smoke tested with a page on Vulkan and wgpu (AMD RX 6650 XT, Linux
   x86-64), Metal, wgpu and Vulkan (Apple M2 Pro, macOS), Vulkan and wgpu (V3D 7.1.7.0, Raspberry Pi
-  5), and D3D12's software adapter (Windows, Python 3.6 and 3.14); `test_html` on the Pi: 8 of 9
-  pass on Vulkan and on wgpu, `test_events` fails (the text field keeps `aé` after Backspace,
-  open). Android: the C library builds with HTML pages, and the Rust GPU tests pass on the
+  5), and D3D12's software adapter (Windows, Python 3.6 and 3.14); `test_html` on the Pi
+  (Debian 13 without a desktop: no fontconfig and no fonts at all): 8 of 9 pass on Vulkan and on
+  wgpu; `test_events` fails (Backspace leaves `aé` in a text field, which likely has no font to
+  lay out its text there; not confirmed). Android: the C library builds with HTML pages, and the Rust GPU tests pass on the
   tablet's Mali GPU (`html_view` 11, `html_fidelity` 14).
 
 ## Testing
