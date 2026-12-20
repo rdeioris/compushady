@@ -2,8 +2,8 @@
 
 Runs outside the source tree, against whatever `import compushady` finds. Checks that the
 native library and the bundled DXC load, then runs a compute dispatch on every backend given
-on the command line (default: the platform default). With compushady-html installed, also
-draws a page on each. Python 3.6 compatible, no numpy.
+on the command line (default: the platform default) and draws an HTML page on each.
+Python 3.6 compatible, no numpy.
 
     python release_smoke.py [backend ...]
 """
@@ -38,16 +38,8 @@ def run_backend():
     expected = tuple(i * 3 + 1 for i in range(16))
     if values != expected:
         sys.exit("wrong results: {0}".format(values))
-    html = run_html() if has_html() else "no compushady-html"
+    html = run_html()
     print("  {0}: {1} OK, {2}".format(compushady.get_backend().name, device.name, html))
-
-
-def has_html():
-    try:
-        import compushady_html  # noqa: F401
-    except ImportError:
-        return False
-    return True
 
 
 def run_html():
