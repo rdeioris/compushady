@@ -566,6 +566,9 @@ impl Device {
         if desc.shared {
             self.check_shared(desc.sparse, heap.is_some())?;
         }
+        if desc.transient && heap.is_some() {
+            return Err(Error::Unsupported("transient textures placed in a heap".into()));
+        }
         if (desc.samples > 1 || desc.subsampled) && heap.is_some() {
             return Err(Error::Unsupported("multisampled and subsampled textures placed in a heap".into()));
         }
@@ -615,6 +618,17 @@ impl Device {
         }
         if self.format_caps(desc.format) == FormatCaps::default() {
             return Err(Error::Unsupported(format!("format {} is not supported by this device", desc.format.name().unwrap_or("?"))));
+        }
+        if desc.transient {
+            let caps = self.format_caps(desc.format);
+            if desc.dimension != TextureDimension::D2 || !(caps.render || caps.depth) || desc.sparse || desc.shared || desc.mutable_format || desc.subsampled || desc.format.is_planar() || desc.format.has_stencil() {
+                // Stencil is always stored (`DepthTarget::stencil`); a subsampled texture is read
+                // as an SRV.
+                return Err(Error::Unsupported(format!(
+                    "a transient {} texture: only a plain 2D render or depth target without stencil can be transient",
+                    desc.format.name().unwrap_or("?")
+                )));
+            }
         }
         self.check_samples(desc)
     }
@@ -667,6 +681,14 @@ impl Device {
     /// `VK_RESOLVE_MODE_SAMPLE_ZERO_BIT`); false elsewhere.
     pub fn resolves_depth_in_pass(&self) -> bool {
         self.inner.resolves_depth_in_pass()
+    }
+
+    /// Transient textures ([`TextureDesc::transient`]) get no memory of their own on this
+    /// device ([`Resource::memoryless`]): a Vulkan device with a `LAZILY_ALLOCATED` memory type
+    /// (tilers: Mali, Adreno, PowerVR, Apple through MoltenVK), Metal on Apple GPUs. False on
+    /// desktop GPUs, D3D12 and wgpu, where a transient texture is an ordinary one.
+    pub fn memoryless_targets(&self) -> bool {
+        self.inner.memoryless_targets()
     }
 
     /// The device puts a pixel's samples at the standard locations: of 4, sample zero at
@@ -1859,6 +1881,9 @@ impl Resource {
         if [self, dst].iter().any(|r| r.info().texture.is_some_and(|t| t.subsampled)) {
             return Err(Error::Value("a subsampled texture cannot be copied, uploaded or read back: draw into it, and read it as an SRV through a subsampled sampler".into()));
         }
+        if self.is_transient() || dst.is_transient() {
+            return Err(Error::Value("a transient texture cannot be copied: it lives in a render pass only (TextureDesc::transient)".into()));
+        }
         if self.samples() > 1 {
             return Err(Error::Value(format!(
                 "a multisampled texture ({} samples) cannot be copied or read back: resolve it first (resolve_to) and copy the resolved texture",
@@ -1930,6 +1955,9 @@ impl Resource {
         let (Some(s), Some(d)) = (self.info().texture, dst.info().texture) else {
             return Err(Error::Value("a depth resolve takes a multisampled depth texture and a destination texture".into()));
         };
+        if dst.is_transient() {
+            return Err(Error::Value("a resolve destination is kept: it cannot be transient".into()));
+        }
         if self.inner.is_view() || dst.inner.is_view() {
             return Err(Error::Value("views cannot be resolved: resolve the textures themselves".into()));
         }
@@ -1951,6 +1979,9 @@ impl Resource {
         let (Some(s), Some(d)) = (self.info().texture, dst.info().texture) else {
             return Err(Error::Value("resolve takes a multisampled texture and a destination texture".into()));
         };
+        if dst.is_transient() {
+            return Err(Error::Value("a resolve destination is kept: it cannot be transient".into()));
+        }
         if self.inner.is_view() || dst.inner.is_view() {
             return Err(Error::Value("views cannot be resolved: resolve the textures themselves".into()));
         }
@@ -1984,6 +2015,20 @@ impl Resource {
             return Err(Error::Unsupported(format!("resolving {} on this device ({} backend)", name(s.format), self.device.backend().name())));
         }
         Ok(())
+    }
+
+    /// Whether this texture got no memory of its own: a transient texture
+    /// ([`TextureDesc::transient`]) the device keeps in tile memory only (Vulkan
+    /// `LAZILY_ALLOCATED` memory, Metal `MTLStorageModeMemoryless`). False elsewhere, and on
+    /// devices without such memory (desktop GPUs, D3D12, wgpu).
+    pub fn memoryless(&self) -> bool {
+        self.inner.memoryless()
+    }
+
+    /// A transient texture ([`TextureDesc::transient`]), or a view of one.
+    pub(crate) fn is_transient(&self) -> bool {
+        let parent = self.inner.view_of().map(|(p, _)| p.info()).unwrap_or(self.info());
+        parent.texture.is_some_and(|t| t.transient)
     }
 
     /// Samples per pixel of a texture (1 for buffers and ordinary textures).

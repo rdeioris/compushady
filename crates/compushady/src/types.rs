@@ -595,10 +595,17 @@ pub struct TextureDesc {
     pub subsampled: bool,
     /// A render or depth target whose contents never outlive a render pass: every pass loads
     /// it `Clear` or `DontCare` and stores nothing (or resolves it in the pass). It can only be
-    /// a target (no SRV, UAV, copy or resolve source outside a pass). A tiler then never
-    /// backs it with memory: Vulkan makes the image `TRANSIENT_ATTACHMENT` in
-    /// `LAZILY_ALLOCATED` memory where the device has such a type; the other backends make it
-    /// as they would otherwise (Metal's equivalent is `MTLStorageModeMemoryless`).
+    /// a target of a [`begin_render`](crate::CommandList::begin_render) pass, of a format
+    /// without stencil (which passes always store): an SRV or UAV
+    /// binding, a copy, a resolve outside a pass, a baked pipeline target, a `Load::Load` and a
+    /// `store` are refused on every backend, and it cannot be placed in a heap. A tiler then
+    /// never backs it with memory:
+    /// - Vulkan makes the image `TRANSIENT_ATTACHMENT` in `LAZILY_ALLOCATED` memory where the
+    ///   device has such a type (Default memory elsewhere);
+    /// - Metal makes it `MTLStorageModeMemoryless` on Apple GPUs (Private elsewhere);
+    /// - D3D12 and wgpu make it as they would otherwise.
+    ///
+    /// [`Resource::memoryless`](crate::Resource::memoryless) says whether it got no memory.
     pub transient: bool,
 }
 

@@ -769,7 +769,9 @@ impl VulkanResource {
             };
             match external {
                 Some(handle_type) => res.attach_external(req, handle_type, Dedicated::Image(image), import, e)?,
-                None if desc.transient && heap.is_none() => res.attach_lazy(req, e)?,
+                // MoltenVK resolves an integer target to sample zero outside the pass, reading
+                // the samples from memory: a lazily allocated (memoryless) one has none.
+                None if desc.transient && heap.is_none() && !(res.logical.portability && desc.format.is_integer()) => res.attach_lazy(req, e)?,
                 None => res.attach_memory(req, HeapType::Default, heap, e)?,
             }
             unsafe { d.bind_image_memory(image, res.memory, res.offset) }.map_err(|e| err(format!("unable to bind vulkan Image memory: {e}")))?;
@@ -1448,6 +1450,13 @@ impl ResourceImpl for VulkanResource {
 
     fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedView)> {
         self.view_of.as_ref().map(|(v, texture)| (texture, v))
+    }
+
+    fn memoryless(&self) -> bool {
+        let props = &self.logical.mem_props;
+        self.info.texture.is_some_and(|t| t.transient)
+            && self.memory_type < props.memory_type_count
+            && props.memory_types[self.memory_type as usize].property_flags.contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
     }
 
     fn view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedView) -> Result<Arc<dyn ResourceImpl>> {

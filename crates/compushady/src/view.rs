@@ -385,6 +385,9 @@ pub(crate) fn check_bindable(class: BindingClass, r: &Resource) -> Result<()> {
             "a multisampled texture ({} samples) cannot be bound as a UAV: draw into it, read it as an SRV (Texture2DMS) or resolve it first (resolve_to)",
             parent.samples
         ))),
+        BindingClass::Srv | BindingClass::Uav if parent.transient => {
+            Err(Error::Value(format!("a transient {name} texture cannot be bound: it is only ever a render pass target (TextureDesc::transient)")))
+        }
         BindingClass::Uav if parent.subsampled => Err(Error::Value(format!("a subsampled {name} texture cannot be bound as a UAV"))),
         BindingClass::Uav if parent.no_storage => Err(Error::Value(format!("a {name} texture made with no_storage cannot be bound as a UAV"))),
         BindingClass::Uav | BindingClass::Cbv if view.is_some_and(|v| v.cube) => Err(Error::Value("a cube view binds as an SRV only (TextureCube)".into())),

@@ -228,6 +228,11 @@ pub trait DeviceImpl: Send + Sync {
     fn resolves_depth_in_pass(&self) -> bool {
         false
     }
+    /// Transient textures (`TextureDesc::transient`) get no memory of their own
+    /// (`ResourceImpl::memoryless`).
+    fn memoryless_targets(&self) -> bool {
+        false
+    }
     /// The device places its samples at the standard locations (Vulkan's
     /// `standardSampleLocations`; D3D12's and Metal's standard patterns).
     fn standard_sample_locations(&self) -> bool {
@@ -1365,6 +1370,11 @@ pub trait ResourceImpl: Any + Send + Sync {
     /// A texture created as a colour or depth attachment (render pass target). The core asks
     /// the texture itself, never a mip view.
     fn can_be_target(&self) -> bool {
+        false
+    }
+    /// A transient texture (`TextureDesc::transient`) the device keeps in tile memory only:
+    /// Vulkan `LAZILY_ALLOCATED` memory, Metal `MTLStorageModeMemoryless`.
+    fn memoryless(&self) -> bool {
         false
     }
     /// Name the object in the backend (no-op where the API has no setter).

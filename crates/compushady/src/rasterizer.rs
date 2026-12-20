@@ -632,6 +632,10 @@ impl Device {
             if !texture.can_be_target() {
                 return Err(Error::Value("this texture cannot be a render or depth target (sparse, 3D, or a format without attachment support)".into()));
             }
+            // Baked targets are loaded and stored at every draw.
+            if t.is_transient() {
+                return Err(Error::Value("a transient texture cannot be a baked target: draw into it in a render pass (TextureDesc::transient)".into()));
+            }
         }
         if targets.iter().any(|t| size(t) != size(targets[0])) {
             return Err(Error::Value("render and depth targets must have the same size".into()));

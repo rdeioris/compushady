@@ -209,6 +209,13 @@ pub(crate) fn format_caps(device: &MtlDevice, format: Format) -> FormatCaps {
     }
 }
 
+/// `MTLStorageModeMemoryless` textures (`TextureDesc::transient`): Apple's GPUs (iOS, iPadOS,
+/// Apple-silicon Macs; Apple's feature set tables list memoryless render targets from the
+/// Apple2 family on). Intel and AMD Macs have none: there a transient texture is Private.
+pub(crate) fn supports_memoryless(device: &MtlDevice) -> bool {
+    device.supportsFamily(MTLGPUFamily::Apple2)
+}
+
 pub(crate) fn storage_options(heap_type: HeapType) -> MTLResourceOptions {
     match heap_type {
         HeapType::Default => MTLResourceOptions::StorageModePrivate,
@@ -1042,6 +1049,9 @@ impl DeviceImpl for MetalDevice {
     /// GPUs the samples are averaged in tile memory.
     fn resolves_in_pass(&self) -> bool {
         true
+    }
+    fn memoryless_targets(&self) -> bool {
+        supports_memoryless(&self.gpu.device)
     }
     /// Metal averages no integer format: a tile function copies sample zero out of tile memory
     /// as the pass ends, which needs tile shading (Apple GPUs from the A11 and M1).

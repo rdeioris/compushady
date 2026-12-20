@@ -676,6 +676,104 @@ fn alpha_becomes_coverage() {
     }
 }
 
+/// The View's merged pass on transient targets (`TextureDesc::transient`): an averaged colour,
+/// an integer word resolved to sample zero (`resolves_integer_in_pass`) and a depth resolved to
+/// sample zero (`resolves_depth_in_pass`), each multisampled target transient, none stored.
+/// The resolved images are the same as with ordinary targets, and the transient ones get no
+/// memory exactly where the device has memoryless targets.
+#[test]
+fn transient_targets_resolve_as_kept_ones() {
+    const MERGED: &str = r#"
+struct Push { float4 color; float z; uint full; uint pad0; uint pad1; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+struct Out { float4 color : SV_Target0; uint word : SV_Target1; };
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 slanted[3] = { float2(-1, -1), float2(-1, 1), float2(0.8, -0.6) };
+    float2 whole[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    float2 p = push.full != 0 ? whole[id] : slanted[id];
+    return float4(p, push.z + (push.full != 0 ? 0.125 * p.x : 0.0), 1);
+}
+Out ps()
+{
+    Out o;
+    o.color = push.color;
+    o.word = push.full != 0 ? 0xC0FFEEu : 0xBADF00Du;
+    return o;
+}
+"#;
+    const WORD: Format = Format::R32_UINT;
+    for device in devices_and_fallbacks() {
+        let backend = device.backend();
+        if !device.sample_counts(D32).contains(&4) || !device.sample_counts(WORD).contains(&4) {
+            continue;
+        }
+        let word = device.resolves_integer_in_pass();
+        let depth = device.resolves_depth_in_pass();
+        let formats: &[Format] = if word { &[RGBA, WORD] } else { &[RGBA] };
+        let ps = if word { "ps" } else { "ps_colour" };
+        let source = format!("{MERGED}\nfloat4 ps_colour() : SV_Target0 {{ return push.color; }}\n");
+        let vs = shaders::hlsl(&source, "vs", "vs_6_0");
+        let ps = shaders::hlsl(&source, ps, "ps_6_0");
+        let r = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: formats, dsv_format: Some(D32), cull: CullMode::None, push_size: 32, samples: 4, ..Default::default() }).unwrap();
+        // One frame: the resolved colour, word and depth (as bytes), its targets transient or not.
+        let frame = |transient: bool| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let ms = |format| device.create_texture(TextureDesc::d2(SIZE, SIZE, format).with_samples(4).with_transient(transient)).unwrap();
+            let (colour, word_ms, depth_ms) = (ms(RGBA), ms(WORD), ms(D32));
+            for t in [&colour, &word_ms, &depth_ms] {
+                assert_eq!(t.info().texture.unwrap().transient, transient, "{backend:?}");
+            }
+            // The word may keep memory where a device resolves integers outside the tile
+            // (MoltenVK).
+            for t in [&colour, &depth_ms] {
+                assert_eq!(t.memoryless(), transient && device.memoryless_targets(), "{backend:?}: transient {transient}");
+            }
+            assert!(transient || !word_ms.memoryless(), "{backend:?}");
+            let (colour_out, word_out, depth_out) = (texture(&device, RGBA, 1), texture(&device, WORD, 1), texture(&device, D32, 1));
+            let mut color = vec![ColorTarget { view: &colour, load: Load::Clear(BLACK), store: false, resolve: Some(&colour_out) }];
+            if word {
+                color.push(ColorTarget { view: &word_ms, load: Load::Clear([0.0; 4]), store: false, resolve: Some(&word_out) });
+            }
+            let depth_target = DepthTarget { resolve: depth.then_some(&depth_out), ..DepthTarget::new(&depth_ms, Load::Clear(1.0), false) };
+            // Twice over the same targets: each frame clears what the last left undefined.
+            for _ in 0..2 {
+                let mut list = device.create_command_list().unwrap();
+                list.begin_render(&RenderPassDesc { color: &color, depth: Some(depth_target) }).unwrap();
+                list.draw(&r, 3, 1, 0, 0, &push(RED, 0.2, false)).unwrap();
+                list.draw(&r, 3, 1, 0, 0, &push(GREEN, 0.5, true)).unwrap();
+                list.end_render().unwrap();
+                device.submit(list).unwrap().wait().unwrap();
+            }
+            let bytes = |t: &Texture, size: u32| {
+                let rb = device.create_buffer(BufferDesc { size: t.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+                t.copy_to(&rb, &CopyRegion::default()).unwrap();
+                rb.readback2d(t.row_pitch(), SIZE, SIZE, size).unwrap()
+            };
+            let w = if word { bytes(&word_out, 4) } else { Vec::new() };
+            let d = if depth { bytes(&depth_out, 4) } else { Vec::new() };
+            (bytes(&colour_out, 4), w, d)
+        };
+        let kept = frame(false);
+        let px: Vec<&[u8]> = kept.0.chunks_exact(4).collect();
+        assert!(px.iter().any(|p| partial(p[0])) && px.contains(&&[255, 0, 0, 255][..]) && px.contains(&&[0, 255, 0, 255][..]), "{backend:?}: the near triangle over the far plane");
+        if word {
+            let words: Vec<u32> = kept.1.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            assert!(words.contains(&0xBADF00D) && words.contains(&0xC0FFEE) && words.iter().all(|w| *w == 0xBADF00D || *w == 0xC0FFEE), "{backend:?}: words");
+        }
+        if depth {
+            let depths: Vec<f32> = kept.2.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            assert!(depths.iter().any(|d| (d - 0.2).abs() < 1e-6) && depths.iter().any(|d| *d > 0.3 && *d < 0.7), "{backend:?}: depths");
+        }
+        assert!(kept == frame(true), "{backend:?} ({}): transient targets resolve otherwise than kept ones", device.info().name);
+        // Apple-silicon Macs are tilers: Metal must give transient targets no memory there.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if backend == BackendKind::Metal {
+            assert!(device.memoryless_targets(), "Metal on Apple silicon has memoryless targets");
+        }
+        debug_common::clean(&device);
+    }
+}
+
 /// Depth clamp: a triangle beyond the far plane is clipped away, or drawn at depth 1 with it.
 #[test]
 fn depth_clamp_draws_what_clipping_drops() {
@@ -746,6 +844,49 @@ fn depth_bounds_keep_pixels_by_stored_depth() {
         list.end_render().unwrap();
         device.submit(list).unwrap().wait().unwrap();
         assert!(pixels(&device, &target).iter().all(|p| *p == [0, 0, 255, 255]), "{backend:?}: second pass");
+        debug_common::clean(&device);
+    }
+}
+
+/// A transient texture is only ever a target of a render pass that neither loads nor stores
+/// it: everything else is refused, on every backend.
+#[test]
+fn transient_textures_are_only_pass_targets() {
+    for device in devices() {
+        let backend = device.backend();
+        let ms = device.create_texture(TextureDesc::d2(SIZE, SIZE, RGBA).with_samples(4).with_transient(true)).unwrap();
+        let one = device.create_texture(TextureDesc::d2(SIZE, SIZE, RGBA).with_transient(true)).unwrap();
+        let resolved = texture(&device, RGBA, 1);
+        let r = raster(&device, "ps", 4, None);
+        let pass = |load: Load<[f32; 4]>, store: bool, target: &Texture, resolve: Option<&Texture>| {
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: target, load, store, resolve }], depth: None }).map(|_| list)
+        };
+        assert!(value(pass(Load::Load, false, &ms, Some(&resolved))), "{backend:?}: loaded");
+        assert!(value(pass(Load::Clear(BLACK), true, &ms, Some(&resolved))), "{backend:?}: stored");
+        assert!(value(pass(Load::Clear(BLACK), true, &one, None)), "{backend:?}: stored (1 sample)");
+        let ms_kept = texture(&device, RGBA, 4);
+        assert!(value(pass(Load::Clear(BLACK), false, &ms_kept, Some(&one))), "{backend:?}: a transient resolve destination");
+        // The pass that is allowed, drawn.
+        let mut list = pass(Load::DontCare, false, &ms, Some(&resolved)).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &push(WHITE, 0.0, false)).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert!(value(ms.resolve_to(&resolved)), "{backend:?}: resolved outside a pass");
+        let rb = device.create_buffer(BufferDesc { size: one.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        assert!(value(one.copy_to(&rb, &CopyRegion::default())), "{backend:?}: copied");
+        assert!(value(resolved.copy_to(&one, &CopyRegion::default())), "{backend:?}: copied to");
+        let cs = shaders::hlsl("Texture2D<float4> t : register(t0); RWTexture2D<float4> o : register(u0); [numthreads(1, 1, 1)] void main() { o[uint2(0, 0)] = t[uint2(0, 0)]; }", "main", "cs_6_0");
+        let out = texture(&device, RGBA, 1);
+        assert!(value(device.create_compute(&cs, ComputeDesc { srv: &[&one], uav: &[&out], ..Default::default() })), "{backend:?}: an SRV");
+        let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
+        let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
+        assert!(value(device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&one], cull: CullMode::None, push_size: 32, ..Default::default() })), "{backend:?}: a baked target");
+        if let Ok(heap) = device.create_heap(HeapType::Default, 1 << 20) {
+            assert!(unsupported(device.create_texture_placed(TextureDesc::d2(SIZE, SIZE, RGBA).with_transient(true), Some((&heap, 0)))), "{backend:?}: in a heap");
+        }
+        assert!(unsupported(device.create_texture(TextureDesc::d2(SIZE, SIZE, Format::BC1_UNORM).with_transient(true))), "{backend:?}: not a target format");
+        assert!(unsupported(device.create_texture(TextureDesc::d2(SIZE, SIZE, RGBA).with_subsampled(true).with_transient(true))), "{backend:?}: subsampled");
         debug_common::clean(&device);
     }
 }

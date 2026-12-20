@@ -1887,6 +1887,13 @@ impl CommandList {
             }
             None => None,
         };
+        // A transient target lives in the pass only: nothing to load, nothing kept.
+        let transient = desc.color.iter().map(|c| (c.view, matches!(c.load, crate::Load::Load), c.store)).chain(desc.depth.map(|d| (d.view, matches!(d.load, crate::Load::Load), d.store)));
+        for (view, loads, stores) in transient {
+            if view.is_transient() && (loads || stores) {
+                return Err(Error::Value("a transient target is never loaded or stored: Load::Clear or Load::DontCare, store false (TextureDesc::transient)".into()));
+            }
+        }
         let pass_views = pass_views.unwrap_or(1);
         if pass_views > 1 {
             let max = self.device.capabilities().max_views;
@@ -2594,7 +2601,12 @@ impl CommandList {
     /// Resolve multisampled colour texture `src` into `dst`, an ordinary texture of the same
     /// format and size (see [`Resource::resolve_to`]). Main lists only, outside render passes.
     pub fn resolve(&mut self, src: &Resource, dst: &Resource) -> Result<()> {
-        let result = self.resolve_now(src, dst);
+        // A pass's own resolve after it (`resolves_after`) skips this: its samples were kept.
+        let result = if src.is_transient() || dst.is_transient() {
+            Err(Error::Value("a transient texture is resolved by its render pass only (ColorTarget::resolve)".into()))
+        } else {
+            self.resolve_now(src, dst)
+        };
         self.logged(result, || LoggedOp::Resolve { src: src.clone(), dst: dst.clone() })
     }
 

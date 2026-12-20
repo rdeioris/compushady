@@ -345,6 +345,9 @@ impl MetalResource {
         let format = if planar { super::mtl_plane_format(desc.format, Plane::Y) } else { mtl_format(desc.format) };
         let format = format.ok_or_else(|| Error::Value("invalid pixel format".into()))?;
         let multisampled = desc.samples > 1;
+        // A transient target (`TextureDesc::transient`, which the core keeps out of heaps) lives
+        // in tile memory alone where the GPU is an Apple one.
+        let memoryless = desc.transient && super::supports_memoryless(&gpu.device);
         let texture_type = match (desc.dimension, desc.slices > 1) {
             (TextureDimension::D1, false) => MTLTextureType::Type1D,
             (TextureDimension::D1, true) => MTLTextureType::Type1DArray,
@@ -368,7 +371,7 @@ impl MetalResource {
                 tdesc.setArrayLength(desc.slices as usize);
                 tdesc.setMipmapLevelCount(desc.mips.max(1) as usize);
             }
-            tdesc.setStorageMode(MTLStorageMode::Private);
+            tdesc.setStorageMode(if memoryless { MTLStorageMode::Memoryless } else { MTLStorageMode::Private });
             tdesc
         };
         let tdesc = descriptor(format, desc.width, desc.height);
@@ -388,13 +391,18 @@ impl MetalResource {
         if desc.mutable_format || desc.format.has_stencil() {
             usage |= MTLTextureUsage::PixelFormatView;
         }
+        // A transient texture is only ever a target (the core refuses the rest).
+        if desc.transient {
+            usage = MTLTextureUsage::RenderTarget;
+        }
         tdesc.setUsage(usage);
         let uv_desc = super::mtl_plane_format(desc.format, Plane::Uv).map(|format| {
             let d = descriptor(format, desc.width / 2, desc.height / 2);
             d.setUsage(usage);
             d
         });
-        let y_size = gpu.device.heapTextureSizeAndAlignWithDescriptor(&tdesc).size as u64;
+        // A memoryless texture takes no memory (and has no heap size to ask for).
+        let y_size = if memoryless { 0 } else { gpu.device.heapTextureSizeAndAlignWithDescriptor(&tdesc).size as u64 };
         // In a heap, the UV texture follows the Y texture at its own alignment.
         let uv_layout = uv_desc.as_ref().map(|d| gpu.device.heapTextureSizeAndAlignWithDescriptor(d));
         let heap_size = match uv_layout {
@@ -580,6 +588,10 @@ impl ResourceImpl for MetalResource {
 
     fn can_be_target(&self) -> bool {
         self.info.texture.is_some() && self.texture.as_ref().is_some_and(|t| t.usage().contains(MTLTextureUsage::RenderTarget))
+    }
+
+    fn memoryless(&self) -> bool {
+        self.view_of.is_none() && self.texture.as_ref().is_some_and(|t| t.storageMode() == MTLStorageMode::Memoryless)
     }
 
     fn is_view(&self) -> bool {

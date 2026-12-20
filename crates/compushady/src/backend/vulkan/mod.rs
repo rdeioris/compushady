@@ -3420,6 +3420,13 @@ impl DeviceImpl for VulkanDevice {
     fn resolves_in_pass(&self) -> bool {
         true
     }
+    /// A `LAZILY_ALLOCATED` memory type (`VulkanResource::attach_lazy`).
+    fn memoryless_targets(&self) -> bool {
+        self.logical().is_ok_and(|l| {
+            let props = &l.mem_props;
+            (0..props.memory_type_count as usize).any(|i| props.memory_types[i].property_flags.contains(ash::vk::MemoryPropertyFlags::LAZILY_ALLOCATED))
+        })
+    }
     /// `VK_RESOLVE_MODE_SAMPLE_ZERO_BIT`, which dynamic rendering resolves integer formats by.
     fn resolves_integer_in_pass(&self) -> bool {
         self.logical().is_ok_and(|l| l.dynamic_rendering.is_some())
