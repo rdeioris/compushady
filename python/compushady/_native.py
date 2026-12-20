@@ -48,60 +48,11 @@ def _library_name():
     return "libcompushady_native.so"
 
 
-def _version_in(directory):
-    """What setup.py wrote next to a packaged library; None in a source checkout."""
-    try:
-        with open(os.path.join(directory, "VERSION")) as f:
-            return f.read().strip()
-    except (IOError, OSError):
-        return None
-
-
-def _html_library(name):
-    """The library of the compushady-html package (this one, with HTML pages added), or None.
-
-    A package that is there but broken is not used, with a warning: compushady has its own."""
-    if os.environ.get("COMPUSHADY_NATIVE_LIB"):
-        return None  # that one is used whatever compushady-html says
-    version = _version_in(lib_dir)
-    if version is None:
-        return None
-    try:
-        import compushady_html
-    except ImportError as e:
-        if getattr(e, "name", None) in (None, "compushady_html"):
-            return None  # not installed
-        warnings.warn("compushady-html is not used, importing it failed: {0}".format(e), RuntimeWarning)
-        return None
-    except Exception as e:
-        warnings.warn("compushady-html is not used, importing it failed: {0!r}".format(e), RuntimeWarning)
-        return None
-    html_dir = getattr(compushady_html, "lib_dir", None)
-    if html_dir is None:
-        warnings.warn("compushady-html is not used: the compushady_html package has no lib_dir (a leftover folder?)", RuntimeWarning)
-        return None
-    other = _version_in(html_dir)
-    if other is None:
-        warnings.warn("compushady-html is not used: there is no VERSION file in {0}".format(html_dir), RuntimeWarning)
-        return None
-    if other != version:
-        warnings.warn("compushady-html {0} is not for compushady {1} and is not used: pip install compushady[html]".format(other, version))
-        return None
-    path = os.path.join(html_dir, name)
-    if not os.path.isfile(path):
-        warnings.warn("compushady-html is not used: {0} is missing".format(path), RuntimeWarning)
-        return None
-    return path
-
-
 def _load():
     name = _library_name()
     candidates = []
     if os.environ.get("COMPUSHADY_NATIVE_LIB"):
         candidates.append(os.environ["COMPUSHADY_NATIVE_LIB"])
-    html = _html_library(name)  # None when COMPUSHADY_NATIVE_LIB is set
-    if html:
-        candidates.append(html)
     candidates.append(os.path.join(lib_dir, name))
     # source checkouts: the cargo build output
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -115,12 +66,7 @@ def _load():
         if os.path.isfile(path):
             # DXC and friends live next to the native library
             os.environ.setdefault("COMPUSHADY_LIB_DIR", lib_dir)
-            try:
-                return ctypes.CDLL(path)
-            except OSError as e:
-                if path != html:
-                    raise
-                warnings.warn("compushady-html is not used, loading {0} failed: {1}".format(path, e), RuntimeWarning)
+            return ctypes.CDLL(path)
     raise ImportError(
         "unable to find the compushady native library ({0}); searched: {1}".format(
             name, ", ".join(candidates)

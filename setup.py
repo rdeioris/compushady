@@ -7,8 +7,6 @@ Environment variables:
   COMPUSHADY_NATIVE_LIB  use this prebuilt library instead of running cargo
   COMPUSHADY_DXC_DIR     directory with dxcompiler/dxil shared libraries (and licenses) to bundle
   COMPUSHADY_WHEEL_PLAT  force the wheel platform tag (scripts/release.py uses it on macOS)
-  COMPUSHADY_PACKAGE     "html" packages compushady-html instead: the native library built with the
-                         html feature (COMPUSHADY_NATIVE_LIB is then that one) and no DXC
   CARGO                  cargo executable (default: "cargo")
 """
 import os
@@ -41,10 +39,6 @@ else:
     DXC_LIBS = ["libdxcompiler.so", "libdxil.so"]
 
 
-HTML = os.environ.get("COMPUSHADY_PACKAGE") == "html"
-PACKAGE = "compushady_html" if HTML else "compushady"
-
-
 def version():
     with open(os.path.join(HERE, "Cargo.toml")) as f:
         cargo_version = re.search(r'^version\s*=\s*"([^"]+)"', f.read(), re.M).group(1)
@@ -57,8 +51,7 @@ def native_library():
     if prebuilt:
         return prebuilt
     cargo = os.environ.get("CARGO", "cargo")
-    command = [cargo, "build", "--release", "-p", "compushady-capi"]
-    subprocess.check_call(command + (["--features", "html"] if HTML else []), cwd=HERE)
+    subprocess.check_call([cargo, "build", "--release", "-p", "compushady-capi"], cwd=HERE)
     return os.path.join(HERE, "target", "release", NATIVE)
 
 
@@ -74,15 +67,10 @@ def default_dxc_dir():
 class BuildPyWithNative(build_py):
     def run(self):
         build_py.run(self)
-        lib_dir = os.path.join(self.build_lib, PACKAGE, "lib")
+        lib_dir = os.path.join(self.build_lib, "compushady", "lib")
         if not os.path.isdir(lib_dir):
             os.makedirs(lib_dir)
         shutil.copy(native_library(), os.path.join(lib_dir, NATIVE))
-        # compushady loads the library of compushady-html only when the two say the same.
-        with open(os.path.join(lib_dir, "VERSION"), "w") as f:
-            f.write(version() + "\n")
-        if HTML:
-            return  # DXC is compushady's
         dxc_dir = os.environ.get("COMPUSHADY_DXC_DIR") or default_dxc_dir()
         if dxc_dir:
             for name in DXC_LIBS:
@@ -136,38 +124,23 @@ if bdist_wheel is not None:
     cmdclass["bdist_wheel"] = PlatformWheel
 
 
-if HTML:
-    package = dict(
-        name="compushady-html",
-        description="HTML and CSS pages drawn into compushady textures (the library of compushady.html)",
-        long_description="The native library of `compushady.html`, for `pip install compushady[html]`.\n"
-        "See [compushady](https://github.com/rdeioris/compushady).\n",
-        package_dir={"": "python-html"},
-        packages=["compushady_html"],
-        package_data={"compushady_html": ["LICENSES.txt"]},
-        install_requires=["compushady==" + version()],
-        # Its own build directory: a wheel takes everything in it.
-        options={"build": {"build_base": os.path.join("build", "html")}},
-    )
-else:
-    with open(os.path.join(HERE, "README.md"), encoding="utf8") as f:
-        long_description = f.read()
-    package = dict(
-        name="compushady",
-        description="Run GPU compute shaders from Python on D3D12, Vulkan, Metal and WebGPU",
-        long_description=long_description,
-        package_dir={"": "python"},
-        packages=["compushady", "compushady.backends", "compushady.shaders"],
-        extras_require={"html": ["compushady-html==" + version()]},
-    )
+with open(os.path.join(HERE, "README.md"), encoding="utf8") as f:
+    long_description = f.read()
 
 setup(
+    name="compushady",
     version=version(),
+    description="Run GPU compute shaders from Python on D3D12, Vulkan, Metal and WebGPU",
+    long_description=long_description,
     long_description_content_type="text/markdown",
     author="Roberto De Ioris",
     url="https://github.com/rdeioris/compushady",
     license="MIT",
     python_requires=">=3.6",
+    package_dir={"": "python"},
+    packages=["compushady", "compushady.backends", "compushady.shaders"],
+    # The licences of what the native library is built from beyond compushady's own (HTML pages).
+    package_data={"compushady": ["LICENSES.txt"]},
     cmdclass=cmdclass,
     distclass=BinaryDistribution,
     zip_safe=False,
@@ -178,5 +151,4 @@ setup(
         "Topic :: Multimedia :: Graphics",
         "Topic :: Scientific/Engineering",
     ],
-    **package
 )

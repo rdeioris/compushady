@@ -1,7 +1,7 @@
 """HTML and CSS pages drawn into textures by the GPU: ``HtmlView``.
 
-Needs the compushady-html package: ``pip install compushady[html]``. No JavaScript runs and
-nothing is fetched from the network. What CSS is not drawn is listed in the documentation of
+Part of compushady's native library (the ``html`` feature of ``compushady-capi``, on by default).
+No JavaScript runs and nothing is fetched from the network. What CSS is not drawn is listed in the documentation of
 the Rust module ``compushady::html``; the first time a page uses any of it nothing is raised.
 
     hud = HtmlView(1280, 720)
@@ -20,7 +20,7 @@ import time
 from compushady._native import _check, _cstr, _Handle, _lib, _out, _sig, _take_string, _u32, _u64, _usize, _vp
 
 if not hasattr(_lib, "compushady_html_create"):
-    raise ImportError("this compushady library has no HTML pages: pip install compushady[html]")
+    raise ImportError("this compushady library was built without HTML pages (the html feature of compushady-capi)")
 
 __all__ = ["HtmlView", "Click", "Input", "Navigate", "Cursor"]
 
