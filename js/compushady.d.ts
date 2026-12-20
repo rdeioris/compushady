@@ -314,7 +314,10 @@ export declare class Shader {
 }
 
 export interface ShaderCompiler {
-  compile(source: string, entryPoint?: string, device?: Device): Shader;
+  /** `target` (a shader model like `'cs_6_0'`) is accepted as in Python and ignored (GLSL: `cs_*` only). */
+  compile(source: string, entryPoint?: string, target?: string | null, device?: Device): Shader;
+  /** @deprecated Pass the device fourth, after `target`. */
+  compile(source: string, entryPoint: string, device: Device): Shader;
 }
 
 /** WGSL: resources are assigned to CBV/SRV/UAV/sampler slots in `@group/@binding` order. */

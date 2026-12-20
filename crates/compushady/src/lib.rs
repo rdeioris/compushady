@@ -377,6 +377,10 @@ impl Device {
         if kind == BackendKind::Wgpu {
             return Ok(Device::wrap(backend::wgpu::request(options).await?, options.breadcrumbs));
         }
+        #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+        if kind == BackendKind::WebGpu {
+            return Ok(Device::wrap(backend::webgpu::request(options).await?, options.breadcrumbs));
+        }
         Self::pick_best(Self::discover_with(kind, options)?)
     }
 

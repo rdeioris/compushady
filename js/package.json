@@ -14,6 +14,22 @@
       "types": "./formats.d.ts",
       "default": "./formats.js"
     },
+    "./shaders": {
+      "types": "./shaders/index.d.ts",
+      "default": "./shaders/index.js"
+    },
+    "./shaders/wgsl": {
+      "types": "./shaders/wgsl.d.ts",
+      "default": "./shaders/wgsl.js"
+    },
+    "./shaders/glsl": {
+      "types": "./shaders/glsl.d.ts",
+      "default": "./shaders/glsl.js"
+    },
+    "./shaders/spirv": {
+      "types": "./shaders/spirv.d.ts",
+      "default": "./shaders/spirv.js"
+    },
     "./dist/compushady_wasm_bg.wasm": "./dist/compushady_wasm_bg.wasm"
   },
   "files": [
@@ -21,6 +37,8 @@
     "compushady.d.ts",
     "formats.js",
     "formats.d.ts",
+    "shaders/*.js",
+    "shaders/*.d.ts",
     "dist/compushady_wasm.js",
     "dist/compushady_wasm.d.ts",
     "dist/compushady_wasm_bg.wasm",

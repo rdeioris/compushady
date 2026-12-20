@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>compushady mandelbrot (wasm, WebGPU)</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #ddd; font: 13px system-ui, sans-serif; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: grab; touch-action: none; }
+  canvas:active { cursor: grabbing; }
+  #info { position: fixed; left: 10px; top: 8px; padding: 4px 8px; background: #0008; border-radius: 4px; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="info">loading…</div>
+<script type="module">
+// A Mandelbrot set computed by compushady's WebGPU backend: everything is in this page, which
+// loads the compushady module and its wasm build (js/dist, made by `node js/build.mjs`).
+// Drag to move, wheel (or pinch) to zoom, double click to reset.
+import { init, getCurrentDevice, Buffer, Texture2D, Compute, Swapchain, HEAP_UPLOAD, R8G8B8A8_UNORM } from '../compushady.js';
+import { wgsl } from '../shaders/index.js';
+
+const WGSL = `
+struct Params { center: vec2<f32>, scale: f32, iterations: u32 }
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var image: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(image);
+    if (id.x >= size.x || id.y >= size.y) { return; }
+    let p = (vec2<f32>(id.xy) - vec2<f32>(size) * 0.5) * params.scale;
+    let c = params.center + vec2<f32>(p.x, -p.y);
+    var z = vec2<f32>(0.0);
+    var i = 0u;
+    loop {
+        if (i >= params.iterations || dot(z, z) > 256.0) { break; }
+        z = vec2<f32>(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c;
+        i++;
+    }
+    var rgb = vec3<f32>(0.0);
+    if (i < params.iterations) {
+        // Smooth iteration count, through a cosine palette.
+        let n = f32(i) - log2(log2(dot(z, z))) + 4.0;
+        rgb = 0.5 + 0.5 * cos(3.0 + n * 0.15 + vec3<f32>(0.0, 0.6, 1.0));
+    }
+    textureStore(image, id.xy, vec4<f32>(rgb, 1.0));
+}`;
+
+const info = document.getElementById('info');
+const canvas = document.getElementById('view');
+
+try {
+  await init(); // loads the wasm module and opens the GPU, which every object below uses
+  const shader = wgsl.compile(WGSL);
+  const params = new Buffer(16, HEAP_UPLOAD);
+
+  let center = [-0.6, 0.0];
+  let scale = 0; // complex units per pixel, set by fit()
+  let image, compute, swapchain;
+
+  // (Re)create the image and the pipeline bound to it at the canvas's pixel size.
+  const resize = () => {
+    const width = Math.max(1, Math.round(canvas.clientWidth * devicePixelRatio));
+    const height = Math.max(1, Math.round(canvas.clientHeight * devicePixelRatio));
+    if (image && image.width === width && image.height === height) return;
+    const old = image ? image.width : 0;
+    canvas.width = width;
+    canvas.height = height;
+    image = new Texture2D(width, height, R8G8B8A8_UNORM);
+    compute = new Compute(shader, { cbv: [params], uav: [image] });
+    swapchain ??= new Swapchain(canvas, R8G8B8A8_UNORM, 2);
+    if (!scale) fit(); else if (old) scale *= old / width;
+  };
+  const fit = () => { center = [-0.6, 0.0]; scale = 3.2 / Math.min(canvas.width, canvas.height); };
+
+  // Drag to move.
+  let drag = null;
+  canvas.addEventListener('pointerdown', (e) => { drag = [e.clientX, e.clientY]; canvas.setPointerCapture(e.pointerId); });
+  canvas.addEventListener('pointerup', () => { drag = null; });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    center[0] -= (e.clientX - drag[0]) * devicePixelRatio * scale;
+    center[1] += (e.clientY - drag[1]) * devicePixelRatio * scale;
+    drag = [e.clientX, e.clientY];
+  });
+  // Wheel to zoom around the pointer.
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const px = (e.clientX * devicePixelRatio - canvas.width / 2) * scale;
+    const py = (e.clientY * devicePixelRatio - canvas.height / 2) * scale;
+    const factor = Math.exp(e.deltaY * 0.0015);
+    center[0] += px * (1 - factor);
+    center[1] -= py * (1 - factor);
+    scale *= factor;
+  }, { passive: false });
+  canvas.addEventListener('dblclick', fit);
+
+  const uniforms = new ArrayBuffer(16);
+  const floats = new Float32Array(uniforms);
+  const words = new Uint32Array(uniforms);
+  let frames = 0;
+  let last = performance.now();
+  const frame = (now) => {
+    resize();
+    // More iterations as the view gets deeper (f32 runs out of precision around 1e-5 per pixel).
+    const iterations = Math.min(2000, Math.round(100 + 60 * Math.max(0, Math.log2(0.005 / scale))));
+    floats[0] = center[0];
+    floats[1] = center[1];
+    floats[2] = scale;
+    words[3] = iterations;
+    params.upload(new Uint8Array(uniforms), 0);
+    compute.dispatch(Math.ceil(image.width / 8), Math.ceil(image.height / 8), 1);
+    swapchain.present(image, 0, 0);
+    frames++;
+    if (now - last > 500) {
+      const fps = Math.round((frames * 1000) / (now - last));
+      const device = getCurrentDevice();
+      info.textContent = `${device.name} [${device.backend}] ${image.width}x${image.height}, ${iterations} iterations, ${fps} fps`;
+      frames = 0;
+      last = now;
+    }
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+} catch (e) {
+  info.textContent = `error: ${e.message || e}`;
+  throw e;
+}
+</script>
+</body>
+</html>

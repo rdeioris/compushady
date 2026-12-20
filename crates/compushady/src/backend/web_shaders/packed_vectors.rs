@@ -1,4 +1,4 @@
-//! Tightly packed vectors in storage buffers on wgpu.
+//! Tightly packed vectors in storage buffers on WebGPU (the webgpu and wgpu backends).
 //!
 //! HLSL structured buffers are packed with 4-byte alignment (`struct { float3 a; float3 b; }`
 //! is 24 bytes, `b` at offset 12), WGSL storage layout aligns `vec3` (and `vec4`) to 16 bytes and
@@ -39,7 +39,7 @@ fn push(out: &mut Vec<u32>, op: u32, operands: &[u32]) {
 }
 
 /// The repacked module, or `code` itself when it has no misaligned storage vectors.
-pub(super) fn rewrite(code: &[u8]) -> Vec<u8> {
+pub(crate) fn rewrite(code: &[u8]) -> Vec<u8> {
     let words: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     if words.len() < 5 || words[0] != 0x0723_0203 {
         return code.to_vec();

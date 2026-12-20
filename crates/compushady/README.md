@@ -23,8 +23,9 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 
 ## Features
 
-* **Four backends:** `d3d12` (Windows), `vulkan` (Windows, Linux, Android, and macOS through
-  MoltenVK), `metal` (macOS, iOS) and `wgpu` (everywhere wgpu runs, including WebGPU in browsers).
+* **Five backends:** `d3d12` (Windows), `vulkan` (Windows, Linux, Android, and macOS through
+  MoltenVK), `metal` (macOS, iOS), `webgpu` (wasm32: the browser's WebGPU through `navigator.gpu`,
+  feature `webgpu`) and `wgpu` (everywhere wgpu runs, including WebGPU in browsers).
 * **Shaders in HLSL, WGSL or GLSL**, compiled for the device you run on: DXIL, SPIR-V, MSL or WGSL.
   You can also pass precompiled SPIR-V or MSL.
 * **Resources:** buffers (raw, structured and typed), 1D/2D/3D textures with array slices and

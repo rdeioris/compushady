@@ -14,8 +14,9 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 
 ## Features
 
-* **Four GPU backends:** `d3d12` (Windows), `vulkan` (Windows, Linux, Android, and macOS through
-  MoltenVK), `metal` (macOS, iOS) and `wgpu` (everywhere wgpu runs, plus WebGPU in browsers).
+* **Five GPU backends:** `d3d12` (Windows), `vulkan` (Windows, Linux, Android, and macOS through
+  MoltenVK), `metal` (macOS, iOS), `webgpu` (the browser's WebGPU, called directly) and `wgpu`
+  (everywhere wgpu runs).
 * **Shaders in HLSL, WGSL or GLSL**, compiled for the current backend: DXIL, SPIR-V, MSL or WGSL.
   HLSL goes through Microsoft's DXC, which ships inside the wheels. WGSL and GLSL go through naga,
   and MSL comes from SPIRV-Cross. You can also hand in precompiled SPIR-V, DXIL or MSL.

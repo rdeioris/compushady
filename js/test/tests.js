@@ -1,5 +1,7 @@
 // Browser tests of the compushady npm package (open test/index.html through a web server).
 import * as cs from '../compushady.js';
+import * as shaders from '../shaders/index.js';
+import * as wgslModule from '../shaders/wgsl.js';
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
@@ -30,7 +32,7 @@ const f32 = (bytes) => new Float32Array(bytes.buffer, bytes.byteOffset, bytes.by
 test('device', async () => {
   const device = cs.getCurrentDevice();
   assert(device.name.length > 0, 'device name');
-  assert(device.backend === 'wgpu', `backend ${device.backend}`);
+  assert(device.backend === 'webgpu', `backend ${device.backend}`);
 });
 
 test('upload/copy/readback', async () => {
@@ -59,6 +61,25 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = id.x * 2u; 
   compute.dispatch(4, 1, 1);
   b.copyTo(rb);
   assertEqual(u32(await rb.readback()), [0, 2, 4, 6]);
+});
+
+test('compushady/shaders modules (as Python compushady.shaders)', async () => {
+  const source = `
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = id.x + 7u; }`;
+  assert(shaders.wgsl.compile === wgslModule.compile && shaders.wgsl.compile === cs.wgsl.compile, 'one compiler');
+  const shader = shaders.wgsl.compile(source, 'main', 'cs_6_0');
+  assert(shader instanceof shaders.ShaderBlob, 'ShaderBlob');
+  assert(cs.wgsl.compile(source, 'main', cs.getCurrentDevice()) instanceof cs.Shader, 'device third');
+  assert(cs.wgsl.compile(source, 'main', null, cs.getCurrentDevice()) instanceof cs.Shader, 'device fourth');
+  assert(typeof shaders.spirv.load === 'function', 'spirv.load');
+  await assertRejects(() => shaders.glsl.compile('#version 450\nvoid main() {}', 'main', 'vs_6_0'), /cs_\*/);
+  const b = new cs.Buffer(8, { stride: 4 });
+  const rb = new cs.Buffer(8, cs.HEAP_READBACK);
+  new cs.Compute(shader, { uav: [b] }).dispatch(2, 1, 1);
+  b.copyTo(rb);
+  assertEqual(u32(await rb.readback()), [7, 8]);
 });
 
 test('glsl compute fill', async () => {
@@ -878,7 +899,7 @@ test('a lost device with breadcrumbs carries a report', async () => {
   const r = error.report;
   const keys = JSON.stringify(Object.keys(r).sort());
   assert(keys === JSON.stringify(['details', 'faultAddress', 'faultResources', 'lastCompleted', 'list', 'openGroups', 'queue']), keys);
-  // wgpu: every fence reads done, so the last list is named; a core-only report (no details).
+  // WebGPU: every fence reads done, so the last list is named; a core-only report (no details).
   assert(r.list === 'frame' && r.openGroups.length === 0 && r.lastCompleted === null, JSON.stringify(r));
   assert(r.faultAddress === null && r.faultResources.length === 0 && r.details === '' && r.queue === 'main', JSON.stringify(r));
 });
@@ -888,9 +909,9 @@ const COUNT_WGSL = `
 @compute @workgroup_size(1)
 fn main() { data[0] = data[0] + 1u; }`;
 
-// Spec 2026-12-02 §8 tests 1, 2 and 4 for JS: browsers run on wgpu, so recorded lists replay.
+// Spec 2026-12-02 §8 tests 1, 2 and 4 for JS: WebGPU command buffers run once, so recorded lists replay.
 test('reusable lists: a counter runs once per submit', async () => {
-  assert(cs.getCurrentDevice().hasReusableLists, 'wgpu has reusable lists (replayed)');
+  assert(cs.getCurrentDevice().hasReusableLists, 'WebGPU has reusable lists (replayed)');
   const data = gpuU32([0]);
   const count = new cs.Compute(cs.wgsl.compile(COUNT_WGSL), { uav: [data] });
   const list = new cs.CommandList({ reusable: true });

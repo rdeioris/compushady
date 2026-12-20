@@ -26,6 +26,10 @@ mod edid;
 pub mod metal;
 #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
 pub mod vulkan;
+#[cfg(any(feature = "wgpu", all(feature = "webgpu", target_arch = "wasm32")))]
+pub(crate) mod web_shaders;
+#[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+pub mod webgpu;
 #[cfg(feature = "wgpu")]
 pub mod wgpu;
 
@@ -47,6 +51,8 @@ pub enum BackendKind {
     D3D12,
     Metal,
     Wgpu,
+    /// The browser's WebGPU (wasm32 only), without wgpu.
+    WebGpu,
 }
 
 impl BackendKind {
@@ -56,6 +62,7 @@ impl BackendKind {
             BackendKind::D3D12 => "d3d12",
             BackendKind::Metal => "metal",
             BackendKind::Wgpu => "wgpu",
+            BackendKind::WebGpu => "webgpu",
         }
     }
 
@@ -64,7 +71,8 @@ impl BackendKind {
             "vulkan" => Some(Self::Vulkan),
             "d3d12" => Some(Self::D3D12),
             "metal" => Some(Self::Metal),
-            "wgpu" | "webgpu" => Some(Self::Wgpu),
+            "wgpu" => Some(Self::Wgpu),
+            "webgpu" => Some(Self::WebGpu),
             _ => None,
         }
     }
@@ -79,6 +87,8 @@ impl BackendKind {
         v.push(BackendKind::Metal);
         #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
         v.push(BackendKind::Vulkan);
+        #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+        v.push(BackendKind::WebGpu);
         #[cfg(feature = "wgpu")]
         v.push(BackendKind::Wgpu);
         v
@@ -97,7 +107,7 @@ impl BackendKind {
     pub fn platform_default() -> BackendKind {
         let available = Self::available();
         let preferred: &[BackendKind] = if cfg!(target_arch = "wasm32") {
-            &[BackendKind::Wgpu]
+            &[BackendKind::WebGpu, BackendKind::Wgpu]
         } else if cfg!(target_os = "windows") {
             &[BackendKind::D3D12, BackendKind::Vulkan, BackendKind::Wgpu]
         } else if cfg!(target_vendor = "apple") {
@@ -1729,6 +1739,8 @@ pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dy
         BackendKind::Metal => metal::discover(options),
         #[cfg(feature = "wgpu")]
         BackendKind::Wgpu => self::wgpu::discover(options),
+        #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+        BackendKind::WebGpu => self::webgpu::discover(options),
         other => Err(crate::Error::UnknownBackend(format!("{} (not compiled in this build)", other.name()))),
     }
 }

@@ -1,4 +1,4 @@
-//! Typed buffers (`Buffer<T>` / `RWBuffer<T>`) on wgpu.
+//! Typed buffers (`Buffer<T>` / `RWBuffer<T>`) on WebGPU (the webgpu and wgpu backends).
 //!
 //! WebGPU has no texel buffers and naga does not read SPIR-V `SampledBuffer`/`ImageBuffer`
 //! images. Before naga sees the module, every buffer image is turned into a storage buffer of
@@ -408,7 +408,7 @@ fn push(out: &mut Vec<u32>, op: u32, operands: &[u32]) {
 /// Rewrite the buffer images of `code` (SPIR-V words); `format_of` gives the format of the
 /// buffer bound at a compushady binding number (1024 + SRV index, 2048 + UAV index).
 /// Modules without buffer images are returned unchanged.
-pub(super) fn rewrite(code: &[u8], format_of: impl Fn(u32) -> Option<Format>) -> Result<Vec<u8>> {
+pub(crate) fn rewrite(code: &[u8], format_of: impl Fn(u32) -> Option<Format>) -> Result<Vec<u8>> {
     let words: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     if words.len() < 5 || words[0] != 0x0723_0203 {
         return Ok(code.to_vec());

@@ -1,6 +1,6 @@
 [package]
 name = "compushady-wasm"
-description = "WebAssembly bindings of compushady (WebGPU through wgpu), packaged on npm as `compushady`"
+description = "WebAssembly bindings of compushady (the browser's WebGPU), packaged on npm as `compushady`"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-compushady = { workspace = true, features = ["wgpu", "naga"] }
+compushady = { workspace = true, features = ["webgpu", "naga"] }
 raw-window-handle.workspace = true
 wasm-bindgen = "0.2.127"
 wasm-bindgen-futures = "0.4.77"

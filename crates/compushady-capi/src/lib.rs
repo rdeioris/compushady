@@ -603,6 +603,7 @@ pub unsafe extern "C" fn compushady_device_backend(device: *const CompushadyDevi
         Some(BackendKind::D3D12) => c"d3d12".as_ptr(),
         Some(BackendKind::Metal) => c"metal".as_ptr(),
         Some(BackendKind::Wgpu) => c"wgpu".as_ptr(),
+        Some(BackendKind::WebGpu) => c"webgpu".as_ptr(),
         None => c"".as_ptr(),
     }
 }

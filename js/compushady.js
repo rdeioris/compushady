@@ -99,7 +99,7 @@ export function getDiscoveredDevices() {
 }
 
 export function getBackend() {
-  return { name: 'wgpu', getShaderBinaryType: () => 'spirv' };
+  return { name: 'webgpu', getShaderBinaryType: () => 'spirv' };
 }
 
 const CAPS = ['sampled', 'filterable', 'storage', 'storageReadWrite', 'render', 'blend', 'depth', 'copy'];
@@ -830,7 +830,7 @@ export class CommandList {
  * A list recorded once (`new CommandList({ reusable: true })`, then `finish()`) and submitted as
  * often as needed. Each submission runs the commands as recorded: push constants, copy regions and
  * the pipelines' bindings are those of the recording; what changes between submissions goes
- * through the contents of buffers and textures. Browsers run on wgpu, so each submission records
+ * through the contents of buffers and textures. WebGPU command buffers run once, so each submission records
  * the list again from its log: the saving is the application's own recording.
  */
 export class RecordedList {
@@ -915,19 +915,29 @@ export class Shader {
   }
 }
 
-function compiler(method) {
+// `compile(source, entryPoint, target, device)` as in Python's `compushady.shaders.<language>.compile`
+// (`target` is checked by `checkTarget`, then ignored); a `Device` in place of `target` still works.
+function compiler(method, checkTarget) {
   return {
-    compile(source, entryPoint = 'main', device = undefined) {
+    compile(source, entryPoint = 'main', target = undefined, device = undefined) {
+      if (target instanceof Device) {
+        [target, device] = [undefined, target];
+      }
+      checkTarget(target);
       const d = device || getCurrentDevice();
       return new Shader(d.handle[method](source, entryPoint));
     },
   };
 }
 
-/** `wgsl.compile(source, entryPoint = 'main')` */
-export const wgsl = compiler('compileWgsl');
-/** `glsl.compile(source, entryPoint = 'main')` (compute shaders) */
-export const glsl = compiler('compileGlsl');
+/** `wgsl.compile(source, entryPoint = 'main', target)`: `target` is ignored, WGSL entry points declare their stage. */
+export const wgsl = compiler('compileWgsl', () => {});
+/** `glsl.compile(source, entryPoint = 'main', target = 'cs_6_0')` (compute shaders, `cs_*` targets). */
+export const glsl = compiler('compileGlsl', (target) => {
+  if (target !== undefined && target !== null && !String(target).startsWith('cs_')) {
+    throw new Error(`GLSL shaders can only be compute shaders (target cs_*), got ${target}`);
+  }
+});
 /** `spirv.load(bytes)`: precompiled SPIR-V following compushady's binding model. */
 export const spirv = {
   load(code) {

@@ -41,7 +41,7 @@ CHROME_VERSION = "159.0.8154.112"
 CFT_URL = "https://storage.googleapis.com/chrome-for-testing-public/{version}/{platform}/{name}-{platform}.zip"
 WASM_TARGET = "wasm32-unknown-unknown"
 # The features the browser build uses (compushady-wasm's): no native backends or compilers.
-FEATURES = "wgpu,naga"
+FEATURES = "webgpu,naga"
 
 
 def cft_platform():

@@ -2,14 +2,15 @@
 
 GPU compute in the browser through WebGPU, with the same small API as the
 [compushady](https://github.com/rdeioris/compushady) Python module. The core is the compushady
-Rust crate (wgpu's WebGPU backend) compiled to WebAssembly.
+Rust crate (its `webgpu` backend, which calls the browser's WebGPU directly) compiled to WebAssembly.
 
 ```js
 import * as compushady from 'compushady';
+import { wgsl } from 'compushady/shaders';
 
 await compushady.init(); // loads the wasm module and opens the GPU
 
-const shader = compushady.wgsl.compile(`
+const shader = wgsl.compile(`
 @group(0) @binding(0) var<storage, read_write> data: array<u32>;
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = id.x * 2u; }`);
@@ -40,8 +41,13 @@ Browsers cannot block, so:
 - `dispatchIndirect` (on `Compute` and `CommandList`) throws for an offset that is not a
   multiple of 4, a readback buffer, or an `offset + 12` that overflows or runs past the buffer
   (stricter since 2026-12, as in Rust and Python).
-- Shaders: `wgsl.compile(source, entryPoint)`, `glsl.compile(source, entryPoint)`,
-  `spirv.load(bytes)`. HLSL needs DXC, which does not run in browsers yet.
+- Shaders come from `compushady/shaders`, as Python's `compushady.shaders`:
+  `import { wgsl, glsl, spirv } from 'compushady/shaders'` (or one language,
+  `import * as wgsl from 'compushady/shaders/wgsl'`), then `wgsl.compile(source, entryPoint, target)`,
+  `glsl.compile(source, entryPoint, target)` and `spirv.load(bytes)`; `ShaderBlob` is the
+  compiled shader. `target` is accepted and ignored as in Python (GLSL takes `cs_*` only), WGSL
+  `overrides` are not available yet. The same compilers are also exported by `compushady` itself
+  (`compushady.wgsl`). HLSL needs DXC, which does not run in browsers yet.
 - `new Rasterizer(vs, ps, { rtv: [color], dsv: depth, cbv: [...] })` draws triangle lists
   (`draw(numVertices)`, `clear(color)`) with a vertex and a fragment shader, e.g. two entry
   points of one WGSL source (`wgsl.compile(source, 'vs')`, `wgsl.compile(source, 'ps')`). There
@@ -50,7 +56,7 @@ Browsers cannot block, so:
   less-than depth test. See `examples/pyramid.html`.
 - `new Swapchain(canvas, format)` presents a `Texture2D` to a `<canvas>` (or `OffscreenCanvas`)
   and converts formats when they differ from the canvas'; canvases are SDR (`colorSpace` is always `"srgb"`).
-- WebGPU limits apply (as on the wgpu backend): no heaps, sparse resources, bindless or typed
+- WebGPU limits apply: no heaps, sparse resources, bindless or typed
   buffers; texture rows are 256-byte aligned (`rowPitch`); push constants are not available.
 - No 64-bit atomics: WebGPU has none, so `device.hasInt64Atomics` and
   `device.hasInt64AtomicsShared` are always false in browsers, and a shader using `atomic<u64>`
@@ -124,7 +130,7 @@ for (const frame of frames) {
   arguments.
 - A submission reads the buffers when the GPU runs it: keep one recorded list per frame in flight,
   each with its own per-frame buffers.
-- Browsers (wgpu) record the list again from its log at each submission, so the saving is the
+- Browsers (WebGPU command buffers run once) record the list again from its log at each submission, so the saving is the
   application's own recording. Native D3D12 and Vulkan run the recorded lists again (see the Rust
   crate's README).
 - `finish()` throws for a list made without `reusable`, or with a debug group open; the list is
@@ -204,7 +210,9 @@ npm run build      # or: node build.mjs [--debug]
 ```
 
 The output goes to `dist/`. `test/index.html` runs the test suite and `examples/mandelbrot.html`
-animates a compute shader on a canvas: serve this directory over HTTP (for example
-`python -m http.server -d js`) and open them in a WebGPU capable browser.
+animates a compute shader on a canvas; `examples/mandelbrot_wasm.html` is a single page that
+explores the set with drag and wheel. Serve this
+directory over HTTP (for example `python -m http.server -d js`; ES modules do not load from
+`file://`) and open them in a WebGPU capable browser.
 `python scripts/test_web.py --layer js` runs the test page in headless Chrome instead (see
 `Build.md`, "Browser tests").

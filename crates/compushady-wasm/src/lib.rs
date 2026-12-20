@@ -1,4 +1,4 @@
-//! WebAssembly bindings of compushady over WebGPU (wgpu's `webgpu` backend).
+//! WebAssembly bindings of compushady over the browser's WebGPU (the `webgpu` backend).
 //!
 //! This is the low level layer (like `_native` in Python): the npm package wraps it in the
 //! Python-like API (`Buffer`, `Texture2D`, `Compute`, `wgsl.compile`, ...) in `js/compushady.js`.
@@ -99,7 +99,7 @@ fn promise<T: Into<JsValue>>(device: &cs::Device, fut: impl Future<Output = cs::
 #[wasm_bindgen(js_name = requestDevice)]
 pub async fn request_device(breadcrumbs: Option<bool>) -> Result<Device, JsValue> {
     let options = cs::BackendOptions { breadcrumbs: breadcrumbs.unwrap_or(false), ..Default::default() };
-    let inner = cs::Device::request_async_with(cs::BackendKind::Wgpu, options).await.map_err(js_err)?;
+    let inner = cs::Device::request_async_with(cs::BackendKind::WebGpu, options).await.map_err(js_err)?;
     Ok(Device { inner })
 }
 
@@ -1164,7 +1164,7 @@ impl Queue {
 }
 
 /// A command list closed for reuse: each `submit` records it again from its log (browsers run
-/// on wgpu, whose command buffers run once).
+/// on WebGPU, whose command buffers run once).
 #[wasm_bindgen]
 pub struct RecordedList {
     inner: cs::RecordedList,
