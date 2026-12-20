@@ -1,10 +1,10 @@
 //! The smallest windowed compushady program: a winit window filled with red, on Windows
-//! (D3D12, Vulkan, wgpu), Linux (X11 or Wayland: Vulkan, wgpu) and macOS (Metal, Vulkan, wgpu).
+//! (D3D12, Vulkan), Linux (X11 or Wayland: Vulkan) and macOS (Metal, Vulkan).
 //!
 //! No shaders (so no DXC needed): red pixels are uploaded to a staging buffer, copied into a
 //! texture, and the swapchain presents the texture every frame.
 //!
-//!     cargo run -p compushady --example red_screen -- [--backend d3d12|vulkan|metal|wgpu] [--frames N [--resize WxH]]
+//!     cargo run -p compushady --example red_screen -- [--backend d3d12|vulkan|metal] [--frames N [--resize WxH]]
 
 use compushady::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use compushady::*;

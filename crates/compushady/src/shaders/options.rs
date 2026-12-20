@@ -13,11 +13,9 @@ use super::diagnostics::normalize_include_path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WgslOptions {
     /// naga's loop guard (`force_loop_bounding`): every loop gets a counter and an exit test, so
-    /// a loop that never ends stops instead of hanging the GPU. On by default, as in naga and
-    /// wgpu. Turn it off only for a shader whose every loop ends on its own: on a Mali-G57 the
+    /// a loop that never ends stops instead of hanging the GPU. On by default, as in naga. Turn it off only for a shader whose every loop ends on its own: on a Mali-G57 the
     /// guard cost a large wireframe's line pass about 40% of its vertex and fragment time.
-    /// Applies to the SPIR-V, DXIL, MSL and GLSL compushady compiles; the wgpu backend builds
-    /// its modules with wgpu's own checks.
+    /// Applies to the SPIR-V, DXIL, MSL and GLSL compushady compiles.
     pub loop_bounding: bool,
 }
 
@@ -51,7 +49,7 @@ pub struct CompileOptions {
     /// SPIR-V target is Vulkan 1.2 or later. MSL and GLSL output carry none. The extended SPIR-V
     /// debug info uses SPV_KHR_non_semantic_info: the Vulkan backend enables
     /// VK_KHR_shader_non_semantic_info wherever the device has it; on a device without it,
-    /// validation layers flag such pipelines. The wgpu backend can't use SPIR-V with debug info
+    /// validation layers flag such pipelines. The webgpu backend can't use SPIR-V with debug info
     /// (naga's SPIR-V front end refuses its `OpLine`s): pipelines from such shaders fail there.
     pub debug_info: bool,
     /// `-WX`.

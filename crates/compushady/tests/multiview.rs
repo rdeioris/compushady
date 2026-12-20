@@ -125,11 +125,6 @@ fn hlsl_views() {
     }
     for device in multiview() {
         let s = |entry, profile| shaders::hlsl(HLSL, entry, profile);
-        // wgpu over Vulkan refuses a fragment shader that reads the view index itself.
-        let fragment_view = device.create_rasterizer(&s("vs", "vs_6_1"), &s("ps", "ps_6_1"), RasterizerDesc { rtv_formats: &[RGBA], dsv_format: Some(DEPTH), cbv: &[&eyes(&device)], cull: CullMode::None, views: 2, ..Default::default() });
-        if device.backend() == BackendKind::Wgpu && matches!(fragment_view, Err(Error::Unsupported(_))) {
-            continue;
-        }
         two_passes(&device, [s("vs", "vs_6_1"), s("ps", "ps_6_1"), s("vs_read", "vs_6_1"), s("ps_read", "ps_6_1")], &format!("{:?} HLSL", device.backend()));
     }
 }
@@ -249,7 +244,7 @@ fn multisampled_views() {
         if !device.sample_counts(RGBA).contains(&4) || !device.sample_counts(DEPTH).contains(&4) {
             continue;
         }
-        // wgpu has no multisampled arrays.
+        // Multisampled arrays may be refused.
         if matches!(device.create_texture(TextureDesc::d2(SIZE, SIZE, RGBA).with_slices(2).with_samples(4)), Err(Error::Unsupported(_))) {
             continue;
         }

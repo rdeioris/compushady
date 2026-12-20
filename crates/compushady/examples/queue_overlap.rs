@@ -17,7 +17,7 @@
 //! intersection of A's and B's GPU intervals in the two-queue run divided by the shorter one (1.0:
 //! the shorter ran entirely inside the other). The tables give medians over the reps of a round.
 //!
-//!     cargo run --release -p compushady --example queue_overlap -- [--backend d3d12|vulkan|metal|wgpu] [--rounds N] [--reps N] [--workloads 1,2,3] [--upload-mb N] [--no-one-queue] [--no-timestamps]
+//!     cargo run --release -p compushady --example queue_overlap -- [--backend d3d12|vulkan|metal] [--rounds N] [--reps N] [--workloads 1,2,3] [--upload-mb N] [--no-one-queue] [--no-timestamps]
 //!
 //! `--no-one-queue` leaves out B in the one-queue runs, so B never runs on the main queue and
 //! its lists never wait for it (the one-queue column is then A alone). `--no-timestamps` leaves

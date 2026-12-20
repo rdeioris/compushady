@@ -648,7 +648,6 @@ fn mip_view_and_its_texture_in_one_list() {
 
 /// A copy inside one buffer (between two halves) and between two mips of one texture (mip 0
 /// zeroed through the texture, mip 1 filled through a view), each after writes in the same list.
-/// wgpu cannot copy within one buffer (WebGPU forbids it): only the texture copy runs there.
 #[test]
 fn copies_within_one_resource() {
     for device in devices() {
@@ -663,21 +662,16 @@ fn copies_within_one_resource() {
         // Overlapping ranges and one subresource onto itself are refused (the list stays usable).
         assert!(list.copy(&buf, &buf, &CopyRegion { size: 128, src_offset: 0, dst_offset: 64, ..Default::default() }).is_err());
         assert!(list.copy(&texture, &texture, &CopyRegion { width: 4, height: 4, depth: 1, dst_x: 4, ..Default::default() }).is_err());
-        let within_buffer = device.backend() != BackendKind::Wgpu;
-        if within_buffer {
-            list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
-            list.copy(&buf, &buf, &CopyRegion { size: 128, src_offset: 0, dst_offset: 128, ..Default::default() }).unwrap();
-        }
+        list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        list.copy(&buf, &buf, &CopyRegion { size: 128, src_offset: 0, dst_offset: 128, ..Default::default() }).unwrap();
         list.dispatch(&zero, 2, 2, 1, &[]).unwrap();
         list.dispatch(&fill, 1, 1, 1, &[]).unwrap();
         list.copy(&texture, &texture, &CopyRegion { width: 8, height: 8, depth: 1, src_mip: 1, dst_mip: 0, ..Default::default() }).unwrap();
         list.copy(&texture, &rb, &CopyRegion::default()).unwrap();
         device.submit(list).unwrap().wait().unwrap();
-        if within_buffer {
-            // 1..=64 after the dispatch, then the first half over the second.
-            let expected: Vec<u32> = (0..64).map(|i| i % 32 + 1).collect();
-            assert_eq!(read_u32(&device, &buf), expected, "{:?}: buffer", device.backend());
-        }
+        // 1..=64 after the dispatch, then the first half over the second.
+        let expected: Vec<u32> = (0..64).map(|i| i % 32 + 1).collect();
+        assert_eq!(read_u32(&device, &buf), expected, "{:?}: buffer", device.backend());
         let pitch = texture.mip_row_pitch(0) as usize;
         let data = rb.readback(0, 0).unwrap();
         for y in 0..16 {
@@ -767,18 +761,13 @@ fn copies_within_one_resource_after_a_bindless_dispatch() {
         // Mip 0 zeroed and mip 1 filled, before the list.
         device.create_compute(&shaders::hlsl(&fill_shader(0), "main", "cs_6_0"), ComputeDesc { uav: &[&texture], ..Default::default() }).unwrap().dispatch(2, 2, 1, &[]).unwrap();
         device.create_compute(&shaders::hlsl(&fill_shader(153), "main", "cs_6_0"), ComputeDesc { uav: &[&level1], ..Default::default() }).unwrap().dispatch(1, 1, 1, &[]).unwrap();
-        let within_buffer = device.backend() != BackendKind::Wgpu;
         let mut list = device.create_command_list().unwrap();
         list.dispatch(&bindless, 1, 1, 1, &[]).unwrap();
-        if within_buffer {
-            list.copy(&buf, &buf, &CopyRegion { size: 128, src_offset: 0, dst_offset: 128, ..Default::default() }).unwrap();
-        }
+        list.copy(&buf, &buf, &CopyRegion { size: 128, src_offset: 0, dst_offset: 128, ..Default::default() }).unwrap();
         list.copy(&texture, &texture, &CopyRegion { width: 8, height: 8, depth: 1, src_mip: 1, dst_mip: 0, ..Default::default() }).unwrap();
         device.submit(list).unwrap().wait().unwrap();
         assert_eq!(read_u32(&device, &b), vec![107; 64], "{:?}: bindless", device.backend());
-        if within_buffer {
-            assert_eq!(read_u32(&device, &buf), (0..64).map(|i| i % 32).collect::<Vec<_>>(), "{:?}: buffer", device.backend());
-        }
+        assert_eq!(read_u32(&device, &buf), (0..64).map(|i| i % 32).collect::<Vec<_>>(), "{:?}: buffer", device.backend());
         let texels = mip_texels(&device, &texture, 0, 0);
         for (i, t) in texels.iter().enumerate() {
             let (x, y) = (i % 16, i / 16);
@@ -897,7 +886,7 @@ fn dispatch_after_a_draw_with_other_heaps() {
     }
 }
 
-/// A feature the device lacks (an indirect draw count on wgpu and Metal) is refused when it is
+/// A feature the device lacks (an indirect draw count on Metal) is refused when it is
 /// recorded, before the list changes: the list stays usable.
 #[test]
 fn an_unsupported_feature_leaves_the_list_usable() {

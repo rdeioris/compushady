@@ -1,11 +1,11 @@
 //! `red_screen` with the red written by an HLSL compute shader every frame, on Windows (D3D12,
-//! Vulkan, wgpu), Linux (X11 or Wayland: Vulkan, wgpu) and macOS (Metal, Vulkan, wgpu).
+//! Vulkan), Linux (X11 or Wayland: Vulkan) and macOS (Metal, Vulkan).
 //!
 //! The shader is compiled by DXC for the backend in use (DXIL, SPIR-V, or MSL through SPIR-V),
 //! so DXC must be loadable: the default `dxc-download` feature fetches it at build time, or
 //! point `COMPUSHADY_DXC_PATH` at a DXC release.
 //!
-//!     cargo run -p compushady --example red_screen_hlsl -- [--backend d3d12|vulkan|metal|wgpu] [--frames N [--resize WxH]]
+//!     cargo run -p compushady --example red_screen_hlsl -- [--backend d3d12|vulkan|metal] [--frames N [--resize WxH]]
 
 use compushady::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use compushady::*;

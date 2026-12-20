@@ -429,7 +429,7 @@ const QUALCOMM: u32 = 0x5143;
 /// (Adreno 650, Vulkan, paced at 72 Hz, headset asleep): the page pass takes 4.2 -> 2.5 ms at
 /// 1920 x 1080 and 10.5 -> 6.2 ms at 3840 x 2160 with them. Unpaced, 1920 x 1080 was about
 /// equal (2.59 / 2.80 against 2.56 / 2.55 ms) and 3840 x 2160 about 50 % faster. Metal
-/// (M2 Pro), Vulkan and wgpu (RX 6650 XT) are 18-50 % slower with them. Other mobile GPUs were
+/// (M2 Pro), Vulkan (RX 6650 XT) are 18-50 % slower with them. Other mobile GPUs were
 /// not measured. `forced` is COMPUSHADY_HTML_FLAT (1 or 0), to measure or test either shader
 /// on any device.
 fn flat_varyings(vendor_id: u32, forced: Option<bool>) -> bool {
@@ -929,7 +929,7 @@ mod tests {
     /// Both shaders compile, with no device, for SPIR-V (Vulkan), MSL on Apple platforms (Metal,
     /// through SPIRV-Cross) and DXIL (D3D12, through naga's HLSL and DXC) when a DXC library is
     /// already there (`dxc::available` only loads one; nothing is downloaded at run time). A
-    /// compiler feature missing from Cargo.toml shows here. wgpu takes the WGSL as is.
+    /// compiler feature missing from Cargo.toml shows here. WebGPU takes the WGSL as is.
     #[test]
     fn the_shaders_compile() {
         let mut targets = vec![ShaderBinaryType::Spirv];

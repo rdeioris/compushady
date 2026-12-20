@@ -3,7 +3,7 @@
 //! changed per frame.
 //!
 //! `cargo run --release -p compushady --features html --example html_hud_bench -- [--backend
-//! vulkan|d3d12|metal|wgpu] [--frames N] [--hz N]`. `--hz` starts a frame at that rate, as a
+//! vulkan|d3d12|metal] [--frames N] [--hz N]`. `--hz` starts a frame at that rate, as a
 //! display would (phones and headsets clock down between frames); without it the next frame
 //! starts when the GPU has finished the last one.
 //!

@@ -35,10 +35,9 @@ fn view(b: &Buffer, desc: BufferViewDesc) -> Option<Buffer> {
     }
 }
 
-/// Typed buffers: where the capability says so, and on wgpu, which emulates them on storage
-/// buffers of words (`backend/wgpu/texel_buffers.rs`) without reporting `typed_buffers`.
+/// Typed buffers: where the capability says so.
 fn typed(device: &Device) -> bool {
-    device.capabilities().typed_buffers || device.backend() == BackendKind::Wgpu
+    device.capabilities().typed_buffers
 }
 
 /// The smallest offset past 0 a view of elements of `unit` bytes can start at on `device`.

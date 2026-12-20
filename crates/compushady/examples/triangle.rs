@@ -1,6 +1,6 @@
 //! A red triangle with the Rasterizer, rendered offscreen and saved as `triangle.ppm`.
 //!
-//! `cargo run -p compushady --example triangle [d3d12|vulkan|metal|wgpu]`
+//! `cargo run -p compushady --example triangle [d3d12|vulkan|metal]`
 //! (`COMPUSHADY_DEBUG=1` enables the validation layers and prints their messages).
 
 use compushady::*;

@@ -13,7 +13,7 @@ const PAINT: &str = "RWTexture2D<float4> t : register(u0); [numthreads(8, 8, 1)]
 /// is skipped with a note, any other error is a failure.
 fn adoptable() -> Vec<Device> {
     let mut out = Vec::new();
-    for d in devices().into_iter().filter(|d| d.backend() != BackendKind::Wgpu) {
+    for d in devices() {
         match d.export_native().and_then(|n| unsafe { Device::adopt_native(&n) }) {
             Err(Error::Unsupported(m)) => eprintln!("skipped {}: {}", d.backend().name(), m),
             _ => out.push(d),
@@ -245,19 +245,12 @@ fn adopt_errors() {
     }
 }
 
-#[test]
-fn wgpu_refuses() {
-    for d in devices().into_iter().filter(|d| d.backend() == BackendKind::Wgpu) {
-        assert!(matches!(d.export_native(), Err(Error::Unsupported(_))));
-    }
-}
-
 /// The adopter encodes H.264 from an NV12 picture the exporter filled, where the exporter's
 /// device has an encoder (with the video queue requested: Vulkan opens it only then).
 #[test]
 fn video_encode_on_an_adopted_device() {
     let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
-    let backends = BackendKind::available().into_iter().filter(|b| *b != BackendKind::Wgpu && only.is_none_or(|o| o == *b));
+    let backends = BackendKind::available().into_iter().filter(|b| only.is_none_or(|o| o == *b));
     for exporter in backends.filter_map(|b| Device::pick_best(Device::discover_with(b, BackendOptions { video: true, ..Default::default() }).ok()?).ok()) {
         let (w, h) = (320, 240);
         let desc = VideoEncoderDesc { width: w, height: h, gop: 4, ..Default::default() };

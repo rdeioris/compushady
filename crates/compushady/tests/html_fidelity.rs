@@ -183,7 +183,7 @@ const CHECKER: &[u8] = include_bytes!("fixtures/html/checker.png");
 /// the wrong edge shows.
 const TILE41: &[u8] = include_bytes!("fixtures/html/tile41.png");
 
-// Measured on Vulkan and wgpu (Linux), Metal, Vulkan and wgpu (Mac): max 12, mean 0.140 (0.139
+// Measured on Vulkan (Linux), Metal and Vulkan (Mac): max 12, mean 0.140 (0.139
 // on the Mac), far 0. The worst pixel is (143, 90): gpu [54, 69, 83] against reference
 // [45, 58, 71], in the top left corner (radius 16) of the rounded `contain` box, so rounded
 // corner anti-aliasing and not an image pixel. The 41 x 41 tiles (bottom row, nearest and
@@ -210,7 +210,7 @@ fn images() {
 
 // The yellow bars are thinner than a pixel ([20.3, 20.7], [30.25, 30.75], [40.8, 41.2] and
 // y [100.3, 100.7]) and two boxes have no width (at x = 50.5, and `scaleX(0)`), which draws
-// nothing. Measured on Vulkan and wgpu (Linux), Metal, Vulkan and wgpu (Mac): max 1, mean
+// nothing. Measured on Vulkan (Linux), Metal and Vulkan (Mac): max 1, mean
 // 0.005, far 0. Before plain rectangles were covered by area, the bars inside one pixel drew
 // 0.7 and 0.75 for 0.4 and 0.5, and the boxes without width a line of half coverage at
 // x = 50.5 and 60.5 (max 119, mean 0.540, far 300 on Linux).
@@ -325,7 +325,7 @@ fn paths() {
 
 #[test]
 fn nested_and_path_clips() {
-    // Measured: max 47, mean 0.059 (Linux) / 0.057 (macOS), far 16, on Vulkan, wgpu and Metal.
+    // Measured: max 47, mean 0.059 (Linux) / 0.057 (macOS), far 16, on Vulkan and Metal.
     compare(
         "nested clips",
         "<div style='left:10px;top:10px;width:100px;height:100px;overflow:hidden;border-radius:24px;background:#203040'>\
@@ -556,9 +556,9 @@ fn hud(device: &Device) -> HtmlView {
 }
 
 // The page is transparent, so the premultiplied RGBA are compared as they are. Measured on
-// Vulkan and wgpu (Linux) and Metal, Vulkan and wgpu (Mac), the same on the three backends of
-// a machine: max 54, far 372 (Linux) / 332 (Mac), mean 0.257 (Linux) / 0.036 (Mac). Worst
-// pixel (935, 509): gpu [61, 130, 81, 130] against reference [36, 76, 48, 76].
+// Vulkan (Linux) and Metal and Vulkan (Mac), the same on the backends of a machine: max 54,
+// far 372 (Linux) / 332 (Mac), mean 0.257 (Linux) / 0.036 (Mac). Worst pixel (935, 509):
+// gpu [61, 130, 81, 130] against reference [36, 76, 48, 76].
 //
 // Every pixel more than 32 off is on an arc: the four corners (radius 12) of each of the five
 // panels, the left ends of the bars (radius 7) and the crosshair's ring (outer radius 42).

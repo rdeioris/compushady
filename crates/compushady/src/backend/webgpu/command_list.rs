@@ -282,7 +282,10 @@ impl CommandListImpl for WebGpuCommandList {
                 self.encoder()?.begin_render_pass(&obj(&[("colorAttachments", array([attachment]).into())])).map_err(js_err)?.end();
             }
             Op::SetShadingRate(_) => return Err(Error::Unsupported("variable rate shading on WebGPU".into())),
-            Op::SetVertexBuffer { .. } => return Err(Error::Unsupported("vertex buffers on the webgpu backend".into())),
+            Op::SetVertexBuffer { slot, buffer, offset } => {
+                let b = as_web(buffer)?.buffer().ok_or_else(|| Error::Value("vertex buffers must be Buffers".into()))?;
+                self.render()?.set_vertex_buffer(slot, b, offset as f64);
+            }
             Op::SetDepthBounds(..) => return Err(Error::Unsupported("the depth bounds test on WebGPU".into())),
             Op::ResetQuery { .. } | Op::BeginQuery { .. } | Op::EndQuery { .. } | Op::ResolveQueries { .. } => return Err(Error::Unsupported("queries on the webgpu backend".into())),
             Op::DispatchMesh { .. } | Op::DispatchMeshIndirect { .. } => return Err(Error::Unsupported("mesh shaders on WebGPU".into())),

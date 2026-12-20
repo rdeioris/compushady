@@ -94,12 +94,25 @@ fn promise<T: Into<JsValue>>(device: &cs::Device, fut: impl Future<Output = cs::
     })
 }
 
-/// Open the GPU (the high performance WebGPU adapter). `breadcrumbs` turns on the device-lost
-/// report (there is no environment in a browser to ask for it).
+/// Open the GPU: `backend` `"webgpu"` (the high performance adapter) or `"webgl2"`; by default
+/// WebGPU, and WebGL2 where the browser has no WebGPU (or no adapter). `breadcrumbs` turns on
+/// the device-lost report (there is no environment in a browser to ask for it).
 #[wasm_bindgen(js_name = requestDevice)]
-pub async fn request_device(breadcrumbs: Option<bool>) -> Result<Device, JsValue> {
+pub async fn request_device(breadcrumbs: Option<bool>, backend: Option<String>) -> Result<Device, JsValue> {
     let options = cs::BackendOptions { breadcrumbs: breadcrumbs.unwrap_or(false), ..Default::default() };
-    let inner = cs::Device::request_async_with(cs::BackendKind::WebGpu, options).await.map_err(js_err)?;
+    let inner = match backend.as_deref() {
+        Some(name) => {
+            let kind = cs::BackendKind::from_name(name).filter(|k| matches!(k, cs::BackendKind::WebGpu | cs::BackendKind::WebGl2));
+            let kind = kind.ok_or_else(|| js_error(&format!("unknown backend {name:?} (webgpu or webgl2)")))?;
+            cs::Device::request_async_with(kind, options).await.map_err(js_err)?
+        }
+        None => match cs::Device::request_async_with(cs::BackendKind::WebGpu, options).await {
+            Ok(d) => d,
+            Err(webgpu) => cs::Device::request_async_with(cs::BackendKind::WebGl2, options)
+                .await
+                .map_err(|webgl2| js_error(&format!("no WebGPU ({webgpu}) and no WebGL2 ({webgl2})")))?,
+        },
+    };
     Ok(Device { inner })
 }
 
@@ -118,6 +131,12 @@ impl Device {
     #[wasm_bindgen(getter)]
     pub fn backend(&self) -> String {
         self.inner.backend().name().to_string()
+    }
+
+    /// Compute pipelines (false on WebGL2, which only rasterizes).
+    #[wasm_bindgen(getter)]
+    pub fn compute(&self) -> bool {
+        self.inner.capabilities().compute
     }
 
     /// WebGPU validation errors collected since the last call.
@@ -226,6 +245,11 @@ impl Device {
     #[wasm_bindgen(getter, js_name = hasDrawIndirectCount)]
     pub fn has_draw_indirect_count(&self) -> bool {
         self.inner.capabilities().draw_indirect_count
+    }
+
+    #[wasm_bindgen(getter, js_name = hasVertexBuffers)]
+    pub fn has_vertex_buffers(&self) -> bool {
+        self.inner.capabilities().vertex_buffers
     }
 
     #[wasm_bindgen(getter, js_name = hasDynamicConstantBuffers)]
@@ -355,6 +379,7 @@ impl Device {
         let srv: Vec<_> = bindings.srv.iter().collect();
         let uav: Vec<_> = bindings.uav.iter().collect();
         let samplers: Vec<_> = bindings.samplers.iter().collect();
+        let vertex_buffers: Vec<_> = bindings.vertex.iter().map(|(stride, per_instance, attributes)| cs::VertexBufferLayout { stride: *stride, per_instance: *per_instance, attributes }).collect();
         let desc = cs::RasterizerDesc {
             rtv: &rtv,
             dsv: bindings.dsv.as_ref(),
@@ -373,6 +398,7 @@ impl Device {
             topology: bindings.topology.unwrap_or_default(),
             dynamic_cbv: &dynamic_cbv,
             samples: samples.unwrap_or(0),
+            vertex_buffers: &vertex_buffers,
             ..Default::default()
         };
         let inner = self.inner.create_rasterizer(&vs.blob, &ps.blob, desc).map_err(js_err)?;
@@ -460,6 +486,8 @@ pub struct Bindings {
     depth: Option<cs::DepthState>,
     cull: Option<cs::CullMode>,
     topology: Option<cs::Topology>,
+    /// Vertex buffer layouts: stride, per instance, attributes.
+    vertex: Vec<(u32, bool, Vec<cs::VertexAttribute>)>,
 }
 
 const BLEND_FACTORS: [cs::BlendFactor; 17] = [
@@ -585,7 +613,48 @@ impl Bindings {
         self.topology = Some(pick(&TOPOLOGIES, topology, "topology")?);
         Ok(())
     }
+    /// The layout of the next vertex buffer slot: `attributes` is (location, format, offset)
+    /// triples, formats indexing `ATTRIBUTE_FORMATS`.
+    #[wasm_bindgen(js_name = vertexBuffer)]
+    pub fn vertex_buffer(&mut self, stride: u32, per_instance: bool, attributes: &[u32]) -> Result<(), JsValue> {
+        if attributes.len() % 3 != 0 {
+            return Err(js_error("vertex attributes are (location, format, offset) triples"));
+        }
+        let attributes = attributes
+            .chunks(3)
+            .map(|a| Ok(cs::VertexAttribute { location: a[0], format: pick(&ATTRIBUTE_FORMATS, a[1], "attribute format")?, offset: a[2] }))
+            .collect::<Result<_, JsValue>>()?;
+        self.vertex.push((stride, per_instance, attributes));
+        Ok(())
+    }
 }
+
+const ATTRIBUTE_FORMATS: [cs::AttributeFormat; 21] = {
+    use cs::AttributeFormat as F;
+    [
+        F::Float32,
+        F::Float32x2,
+        F::Float32x3,
+        F::Float32x4,
+        F::Float16x2,
+        F::Float16x4,
+        F::Snorm16x2,
+        F::Snorm16x4,
+        F::Unorm16x2,
+        F::Unorm16x4,
+        F::Snorm8x4,
+        F::Unorm8x4,
+        F::Uint8x4,
+        F::Uint32,
+        F::Uint32x2,
+        F::Uint32x3,
+        F::Uint32x4,
+        F::Sint32,
+        F::Sint32x2,
+        F::Sint32x3,
+        F::Sint32x4,
+    ]
+};
 
 /// The targets of a render pass, collected by reference (see `CommandList.beginRender`).
 #[wasm_bindgen]
@@ -1032,6 +1101,12 @@ impl CommandList {
     #[wasm_bindgen(js_name = setIndexBuffer)]
     pub fn set_index_buffer(&mut self, buffer: &Resource, offset: f64, format: u32) -> Result<(), JsValue> {
         self.list()?.set_index_buffer(&buffer.inner, offset_u64(offset)?, index_format(format)?).map_err(js_err)
+    }
+
+    /// The vertex buffer of slot `slot` for the following draws of the pass (`offset` in bytes).
+    #[wasm_bindgen(js_name = setVertexBuffer)]
+    pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Resource, offset: f64) -> Result<(), JsValue> {
+        self.list()?.set_vertex_buffer(slot, &buffer.inner, offset_u64(offset)?).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = drawIndexed)]

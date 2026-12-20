@@ -1,7 +1,7 @@
 //! GPU-driven drawing: a compute shader culls a grid of quads and writes the arguments of the
 //! draw that follows, so the CPU never learns how many survive. Saved as `indirect.ppm`.
 //!
-//! `cargo run -p compushady --example indirect [d3d12|vulkan|metal|wgpu]`
+//! `cargo run -p compushady --example indirect [d3d12|vulkan|metal]`
 
 use compushady::*;
 

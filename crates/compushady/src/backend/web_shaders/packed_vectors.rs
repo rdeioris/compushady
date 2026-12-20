@@ -1,4 +1,4 @@
-//! Tightly packed vectors in storage buffers on WebGPU (the webgpu and wgpu backends).
+//! Tightly packed vectors in storage buffers on WebGPU (the webgpu backend).
 //!
 //! HLSL structured buffers are packed with 4-byte alignment (`struct { float3 a; float3 b; }`
 //! is 24 bytes, `b` at offset 12), WGSL storage layout aligns `vec3` (and `vec4`) to 16 bytes and

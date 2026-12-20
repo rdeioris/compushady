@@ -2,7 +2,6 @@
 //! (spec 2026-12-08-native-adopt). The structs are the C ABI: `compushady-capi` and the Python
 //! module mirror them field for field.
 
-// Without a native backend nothing takes the queue lock (wgpu-only builds).
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex};

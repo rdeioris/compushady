@@ -44,7 +44,7 @@ def push(color, z):
 class RasterizerTests(unittest.TestCase):
     def setUp(self):
         # probe with a color target only: no depth texture is created where Rasterizers do
-        # not exist (wgpu cannot make D32_FLOAT textures yet)
+        # not exist
         try:
             Rasterizer(
                 hlsl.compile(TRIANGLE, "vs", "vs_6_0"),

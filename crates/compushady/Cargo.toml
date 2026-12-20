@@ -13,12 +13,13 @@ keywords = ["gpu", "compute", "shader", "vulkan", "webgpu"]
 categories = ["graphics", "rendering::graphics-api"]
 
 [features]
-default = ["vulkan", "d3d12", "metal", "wgpu", "webgpu", "kms", "dxc", "dxc-download", "naga", "spirv-cross"]
+default = ["vulkan", "d3d12", "metal", "webgpu", "webgl2", "kms", "dxc", "dxc-download", "naga", "spirv-cross"]
 vulkan = ["dep:ash", "dep:ash-window"]
-# naga's WGSL/SPIR-V front ends are needed for reflection (wgpu leaves them out on the web).
-wgpu = ["dep:wgpu", "dep:pollster", "dep:naga"]
-# The browser's WebGPU, straight through `navigator.gpu` (no wgpu). Only effective on wasm32.
+# The browser's WebGPU, straight through `navigator.gpu`. Only effective on wasm32.
 webgpu = ["dep:naga", "dep:wasm-bindgen", "dep:js-sys", "dep:wasm-bindgen-futures"]
+# The browser's WebGL2, for browsers without WebGPU: rasterizer only (no compute). Only effective
+# on wasm32.
+webgl2 = ["dep:naga", "dep:wasm-bindgen", "dep:js-sys", "dep:wasm-bindgen-futures", "dep:web-sys"]
 # Only effective on Windows.
 d3d12 = ["dep:windows"]
 # Only effective on Apple platforms.
@@ -55,8 +56,6 @@ html-reference = ["html", "dep:anyrender_vello_cpu"]
 thiserror.workspace = true
 log.workspace = true
 raw-window-handle.workspace = true
-wgpu = { workspace = true, optional = true, features = ["wgsl", "spirv", "naga-ir", "std", "dx12", "metal", "vulkan", "webgpu"] }
-pollster = { workspace = true, optional = true }
 naga = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 spirv-cross2 = { version = "0.7", optional = true, default-features = false, features = ["msl", "glsl"] }
@@ -103,13 +102,17 @@ hidapi = { workspace = true, optional = true, features = ["macos-shared-device"]
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { workspace = true, optional = true, features = ["android-native-activity"] }
 
-# Browsers are single threaded: let wgpu's WebGPU objects satisfy the Send + Sync backend traits.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { workspace = true, optional = true, features = ["fragile-send-sync-non-atomic-wasm"] }
 # The webgpu backend (the versions compushady-wasm uses).
 wasm-bindgen = { version = "0.2.127", optional = true }
 js-sys = { version = "0.3.104", optional = true }
 wasm-bindgen-futures = { version = "0.4.77", optional = true }
+# The webgl2 backend.
+web-sys = { version = "0.3.104", optional = true, features = [
+    "WebGl2RenderingContext", "WebGlBuffer", "WebGlTexture", "WebGlFramebuffer", "WebGlRenderbuffer", "WebGlProgram", "WebGlShader",
+    "WebGlSampler", "WebGlUniformLocation", "WebGlSync", "WebGlVertexArrayObject", "WebGlContextAttributes", "WebGlPowerPreference",
+    "OffscreenCanvas", "ImageBitmap", "ImageBitmapRenderingContext", "HtmlCanvasElement",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # For its feature alone: the system's fontconfig is loaded at run time, not linked.

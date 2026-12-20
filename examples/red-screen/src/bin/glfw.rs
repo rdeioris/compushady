@@ -1,7 +1,7 @@
 //! `red_screen` with glfw: a window filled with red, presented by a compushady swapchain.
 //! No shaders: red pixels are uploaded to a staging buffer and copied into a texture.
 //!
-//!     cargo run -p compushady-red-screen --bin glfw -- [--backend d3d12|vulkan|metal|wgpu] [--frames N [--resize WxH]]
+//!     cargo run -p compushady-red-screen --bin glfw -- [--backend d3d12|vulkan|metal] [--frames N [--resize WxH]]
 
 use compushady::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use compushady::*;

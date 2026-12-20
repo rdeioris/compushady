@@ -1,4 +1,4 @@
-//! webgpu backend: the browser's WebGPU (`navigator.gpu`), called directly (no wgpu).
+//! webgpu backend: the browser's WebGPU (`navigator.gpu`), called directly.
 //!
 //! Shaders: compushady's SPIR-V (or WGSL) goes through naga (`web_shaders`), which remaps its
 //! bindings to one bind group per class (0: CBV, 1: SRV, 2: UAV, 3: samplers), and comes out as
@@ -564,7 +564,7 @@ impl WebGpuResource {
         use buffer_usage::*;
         let usage = match desc.heap_type {
             HeapType::Readback => MAP_READ | COPY_DST,
-            _ => STORAGE | UNIFORM | COPY_SRC | COPY_DST | INDIRECT | INDEX,
+            _ => STORAGE | UNIFORM | COPY_SRC | COPY_DST | INDIRECT | INDEX | VERTEX,
         };
         let buffer = gpu.device.create_buffer(&obj(&[("size", v(alloc as f64)), ("usage", v(usage))])).map_err(|e| Error::Buffer(js::message(&e)))?;
         let upload = (desc.heap_type == HeapType::Upload).then(|| Mutex::new(vec![0u8; alloc as usize]));
@@ -1268,7 +1268,7 @@ impl ComputeImpl for WebGpuCompute {
     }
 }
 
-/// A render pipeline without vertex buffers (clockwise front unless `ccw`), with baked targets
+/// A render pipeline (clockwise front unless `ccw`), with baked targets
 /// for draws outside a render pass. WebGPU clip space is y-up like D3D12: no flip.
 pub struct WebGpuRasterizer {
     bindings: Bindings,
@@ -1282,6 +1282,34 @@ pub struct WebGpuRasterizer {
 }
 
 single_threaded!(WebGpuRasterizer);
+
+/// The GPUVertexFormat of an attribute.
+fn vertex_format(f: crate::AttributeFormat) -> &'static str {
+    use crate::AttributeFormat as F;
+    match f {
+        F::Float32 => "float32",
+        F::Float32x2 => "float32x2",
+        F::Float32x3 => "float32x3",
+        F::Float32x4 => "float32x4",
+        F::Float16x2 => "float16x2",
+        F::Float16x4 => "float16x4",
+        F::Snorm16x2 => "snorm16x2",
+        F::Snorm16x4 => "snorm16x4",
+        F::Unorm16x2 => "unorm16x2",
+        F::Unorm16x4 => "unorm16x4",
+        F::Snorm8x4 => "snorm8x4",
+        F::Unorm8x4 => "unorm8x4",
+        F::Uint8x4 => "uint8x4",
+        F::Uint32 => "uint32",
+        F::Uint32x2 => "uint32x2",
+        F::Uint32x3 => "uint32x3",
+        F::Uint32x4 => "uint32x4",
+        F::Sint32 => "sint32",
+        F::Sint32x2 => "sint32x2",
+        F::Sint32x3 => "sint32x3",
+        F::Sint32x4 => "sint32x4",
+    }
+}
 
 /// A WebGPU color as a JS array.
 fn color(c: [f32; 4]) -> js_sys::Array {
@@ -1381,11 +1409,15 @@ impl WebGpuRasterizer {
         let (bindings, layout) = Bindings::new(gpu.clone(), &mut [(&mut vm, js::stage::VERTEX), (&mut pm, js::stage::FRAGMENT)], &desc.bindings)?;
         let (vsm, psm) = (shader_module(&gpu, &vm)?, shader_module(&gpu, &pm)?);
         let entry = |s: &ShaderBlob| s.entry_point.as_deref().map_or(JsValue::UNDEFINED, v);
+        let buffers = array(state.vertex.iter().map(|slot| {
+            let attributes = array(slot.attributes.iter().map(|a| obj(&[("format", v(vertex_format(a.format))), ("offset", v(a.offset)), ("shaderLocation", v(a.location))])));
+            obj(&[("arrayStride", v(slot.stride)), ("stepMode", v(if slot.per_instance { "instance" } else { "vertex" })), ("attributes", attributes.into())])
+        }));
         let create = |strip_index_format| {
             gpu.device
                 .create_render_pipeline(&obj(&[
                     ("layout", layout.clone().into()),
-                    ("vertex", obj(&[("module", vsm.clone().into()), ("entryPoint", entry(vs))]).into()),
+                    ("vertex", obj(&[("module", vsm.clone().into()), ("entryPoint", entry(vs)), ("buffers", buffers.clone().into())]).into()),
                     ("primitive", primitive(strip_index_format).into()),
                     ("depthStencil", depth_stencil.clone()),
                     ("multisample", obj(&[("count", v(state.samples.max(1))), ("alphaToCoverageEnabled", v(state.alpha_to_coverage))]).into()),
@@ -1542,7 +1574,7 @@ pub struct WebGpuDevice {
 }
 
 impl DeviceImpl for WebGpuDevice {
-    /// WebGPU's copy rules for depth and stencil (as on the wgpu backend).
+    /// WebGPU's copy rules for depth and stencil.
     fn check_plane_copy(&self, format: crate::Format, plane: crate::Plane, into_texture: bool, texture_to_texture: bool) -> Result<()> {
         use crate::{Format as F, Plane as P};
         let name = format_name(format);
@@ -1563,6 +1595,7 @@ impl DeviceImpl for WebGpuDevice {
     fn capabilities(&self) -> Capabilities {
         let gpu = &self.gpu;
         Capabilities {
+            compute: true,
             texture1d: true,
             rasterizer: true,
             dual_source_blending: gpu.has("dual-source-blending"),
@@ -1570,6 +1603,7 @@ impl DeviceImpl for WebGpuDevice {
             reusable_lists: true,
             dynamic_constant_buffers: true,
             depth_clamp: gpu.has("depth-clip-control"),
+            vertex_buffers: true,
             ..Default::default()
         }
     }

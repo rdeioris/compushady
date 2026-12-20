@@ -218,6 +218,8 @@ extern "C" {
     pub fn set_blend_constant(this: &GpuRenderPassEncoder, color: &Array);
     #[wasm_bindgen(method, js_name = setIndexBuffer)]
     pub fn set_index_buffer(this: &GpuRenderPassEncoder, buffer: &GpuBuffer, format: &str, offset: f64);
+    #[wasm_bindgen(method, js_name = setVertexBuffer)]
+    pub fn set_vertex_buffer(this: &GpuRenderPassEncoder, slot: u32, buffer: &GpuBuffer, offset: f64);
     #[wasm_bindgen(method)]
     pub fn draw(this: &GpuRenderPassEncoder, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32);
     #[wasm_bindgen(method, js_name = drawIndexed)]
@@ -250,6 +252,7 @@ pub mod buffer_usage {
     pub const COPY_SRC: u32 = 0x4;
     pub const COPY_DST: u32 = 0x8;
     pub const INDEX: u32 = 0x10;
+    pub const VERTEX: u32 = 0x20;
     pub const UNIFORM: u32 = 0x40;
     pub const STORAGE: u32 = 0x80;
     pub const INDIRECT: u32 = 0x100;

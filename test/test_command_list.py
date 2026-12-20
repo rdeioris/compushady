@@ -131,7 +131,7 @@ class CommandListDrawTests(unittest.TestCase):
         cl.clear(self.rasterizer, (0, 0, 0, 1))
         cl.draw(self.rasterizer, num_vertices=3, start_vertex=3)
         cl.submit().wait()
-        # SV_VertexID counts from start_vertex on Vulkan, Metal and wgpu (the shader moves the
+        # SV_VertexID counts from start_vertex on Vulkan and Metal (the shader moves the
         # triangle right), but from 0 on D3D12, where it excludes StartVertexLocation.
         if compushady.get_backend().name == "d3d12":
             self.assertEqual(self.sides(), (RED, BLACK))

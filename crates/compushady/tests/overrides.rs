@@ -76,9 +76,6 @@ fn override_mistakes_are_shader_errors() {
 fn overrides_beside_immediates_and_textures() {
     for device in debug_common::devices() {
         let backend = device.backend();
-        if backend == BackendKind::Wgpu {
-            continue;
-        }
         let stage = |entry, overrides: &[(&str, f64)]| shaders::wgsl_overrides(RASTER, entry, WgslOptions::default(), overrides).unwrap();
         let green = device.create_texture(TextureDesc::d2(1, 1, Format::R8G8B8A8_UNORM)).unwrap();
         let up = device.create_buffer(BufferDesc { size: green.size(), heap_type: HeapType::Upload, ..Default::default() }).unwrap();

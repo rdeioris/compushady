@@ -4,6 +4,11 @@ GPU compute in the browser through WebGPU, with the same small API as the
 [compushady](https://github.com/rdeioris/compushady) Python module. The core is the compushady
 Rust crate (its `webgpu` backend, which calls the browser's WebGPU directly) compiled to WebAssembly.
 
+Where the browser has no WebGPU, `init()` opens WebGL2 instead (its `webgl2` backend):
+rasterizers only, no `Compute` or UAVs (`device.compute` is false). `init({ backend: 'webgl2' })`
+asks for it explicitly; `device.backend` says which one you got. See the main README's
+"WebGL2 limits".
+
 ```js
 import * as compushady from 'compushady';
 import { wgsl } from 'compushady/shaders';
@@ -50,8 +55,9 @@ Browsers cannot block, so:
   (`compushady.wgsl`). HLSL needs DXC, which does not run in browsers yet.
 - `new Rasterizer(vs, ps, { rtv: [color], dsv: depth, cbv: [...] })` draws triangle lists
   (`draw(numVertices)`, `clear(color)`) with a vertex and a fragment shader, e.g. two entry
-  points of one WGSL source (`wgsl.compile(source, 'vs')`, `wgsl.compile(source, 'ps')`). There
-  are no vertex buffers (use `@builtin(vertex_index)` and SRVs), back faces are culled (clockwise
+  points of one WGSL source (`wgsl.compile(source, 'vs')`, `wgsl.compile(source, 'ps')`). Vertex
+  shaders read `@builtin(vertex_index)` and SRVs, or vertex buffers (Python has none: see
+  below). Back faces are culled (clockwise
   front unless `ccw: true`), clip space is y-up and `dsv` is a `D32_FLOAT` texture with a
   less-than depth test. See `examples/pyramid.html`.
 - `new Swapchain(canvas, format)` presents a `Texture2D` to a `<canvas>` (or `OffscreenCanvas`)
@@ -61,7 +67,7 @@ Browsers cannot block, so:
 - No 64-bit atomics: WebGPU has none, so `device.hasInt64Atomics` and
   `device.hasInt64AtomicsShared` are always false in browsers, and a shader using `atomic<u64>`
   fails to compile. The getters are there for code shared with native compushady (Rust, Python, C), where
-  D3D12, Vulkan and wgpu over them have them.
+  D3D12 and Vulkan have them.
 
 Pixel formats are the same DXGI numbers as `compushady.formats` and are exported both at the top
 level and as `compushady.formats` (`getPixelSize(format)` included).
@@ -92,6 +98,37 @@ has 4 samples per pixel only: `getSampleCounts(format)` is `[1, 4]`). A `Rasteri
 count of its `rtv`/`dsv`, or `samples: 4` with `rtvFormats`; `multi.resolveTo(texture)`
 (`resolveToSubmit`, `resolveToAsync`, `CommandList.resolve`) averages the samples into an
 ordinary texture, which is the one to read back or present.
+
+## Vertex buffers
+
+A rasterizer with `vertexBuffers` reads `@location` inputs through the GPU's vertex fetch, on
+WebGPU and WebGL2 (`device.hasVertexBuffers`). Each slot has a layout; its buffer is set in a
+render pass, so such a pipeline draws in `CommandList` render passes only:
+
+```js
+const r = new compushady.Rasterizer(vs, ps, {
+  rtvFormats: [compushady.R8G8B8A8_UNORM],
+  vertexBuffers: [
+    { stride: 8, attributes: [{ location: 0, format: 'float32x2', offset: 0 }] },
+    { stride: 12, perInstance: true, attributes: [
+      { location: 1, format: 'float32x2', offset: 0 },
+      { location: 2, format: 'unorm8x4', offset: 8 },
+    ] },
+  ],
+});
+const list = new compushady.CommandList();
+list.beginRender({ color: [{ view: target, load: [0, 0, 0, 1] }] });
+list.setVertexBuffer(0, positions);
+list.setVertexBuffer(1, perInstance);
+list.draw(r, 3, 2);
+list.endRender();
+await list.submit();
+```
+
+Formats are WebGPU's vertex format names (`float32`..`float32x4`, `float16x2`/`x4`,
+`snorm16x2`/`x4`, `unorm16x2`/`x4`, `snorm8x4`, `unorm8x4`, `uint8x4`, `uint32`..`x4`,
+`sint32`..`x4`). Offsets and strides are multiples of 4. Draws check that the bound buffers hold
+the vertices and instances they read (indexed and indirect draws are not checked).
 
 ## Buffer views and dynamic constant buffers
 
@@ -192,8 +229,7 @@ await list.submit();
   `list.writeTimestamp(queries, index)`, `list.resolveTimestamps(queries, [start, stop], buffer,
   offset)` (slots `start` up to, not including, `stop`, as u64 ticks) and
   `device.timestampPeriodNs`. Browsers have no timestamps inside encoders: `device.hasTimestamps`
-  is false and `createTimestamps` throws an Unsupported error. They work on native wgpu (Rust and
-  Python) where the adapter has them.
+  is false and `createTimestamps` throws an Unsupported error.
 - A lost device throws `compushady.DeviceLost` (an `Error` with `reason` and `report`) from every
   later call, and `device.isLost` is true. A browser has no `COMPUSHADY_BREADCRUMBS`: pass
   `breadcrumbs: true` to the first `await compushady.init({ breadcrumbs: true })` for the current

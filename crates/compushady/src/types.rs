@@ -85,14 +85,15 @@ pub struct DeviceInfo {
     /// runtime's, a D3D11 swapchain's). The bytes of the Windows `LUID` struct (`LowPart` then
     /// `HighPart`, little endian). D3D12: `DXGI_ADAPTER_DESC1::AdapterLuid`; Vulkan: `deviceLUID`
     /// where `deviceLUIDValid` (Windows drivers; Linux drivers rarely have one); Metal: the
-    /// device's `registryID`, little endian (what MoltenVK reports as the LUID); wgpu: that of
-    /// its D3D12 or Vulkan adapter. `None` where there is none.
+    /// device's `registryID`, little endian (what MoltenVK reports as the LUID). `None` where there is none (WebGPU).
     pub luid: Option<[u8; 8]>,
 }
 
 /// Optional features a device may expose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Capabilities {
+    /// Compute pipelines (`Compute`): every backend but WebGL2, which only rasterizes.
+    pub compute: bool,
     pub heaps: bool,
     pub sparse: bool,
     pub bindless: bool,
@@ -126,7 +127,7 @@ pub struct Capabilities {
     /// Shaders compiled with `CompileOptions::enable_16bit_types` run (D3D12:
     /// `Native16BitShaderOpsSupported`; Vulkan: `shaderFloat16`, `shaderInt16`,
     /// `storageBuffer16BitAccess` and `uniformAndStorageBuffer16BitAccess`, enabled at device
-    /// creation; Metal: always; wgpu: `SHADER_F16`).
+    /// creation; Metal: always; WebGPU: `shader-f16`).
     pub shader_16bit: bool,
     /// GPU timestamps ([`Device::create_timestamps`](crate::Device::create_timestamps)).
     pub timestamps: bool,
@@ -138,7 +139,7 @@ pub struct Capabilities {
     /// Atomic operations on 64-bit integers in storage buffers. Byte-address buffers only on
     /// D3D12 (DXC can't compile them correctly to SPIR-V). D3D12: shader model 6.6,
     /// Int64ShaderOps and 64-bit atomics on descriptor-heap resources. Vulkan: shaderInt64 and
-    /// shaderBufferInt64Atomics. wgpu: SHADER_INT64_ATOMIC_ALL_OPS. Never on Metal or MoltenVK.
+    /// shaderBufferInt64Atomics. Never on Metal, MoltenVK or WebGPU.
     /// A shader that needs it is refused with `Error::Unsupported` where it is missing.
     pub int64_atomics: bool,
     /// `int64_atomics`, and on group-shared memory too.
@@ -167,39 +168,38 @@ pub struct Capabilities {
     /// docs/superpowers/specs/2026-11-28-bindless-gaps-design.md §6). D3D12 with ray tracing;
     /// Vulkan where the device takes them in its mutable descriptors (NVIDIA does, RADV in Mesa
     /// 26 does not); Metal with ray tracing and tier 2 argument buffers (bindless slots only: it
-    /// has no descriptor heaps); never on wgpu. Where it is false, `add_srv` of an acceleration
+    /// has no descriptor heaps); never on WebGPU. Where it is false, `add_srv` of an acceleration
     /// structure is `Error::Unsupported`, and so is one in a bindless pipeline.
     pub heap_acceleration_structures: bool,
     /// Buffers and textures created `shared` export their memory as an OS handle
     /// ([`Resource::export_shared`](crate::Resource::export_shared)) and such handles are
     /// imported ([`Device::import_buffer`](crate::Device::import_buffer)). D3D12; Vulkan with
     /// `VK_KHR_external_memory_win32` (Windows) or `VK_KHR_external_memory_fd`; never on Metal
-    /// or wgpu.
+    /// or WebGPU.
     pub shared_memory: bool,
     /// Timeline fences are shared with other devices and APIs: created exportable
     /// ([`Device::create_shared_fence`](crate::Device::create_shared_fence)) or imported
     /// ([`Device::import_fence`](crate::Device::import_fence)), and queues wait for and signal
     /// their values on the GPU. D3D12 (D3D12 and D3D11 fences); Vulkan with timeline semaphores
     /// and `VK_KHR_external_semaphore_win32` (Windows) or `VK_KHR_external_semaphore_fd`; never
-    /// on Metal or wgpu.
+    /// on Metal or WebGPU.
     pub shared_fences: bool,
     /// Indirect draws take their draw count from a GPU buffer ([`DrawIndirect::count`](crate::DrawIndirect::count)):
     /// always on D3D12 (`ExecuteIndirect`), Vulkan with `VK_KHR_draw_indirect_count` (core in
-    /// 1.2), wgpu with `MULTI_DRAW_INDIRECT_COUNT` (native Vulkan and DX12, tightly packed
-    /// arguments only), never on Metal or in browsers. Where it is false a draw with a count is
+    /// 1.2), never on Metal or in browsers. Where it is false a draw with a count is
     /// `Error::Unsupported`. Indirect dispatches, draws and multi-draws without a count work on
     /// every backend.
     pub draw_indirect_count: bool,
     /// Pipelines read vertex buffers through the GPU's vertex fetch
     /// ([`RasterizerDesc::vertex_buffers`](crate::RasterizerDesc::vertex_buffers),
-    /// [`CommandList::set_vertex_buffer`](crate::CommandList::set_vertex_buffer)). Vulkan only for
-    /// now; elsewhere a vertex shader reads its vertices from buffers it binds.
+    /// [`CommandList::set_vertex_buffer`](crate::CommandList::set_vertex_buffer)). Vulkan, WebGPU
+    /// and WebGL2 for now; elsewhere a vertex shader reads its vertices from buffers it binds.
     pub vertex_buffers: bool,
     /// Draws take a shading rate ([`CommandList::set_shading_rate`](crate::CommandList::set_shading_rate),
     /// [`Rasterizer::draw_shaded`](crate::Rasterizer::draw_shaded)): one pixel shader invocation
     /// for a block of pixels. D3D12 with variable rate shading tier 1, Vulkan with
     /// `VK_KHR_fragment_shading_rate` (`pipelineFragmentShadingRate`); never on Metal (its
-    /// rasterization rate maps are another mechanism) or wgpu. The rates are in
+    /// rasterization rate maps are another mechanism) or WebGPU. The rates are in
     /// [`Device::shading_rate_limits`](crate::Device::shading_rate_limits).
     pub shading_rate: bool,
     /// A render pass takes a shading rate image
@@ -215,13 +215,13 @@ pub struct Capabilities {
     pub max_views: u32,
     /// Pipelines can clamp depth instead of clipping at the near and far planes
     /// ([`RasterizerDesc::depth_clamp`](crate::RasterizerDesc::depth_clamp)): D3D12, Metal, Vulkan
-    /// with `depthClamp`, wgpu with `DEPTH_CLIP_CONTROL`.
+    /// with `depthClamp`, WebGPU with `depth-clip-control`.
     pub depth_clamp: bool,
     /// Pipelines can draw every pixel a triangle touches
     /// ([`RasterizerDesc::conservative`](crate::RasterizerDesc::conservative)): D3D12 with a
     /// conservative rasterization tier (tier 1 can draw pixels up to half a pixel away from the
     /// triangle and can drop triangles that are degenerate once snapped to the subpixel grid),
-    /// Vulkan with `VK_EXT_conservative_rasterization`, wgpu over those two. Never on Metal.
+    /// Vulkan with `VK_EXT_conservative_rasterization`. Never on Metal or WebGPU.
     pub conservative_rasterization: bool,
     /// The depth bounds test ([`RasterizerDesc::depth_bounds`](crate::RasterizerDesc::depth_bounds)
     /// and [`CommandList::set_depth_bounds`](crate::CommandList::set_depth_bounds)): D3D12 with
@@ -348,7 +348,7 @@ pub struct Limits {
     /// is a multiple of this many bytes, on top of what its kind needs (16 for raw views, the
     /// stride, the texel size, 256 where it is bound as a CBV). A power of two, at least 16:
     /// D3D12 16; Vulkan the largest of 16 and `minStorageBufferOffsetAlignment`,
-    /// `minUniformBufferOffsetAlignment` and `minTexelBufferOffsetAlignment`; Metal and wgpu 256.
+    /// `minUniformBufferOffsetAlignment` and `minTexelBufferOffsetAlignment`; Metal and WebGPU 256.
     pub min_buffer_view_offset_alignment: u64,
 }
 
@@ -603,7 +603,7 @@ pub struct TextureDesc {
     /// - Vulkan makes the image `TRANSIENT_ATTACHMENT` in `LAZILY_ALLOCATED` memory where the
     ///   device has such a type (Default memory elsewhere);
     /// - Metal makes it `MTLStorageModeMemoryless` on Apple GPUs (Private elsewhere);
-    /// - D3D12 and wgpu make it as they would otherwise.
+    /// - D3D12 and WebGPU make it as they would otherwise.
     ///
     /// [`Resource::memoryless`](crate::Resource::memoryless) says whether it got no memory.
     pub transient: bool,
@@ -883,8 +883,7 @@ pub struct SwapchainDesc {
     /// list (`Device::surface_formats`) is `Error::Unsupported`, never replaced by another.
     /// `None`: SDR, with the format fallback described above. Two exceptions on D3D12, kept
     /// from the original compushady: `R10G10B10A2_UNORM` is HDR10 where the display takes it,
-    /// and `R16G16B16A16_FLOAT` is scRGB (also on wgpu over D3D12, which has no SDR half
-    /// floats). `Swapchain::color_space` says what was chosen.
+    /// and `R16G16B16A16_FLOAT` is scRGB. `Swapchain::color_space` says what was chosen.
     pub color_space: Option<ColorSpace>,
     /// When `present` shows a frame. Fixed for the life of the swapchain; a mode the window
     /// does not list (`Device::surface_present_modes`) is `Error::Unsupported`, never replaced

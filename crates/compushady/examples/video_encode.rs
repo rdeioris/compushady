@@ -70,7 +70,7 @@ fn main() -> Result<()> {
             }
             "--out" => out = it.next().expect("--out FILE"),
             "--bitrate" => bitrate = it.next().and_then(|v| v.parse().ok()).expect("--bitrate BITS"),
-            "--backend" => backend = it.next().and_then(|v| BackendKind::from_name(&v)).expect("--backend vulkan|d3d12|metal|wgpu"),
+            "--backend" => backend = it.next().and_then(|v| BackendKind::from_name(&v)).expect("--backend vulkan|d3d12|metal"),
             "--idr-at" => idr_at = Some(it.next().and_then(|v| v.parse::<u32>().ok()).expect("--idr-at N")),
             other => panic!("unknown argument {other}"),
         }

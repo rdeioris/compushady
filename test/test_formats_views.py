@@ -248,7 +248,7 @@ class FormatsViewsTests(unittest.TestCase):
             try:
                 sampler = Sampler(SAMPLER_ADDRESS_MODE_BORDER, SAMPLER_ADDRESS_MODE_BORDER, SAMPLER_ADDRESS_MODE_BORDER, border=border)
             except NotImplementedError as e:
-                self.skipTest(str(e))  # wgpu adapters without ADDRESS_MODE_CLAMP_TO_BORDER
+                self.skipTest(str(e))  # devices without border colours
             self.assertEqual(run(SAMPLE_OUTSIDE, [t], 4, samplers=[sampler]), expected, border)
 
     def test_depth_target_stencil_args(self):

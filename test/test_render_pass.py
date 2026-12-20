@@ -289,21 +289,14 @@ class RenderPassTests(unittest.TestCase):
         strip = self.raster(quad, topology=TOPOLOGY_TRIANGLE_STRIP, cull=CULL_NONE)
         px = lambda x, y: ((x + 0.5) / 8 - 1, 1 - (y + 0.5) / 8, 0, 1)
         pts = verts([px(3, 3), px(12, 12)])
-        try:
-            points = self.raster(pts, vs="vs_point", topology=TOPOLOGY_POINT_LIST)
-        except Exception as e:
-            # wgpu over D3D12 refuses PointSize at pipeline creation (a backend error, which
-            # Python raises as a plain Exception); WebGPU points are always one pixel.
-            if backend() != "wgpu" or type(e) is not Exception:
-                raise
-            points = self.raster(pts, topology=TOPOLOGY_POINT_LIST)
+        points = self.raster(pts, vs="vs_point", topology=TOPOLOGY_POINT_LIST)
         a, b, c, d = target(), target(), target(), target()
         cl = CommandList()
         for t, r, n in [(a, lines, 2), (b, strip, 4), (c, points, 2)]:
             cl.begin_render(color=[(t, BLACK)])
             cl.draw(r, n, push=push(RED))
             cl.end_render()
-        # An indexed strip with u16 indices (wgpu bakes the index format into strip pipelines).
+        # An indexed strip with u16 indices.
         cl.begin_render(color=[(d, BLACK)])
         cl.set_index_buffer(u16s([0, 1, 2, 3]), format=INDEX_U16)
         cl.draw_indexed(strip, 4, push=push(RED))

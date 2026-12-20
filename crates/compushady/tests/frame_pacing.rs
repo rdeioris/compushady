@@ -28,7 +28,7 @@ fn run(app: &mut App, device: &Device) {
     };
     let waited = app.window(plain).unwrap().swapchain().unwrap().wait_frame(SECOND);
     assert!(matches!(waited, Err(Error::Value(_))), "{backend:?}: {waited:?}");
-    // Presented once: NVIDIA's Vulkan driver (621.47; wgpu picks Vulkan) presents through a D3D12
+    // Presented once: NVIDIA's Vulkan driver (621.47) presents through a D3D12
     // queue of its own, and releases it in use when the swapchain never presented, which the
     // D3D12 debug layer ends the process for when the device goes.
     let picture = device.create_texture(TextureDesc::d2(64, 64, Format::B8G8R8A8_UNORM)).unwrap();

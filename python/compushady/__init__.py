@@ -749,7 +749,7 @@ class Buffer(Resource):
 
     def map(self):
         """A memoryview (format 'B') of the buffer's own memory: no copy in either direction.
-        HEAP_UPLOAD and HEAP_READBACK buffers only, not range views, not on the wgpu backend.
+        HEAP_UPLOAD and HEAP_READBACK buffers only, not range views.
         Writable for upload buffers; read-only for readback buffers on Python 3.8+ (on older
         versions do not write it). The view keeps the buffer alive. Readback memory shows what
         finished work wrote."""
@@ -1184,12 +1184,11 @@ class Swapchain:
         """The swapchain image to draw the next frame into, for ``present_acquired``: a
         Texture2D of the swapchain's size and format that command lists render to, copy to and
         from and (where the backend allows) read in shaders; no copy and no submission of its
-        own. Each image is the same Texture2D object every time it comes back (not on wgpu,
-        which gives a new texture each frame), so what was made for it can be kept. Calling it
-        again before presenting gives the same texture. Its contents are undefined: clear or
-        overwrite all of it. When ``out_of_date`` turns True (the window was resized), drop the
-        textures it gave and what was made for them: the next ``acquire`` gives images of the
-        new size once nothing holds the old ones. NotImplementedError on KMS swapchains."""
+        own. Each image is the same Texture2D object every time it comes back, so what was made
+        for it can be kept. Calling it again before presenting gives the same texture. Its
+        contents are undefined: clear or overwrite all of it. When ``out_of_date`` turns True
+        (the window was resized), drop the textures it gave and what was made for them: the next
+        ``acquire`` gives images of the new size once nothing holds the old ones. NotImplementedError on KMS swapchains."""
         return _acquired_texture(self._images, self.handle, self.handle.acquire, self.device, self.format)
 
     def present_acquired(self):
@@ -1891,7 +1890,7 @@ class Rasterizer(_NamedBind):
     def draw(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None, shading_rate=None, shading_rate_image=None):
         """Draw ``num_vertices`` vertices from ``start_vertex``, ``num_instances`` times. On D3D12
         ``SV_VertexID`` and ``SV_InstanceID`` start at 0 whatever ``start_vertex`` and
-        ``start_instance`` are; on Vulkan, Metal and wgpu they start at those values.
+        ``start_instance`` are; on Vulkan and Metal they start at those values.
 
         ``shading_rate`` (a SHADING_RATE_* the device has: ``device.has_shading_rate``) shades
         the draw once per block of pixels; ``shading_rate_image`` (a ``ShadingRateImage`` of the
@@ -1928,8 +1927,8 @@ class Rasterizer(_NamedBind):
     ):
         """Draw ``num_indices`` indices of ``index_buffer`` (from byte ``offset``, INDEX_U16 or
         INDEX_U32) from ``start_index``, ``num_instances`` times, into the targets, which keep
-        their contents. On D3D12 ``SV_VertexID`` does not include ``base_vertex``; on Vulkan,
-        Metal and wgpu it does."""
+        their contents. On D3D12 ``SV_VertexID`` does not include ``base_vertex``; on Vulkan and
+        Metal it does."""
         self.handle.draw_indexed(
             index_buffer.handle, num_indices, num_instances, start_index, base_vertex, start_instance, push if push is not None else b"", offset, format
         )
@@ -2016,7 +2015,7 @@ class Rasterizer(_NamedBind):
         (vertex count, instance count, first vertex, first instance), ``draw_count`` draws
         ``stride`` bytes apart. With ``count_buffer`` the number of draws is the uint32 at
         ``count_offset`` there (at most ``draw_count``; needs ``device.has_draw_indirect_count``:
-        D3D12, Vulkan, wgpu over them)."""
+        D3D12, Vulkan)."""
         self.handle.draw_indirect(
             indirect_buffer.handle,
             offset,
@@ -2851,7 +2850,7 @@ class CommandList:
 
     def draw_indexed(self, rasterizer, num_indices, num_instances=1, start_index=0, base_vertex=0, start_instance=0, push=None):
         """Record an indexed draw in the open pass, from its index buffer. On D3D12
-        ``SV_VertexID`` does not include ``base_vertex``; on Vulkan, Metal and wgpu it does."""
+        ``SV_VertexID`` does not include ``base_vertex``; on Vulkan and Metal it does."""
         self.handle.draw_indexed(
             rasterizer.handle, num_indices, num_instances, start_index, base_vertex, start_instance, push if push is not None else b""
         )
@@ -2896,8 +2895,8 @@ class RecordedList:
     the commands as recorded: push constants, copy regions, the arguments of TLAS and BLAS
     builds and the pipelines' bindings are those of the recording. What changes between
     submissions goes through the contents of buffers and textures, and TLAS instances through
-    a ``TlasInstances``. On D3D12 and Vulkan the recorded native lists run again; on Metal and
-    wgpu the list is recorded again from its log at each submission."""
+    a ``TlasInstances``. On D3D12 and Vulkan the recorded native lists run again; on Metal the
+    list is recorded again from its log at each submission."""
 
     def __init__(self, device, handle):
         self.device = device

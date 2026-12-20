@@ -91,17 +91,17 @@ fn vulkan_devices_created_while_d3d12_devices_warm_up() {
 }
 
 /// NVIDIA's D3D12 driver deadlocks with itself (621.47): a D3D12 device released on one thread
-/// (here the adapters wgpu's discovery makes a device for) while another creates a pipeline.
+/// (here the adapters discovery makes a device for) while another creates a pipeline.
 #[test]
 #[ignore = "a 20 second stress test of a driver deadlock"]
 fn d3d12_devices_released_while_pipelines_are_created() {
-    if !has(&[BackendKind::Wgpu, BackendKind::D3D12]) {
+    if !has(&[BackendKind::D3D12]) {
         return;
     }
     let next = AtomicU64::new(std::process::id() as u64 * 10_000);
     stress(move |i| {
         if i % 2 == 0 {
-            let _ = Device::best(BackendKind::Wgpu).unwrap();
+            let _ = Device::discover(BackendKind::D3D12).unwrap();
         } else {
             let device = Device::best(BackendKind::D3D12).unwrap();
             let out = device.create_buffer(BufferDesc { size: 256, ..Default::default() }).unwrap();

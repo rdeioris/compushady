@@ -274,13 +274,12 @@ fn multi_draw_gpu_count() {
             }
         }
 
-        // A stride that skips words between records (wgpu's counted draws are packed only).
+        // A stride that skips words between records.
         let wide = gpu_u32(&device, &[3, 1, 0, 0, 0, 0, 0, 0, 6, 1, 0, 0]);
         writer(&device, &count, 1, &[2]).dispatch(1, 1, 1, &[]).unwrap();
         r.clear([0.0, 0.0, 0.0, 1.0]).unwrap();
         match r.draw_indirect(DrawIndirect::multi(&wide, 0, 2, 32).with_count(&count, 4), &[]) {
             Ok(()) => assert_eq!(sides(&device, &target), (RED, RED), "{backend:?}: count, stride 32"),
-            Err(Error::Unsupported(_)) => assert_eq!(backend, BackendKind::Wgpu, "only wgpu wants packed arguments"),
             Err(e) => panic!("{backend:?}: {e}"),
         }
 

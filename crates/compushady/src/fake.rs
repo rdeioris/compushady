@@ -598,6 +598,7 @@ impl DeviceImpl for FakeDevice {
     fn capabilities(&self) -> Capabilities {
         let log = self.log.lock().unwrap();
         Capabilities {
+            compute: true,
             rasterizer: !log.no_rasterizer,
             bindless: true,
             raytracing: !log.no_raytracing,

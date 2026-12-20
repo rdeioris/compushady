@@ -86,9 +86,7 @@ fn run(app: &mut App, device: &Device) {
         frame(device, swapchain, &t, i);
     }
     println!("{backend:?}: {FRAMES} frames over {} images ({reused} acquires gave a texture seen before)", seen.len());
-    if backend != BackendKind::Wgpu {
-        assert!(seen.len() <= 8 && reused >= FRAMES - seen.len(), "{backend:?}: {} textures for {FRAMES} frames", seen.len());
-    }
+    assert!(seen.len() <= 8 && reused >= FRAMES - seen.len(), "{backend:?}: {} textures for {FRAMES} frames", seen.len());
     // The old present still works next to it.
     let picture = device.create_texture(TextureDesc::d2(16, 16, Format::B8G8R8A8_UNORM)).unwrap();
     app.window(id).unwrap().present(&picture, 0, 0).unwrap();

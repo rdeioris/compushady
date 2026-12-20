@@ -512,7 +512,7 @@ pub struct CompushadyDeviceInfo {
     pub luid: [u8; 8],
 }
 
-/// Enumerate the devices of `backend` ("vulkan", "d3d12", "metal", "wgpu").
+/// Enumerate the devices of `backend` ("vulkan", "d3d12", "metal").
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_list_create(backend: *const c_char, debug: u32, list: *mut *mut CompushadyDeviceList) -> i32 {
     guard(|| {
@@ -602,8 +602,8 @@ pub unsafe extern "C" fn compushady_device_backend(device: *const CompushadyDevi
         Some(BackendKind::Vulkan) => c"vulkan".as_ptr(),
         Some(BackendKind::D3D12) => c"d3d12".as_ptr(),
         Some(BackendKind::Metal) => c"metal".as_ptr(),
-        Some(BackendKind::Wgpu) => c"wgpu".as_ptr(),
         Some(BackendKind::WebGpu) => c"webgpu".as_ptr(),
+        Some(BackendKind::WebGl2) => c"webgl2".as_ptr(),
         None => c"".as_ptr(),
     }
 }
@@ -742,7 +742,7 @@ pub unsafe extern "C" fn compushady_device_has_dynamic_constant_buffers(device: 
 }
 
 /// Indirect draws take a `count` buffer (`Capabilities::draw_indirect_count`): D3D12, Vulkan
-/// with `VK_KHR_draw_indirect_count`, wgpu over those two. Without it a non-NULL `count` is
+/// with `VK_KHR_draw_indirect_count`. Without it a non-NULL `count` is
 /// `COMPUSHADY_ERROR_UNSUPPORTED`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_has_draw_indirect_count(device: *const CompushadyDevice) -> u32 {
@@ -845,7 +845,7 @@ unsafe fn texture_desc(desc: *const CompushadyTextureDesc) -> Result<cs::Texture
 
 /// Writes `device` as a `NativeDevice` (104 bytes on 64-bit: version, backend, handles[8],
 /// features, queue_lock{ctx, lock, unlock}) for another copy of compushady in the process. The
-/// device must outlive every device adopted from it. UNSUPPORTED on wgpu.
+/// device must outlive every device adopted from it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_export_native(device: *const CompushadyDevice, native: *mut cs::NativeDevice) -> i32 {
     guard(|| {
@@ -7126,7 +7126,7 @@ void main()
     /// queue and copied by main lists (`compushady_device_submit` routes them) into slot `i` of a
     /// readback buffer, 32 times back to back with no host wait, then `compushady_device_wait_idle`:
     /// slot `i` holds `i + 1`. Then a recorded compute list, `compushady_queue_wait`, the
-    /// refusals, and the capability accessors. Aliased queues (wgpu) pass the same way.
+    /// refusals, and the capability accessors. Aliased queues pass the same way.
     #[test]
     fn compute_queue_writes_main_reads_from_c() {
         const N: u32 = 32;
@@ -7286,7 +7286,7 @@ void raygen()
     // Bindless gaps (spec docs/superpowers/specs/2026-11-28-bindless-gaps-design.md §7, plan Task 11).
 
     /// A device of each tested backend, as a C handle, each created once the one before is
-    /// dropped (wgpu's D3D12 device with the debug layer would remove a D3D12 device alive then).
+    /// dropped.
     fn c_devices() -> impl Iterator<Item = CompushadyDevice> {
         test_backends().into_iter().filter_map(|b| cs::Device::best(b).ok()).map(CompushadyDevice)
     }

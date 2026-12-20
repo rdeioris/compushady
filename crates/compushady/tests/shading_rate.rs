@@ -68,7 +68,7 @@ fn capabilities_and_limits_agree() {
         println!("{backend:?} ({}): {limits:?}", device.info().name);
         assert_eq!(caps.shading_rate, limits.is_some(), "{backend:?}");
         assert_eq!(caps.shading_rate_image, limits.is_some_and(|l| l.image), "{backend:?}");
-        if matches!(backend, BackendKind::Metal | BackendKind::Wgpu) {
+        if backend == BackendKind::Metal {
             assert!(limits.is_none(), "{backend:?}");
         }
         let Some(limits) = limits else {

@@ -231,12 +231,7 @@ fn packed_push_constants_and_missing_resources() {
             let compute = device.create_compute(&shader, ComputeDesc { cbv: &[&params], srv: &[&input], uav: &[&output, &extra], push_size: push.size, ..Default::default() }).expect(&what);
             compute.dispatch(1, 1, 1, &bytes).expect(&what);
             // input * 3 + 7 + 100 + (2 + 4)
-            // wgpu reads 0 for `offset.y` and `weights[1].y` whatever the layout says (HLSL and
-            // WGSL alike): its values are not compared.
-            let compared = device.backend() != BackendKind::Wgpu;
-            if compared {
-                assert_eq!(read(&device, &output), [116, 119, 122, 125], "{what}");
-            }
+            assert_eq!(read(&device, &output), [116, 119, 122, 125], "{what}");
             assert_eq!(read(&device, &extra), [0, 1, 2, 3], "{what}");
 
             // Fewer resources than the shader reads: as source, and as the device's blob.
@@ -260,9 +255,7 @@ fn packed_push_constants_and_missing_resources() {
             // The blob with everything still works.
             let compute = device.create_compute(&*blob, ComputeDesc { cbv: &[&params], srv: &[&input], uav: &[&output, &extra], push_size: push.size, ..Default::default() }).expect(&what);
             compute.dispatch(1, 1, 1, &bytes).expect(&what);
-            if compared {
-                assert_eq!(read(&device, &output), [116, 119, 122, 125], "{what} (blob)");
-            }
+            assert_eq!(read(&device, &output), [116, 119, 122, 125], "{what} (blob)");
         }
     }
 }

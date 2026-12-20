@@ -15,9 +15,8 @@ homepage = "https://github.com/rdeioris/compushady"
 
 [workspace.dependencies]
 compushady = { path = "crates/compushady", version = "1.0.0-alpha.3", default-features = false }
-# Same majors as shadewire, so naga modules and wgpu types are shared.
-naga = { version = "30", features = ["wgsl-in", "glsl-in", "spv-in", "spv-out", "hlsl-out", "msl-out", "wgsl-out"] }
-wgpu = { version = "30", default-features = false }
+# Same major as shadewire, so naga modules are shared.
+naga = { version = "30", features = ["wgsl-in", "glsl-in", "spv-in", "spv-out", "hlsl-out", "msl-out", "wgsl-out", "glsl-out"] }
 ash = "0.38"
 ash-window = "0.13"
 raw-window-handle = "0.6"

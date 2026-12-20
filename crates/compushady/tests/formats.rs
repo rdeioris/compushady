@@ -533,8 +533,7 @@ fn refused_plane_copy_keeps_the_list() {
 }
 
 /// A compressed texture of partial blocks at mip 0 (ETC2 and ASTC have no size rule in the core):
-/// wgpu refuses it (wgpu-core would, and browsers would make an invalid texture); the native
-/// backends may accept it.
+/// the backends may accept or refuse it, cleanly.
 #[test]
 fn partial_block_compressed_texture() {
     for device in devices() {
@@ -545,17 +544,14 @@ fn partial_block_compressed_texture() {
             continue;
         };
         match device.create_texture(TextureDesc::d2(6, 6, format)) {
-            Err(Error::Unsupported(_)) => {}
-            Ok(_) if b != BackendKind::Wgpu => {}
-            Ok(_) => panic!("{b:?}: a 6x6 {format:?} texture was accepted"),
+            Err(Error::Unsupported(_)) | Ok(_) => {}
             Err(e) => panic!("{b:?}: {format:?}: {e}"),
         }
         clean(&device);
     }
 }
 
-/// Uploads into each plane of D32_FLOAT_S8X24_UINT, read back. wgpu refuses the depth plane
-/// (WebGPU only copies Depth32Float into buffers) before tracking.
+/// Uploads into each plane of D32_FLOAT_S8X24_UINT, read back.
 #[test]
 fn depth_stencil_plane_uploads() {
     for device in devices() {
@@ -575,7 +571,6 @@ fn depth_stencil_plane_uploads() {
         up.upload2d(&depth, l.row_pitch, l.blocks_wide, l.blocks_high, l.block_size).unwrap();
         match up.copy_to(&t, &CopyRegion { dst_plane: Plane::Depth, ..Default::default() }) {
             Ok(()) => {
-                assert_ne!(b, BackendKind::Wgpu, "wgpu must refuse the depth-plane upload");
                 assert_eq!(download(&device, &t, 0, Plane::Depth), depth, "{b:?}: depth plane");
             }
             Err(Error::Unsupported(m)) => println!("skipped: {b:?}: {m}"),

@@ -4,7 +4,7 @@ use compushady::shaders::{CompileOptions, IncludeDir, IncludeMap, Optimization, 
 use compushady::*;
 
 fn devices() -> Vec<Device> {
-    // COMPUSHADY_TEST_BACKEND=vulkan|d3d12|metal|wgpu restricts the tests to one backend.
+    // COMPUSHADY_TEST_BACKEND=vulkan|d3d12|metal restricts the tests to one backend.
     let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
     let debug = std::env::var("COMPUSHADY_TEST_DEBUG").is_ok_and(|v| v == "1");
     BackendKind::available()
@@ -655,10 +655,6 @@ fn debug_info_pipelines() {
         return;
     }
     for device in devices() {
-        if device.backend() == BackendKind::Wgpu {
-            println!("skipped: {:?} (naga's SPIR-V front end does not take SPIR-V debug info)", device.backend());
-            continue;
-        }
         let shader = shaders::hlsl_with(VALUE_SHADER, "main", "cs_6_0", CompileOptions::default().define("VALUE", "7").debug_info().spirv_env(SpirvEnv::Vulkan1_2));
         assert_eq!(run(&device, &shader, &[], 4)[0], 7, "{:?}", device.backend());
         clean(&device);
@@ -745,11 +741,6 @@ fn sixteen_bit_stage_io() {
                 assert!(m.contains("storageInputOutput16"), "{m}");
                 println!("skipped: {:?} has no storageInputOutput16 ({m})", device.backend());
                 clean(&device);
-                continue;
-            }
-            // naga's SPIR-V front end has no 16-bit stage IO (a known limit of wgpu).
-            Err(Error::Value(m)) if device.backend() == BackendKind::Wgpu && m.contains("StorageInputOutput16") => {
-                println!("skipped: {:?} ({m})", device.backend());
                 continue;
             }
             r => r.unwrap_or_else(|e| panic!("{:?}: {e}", device.backend())),

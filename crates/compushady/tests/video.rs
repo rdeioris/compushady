@@ -5,7 +5,7 @@
 use compushady::*;
 
 /// The devices to try, with the video queue requested (Vulkan opens it only on request), one
-/// at a time: on NVIDIA (610) a D3D12 device loses video encode once wgpu's D3D12 device for
+/// at a time: on NVIDIA (610) a D3D12 device loses video encode once another D3D12 device for
 /// the same adapter is created after it.
 fn video_devices() -> impl Iterator<Item = Device> {
     let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));

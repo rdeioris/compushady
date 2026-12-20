@@ -26,12 +26,12 @@ mod edid;
 pub mod metal;
 #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
 pub mod vulkan;
-#[cfg(any(feature = "wgpu", all(feature = "webgpu", target_arch = "wasm32")))]
+#[cfg(all(any(feature = "webgpu", feature = "webgl2"), target_arch = "wasm32"))]
 pub(crate) mod web_shaders;
+#[cfg(all(feature = "webgl2", target_arch = "wasm32"))]
+pub mod webgl2;
 #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
 pub mod webgpu;
-#[cfg(feature = "wgpu")]
-pub mod wgpu;
 
 /// Caps for the formats of earlier releases, as every backend handled them before step 3:
 /// a backend that does not query the device yet returns this. New formats get nothing.
@@ -50,9 +50,10 @@ pub enum BackendKind {
     Vulkan,
     D3D12,
     Metal,
-    Wgpu,
-    /// The browser's WebGPU (wasm32 only), without wgpu.
+    /// The browser's WebGPU (wasm32 only).
     WebGpu,
+    /// The browser's WebGL2 (wasm32 only): rasterizer, no compute.
+    WebGl2,
 }
 
 impl BackendKind {
@@ -61,8 +62,8 @@ impl BackendKind {
             BackendKind::Vulkan => "vulkan",
             BackendKind::D3D12 => "d3d12",
             BackendKind::Metal => "metal",
-            BackendKind::Wgpu => "wgpu",
             BackendKind::WebGpu => "webgpu",
+            BackendKind::WebGl2 => "webgl2",
         }
     }
 
@@ -71,8 +72,8 @@ impl BackendKind {
             "vulkan" => Some(Self::Vulkan),
             "d3d12" => Some(Self::D3D12),
             "metal" => Some(Self::Metal),
-            "wgpu" => Some(Self::Wgpu),
             "webgpu" => Some(Self::WebGpu),
+            "webgl2" => Some(Self::WebGl2),
             _ => None,
         }
     }
@@ -89,8 +90,8 @@ impl BackendKind {
         v.push(BackendKind::Vulkan);
         #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
         v.push(BackendKind::WebGpu);
-        #[cfg(feature = "wgpu")]
-        v.push(BackendKind::Wgpu);
+        #[cfg(all(feature = "webgl2", target_arch = "wasm32"))]
+        v.push(BackendKind::WebGl2);
         v
     }
 
@@ -107,13 +108,13 @@ impl BackendKind {
     pub fn platform_default() -> BackendKind {
         let available = Self::available();
         let preferred: &[BackendKind] = if cfg!(target_arch = "wasm32") {
-            &[BackendKind::WebGpu, BackendKind::Wgpu]
+            &[BackendKind::WebGpu, BackendKind::WebGl2]
         } else if cfg!(target_os = "windows") {
-            &[BackendKind::D3D12, BackendKind::Vulkan, BackendKind::Wgpu]
+            &[BackendKind::D3D12, BackendKind::Vulkan]
         } else if cfg!(target_vendor = "apple") {
-            &[BackendKind::Metal, BackendKind::Vulkan, BackendKind::Wgpu]
+            &[BackendKind::Metal, BackendKind::Vulkan]
         } else {
-            &[BackendKind::Vulkan, BackendKind::Wgpu]
+            &[BackendKind::Vulkan]
         };
         preferred.iter().copied().find(|b| available.contains(b)).unwrap_or(available[0])
     }
@@ -160,10 +161,10 @@ pub enum CrossQueue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdapterSelector {
     /// The adapter of this LUID ([`crate::DeviceInfo::luid`]): DXGI's `AdapterLuid`, Vulkan's
-    /// `deviceLUID`, Metal's `registryID` (little-endian), wgpu's over D3D12 and Vulkan.
+    /// `deviceLUID`, Metal's `registryID` (little-endian).
     Luid([u8; 8]),
     /// The adapter at this position of the API's own enumeration (`EnumAdapters1`,
-    /// `vkEnumeratePhysicalDevices`, `MTLCopyAllDevices`, wgpu's adapters): `discover`'s order
+    /// `vkEnumeratePhysicalDevices`, `MTLCopyAllDevices`): `discover`'s order
     /// where every adapter qualifies.
     Index(u32),
 }
@@ -188,7 +189,7 @@ pub struct BackendOptions {
     /// Keep what the driver compiles for each pipeline on disk between runs: a
     /// `VkPipelineCache` on Vulkan, an `ID3D12PipelineLibrary` on D3D12 (compute and graphics
     /// pipelines; ray tracing pipelines are state objects, which it cannot hold). Metal and
-    /// wgpu devices ignore it. The file is read when the device opens and written when it is
+    /// WebGPU devices ignore it. The file is read when the device opens and written when it is
     /// dropped, in `pipelines/` of the shader cache's directory ([`crate::shaders::cache`]):
     /// nothing is kept while that cache is off. One file per adapter, device and driver
     /// version; a file the driver does not take is ignored and replaced. Off by default;
@@ -196,8 +197,7 @@ pub struct BackendOptions {
     pub pipeline_cache: bool,
     /// Open this adapter only (`None`: every adapter). The others are not touched: D3D12 looks
     /// the adapter up (`EnumAdapterByLuid`) without probing the rest, Vulkan picks the physical
-    /// device before anything else is asked of it, Metal matches the `registryID`. wgpu still
-    /// enumerates every adapter (it has no lookup) and keeps the one asked for.
+    /// device before anything else is asked of it, Metal matches the `registryID`. WebGPU has one adapter and ignores it.
     pub adapter: Option<AdapterSelector>,
 }
 
@@ -249,7 +249,7 @@ pub trait DeviceImpl: Send + Sync {
         false
     }
     fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Arc<dyn HeapImpl>>;
-    /// Refuse a plane copy the backend cannot do (wgpu: the depth plane of D32S8 into a
+    /// Refuse a plane copy the backend cannot do (WebGPU: the depth plane of D32S8 into a
     /// texture; Metal: a depth or stencil plane between textures). `into_texture`: the plane is
     /// the copy's destination. `texture_to_texture`: both sides of the copy are textures.
     fn check_plane_copy(&self, _format: Format, _plane: Plane, _into_texture: bool, _texture_to_texture: bool) -> Result<()> {
@@ -383,7 +383,7 @@ pub trait DeviceImpl: Send + Sync {
     /// and its settle tail run inside it (spec 2026-12-08-native-adopt, ruling R3), so the
     /// other copy cannot submit between them. Only those two submits, on `q`, may run inside:
     /// no other queue's submission (the transition list goes before), and no device-lost
-    /// report (`Lost::observe` runs after). `None`: nothing to hold (wgpu).
+    /// report (`Lost::observe` runs after). `None`: nothing to hold (WebGPU).
     fn hold_queue(&self, q: QueueIndex) -> Option<Box<dyn QueueHold + '_>> {
         let _ = q;
         None
@@ -524,7 +524,7 @@ pub trait DeviceImpl: Send + Sync {
         Err(crate::Error::Unsupported(format!("debug_cross_queue_hazard on the {} backend", self.backend().name())))
     }
     /// Why the device is lost, if a cheap query can tell (readbacks ask it): D3D12's removed
-    /// reason, a failing Vulkan timeline query, wgpu's lost callback.
+    /// reason, a failing Vulkan timeline query, WebGPU's lost promise.
     fn lost_reason(&self) -> Option<String> {
         None
     }
@@ -546,7 +546,7 @@ pub trait DeviceImpl: Send + Sync {
         "none"
     }
     /// The fence value physical queue `queue` has completed (spec 2026-12-02-async-queues
-    /// §4.1), for "known complete". Backends without fence values (wgpu) return 0: their
+    /// §4.1), for "known complete". Backends without fence values (WebGPU) return 0: their
     /// fences have no `point`.
     fn completed(&self, _queue: QueueIndex) -> u64 {
         0
@@ -1124,7 +1124,7 @@ pub trait SwapchainImpl: Send + Sync {
         false
     }
     /// The window's size changed to `width` x `height`: where the surface reports no size of
-    /// its own (Vulkan on Wayland, Metal, wgpu outside Windows), the images take this one. Elsewhere the images follow the
+    /// its own (Vulkan on Wayland, Metal), the images take this one. Elsewhere the images follow the
     /// window by themselves.
     fn set_size(&self, _width: u32, _height: u32) {}
     /// The image to draw the next frame into, in the state `present_acquired` leaves images in
@@ -1316,7 +1316,7 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn view(&self, _this: &Arc<dyn ResourceImpl>, _v: &crate::view::ResolvedView) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported("views on this backend".into()))
     }
-    /// Alignment of texture rows in buffers (copies): 256 on D3D12 and wgpu, 1 elsewhere.
+    /// Alignment of texture rows in buffers (copies): 256 on D3D12 and WebGPU, 1 elsewhere.
     fn row_alignment(&self) -> u32 {
         1
     }
@@ -1569,7 +1569,7 @@ pub trait FenceImpl: Send + Sync {
         false
     }
     /// The physical queue and fence value this fence waits for (spec 2026-12-02-async-queues
-    /// §4.1); `None` for work already complete and for backends without fence values (wgpu).
+    /// §4.1); `None` for work already complete and for backends without fence values (WebGPU).
     fn point(&self) -> Option<(QueueIndex, u64)> {
         None
     }
@@ -1659,7 +1659,7 @@ thread_local! {
 
 /// Held while talking to drivers in ways they do not tolerate from several threads at once
 /// (NVIDIA's Vulkan driver crashes in vkGetPhysicalDeviceProperties2 & co. called
-/// concurrently): device discovery, logical device creation and destruction, wgpu setup. NVIDIA
+/// concurrently): device discovery, logical device creation and destruction. NVIDIA
 /// also deadlocks creating a Vulkan device while another thread destroys a D3D12 device (their
 /// drivers share locks taken in opposite orders), and while another thread makes a D3D12 device's
 /// first ray tracing call (made at device creation for that reason). Reentrant per thread.
@@ -1679,14 +1679,14 @@ thread_local! {
 
 /// Take the driver lock in a `Drop::drop` and keep it while the struct's fields are dropped:
 /// the struct's last field must be a [`DriverRelease`], which releases it.
-#[cfg_attr(not(any(all(feature = "d3d12", windows), feature = "wgpu")), allow(dead_code))]
+#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
 pub(crate) fn driver_lock_for_fields() {
     let guard = driver_lock();
     DRIVER_STASH.with(|s| s.borrow_mut().push(guard));
 }
 
 /// Last field of a struct whose `Drop` calls [`driver_lock_for_fields`].
-#[cfg_attr(not(any(all(feature = "d3d12", windows), feature = "wgpu")), allow(dead_code))]
+#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct DriverRelease;
 
@@ -1727,7 +1727,7 @@ pub(crate) unsafe fn adopt(native: &crate::NativeDevice) -> Result<Arc<dyn Devic
 pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     // Device enumeration is serialized: NVIDIA's Vulkan driver (with the validation layer) can
     // crash in vkGetPhysicalDeviceProperties2 when two threads enumerate the same instance at
-    // once (seen through wgpu's adapter enumeration). It runs once per program: no cost.
+    // once. It runs once per program: no cost.
     let _serialized = driver_lock();
     let _ = options;
     match kind {
@@ -1737,10 +1737,10 @@ pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dy
         BackendKind::D3D12 => d3d12::discover(options),
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         BackendKind::Metal => metal::discover(options),
-        #[cfg(feature = "wgpu")]
-        BackendKind::Wgpu => self::wgpu::discover(options),
         #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
         BackendKind::WebGpu => self::webgpu::discover(options),
+        #[cfg(all(feature = "webgl2", target_arch = "wasm32"))]
+        BackendKind::WebGl2 => self::webgl2::discover(options),
         other => Err(crate::Error::UnknownBackend(format!("{} (not compiled in this build)", other.name()))),
     }
 }

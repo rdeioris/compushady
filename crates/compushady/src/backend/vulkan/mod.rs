@@ -3286,6 +3286,7 @@ impl DeviceImpl for VulkanDevice {
     fn capabilities(&self) -> Capabilities {
         let l = self.logical().ok();
         Capabilities {
+            compute: true,
             heaps: true,
             sparse: l.as_ref().is_some_and(|l| l.features.sparse_binding != 0 && l.queue_sparse),
             bindless: l.as_ref().is_some_and(|l| l.bindless),

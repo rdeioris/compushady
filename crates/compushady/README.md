@@ -24,8 +24,9 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 ## Features
 
 * **Five backends:** `d3d12` (Windows), `vulkan` (Windows, Linux, Android, and macOS through
-  MoltenVK), `metal` (macOS, iOS), `webgpu` (wasm32: the browser's WebGPU through `navigator.gpu`,
-  feature `webgpu`) and `wgpu` (everywhere wgpu runs, including WebGPU in browsers).
+  MoltenVK), `metal` (macOS, iOS), `webgpu` (wasm32: the browser's WebGPU through
+  `navigator.gpu`, feature `webgpu`) and `webgl2` (wasm32: the browser's WebGL2, feature
+  `webgl2`; a rasterizer without compute, see the main README's "WebGL2 limits").
 * **Shaders in HLSL, WGSL or GLSL**, compiled for the device you run on: DXIL, SPIR-V, MSL or WGSL.
   You can also pass precompiled SPIR-V or MSL.
 * **Resources:** buffers (raw, structured and typed), 1D/2D/3D textures with array slices and
@@ -50,32 +51,32 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 
 ### Backend support
 
-| Feature | d3d12 | vulkan | metal | wgpu |
-|---|---|---|---|---|
-| Compute, textures, samplers, swapchain | ✅ | ✅ | ✅ | ✅ |
-| Typed buffers (`Buffer<float4>`) | ✅ | ✅ | ✅ | ✅ (emulated) |
-| Heaps | ✅ | ✅ | ✅ | ❌ |
-| Sparse (tiled) resources | ✅ | ✅ | ❌ | ❌ |
-| Push constants | ✅ | ✅ | ✅ | ✅ (if the adapter has them; not in browsers) |
-| Rasterizer, indirect draws and dispatches | ✅ | ✅ | ✅ | ✅ |
-| Multisampling (MSAA) with resolve | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (4 samples) |
-| GPU draw counts | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ | ✅ over Vulkan and DX12 (packed arguments); not in browsers |
-| Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) | ❌ |
-| [Variable rate shading](#variable-rate-shading) | ✅ (tier 1; images on tier 2) | ✅ (`VK_KHR_fragment_shading_rate`) | ❌ | ❌ |
-| Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
-| [Shader Execution Reordering](#shader-execution-reordering-on-d3d12) (`shader_execution_reordering`) | ✅ (SM 6.9: the Agility SDK) | ✅ (`VK_EXT_ray_tracing_invocation_reorder`, or the NV one) | ❌ (the call does nothing) | ❌ |
-| Bindless slots | ✅ | ✅ (not MoltenVK) | ✅ | ❌ |
-| `DescriptorHeap` | ✅ | ✅ (not MoltenVK) | ❌ | ❌ |
-| [Declared heap accesses](#declaring-heap-accesses) | ✅ | ✅ | ✅ (bindless slots) | ❌ (no bindless) |
-| [Dynamic constant buffers](#dynamic-constant-buffers), [buffer views](#buffer-views) | ✅ | ✅ | ✅ | ✅ |
-| [TLAS in heaps and bindless slots](#acceleration-structures-in-heaps) | ✅ (with ray tracing) | per device (NVIDIA yes, RADV no) | ❌ | ❌ |
-| 16-bit shader types (`enable_16bit_types`) | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | ✅ | ✅ (`SHADER_F16`) |
-| Reusable command lists | ✅ (native) | ✅ (native) | ✅ (recorded again) | ✅ (recorded again) |
-| [Compute and copy queues](#compute-and-copy-queues) | ✅ | ✅ (timeline semaphores and a second queue) | ✅ | ❌ (aliased to the main queue) |
-| [64-bit atomics](#64-bit-atomics) | ✅ (SM 6.6) | ✅ (`shaderBufferInt64Atomics`; not MoltenVK) | ❌ | ✅ (over D3D12 with DXC, or Vulkan; not in browsers) |
-| KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
-| [Drawing into swapchain images](#drawing-straight-into-the-swapchain-images) (`acquire`) | ✅ | ✅ (timeline semaphores; not KMS) | ✅ | ✅ (a new texture each frame) |
-| Adapter LUID (`luid`) | ✅ | ✅ (where the driver reports one: Windows; Linux drivers rarely) | ✅ (`registryID`, as MoltenVK) | ✅ over D3D12 and Vulkan |
+| Feature | d3d12 | vulkan | metal |
+|---|---|---|---|
+| Compute, textures, samplers, swapchain | ✅ | ✅ | ✅ |
+| Typed buffers (`Buffer<float4>`) | ✅ | ✅ | ✅ |
+| Heaps | ✅ | ✅ | ✅ |
+| Sparse (tiled) resources | ✅ | ✅ | ❌ |
+| Push constants | ✅ | ✅ | ✅ |
+| Rasterizer, indirect draws and dispatches | ✅ | ✅ | ✅ |
+| Multisampling (MSAA) with resolve | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (up to 8 samples) |
+| GPU draw counts | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ |
+| Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) |
+| [Variable rate shading](#variable-rate-shading) | ✅ (tier 1; images on tier 2) | ✅ (`VK_KHR_fragment_shading_rate`) | ❌ |
+| Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) |
+| [Shader Execution Reordering](#shader-execution-reordering-on-d3d12) (`shader_execution_reordering`) | ✅ (SM 6.9: the Agility SDK) | ✅ (`VK_EXT_ray_tracing_invocation_reorder`, or the NV one) | ❌ (the call does nothing) |
+| Bindless slots | ✅ | ✅ (not MoltenVK) | ✅ |
+| `DescriptorHeap` | ✅ | ✅ (not MoltenVK) | ❌ |
+| [Declared heap accesses](#declaring-heap-accesses) | ✅ | ✅ | ✅ (bindless slots) |
+| [Dynamic constant buffers](#dynamic-constant-buffers), [buffer views](#buffer-views) | ✅ | ✅ | ✅ |
+| [TLAS in heaps and bindless slots](#acceleration-structures-in-heaps) | ✅ (with ray tracing) | per device (NVIDIA yes, RADV no) | ❌ |
+| 16-bit shader types (`enable_16bit_types`) | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | ✅ |
+| Reusable command lists | ✅ (native) | ✅ (native) | ✅ (recorded again) |
+| [Compute and copy queues](#compute-and-copy-queues) | ✅ | ✅ (timeline semaphores and a second queue) | ✅ |
+| [64-bit atomics](#64-bit-atomics) | ✅ (SM 6.6) | ✅ (`shaderBufferInt64Atomics`; not MoltenVK) | ❌ |
+| KMS presentation | ❌ | ✅ (Linux) | ❌ |
+| [Drawing into swapchain images](#drawing-straight-into-the-swapchain-images) (`acquire`) | ✅ | ✅ (timeline semaphores; not KMS) | ✅ |
+| Adapter LUID (`luid`) | ✅ | ✅ (where the driver reports one: Windows; Linux drivers rarely) | ✅ (`registryID`, as MoltenVK) |
 
 When a device lacks a feature, you get an `Error` that names the missing feature.
 `Device::capabilities()` lets you check before you start.
@@ -125,7 +126,7 @@ Memory is either GPU-only (`HeapType::Default`, the default), CPU-writable (`Hea
 or CPU-readable (`HeapType::Readback`). You move data between them with `copy_to`.
 
 `Resource::map` gives the address of an Upload or Readback buffer's own memory (a `Mapped`, which
-keeps the buffer alive): no copy in either direction, on every backend but wgpu. `upload` and
+keeps the buffer alive): no copy in either direction, on every native backend. `upload` and
 `readback` copy:
 
 ```rust,no_run
@@ -138,7 +139,7 @@ fn main() -> Result<()> {
     let texture = device.create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM))?;
     let staging = device.create_buffer(BufferDesc { size: texture.size(), heap_type: HeapType::Upload, ..Default::default() })?;
 
-    // Texture rows can be padded (256 bytes on D3D12 and wgpu): upload2d lays the tightly packed
+    // Texture rows can be padded (256 bytes on D3D12 and WebGPU): upload2d lays the tightly packed
     // pixels out with the texture's row pitch.
     let pixels = [255u8, 0, 0, 255].repeat(8 * 8);
     staging.upload2d(&pixels, texture.row_pitch(), 8, 8, 4)?;
@@ -218,7 +219,8 @@ but any multisampled texture binds as an SRV and is read sample by sample (`Text
 `Load(pixel, sample)`). A pixel shader that takes `SV_SampleIndex` runs once per sample. A
 multisampled texture has one mip, no views and no UAV, and is never sparse, shared or placed
 in a heap. It has one slice, except on D3D12 and Vulkan, where it can have several: the targets
-of a multisampled multiview pass, resolved slice by slice into a texture of as many. wgpu and WebGPU multisample at 4 only.
+of a multisampled multiview pass, resolved slice by slice into a texture of as many. WebGPU
+multisamples at 4 only.
 
 ## Presenting to a window
 
@@ -272,19 +274,18 @@ loop {
   submits an empty batch that waits for the acquire semaphore (the queue's next lists wait for
   it through the queue's timeline semaphore), and `present_acquired` an empty batch that signals
   the semaphore the present waits for. Metal: `present_acquired` commits a command buffer that
-  only presents the drawable. wgpu: `get_current_texture` and `present`.
+  only presents the drawable.
 - Main queue lists only. The image's contents are undefined when it is acquired: clear it or
   write all of it.
 - Each image is one `Texture` while the images last: `Texture::same` is true between the
   textures of two acquires of the same image, so bindings and pipelines made for it can be kept.
-  Not on wgpu, which gives a new texture each frame.
 - Resizing: `out_of_date` turns true when the window's size changed. Drop the textures of the
   old images (and what was made for them) and acquire again: the images are rebuilt at the new
   size once nothing holds the old ones (on D3D12 `ResizeBuffers` needs every reference gone;
   until then the old buffers stay, stretched). A texture of an image from before a resize must
   not be used once a later acquire gave textures of the new size.
 - Usage: render target and copy destination everywhere; copy source and shader reads on D3D12,
-  and on Vulkan, Metal and wgpu where the surface and format allow them; UAV where the backend
+  and on Vulkan and Metal where the surface and format allow them; UAV where the backend
   allows storage on the format (Vulkan surfaces that list `STORAGE`; never D3D12 swapchains).
 - Not on KMS swapchains (`Unsupported`: use `present`), nor on Vulkan devices without
   timeline semaphores.
@@ -389,14 +390,12 @@ device.submit(list)?.wait()?;
 # }
 ```
 
-* **Counts.** `Capabilities::draw_indirect_count` is true on D3D12, on Vulkan with
-  `VK_KHR_draw_indirect_count` (core in 1.2), and on wgpu when the adapter has
-  `MULTI_DRAW_INDIRECT_COUNT` (over Vulkan and DX12). Metal has no call that takes a count, and
+* **Counts.** `Capabilities::draw_indirect_count` is true on D3D12 and on Vulkan with
+  `VK_KHR_draw_indirect_count` (core in 1.2). Metal has no call that takes a count, and
   browsers have none either. Without it a draw with a count is `Error::Unsupported`. A count
-  above `draw_count` draws `draw_count`. wgpu's counted draws read packed records: with a count,
-  a stride other than the record's size is `Error::Unsupported` there.
+  above `draw_count` draws `draw_count`.
 * **Multi-draws** without a count work everywhere: where the API has no multi-draw (Metal,
-  WebGPU, Vulkan without `multiDrawIndirect`, wgpu with a stride) the backend issues one indirect
+  WebGPU, Vulkan without `multiDrawIndirect`) the backend issues one indirect
   draw per record. A record with a vertex or instance count of 0 draws nothing.
 * **Buffers.** Arguments and counts live in buffers, not in buffer views or textures (and
   dispatch arguments not in Readback buffers), and the whole range
@@ -421,7 +420,7 @@ indirect draw.
 
 A draw can run its pixel shader once per block of pixels instead of once per pixel
 (`Capabilities::shading_rate`: D3D12 and Vulkan with `VK_KHR_fragment_shading_rate`; false on
-Metal and wgpu). `Device::shading_rate_limits` says which `ShadingRate`s the device has (1x1,
+Metal). `Device::shading_rate_limits` says which `ShadingRate`s the device has (1x1,
 2x1 and 2x2 always; 1x2, 2x4, 4x2 and 4x4 where available), whether shading rate images are
 supported (`Capabilities::shading_rate_image`) and their tile size.
 
@@ -469,9 +468,8 @@ edges.
 ## Multiview
 
 One draw can render to several views at once (`Capabilities::max_views`: 4 on D3D12 with view
-instancing, the device's `maxMultiviewViewCount` on Vulkan, up to 8 on
-Metal through vertex amplification, the adapter's count on wgpu, where a fragment shader
-cannot read the view index over Vulkan): the two eyes of a headset, the cascades of a shadow map. The targets of the render
+instancing, the device's `maxMultiviewViewCount` on Vulkan, up to 8 on Metal through vertex
+amplification): the two eyes of a headset, the cascades of a shadow map. The targets of the render
 pass are 2D arrays (or views of several slices of one) with one slice per view, the pipeline
 has that many `RasterizerDesc::views`, and the shaders read the view as `SV_ViewID` (HLSL
 profiles 6.1 and up; `@builtin(view_index)` in WGSL). View `i` goes to slice `i`.
@@ -532,8 +530,8 @@ list once, like any list.
 * the offset of indirect arguments;
 * dynamic constant-buffer offsets and heap access declarations;
 * the resources a pipeline is bound to: a rebind after `finish` does not reach the recorded list;
-* which timestamp slots a `resolve_timestamps` treats as written. On Metal and wgpu, which record
-  the list again at each submission (below), this is decided again at each submission.
+* which timestamp slots a `resolve_timestamps` treats as written. On Metal, which records the
+  list again at each submission (below), this is decided again at each submission.
 
 **Read when the GPU runs the command**, so this is where per-submission data lives: the contents
 of buffers and textures (indirect arguments included), of `DescriptorHeap`s and bindless slots,
@@ -598,7 +596,7 @@ for n in 0u64.. {
   `build_tlas_from` and is submitted after another `write` to the same instances is refused
   (`Error::Value`). Recorded lists see the current instances everywhere. Portable code writes the
   instances before recording a one-shot list that reads them.
-* `build_tlas_from` works in one-shot lists too. wgpu has no ray tracing (`Unsupported`).
+* `build_tlas_from` works in one-shot lists too.
 
 **How each backend resubmits.**
 * **D3D12** executes the recorded native lists again, behind a small prefix of barriers. A list
@@ -609,7 +607,7 @@ for n in 0u64.. {
   same results, at the CPU cost of recording.
 * **Vulkan** executes the recorded command buffer again (begun with `SIMULTANEOUS_USE`, which
   measured no GPU cost), behind a prefix of barriers when one is needed.
-* **Metal and wgpu** command buffers can be committed only once, so every submission records the
+* **Metal** command buffers can be committed only once, so every submission records the
   list again from a log of its operations. The saving there is the application's own recording,
   not the backend's.
 * A list with BLAS or TLAS builds uses the same scratch memory at every execution, so every
@@ -638,7 +636,6 @@ the wait, median of 1,000 frames, over two or three runs:
 | RX 6650 XT, Vulkan (RADV, Linux) | 0.08–0.11 ms | 0.037 ms | 0.010 ms | 35–47% |
 | M2 Pro, Vulkan (MoltenVK; no ray tracing, no timestamps) | 0.021–0.023 ms | 0.017 ms | | 76–81% |
 | M2 Pro, Metal | 0.059–0.068 ms | 0.062–0.064 ms | 0.003 ms | 91–109% (recorded again) |
-| wgpu (D3D12, Vulkan, Metal; no ray tracing) | 0.044–0.19 ms | the same | | 97–100% (recorded again) |
 
 These were measured with `--spin`, which waits for each frame by polling its fence. With a
 blocking wait the Windows numbers are the same, but on the Linux and Mac machines the CPU slows
@@ -685,7 +682,7 @@ transforms from the buffer `src` at `offset` into instances `first..first + coun
 * `Error::Value` (the list stays usable) inside a render pass, for objects of another device, a
   source that is a texture, an acceleration structure or a Readback buffer, an unaligned
   `offset`, or a range past `src` or past `max_instances`. `count == 0` records nothing.
-  `Error::Unsupported` without ray tracing (wgpu).
+  `Error::Unsupported` without ray tracing.
 
 **Several ticks per submission.** A recorded list can hold K copies of the tick. `k` is a push
 constant (fixed when recorded), the tick number `base` lives in a buffer on the GPU, and the list
@@ -875,7 +872,7 @@ main queue. `Capabilities::async_compute` and `copy_queue` say whether the queue
 | D3D12 | a COMPUTE queue | a COPY queue | from `CopyQueueTimestampQueriesSupported` |
 | Vulkan | a compute-only family; else a second queue of the main family; else another family with compute | a transfer-only family (not video or optical flow) whose image transfer granularity is 1×1×1; else another queue of the compute or main family; else another family with graphics or compute; else the compute queue | when the copy queue's family isn't transfer-only and has timestamp bits |
 | Metal | another `MTLCommandQueue` | another `MTLCommandQueue` | as `timestamps` |
-| wgpu, WebGPU | aliased | aliased | as `timestamps` |
+| WebGPU | aliased | aliased | as `timestamps` |
 
 Vulkan needs timeline semaphores (Vulkan 1.2) for the extra queues; without them both alias. On
 the machines compushady is tested on, the RTX 3070 gets compute on family 2 and copy on its
@@ -1117,7 +1114,7 @@ A pipeline can read resources without a slot each, in two ways:
   `SamplerDescriptorHeap[i]`, and takes the indices in push constants or buffers.
 
 Both need D3D12, Vulkan (not MoltenVK) or Metal (bindless slots only: Metal has no
-`DescriptorHeap`); wgpu has neither.
+`DescriptorHeap`); WebGPU has neither.
 
 ### Declaring heap accesses
 
@@ -1162,7 +1159,6 @@ device.submit(list)?.wait()?;
 * A recorded list repeats its declarations at every submission.
 * On Metal a declared bindless operation continues the current encoder instead of starting an
   untracked one. Residency is unchanged: every bindless slot's resource is still made resident.
-  On wgpu (no heaps, no bindless) declarations are accepted and change nothing.
 
 **The declaration is a promise.** A resource the operation reaches through the heap without
 declaring it, or declares as read while writing it, is not ordered against the other operations
@@ -1218,15 +1214,14 @@ How the backends do it:
 | D3D12 | a root CBV per stage that reads the slot | the buffer's GPU address plus view offset plus offset |
 | Vulkan | `UNIFORM_BUFFER_DYNAMIC` descriptors in a set of their own, set 1 (compushady moves the shader's bindings there; an update-after-bind bindless set can't hold them) | `pDynamicOffsets` |
 | Metal | the CBV's own buffer index | `setBuffer:offset:atIndex:` |
-| wgpu | `has_dynamic_offset` in group 0 | `set_bind_group` offsets |
+| WebGPU | `hasDynamicOffset` in group 0 | `setBindGroup` offsets |
 
 * D3D12 checks the 64-DWORD root signature budget for every pipeline now, and a pipeline over it
   is `Error::Unsupported("root signature too large ...")` (it used to fail in serialization with
   `Error::Backend`).
 * Vulkan refuses more dynamic slots than `maxDescriptorSetUniformBuffersDynamic` (15 on an RTX
-  3070, 16 on RADV), and wgpu more than `max_dynamic_uniform_buffers_per_pipeline_layout`, with
-  `Error::Unsupported`. On wgpu a dynamic slot the shader doesn't read as a uniform buffer is an
-  `Error::Value`.
+  3070, 16 on RADV), and WebGPU more than `maxDynamicUniformBuffersPerPipelineLayout`, with
+  `Error::Unsupported`.
 * In a bindless pipeline, a dynamic slot read through `ResourceDescriptorHeap[i]` instead of its
   `cbuffer` shows the buffer at its view offset, without the dynamic offset.
 
@@ -1252,7 +1247,7 @@ let view = meshes.buffer_view(&BufferViewDesc { offset: 65536, size: 16384, stri
   for structured views, the texel size for typed views) and of
   `Limits::min_buffer_view_offset_alignment`: 16 on D3D12; on Vulkan the largest of 16 and
   `min{Storage,Uniform,Texel}BufferOffsetAlignment` (64 on an RTX 3070, 16 on RADV); 256 on
-  Metal and wgpu. `size` is whole elements (4 bytes for raw views). An empty view, or a range
+  Metal and WebGPU. `size` is whole elements (4 bytes for raw views). An empty view, or a range
   past the end of the buffer, is an `Error::Value`.
 * Bound as a CBV, a view must start at a multiple of 256 and show at most
   `Limits::max_constant_buffer_range` bytes. That is checked where it is bound as one (a whole
@@ -1269,8 +1264,7 @@ let view = meshes.buffer_view(&BufferViewDesc { offset: 65536, size: 16384, stri
 
 Backends: D3D12 views with `FirstElement` and `NumElements`; Vulkan descriptor ranges (and a
 `VkBufferView` of the range for typed views); Metal the buffer at an offset (typed views are
-texture buffers of the range); wgpu a `BufferBinding` of the range (typed views use the same
-emulation as typed buffers).
+texture buffers of the range).
 
 ### Acceleration structures in heaps
 
@@ -1287,7 +1281,6 @@ The capability is per device:
 | D3D12 | true with ray tracing |
 | Vulkan | true where the device accepts acceleration structures among its mutable descriptor types, update-after-bind (checked with `vkGetDescriptorSetLayoutSupport` at device creation): true on NVIDIA (RTX 3070), false on RADV (Mesa 26) and MoltenVK |
 | Metal | true with ray tracing and tier 2 argument buffers: in bindless pipelines (Metal has no `DescriptorHeap`), the TLAS's table entry is its `gpuResourceID`, and its BLASes are made resident with it |
-| wgpu | false |
 
 ### Metal notes
 
@@ -1369,8 +1362,8 @@ println!("shadows: {} ms", (t[1] - t[0]) as f64 * device.timestamp_period_ns() /
 * `Device::create_timestamps(count)` makes a `TimestampQueries` of `count` slots. Without
   `Capabilities::timestamps` it returns `Error::Unsupported`. D3D12 always has them; Vulkan when
   the queue has valid timestamp bits (not on MoltenVK, whose values are wrong on Apple GPUs: use
-  the metal backend there); Metal on GPUs that sample at stage boundaries (Apple silicon); wgpu
-  when the adapter has timestamps inside encoders (not over Metal, not in browsers).
+  the metal backend there); Metal on GPUs that sample at stage boundaries (Apple silicon); not
+  in browsers.
 * `write_timestamp` records the time when the work recorded before it has finished.
   `resolve_timestamps` writes slots as little-endian `u64` ticks into a Default or Readback
   buffer, at an offset that is a multiple of 8; `timestamp_period_ns()` converts ticks to
@@ -1387,15 +1380,14 @@ println!("shadows: {} ms", (t[1] - t[0]) as f64 * device.timestamp_period_ns() /
   returns `Error::Value` and the list stays usable. The ticks are resolved by a second command
   buffer that starts once the list's own has completed: on Metal a profiled list idles the GPU
   for one CPU round trip after it.
-* wgpu caps a `TimestampQueries` at 4096 slots.
 
 **Labels.** `set_label` names resources, `Compute`, `Rasterizer`, `RayTracer`, `Blas`, `Sampler`,
 `Heap`, `DescriptorHeap`, `CommandList`, `Queue` and `TimestampQueries` for capture tools (PIX,
 RenderDoc, Xcode), validation messages and device-lost reports. `Resource::label()` and
 `Queue::label()` return what was set, on every backend. A queue that aliases the main queue
 shares its label.
-wgpu takes labels only at creation, and Metal pipeline states, samplers and descriptor heaps
-have no settable label, so there the label is only stored.
+Metal pipeline states, samplers and descriptor heaps have no settable label, so there the label
+is only stored.
 
 **Debug groups.** `push_group(name)`, `pop_group()` and `marker(name)` show up in capture tools
 and in Vulkan validation messages (`[groups: frame > shadows]`). Groups nest and must close in the
@@ -1425,7 +1417,6 @@ off by default and cost a few percent of GPU time on group-heavy frames.
 | D3D12 | DRED: the list, groups and operation history, the faulting address and the labels of resources at it. DRED is turned on for the whole process, for devices opened afterwards; a device on an adapter that already has a live device in the process has no DRED |
 | Vulkan | groups from `VK_AMD_buffer_marker` or `VK_NV_device_diagnostic_checkpoints`, and the address and vendor text of `VK_EXT_device_fault`, where the driver has them |
 | Metal | groups from each encoder's execution status (a fault is attributed to the groups open at its encoder's start); no address |
-| wgpu | the list's label only |
 
 D3D12 (DRED), Metal (the failed command buffer) and Vulkan with `VK_AMD_buffer_marker` (the
 earliest submitted list short of its end marker) name the list itself. Elsewhere it is picked
@@ -1462,7 +1453,7 @@ The other front ends have the same features:
 `shaders::hlsl`, `shaders::wgsl` and `shaders::glsl` only describe a shader. Creating a pipeline
 compiles it for the device:
 
-* **HLSL** goes through Microsoft's DXC (DXIL for D3D12, SPIR-V for Vulkan and wgpu, then MSL for
+* **HLSL** goes through Microsoft's DXC (DXIL for D3D12, SPIR-V for Vulkan, then MSL for
   Metal). DXC is a native library loaded at run time, and it is too big to ship inside a crate.
   * The `dxc-download` feature (on by default) fetches it at build time from the compushady
     GitHub releases, with a SHA-256 check, for Windows (x64, arm64), Linux (x86_64, aarch64) and macOS.
@@ -1573,10 +1564,10 @@ pipeline gives `Error::Unsupported`.
 
 `shaders::wgsl_with` takes a `WgslOptions`. Its one field, `loop_bounding`, is naga's loop guard:
 naga gives every loop a counter and an exit test, so a loop that never ends stops instead of
-hanging the GPU. The guard is on by default, as in naga and wgpu, and `wgsl` keeps it. Turn it off
+hanging the GPU. The guard is on by default, as in naga, and `wgsl` keeps it. Turn it off
 only for shaders whose every loop ends on its own: on a Mali-G57 it cost a large wireframe's line
 pass about 40% of its vertex and fragment time. It applies to the SPIR-V, DXIL, MSL and GLSL
-compushady compiles; the wgpu backend builds its modules with wgpu's own checks.
+compushady compiles.
 
 ```rust,no_run
 use compushady::shaders::{self, WgslOptions};
@@ -1669,8 +1660,8 @@ version. A file the driver does not take (another driver build, a damaged file) 
 replaced. It is off by default: the drivers keep caches of their own, so what it saves depends
 on the driver. On the machine above it saved nothing measurable: with NVIDIA's own disk cache
 warm, the raytracer pipeline is created in about 10 ms on either backend, with or without the
-file. It is there for drivers and systems where that cache is absent, off or wiped. Metal and
-wgpu devices ignore the option.
+file. It is there for drivers and systems where that cache is absent, off or wiped. Metal
+devices ignore the option.
 
 ### 64-bit atomics
 
@@ -1691,8 +1682,7 @@ capabilities say where:
 Creating a pipeline whose shader needs more than the device has gives `Error::Unsupported` naming
 the missing capability, for example "64-bit atomic OpAtomicUMin on group-shared memory needs
 Capabilities::int64_atomics_shared, which ... lacks". Shaders without 64-bit atomics are not
-affected, except for 64-bit integer shaders on D3D12 devices without `Int64ShaderOps` and wide
-64-bit literals on wgpu over D3D12 (both below).
+affected, except for 64-bit integer shaders on D3D12 devices without `Int64ShaderOps` (below).
 
 The typical use is one atomic over a value wider than 32 bits. To find the nearest of many
 samples per pixel, pack the depth above the sample's index and take the minimum: the winner's
@@ -1754,26 +1744,14 @@ Where they are available:
 | vulkan | `shaderInt64` and `shaderBufferInt64Atomics` (Vulkan 1.2, or `VK_KHR_shader_atomic_int64`) | also `shaderSharedInt64Atomics` |
 | vulkan on MoltenVK | ❌ (MoltenVK translates to Metal with SPIRV-Cross, as below) | ❌ |
 | metal | ❌: compushady translates shaders to MSL with SPIRV-Cross, which can't express any 64-bit atomic; unsigned min and max are rewritten around it (`int64_atomics_min_max`, Apple8 and later) | ❌ |
-| wgpu over D3D12 or Vulkan | `SHADER_INT64_ATOMIC_ALL_OPS` | the same (wgpu has it only with group-shared support) |
-| wgpu over Metal, browsers | ❌ (wgpu has only 64-bit min and max there, which compushady's shaders can't use) | ❌ |
+| webgpu (browsers) | ❌ | ❌ |
 
 The RTX 3070 (D3D12 and Vulkan), WARP, the Radeon RX 6650 XT (RADV) and llvmpipe have both.
 Notes:
 
-* **wgpu over D3D12** compiles with FXC unless DXC is configured (`COMPUSHADY_DXC_PATH`,
-  `COMPUSHADY_LIB_DIR` or `WGPU_DX12_COMPILER`). With FXC both capabilities are false.
-* **wgpu over D3D12 refuses 64-bit literals beyond 32 bits**, in any shader, with atomics or
-  not. naga writes such literals with suffixes (`uL`, `L`) that DXC reads as 32-bit, which would
-  silently drop the high word (`0xFFFFFFFFFFFFFFFF` becomes `0xFFFFFFFF`). The d3d12 backend
-  fixes naga's HLSL itself; wgpu writes its own, so there compushady refuses the module with
-  `Error::Unsupported`. Compute such values at run time, read them from a buffer, or use the
-  d3d12 backend. The refusal goes once naga writes 64-bit suffixes.
-* **wgpu reports the adapter's features.** If DXC fails at device creation and compushady falls
-  back to FXC, the capabilities still say true, and a 64-bit atomic shader then fails with wgpu's
-  validation error.
 * **Byte-address buffers only on D3D12.** DXC compiles `RWByteAddressBuffer::InterlockedMin64`
   and `InterlockedMax64` to SPIR-V as *32-bit* atomics, silently. So when HLSL is compiled to
-  SPIR-V (Vulkan, wgpu, and Metal, which translates from it), a source that calls either one,
+  SPIR-V (Vulkan, and Metal, which translates from it), a source that calls either one,
   after includes and macros, is refused with `Error::Unsupported`; use `RWStructuredBuffer<uint64_t>`
   with `InterlockedMin`/`InterlockedMax` instead. DXC doesn't compile the other `*64` byte-address
   methods to SPIR-V at all. DXIL is right for all of them. Reflection is not affected.
@@ -1809,7 +1787,7 @@ HLSL registers map to the other backends like this:
   shaders, and compute shaders that read `ResourceDescriptorHeap`, take fixed indices per class
   instead. Buffer index 28 holds the buffer sizes for `GetDimensions` (see
   [Metal notes](#metal-notes)).
-* **wgpu:** one bind group per class (0 CBV, 1 SRV, 2 UAV, 3 samplers).
+* **WebGPU:** one bind group per class (0 CBV, 1 SRV, 2 UAV, 3 samplers).
 
 Binding by name (`ComputeDesc::named`) avoids all of this.
 
@@ -1824,9 +1802,8 @@ heap writes), before the backend sees them. The message names the limit and the 
 * A view shows whole elements: `size` rounded down to the stride, the texel or 4 bytes. A
   4,096 MiB buffer of 12-byte elements shows 2^32 - 4 bytes and binds; one of 4,140 MiB doesn't.
 * `max_structured_buffer_range` is at most 2^32 - 1 on every backend (HLSL's 32-bit byte
-  offsets): D3D12 2^32 - 1, Vulkan `maxStorageBufferRange`, Metal 2^32 - 1, wgpu
-  `max_storage_buffer_binding_size`. `max_texel_buffer_elements`: D3D12 2^27, Vulkan
-  `maxTexelBufferElements`, Metal 2^28, wgpu as the bytes.
+  offsets): D3D12 2^32 - 1, Vulkan `maxStorageBufferRange`, Metal 2^32 - 1.
+  `max_texel_buffer_elements`: D3D12 2^27, Vulkan `maxTexelBufferElements`, Metal 2^28.
 * CBVs are not refused: a buffer bigger than [`Limits::max_constant_buffer_range`] binds as a
   CBV of its first bytes (64 KiB on D3D12; an HLSL `cbuffer` holds no more). A
   [buffer view](#buffer-views) bound as a CBV past that size is refused.
@@ -1849,7 +1826,6 @@ can; elsewhere a `shared` description is `Error::Unsupported`.
 | D3D12 | committed resource in a `D3D12_HEAP_FLAG_SHARED` heap, `CreateSharedHandle` | `SHARED_HANDLE_D3D12_RESOURCE` | D3D12 handles and D3D11 textures, `SHARED_HANDLE_D3D11_TEXTURE` (`OpenSharedHandle`) |
 | Vulkan | dedicated allocation with `VkExportMemoryAllocateInfo` | `SHARED_HANDLE_OPAQUE_WIN32` (Windows), `SHARED_HANDLE_OPAQUE_FD` | Vulkan, D3D12 and D3D11 handles |
 | Metal | no | | `SHARED_HANDLE_IOSURFACE`: an `IOSurfaceRef` of this process, as a 2D texture of one mip and slice (`newTextureWithDescriptor:iosurface:plane:`) |
-| wgpu | no | | no |
 
 ```rust,no_run
 # use compushady::*;
@@ -1902,7 +1878,6 @@ value, [`Queue::signal_shared`] sets one once the work submitted so far is done,
 | D3D12 | `ID3D12Fence` created `D3D12_FENCE_FLAG_SHARED`: `SHARED_FENCE_D3D12_FENCE` | `SHARED_FENCE_D3D12_FENCE`: D3D12 fences, D3D11 fences created `D3D11_FENCE_FLAG_SHARED` |
 | Vulkan | timeline semaphore: `SHARED_FENCE_D3D12_FENCE` where the driver exports it, else `SHARED_FENCE_OPAQUE_WIN32` (Windows); `SHARED_FENCE_OPAQUE_FD` | the same types, where the driver imports them (NVIDIA: D3D12/D3D11 fences and its own) |
 | Metal | `MTLSharedEvent`: `SHARED_FENCE_METAL_EVENT`, the object (one reference) | `SHARED_FENCE_METAL_EVENT` of the same GPU |
-| wgpu | no | no |
 
 On Metal both handles are objects of the process: another process gets an IOSurface as a Mach
 port or through XPC (`IOSurfaceLookupFromMachPort`) and an event as an `MTLSharedEventHandle`
@@ -2317,7 +2292,7 @@ window part on Android) and in Python as `compushady.utils`. File and device err
 
 | Feature | Default | What it does |
 |---|---|---|
-| `vulkan`, `d3d12`, `metal`, `wgpu` | ✅ | backends (`d3d12` only builds on Windows, `metal` only on Apple platforms) |
+| `vulkan`, `d3d12`, `metal` | ✅ | backends (`d3d12` only builds on Windows, `metal` only on Apple platforms) |
 | `kms` | ✅ | DRM/KMS presentation on Linux |
 | `dxc` | ✅ | HLSL through DXC, loaded at run time |
 | `naga` | ✅ | WGSL and GLSL |

@@ -16,7 +16,7 @@
 //! (what the application thread spends), the median whole frame (with the wait), and the
 //! median `TlasInstances::write`.
 //!
-//!     cargo run --release -p compushady --example resubmit -- [--backend d3d12|vulkan|metal|wgpu] [--frames N] [--instances N] [--rounds N] [--skip rays,timestamps] [--spin]
+//!     cargo run --release -p compushady --example resubmit -- [--backend d3d12|vulkan|metal] [--frames N] [--instances N] [--rounds N] [--skip rays,timestamps] [--spin]
 //!
 //! `--skip` leaves parts of the frame out, to see what each one costs. `--spin` waits for each
 //! frame by polling its fence instead of blocking, which keeps the CPU from slowing down while it

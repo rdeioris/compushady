@@ -42,7 +42,7 @@ DEFAULT_CONFIG = {
     # Windows (this machine)
     "windows_build_python": ["py", "-3.6"],  # needs setuptools + wheel; 3.6 proves old-Python builds
     "windows_test_pythons": [["py", "-3.6"], ["py", "-3.14"]],
-    "windows_backends": ["d3d12", "vulkan", "wgpu"],
+    "windows_backends": ["d3d12", "vulkan"],
     # Linux build host (needs docker and a rustup toolchain in ~/.rustup, ~/.cargo)
     "linux_host": None,  # user@host
     "linux_dir": "/var/tmp/compushady-release",
@@ -53,7 +53,7 @@ DEFAULT_CONFIG = {
     "linux_dxc_jobs": 12,
     "linux_build_python": "python3",  # on the host, needs setuptools + wheel
     "linux_test_python": "python3",
-    "linux_backends": ["vulkan", "wgpu"],
+    "linux_backends": ["vulkan"],
     # Linux aarch64 build host, the same as above (always our DXC build: Microsoft ships none)
     "linux_arm64_host": None,  # user@host
     "linux_arm64_dir": "/var/tmp/compushady-release",
@@ -61,7 +61,7 @@ DEFAULT_CONFIG = {
     "linux_arm64_dxc_jobs": 4,  # a Raspberry Pi 5 (8 GB) builds DXC in about 40 minutes
     "linux_arm64_build_python": "python3",
     "linux_arm64_test_python": "python3",
-    "linux_arm64_backends": ["vulkan", "wgpu"],
+    "linux_arm64_backends": ["vulkan"],
     # macOS build host (needs rustup targets aarch64-apple-darwin and x86_64-apple-darwin)
     "mac_host": None,  # user@host
     "mac_dir": "compushady-release",  # relative to the remote home
@@ -71,7 +71,7 @@ DEFAULT_CONFIG = {
     "mac_cmake": "/Applications/CMake.app/Contents/bin/cmake",
     "mac_dxc_jobs": 12,
     "mac_deployment_target": "11.0",
-    "mac_backends": ["metal", "wgpu", "vulkan"],
+    "mac_backends": ["metal", "vulkan"],
     # ~/.pypirc section twine uploads with, per --pypi target
     "pypi_repositories": {"testpypi": "testpypi", "pypi": "pypi"},
 }

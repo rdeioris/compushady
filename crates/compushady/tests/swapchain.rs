@@ -100,15 +100,15 @@ fn run(app: &mut App, device: &Device) {
         assert_eq!((swapchain.format(), swapchain.color_space()), (format, space), "{backend:?}");
         if space != ColorSpace::Srgb {
             // 4. HDR: metadata is taken, and nothing is converted
-            // Vulkan and wgpu list what the driver takes, HDR mode or not; the others ask the display
+            // Vulkan lists what the driver takes, HDR mode or not; the others ask the display
             let hdr = swapchain.display_info().hdr;
-            assert!(hdr || matches!(backend, BackendKind::Vulkan | BackendKind::Wgpu), "{backend:?} lists {space:?} on a display that is not HDR");
+            assert!(hdr || backend == BackendKind::Vulkan, "{backend:?} lists {space:?} on a display that is not HDR");
             if !hdr {
                 println!("{backend:?}: {space:?} is listed although the display is not in HDR mode");
             }
             match swapchain.set_hdr_metadata(&HdrMetadata { max_mastering_luminance: 1000.0, max_content_light_level: 1000.0, ..Default::default() }) {
-                Ok(()) => assert_ne!(backend, BackendKind::Wgpu),
-                // Vulkan without VK_EXT_hdr_metadata, and wgpu (it sends none)
+                Ok(()) => {}
+                // Vulkan without VK_EXT_hdr_metadata
                 Err(Error::Unsupported(why)) => println!("{backend:?}: no HDR metadata: {why}"),
                 Err(e) => panic!("{backend:?} {space:?}: {e}"),
             }

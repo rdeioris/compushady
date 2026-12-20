@@ -392,7 +392,7 @@ for format, space in pairs:
     try:
         hdr.set_hdr_metadata(max_content_light_level=600.0)
     except NotImplementedError:
-        # wgpu sends none, and Vulkan needs VK_EXT_hdr_metadata
+        # Vulkan needs VK_EXT_hdr_metadata
         pass
     raises(ValueError, hdr.set_hdr_metadata, red=(2.0, 0.0))
     hdr.present(Texture2D(128, 96, format))

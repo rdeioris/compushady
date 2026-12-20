@@ -59,6 +59,8 @@ export class DeviceLost extends Error {
  * `options.wasm`: URL, Response or bytes of `compushady_wasm_bg.wasm` (default: next to the module).
  * `options.breadcrumbs`: the current device makes a lost device's `DeviceLost.report` available
  * (there is no `COMPUSHADY_BREADCRUMBS` in a browser); it applies to the first `init` only.
+ * `options.backend`: `'webgpu'` or `'webgl2'` (default: WebGPU, WebGL2 where there is none);
+ * the first `init` only.
  */
 export async function init(options = {}) {
   if (!loaded) {
@@ -67,19 +69,19 @@ export async function init(options = {}) {
   }
   await loaded;
   if (!currentDevice) {
-    currentDevice = new Device(await native.requestDevice(options.breadcrumbs ?? undefined));
+    currentDevice = new Device(await native.requestDevice(options.breadcrumbs ?? undefined, options.backend ?? undefined));
   }
   return currentDevice;
 }
 
 /**
- * A new device on the WebGPU adapter (not made current). `options.breadcrumbs` makes a lost
- * device's `DeviceLost.report` available (there is no `COMPUSHADY_BREADCRUMBS` in a browser).
+ * A new device (not made current), on `options.backend` as in `init`. `options.breadcrumbs` makes
+ * a lost device's `DeviceLost.report` available (there is no `COMPUSHADY_BREADCRUMBS` in a browser).
  */
 export async function requestDevice(options = {}) {
   // The current device keeps its own options.
   await init({ wasm: options.wasm });
-  return new Device(await native.requestDevice(options.breadcrumbs ?? undefined));
+  return new Device(await native.requestDevice(options.breadcrumbs ?? undefined, options.backend ?? undefined));
 }
 
 export function getCurrentDevice() {
@@ -93,13 +95,14 @@ export function setCurrentDevice(device) {
   currentDevice = device;
 }
 
-/** Devices available to this page (WebGPU exposes one adapter). */
+/** Devices available to this page (a browser exposes one). */
 export function getDiscoveredDevices() {
   return currentDevice ? [currentDevice] : [];
 }
 
+/** The backend of the current device (`'webgpu'` before `init`). */
 export function getBackend() {
-  return { name: 'webgpu', getShaderBinaryType: () => 'spirv' };
+  return { name: currentDevice ? currentDevice.backend : 'webgpu', getShaderBinaryType: () => 'spirv' };
 }
 
 const CAPS = ['sampled', 'filterable', 'storage', 'storageReadWrite', 'render', 'blend', 'depth', 'copy'];
@@ -125,6 +128,10 @@ export class Device {
   }
   get backend() {
     return this.handle.backend;
+  }
+  /** Compute pipelines: false on WebGL2, which only rasterizes. */
+  get compute() {
+    return this.handle.compute;
   }
   /** WebGPU validation errors collected since the last call. */
   debugMessages() {
@@ -158,6 +165,10 @@ export class Device {
     return this.handle.hasCopyTimestamps;
   }
   /** Pipelines take `dynamicCbv` (true on WebGPU). */
+  /** Pipelines read vertex buffers (`vertexBuffers`, `CommandList.setVertexBuffer`). */
+  get hasVertexBuffers() {
+    return this.handle.hasVertexBuffers;
+  }
   get hasDynamicConstantBuffers() {
     return this.handle.hasDynamicConstantBuffers;
   }
@@ -236,6 +247,10 @@ const COMPARE_OPS = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equ
 const CULL_MODES = ['none', 'front', 'back'];
 const TOPOLOGIES = ['triangle-list', 'triangle-strip', 'line-list', 'line-strip', 'point-list'];
 const INDEX_FORMATS = ['u16', 'u32'];
+// The vertex attribute formats (WebGPU's GPUVertexFormat names).
+const ATTRIBUTE_FORMATS = ['float32', 'float32x2', 'float32x3', 'float32x4', 'float16x2', 'float16x4',
+  'snorm16x2', 'snorm16x4', 'unorm16x2', 'unorm16x4', 'snorm8x4', 'unorm8x4', 'uint8x4',
+  'uint32', 'uint32x2', 'uint32x3', 'uint32x4', 'sint32', 'sint32x2', 'sint32x3', 'sint32x4'];
 const QUEUE_KINDS = ['main', 'compute', 'copy'];
 
 function dynamicCbv(options) {
@@ -553,8 +568,7 @@ export class Rasterizer {
   }
   /**
    * `new Rasterizer(vs, ps, {rtv, dsv, cbv, srv, uav, samplers, push_size, wireframe, ccw, device})`:
-   * a vertex and a pixel shader (no vertex buffers: vertex shaders use the vertex/instance index)
-   * drawing into `rtv` (2D textures of the same size) and an optional `dsv` (a `D32_FLOAT` texture).
+   * a vertex and a pixel shader drawing into `rtv` (2D textures of the same size) and an optional `dsv` (a `D32_FLOAT` texture).
    * By default it draws triangle lists, tests depth less with depth writes, and culls back faces,
    * clockwise being front unless `ccw`; clip space is y-up.
    *
@@ -562,6 +576,12 @@ export class Rasterizer {
    * textures), `blend` (one `{color, alpha, writeMask}` per target), `depth` (`{compare, write, bias}`),
    * `cull` (`'none' | 'front' | 'back'`) and `topology` (`'triangle-list'`, `'triangle-strip'`, `'line-list'`,
    * `'line-strip'`, `'point-list'`).
+   *
+   * Vertex buffers: `vertexBuffers`, one layout per slot, `{stride, perInstance, attributes}` with
+   * attributes `{location, format, offset}` (`location` is the vertex shader's `@location`, `format`
+   * a GPUVertexFormat name such as `'float32x3'` or `'unorm8x4'`). The buffers are set in a render
+   * pass with `CommandList.setVertexBuffer(slot, buffer, offset)`: such a pipeline draws in render
+   * passes only. Without them vertex shaders read their data by vertex/instance index.
    */
   constructor(vs, ps, options = {}) {
     this.device = options.device || getCurrentDevice();
@@ -592,6 +612,11 @@ export class Rasterizer {
       if (cull !== undefined) bindings.cull(named(CULL_MODES, cull, 'cull mode'));
       const topology = opt(options, 'topology', undefined);
       if (topology !== undefined) bindings.topology(named(TOPOLOGIES, topology, 'topology'));
+      for (const layout of opt(options, 'vertex_buffers', [])) {
+        const attributes = (layout.attributes ?? []).flatMap((a) => [a.location,
+          named(ATTRIBUTE_FORMATS, a.format, 'attribute format'), a.offset ?? 0]);
+        bindings.vertexBuffer(layout.stride, !!(layout.perInstance ?? layout.per_instance), Uint32Array.from(attributes));
+      }
       this.handle = this.device.handle.createRasterizer(
         vs.handle,
         ps.handle,
@@ -769,6 +794,13 @@ export class CommandList {
   /** The index buffer of the following indexed draws of the pass (`offset` in bytes). */
   setIndexBuffer(buffer, offset = 0, format = 'u32') {
     this.handle.setIndexBuffer(buffer.handle, offset, named(INDEX_FORMATS, format, 'index format'));
+  }
+  /**
+   * The buffer of vertex buffer slot `slot` (a layout of the rasterizer's `vertexBuffers`) for the
+   * following draws of the pass, from `offset` bytes.
+   */
+  setVertexBuffer(slot, buffer, offset = 0) {
+    this.handle.setVertexBuffer(slot, buffer.handle, offset);
   }
   /** Draw `indices` indices of the index buffer set with `setIndexBuffer`. */
   drawIndexed(rasterizer, indices, instances = 1, firstIndex = 0, baseVertex = 0, firstInstance = 0, push = undefined) {

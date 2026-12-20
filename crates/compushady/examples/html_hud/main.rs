@@ -6,7 +6,7 @@
 //! acknowledge it. Escape closes the window.
 //!
 //! `cargo run --release -p compushady --features html,utils-window --example html_hud --
-//! [--backend vulkan|d3d12|metal|wgpu] [--frames N]` (`--frames` exits after N frames).
+//! [--backend vulkan|d3d12|metal] [--frames N]` (`--frames` exits after N frames).
 
 mod hud;
 

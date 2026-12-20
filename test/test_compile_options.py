@@ -221,8 +221,6 @@ void main()
         debug = compile_hlsl(VALUE_SHADER, "main", SHADER_BINARY_TYPE_SPIRV, "cs_6_0", dict(defines={"VALUE": 1}, spirv_env="vulkan1.2", debug_info=True))
         self.assertNotIn(b"NonSemantic.Shader.DebugInfo", bytes(plain))
         self.assertIn(b"NonSemantic.Shader.DebugInfo", bytes(debug))
-        if compushady.get_backend().name == "wgpu":
-            self.skipTest("naga's SPIR-V front end does not take SPIR-V debug info")
         self.assertEqual(run(hlsl.compile(VALUE_SHADER, defines={"VALUE": 7}, debug_info=True)), 7)
 
     def test_row_major(self):

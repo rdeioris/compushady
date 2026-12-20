@@ -1,6 +1,6 @@
 //! # compushady
 //!
-//! Run GPU compute shaders with a tiny API on Vulkan, D3D12, Metal and WebGPU (via wgpu).
+//! Run GPU compute shaders with a tiny API on Vulkan, D3D12, Metal and WebGPU.
 //!
 //! ```no_run
 //! use compushady::*;
@@ -373,13 +373,13 @@ impl Device {
         options.breadcrumbs |= breadcrumbs_from_env();
         options.video |= std::env::var("COMPUSHADY_VIDEO").is_ok_and(|v| v == "1");
         options.pipeline_cache |= std::env::var("COMPUSHADY_PIPELINE_CACHE").is_ok_and(|v| v == "1");
-        #[cfg(feature = "wgpu")]
-        if kind == BackendKind::Wgpu {
-            return Ok(Device::wrap(backend::wgpu::request(options).await?, options.breadcrumbs));
-        }
         #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
         if kind == BackendKind::WebGpu {
             return Ok(Device::wrap(backend::webgpu::request(options).await?, options.breadcrumbs));
+        }
+        #[cfg(all(feature = "webgl2", target_arch = "wasm32"))]
+        if kind == BackendKind::WebGl2 {
+            return Ok(Device::wrap(backend::webgl2::request(options).await?, options.breadcrumbs));
         }
         Self::pick_best(Self::discover_with(kind, options)?)
     }
@@ -690,7 +690,7 @@ impl Device {
     /// Transient textures ([`TextureDesc::transient`]) get no memory of their own on this
     /// device ([`Resource::memoryless`]): a Vulkan device with a `LAZILY_ALLOCATED` memory type
     /// (tilers: Mali, Adreno, PowerVR, Apple through MoltenVK), Metal on Apple GPUs. False on
-    /// desktop GPUs, D3D12 and wgpu, where a transient texture is an ordinary one.
+    /// desktop GPUs, D3D12 and WebGPU, where a transient texture is an ordinary one.
     pub fn memoryless_targets(&self) -> bool {
         self.inner.memoryless_targets()
     }
@@ -715,7 +715,7 @@ impl Device {
     }
 
     /// This device for another copy of compushady in the process ([`Device::adopt_native`]).
-    /// This device must outlive every device adopted from it. `Unsupported` on wgpu.
+    /// This device must outlive every device adopted from it. `Unsupported` on WebGPU.
     pub fn export_native(&self) -> Result<NativeDevice> {
         self.alive()?;
         self.inner.export_native()
@@ -1138,7 +1138,7 @@ impl Swapchain {
     ///
     /// Each image is one `Texture` while the images last ([`Resource::same`] with the one of
     /// the image's last acquire, so bindings and pipelines made for it can be kept, keyed by
-    /// it), except on wgpu, which gives a new texture each frame. Calling it again before
+    /// it), except on WebGPU, which gives a new texture each frame. Calling it again before
     /// presenting gives the same texture.
     ///
     /// When the window is resized, [`Swapchain::out_of_date`] turns true: drop the textures
@@ -1215,8 +1215,7 @@ impl Swapchain {
     }
 
     /// Tell the swapchain its window now has `width` x `height` pixels. Needed where the surface
-    /// has no size of its own and takes the swapchain's (Vulkan on Wayland, Metal, wgpu outside
-    /// Windows): the images are rebuilt
+    /// has no size of its own and takes the swapchain's (Vulkan on Wayland, Metal): the images are rebuilt
     /// at this size ([`Swapchain::out_of_date`] turns true). Elsewhere the images follow the
     /// window by themselves and this does nothing. `utils::window` windows call it on resize.
     pub fn set_size(&self, width: u32, height: u32) {
@@ -1709,9 +1708,7 @@ impl Resource {
 
     /// Copy `data` into an upload buffer at `offset`.
     ///
-    /// On wgpu (natively), the first upload gives the buffer a mappable staging buffer as large
-    /// as itself, kept for the buffer's lifetime: wgpu cannot map a buffer shaders bind, so
-    /// uploads go through it. On wgpu, a write at a range not aligned to 4 bytes also writes
+    /// On WebGPU, a write at a range not aligned to 4 bytes also writes
     /// back the up to 3 bytes around it in the same 4-byte words, as the CPU last wrote them: if
     /// the GPU wrote those bytes since, they are overwritten.
     pub fn upload(&self, data: &[u8], offset: u64) -> Result<()> {
@@ -1825,7 +1822,7 @@ impl Resource {
     }
 
     /// The CPU address of a host-visible buffer's memory: no copy in either direction. Upload
-    /// and Readback buffers only (not views, textures or sparse buffers; not on wgpu). Every
+    /// and Readback buffers only (not views, textures or sparse buffers; not on WebGPU). Every
     /// call returns the same address and the mapping lasts as long as the buffer, which the
     /// returned [`Mapped`] keeps alive. Readback memory shows what finished work wrote: wait
     /// for the work first, as with `readback`. Do not write Readback memory (D3D12 forbids it).
@@ -2024,7 +2021,7 @@ impl Resource {
     /// Whether this texture got no memory of its own: a transient texture
     /// ([`TextureDesc::transient`]) the device keeps in tile memory only (Vulkan
     /// `LAZILY_ALLOCATED` memory, Metal `MTLStorageModeMemoryless`). False elsewhere, and on
-    /// devices without such memory (desktop GPUs, D3D12, wgpu).
+    /// devices without such memory (desktop GPUs, D3D12, WebGPU).
     pub fn memoryless(&self) -> bool {
         self.inner.memoryless()
     }
@@ -2068,7 +2065,7 @@ impl Resource {
         let t = self.info().texture.ok_or_else(|| Error::Value("plane layouts are of textures".into()))?;
         let mut l = layout::plane_layout(&t, mip, plane, self.inner.row_alignment())?;
         if mip == 0 && layout::is_legacy(t.format) {
-            // the backend's mip 0 layout (wgpu pads the size)
+            // the backend's mip 0 layout (WebGPU pads the size)
             l.row_pitch = self.info().row_pitch;
             l.size = self.info().size;
         }

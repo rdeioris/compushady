@@ -26,7 +26,7 @@ pub fn backend(args: &[String]) -> std::result::Result<BackendKind, String> {
     match flag(args, "--backend")? {
         None => Ok(BackendKind::platform_default()),
         Some(name) => BackendKind::from_name(name).ok_or_else(|| {
-            format!("--backend {name:?} is not a backend; use vulkan, d3d12, metal or wgpu")
+            format!("--backend {name:?} is not a backend; use vulkan, d3d12 or metal")
         }),
     }
 }
@@ -182,7 +182,7 @@ mod tests {
         }
 
         assert_eq!(hz(&args(&["--hz", "90"])).unwrap(), 90.0);
-        assert_eq!(hz(&args(&["--backend", "wgpu"])).unwrap(), 0.0);
+        assert_eq!(hz(&args(&["--backend", "vulkan"])).unwrap(), 0.0);
         for bad in [&["--hz"][..], &["--hz", "0"], &["--hz", "0.5"], &["--hz", "-3"], &["--hz", "nan"], &["--hz", "inf"], &["--hz", "fast"]] {
             assert!(hz(&args(bad)).unwrap_err().contains("--hz"), "{bad:?}");
         }

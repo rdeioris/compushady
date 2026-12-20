@@ -14,7 +14,7 @@ _REASON = []
 
 
 def unsupported_reason():
-    """Why this backend cannot adopt (wgpu has no native devices), or None. Probed once: adopting
+    """Why this backend cannot adopt, or None. Probed once: adopting
     a device is not free."""
     if not _REASON:
         _REASON.append(_probe())

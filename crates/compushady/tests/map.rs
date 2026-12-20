@@ -10,18 +10,9 @@ fn buffer(device: &Device, size: u64, heap_type: HeapType) -> Buffer {
     device.create_buffer(BufferDesc { size, heap_type, ..Default::default() }).unwrap()
 }
 
-/// Devices that map; wgpu must refuse.
-fn mapping(device: &Device) -> bool {
-    if device.backend() != BackendKind::Wgpu {
-        return true;
-    }
-    assert!(matches!(buffer(device, 8, HeapType::Upload).map(), Err(Error::Unsupported(_))));
-    false
-}
-
 #[test]
 fn written_through_the_mapping_reaches_the_gpu() {
-    for device in devices().into_iter().filter(mapping) {
+    for device in devices() {
         let up = buffer(&device, 8, HeapType::Upload);
         let gpu = buffer(&device, 8, HeapType::Default);
         let rb = buffer(&device, 8, HeapType::Readback);
@@ -42,7 +33,7 @@ fn written_through_the_mapping_reaches_the_gpu() {
 
 #[test]
 fn the_mapping_is_stable_and_outlives_the_handle() {
-    for device in devices().into_iter().filter(mapping) {
+    for device in devices() {
         let up = buffer(&device, 16, HeapType::Upload);
         up.upload(&[7; 16], 0).unwrap();
         let a = up.map().unwrap();
@@ -56,7 +47,7 @@ fn the_mapping_is_stable_and_outlives_the_handle() {
 
 #[test]
 fn buffers_placed_in_one_heap_map_apart() {
-    for device in devices().into_iter().filter(mapping) {
+    for device in devices() {
         if !device.capabilities().heaps {
             continue;
         }
@@ -77,7 +68,7 @@ fn buffers_placed_in_one_heap_map_apart() {
 
 #[test]
 fn what_cannot_be_mapped() {
-    for device in devices().into_iter().filter(mapping) {
+    for device in devices() {
         let b = device.backend();
         assert!(matches!(buffer(&device, 8, HeapType::Default).map(), Err(Error::Value(_))), "{b:?}");
         let texture = device.create_texture(TextureDesc::d2(4, 4, Format::R8G8B8A8_UNORM)).unwrap();

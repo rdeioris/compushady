@@ -29,7 +29,7 @@ pub mod cache;
 pub mod dxc;
 #[cfg(feature = "naga")]
 pub mod naga_compile;
-#[cfg(any(feature = "naga", feature = "wgpu"))]
+#[cfg(feature = "naga")]
 pub(crate) mod immediates;
 mod reflect;
 mod info;
@@ -1038,7 +1038,7 @@ fn from_module(mut module: naga::Module, entry_point: &str, binary_type: ShaderB
             let (hlsl, entry, workgroup_size) = naga_compile::to_hlsl_with(&module, entry_point, options)?;
             let profile = naga_compile::hlsl_profile(&module, entry_point)?;
             // naga writes HLSL 2018 (a vector `?:` chooses per component, which 2021 refuses)
-            // and its doubled parentheses set off DXC's warnings: as wgpu compiles it.
+            // and its doubled parentheses set off DXC's warnings.
             let code = dxc::compile(&hlsl, &entry, profile, dxc::DxcOutput::Dxil, &["-HV", "2018", "-no-warnings"])?;
             Ok((ShaderBlob { binary_type, code, entry_point: Some(entry), workgroup_size }, None))
         }

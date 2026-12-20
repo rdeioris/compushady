@@ -404,7 +404,7 @@ fn finish_gives_back_what_the_recording_took() {
 
 /// The native copies of a recorded list that submissions take turns with: two on D3D12. On
 /// Vulkan the one recorded command buffer (SIMULTANEOUS_USE) executes again however many
-/// submissions of it run. None on Metal and wgpu, which always replay the log.
+/// submissions of it run. None on Metal, which always replays the log.
 fn native_copies(device: &Device) -> u64 {
     match device.backend() {
         BackendKind::D3D12 => 2,
@@ -460,7 +460,7 @@ fn three_deep_replays() {
         fences.last().unwrap().wait().unwrap();
         // With every native copy busy, the third submission replays. Where the first finished
         // before the third was made (a busy CPU, D3D12 GPU-based validation) a copy was free:
-        // fewer replays then, never more. Metal and wgpu replay either way.
+        // fewer replays then, never more. Metal replays either way.
         let replays = 3u64.saturating_sub(native_copies(&device));
         if overlapped || native_copies(&device) == 0 {
             assert_eq!(recorded.debug_replays(), replays, "{:?}", device.backend());

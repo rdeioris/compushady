@@ -4,7 +4,10 @@ import * as shaders from '../shaders/index.js';
 import * as wgslModule from '../shaders/wgsl.js';
 
 const tests = [];
-const test = (name, fn) => tests.push({ name, fn });
+// `test(name, fn)`, or `test(name, STORAGE, fn)` for tests that need compute or storage buffers
+// (skipped on WebGL2).
+const test = (name, a, b) => tests.push(b ? { name, fn: b, ...a } : { name, fn: a });
+const STORAGE = { storage: true };
 
 function assert(cond, message = 'assertion failed') {
   if (!cond) throw new Error(message);
@@ -32,7 +35,8 @@ const f32 = (bytes) => new Float32Array(bytes.buffer, bytes.byteOffset, bytes.by
 test('device', async () => {
   const device = cs.getCurrentDevice();
   assert(device.name.length > 0, 'device name');
-  assert(device.backend === 'webgpu', `backend ${device.backend}`);
+  assert(device.backend === (backend || 'webgpu'), `backend ${device.backend}`);
+  assert(device.compute === (device.backend === 'webgpu'), `compute ${device.compute}`);
 });
 
 test('upload/copy/readback', async () => {
@@ -50,7 +54,7 @@ test('upload buffer readback (no GPU)', async () => {
   assertEqual(await up.readback(), [1, 2, 3, 4]);
 });
 
-test('wgsl compute fill', async () => {
+test('wgsl compute fill', STORAGE, async () => {
   const shader = cs.wgsl.compile(`
 @group(0) @binding(0) var<storage, read_write> data: array<u32>;
 @compute @workgroup_size(1)
@@ -63,7 +67,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = id.x * 2u; 
   assertEqual(u32(await rb.readback()), [0, 2, 4, 6]);
 });
 
-test('compushady/shaders modules (as Python compushady.shaders)', async () => {
+test('compushady/shaders modules (as Python compushady.shaders)', STORAGE, async () => {
   const source = `
 @group(0) @binding(0) var<storage, read_write> data: array<u32>;
 @compute @workgroup_size(1)
@@ -82,7 +86,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = id.x + 7u; 
   assertEqual(u32(await rb.readback()), [7, 8]);
 });
 
-test('glsl compute fill', async () => {
+test('glsl compute fill', STORAGE, async () => {
   const shader = cs.glsl.compile(`#version 450
 layout(local_size_x = 1) in;
 layout(std430, binding = 0) buffer Data { uint data[]; };
@@ -94,7 +98,7 @@ void main() { data[gl_GlobalInvocationID.x] = gl_GlobalInvocationID.x + 100u; }`
   assertEqual(u32(await rb.readback()), [100, 101, 102, 103]);
 });
 
-test('cbv + srv + uav', async () => {
+test('cbv + srv + uav', STORAGE, async () => {
   const shader = cs.wgsl.compile(`
 struct Config { add: u32, mul: u32 }
 @group(0) @binding(0) var<uniform> config: Config;
@@ -115,7 +119,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) { output[id.x] = input[id.
   assertEqual(u32(await rb.readback()), [15, 25, 35, 45]);
 });
 
-test('texture2d write + readback2d', async () => {
+test('texture2d write + readback2d', STORAGE, async () => {
   const shader = cs.wgsl.compile(`
 @group(0) @binding(0) var dst: texture_storage_2d<rgba8unorm, write>;
 @compute @workgroup_size(1)
@@ -130,7 +134,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   assertEqual(pixels, [0, 0, 255, 255, 1, 0, 255, 255, 2, 0, 255, 255, 0, 1, 255, 255, 1, 1, 255, 255, 2, 1, 255, 255]);
 });
 
-test('texture upload + sampler', async () => {
+test('texture upload + sampler', STORAGE, async () => {
   const shader = cs.wgsl.compile(`
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
@@ -167,7 +171,7 @@ test('texture3d and texture1d round trip', async () => {
   }
 });
 
-test('async: submit fences and await', async () => {
+test('async: submit fences and await', STORAGE, async () => {
   const shader = cs.wgsl.compile(`
 @group(0) @binding(0) var<storage, read_write> data: array<u32>;
 @compute @workgroup_size(1)
@@ -185,7 +189,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] += 1u; }`);
   assertEqual(u32(await rb.readback()), [34, 34, 34, 34]);
 });
 
-test('dispatch indirect', async () => {
+test('dispatch indirect', STORAGE, async () => {
   const shader = cs.wgsl.compile(`
 @group(0) @binding(0) var<storage, read_write> data: array<u32>;
 @compute @workgroup_size(1)
@@ -201,7 +205,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = 7u; }`);
   assertEqual(u32(await rb.readback()), [7, 7, 7, 0]);
 });
 
-test('rebind uav', async () => {
+test('rebind uav', STORAGE, async () => {
   const shader = cs.wgsl.compile(`
 @group(0) @binding(0) var<storage, read_write> data: array<u32>;
 @compute @workgroup_size(1)
@@ -241,7 +245,7 @@ async function readU32(buffer) {
   return Array.from(u32(await rb.readback()));
 }
 
-test('command list: read after write', async () => {
+test('command list: read after write', STORAGE, async () => {
   const a = gpuU32(Array.from({ length: 64 }, (_, i) => i));
   const b = gpuU32(new Array(64).fill(0));
   const c = gpuU32(new Array(64).fill(0));
@@ -255,7 +259,7 @@ test('command list: read after write', async () => {
   assertEqual(await readU32(c), Array.from({ length: 64 }, (_, i) => (i * 2 + 1) * 2 + 1));
 });
 
-test('command list: uav after uav', async () => {
+test('command list: uav after uav', STORAGE, async () => {
   const buf = gpuU32(new Array(64).fill(0));
   const inc = new cs.Compute(cs.wgsl.compile(INCREMENT_WGSL), { uav: [buf] });
   const list = new cs.CommandList();
@@ -264,7 +268,7 @@ test('command list: uav after uav', async () => {
   assertEqual(await readU32(buf), new Array(64).fill(10));
 });
 
-test('command list: copy, then a one-shot dispatch and readback', async () => {
+test('command list: copy, then a one-shot dispatch and readback', STORAGE, async () => {
   const up = new cs.Buffer(256, cs.HEAP_UPLOAD);
   up.upload(new Uint32Array(Array.from({ length: 64 }, (_, i) => i)));
   const gpu = new cs.Buffer(256, { stride: 4 });
@@ -428,6 +432,174 @@ function passRaster(v, options = {}) {
     { rtvFormats: [cs.R8G8B8A8_UNORM], cbv: [uniform(BLACK)], srv: [v], ...options });
 }
 
+// Draws without storage buffers (WebGL2 has none): vertices from a constant array, the left
+// triangle (TRI_L) then the right one (TRI_R).
+const PLAIN_WGSL = `
+struct Params { color: vec4<f32>, shift: f32, pad0: f32, pad1: f32, pad2: f32 }
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+
+@vertex
+fn vs(@builtin(vertex_index) id: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(-1.0, 1.0), vec2<f32>(-0.1, 0.0),
+                                vec2<f32>(0.1, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, -1.0));
+    return vec4<f32>(p[id].x + f32(inst) * params.shift, p[id].y, 0.0, 1.0);
+}
+
+@fragment
+fn color() -> @location(0) vec4<f32> { return params.color; }
+
+@fragment
+fn sampled(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureSampleLevel(tex, smp, pos.xy / 16.0, 0.0);
+}`;
+
+function plainParams(color, shift = 0) {
+  const b = new cs.Buffer(256, cs.HEAP_UPLOAD);
+  b.upload(new Float32Array([...color, shift, 0, 0, 0]));
+  return b;
+}
+
+test('plain draws: indices, instances, index offset', async () => {
+  const r = new cs.Rasterizer(cs.wgsl.compile(PLAIN_WGSL, 'vs'), cs.wgsl.compile(PLAIN_WGSL, 'color'),
+    { rtvFormats: [cs.R8G8B8A8_UNORM], cbv: [plainParams(RED)] });
+  const ib32 = u32s([0, 1, 2, 3, 4, 5]);
+  const ib16 = u16s([3, 4, 5, 0]);
+  const targets = Array.from({ length: 5 }, () => target());
+  const list = new cs.CommandList();
+  list.beginRender({ color: [{ view: targets[0], load: BLACK }] });
+  list.draw(r, 3, 1, 3);
+  list.endRender();
+  list.beginRender({ color: [{ view: targets[1], load: BLACK }] });
+  list.setIndexBuffer(ib32);
+  list.drawIndexed(r, 3, 1, 3);
+  list.endRender();
+  list.beginRender({ color: [{ view: targets[2], load: BLACK }] });
+  list.setIndexBuffer(ib16, 0, 'u16');
+  list.drawIndexed(r, 3);
+  list.endRender();
+  list.beginRender({ color: [{ view: targets[3], load: BLACK }] });
+  list.setIndexBuffer(ib32, 12);
+  list.drawIndexed(r, 3);
+  list.endRender();
+  r.bindCbv(0, plainParams(RED, RIGHT));
+  list.beginRender({ color: [{ view: targets[4], load: BLACK }] });
+  list.setIndexBuffer(ib32);
+  list.drawIndexed(r, 3, 2);
+  list.endRender();
+  await list.submit();
+  const lr = async (t) => [...(await pixel(t, 2, 8)), ...(await pixel(t, 13, 8))];
+  assertEqual(await lr(targets[0]), [...OFF, ...ON_RED], 'firstVertex');
+  assertEqual(await lr(targets[1]), [...OFF, ...ON_RED], 'u32 indices, firstIndex');
+  assertEqual(await lr(targets[2]), [...OFF, ...ON_RED], 'u16 indices');
+  assertEqual(await lr(targets[3]), [...OFF, ...ON_RED], 'index buffer offset');
+  assertEqual(await lr(targets[4]), [...ON_RED, ...ON_RED], 'instancing');
+});
+
+test('plain draws: a texture sampled in a fragment shader', async () => {
+  // Row 0 (the top): red, green; row 1: blue, white.
+  const t = new cs.Texture2D(2, 2, cs.R8G8B8A8_UNORM);
+  const up = new cs.Buffer(t.size, cs.HEAP_UPLOAD);
+  up.upload2d(new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]), t.rowPitch, 2, 2, 4);
+  up.copyTo(t);
+  const sampler = new cs.Sampler({ filter_min: cs.SAMPLER_FILTER_POINT, filter_mag: cs.SAMPLER_FILTER_POINT });
+  const out = target();
+  const r = new cs.Rasterizer(cs.wgsl.compile(PLAIN_WGSL, 'vs'), cs.wgsl.compile(PLAIN_WGSL, 'sampled'),
+    { rtv: [out], cbv: [plainParams(RED)], srv: [t], samplers: [sampler] });
+  r.clear([0, 0, 0, 0]);
+  r.draw(6);
+  // Pixel (2, 8) samples texel (0, 1), (13, 8) texel (1, 1): the bottom row.
+  assertEqual(await pixel(out, 2, 8), [0, 0, 255, 255], 'left');
+  assertEqual(await pixel(out, 13, 8), [255, 255, 255, 255], 'right');
+  // Between the triangles: nothing drawn.
+  assertEqual(await pixel(out, 8, 1), [0, 0, 0, 0], 'not drawn');
+});
+
+// Vertex buffers: positions per vertex (slot 0), a shift and a colour per instance (slot 1).
+const VB_WGSL = `
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) colour: vec4<f32> }
+
+@vertex
+fn vs(@location(0) p: vec2<f32>, @location(3) shift: vec2<f32>, @location(5) colour: vec4<f32>) -> Out {
+    return Out(vec4<f32>(p + shift, 0.0, 1.0), colour);
+}
+
+@fragment
+fn ps(i: Out) -> @location(0) vec4<f32> { return i.colour; }`;
+
+function vbRaster() {
+  return new cs.Rasterizer(cs.wgsl.compile(VB_WGSL, 'vs'), cs.wgsl.compile(VB_WGSL, 'ps'), {
+    rtvFormats: [cs.R8G8B8A8_UNORM],
+    vertexBuffers: [
+      { stride: 8, attributes: [{ location: 0, format: 'float32x2', offset: 0 }] },
+      { stride: 12, perInstance: true, attributes: [{ location: 3, format: 'float32x2', offset: 0 }, { location: 5, format: 'unorm8x4', offset: 8 }] },
+    ],
+  });
+}
+
+// Per-instance data: an (x, y) shift and an RGBA8 colour.
+function instances(list) {
+  const data = new ArrayBuffer(list.length * 12);
+  list.forEach(([x, y, rgba], i) => {
+    new Float32Array(data, i * 12, 2).set([x, y]);
+    new Uint8Array(data, i * 12 + 8, 4).set(rgba);
+  });
+  return gpuBytes(new Uint8Array(data), 0);
+}
+
+test('vertex buffers: per vertex and per instance, offsets, indexed draws', async () => {
+  assert(cs.getCurrentDevice().hasVertexBuffers, 'hasVertexBuffers');
+  const r = vbRaster();
+  const positions = gpuBytes(new Float32Array([...TRI_L, ...TRI_R].flatMap((v) => [v[0], v[1]])), 0);
+  const two = instances([[0, 0, [255, 0, 0, 255]], [RIGHT, 0, [0, 255, 0, 255]]]);
+  const one = instances([[0, 0, [255, 0, 0, 255]]]);
+  const ib = u16s([0, 1, 2, 0]);
+  const targets = Array.from({ length: 3 }, () => target());
+  const list = new cs.CommandList();
+  // Two instances of the left triangle: red on the left, green moved to the right.
+  list.beginRender({ color: [{ view: targets[0], load: BLACK }] });
+  list.setVertexBuffer(0, positions);
+  list.setVertexBuffer(1, two);
+  list.draw(r, 3, 2);
+  list.endRender();
+  // A vertex buffer offset (3 vertices of 8 bytes): the right triangle.
+  list.beginRender({ color: [{ view: targets[1], load: BLACK }] });
+  list.setVertexBuffer(0, positions, 24);
+  list.setVertexBuffer(1, one);
+  list.draw(r, 3);
+  list.endRender();
+  // Indexed, from the same offset.
+  list.beginRender({ color: [{ view: targets[2], load: BLACK }] });
+  list.setVertexBuffer(0, positions, 24);
+  list.setVertexBuffer(1, one);
+  list.setIndexBuffer(ib, 0, 'u16');
+  list.drawIndexed(r, 3);
+  list.endRender();
+  await list.submit();
+  const lr = async (t) => [...(await pixel(t, 2, 8)), ...(await pixel(t, 13, 8))];
+  assertEqual(await lr(targets[0]), [...ON_RED, 0, 255, 0, 255], 'instances');
+  assertEqual(await lr(targets[1]), [...OFF, ...ON_RED], 'offset');
+  assertEqual(await lr(targets[2]), [...OFF, ...ON_RED], 'indexed');
+});
+
+test('vertex buffers: refusals', async () => {
+  const r = vbRaster();
+  const positions = gpuBytes(new Float32Array(6), 0);
+  await assertRejects(() => r.draw(3), /render pass/);
+  const list = new cs.CommandList();
+  list.beginRender({ color: [{ view: target(), load: BLACK }] });
+  await assertRejects(() => list.draw(r, 3), /not bound/);
+  list.setVertexBuffer(0, positions);
+  list.setVertexBuffer(1, instances([[0, 0, [0, 0, 0, 0]]]));
+  // Positions for 3 vertices: 4 need more.
+  await assertRejects(() => list.draw(r, 4), /bytes of vertex buffer 0/);
+  await assertRejects(() => list.setVertexBuffer(0, positions, 2), /multiple of 4/);
+  list.endRender();
+  await assertRejects(() => new cs.Rasterizer(cs.wgsl.compile(VB_WGSL, 'vs'), cs.wgsl.compile(VB_WGSL, 'ps'),
+    { rtvFormats: [cs.R8G8B8A8_UNORM], vertexBuffers: [{ stride: 8, attributes: [{ location: 0, format: 'float33' }] }] }), /attribute format/);
+});
+
 // Draw `(rasterizer, uniform)` pairs into a target cleared to black and a depth target cleared to `clear`.
 async function depthPass(clear, draws) {
   const t = target();
@@ -443,7 +615,7 @@ async function depthPass(clear, draws) {
   return t;
 }
 
-test('render pass: several draws in one pass', async () => {
+test('render pass: several draws in one pass', STORAGE, async () => {
   const r = passRaster(verts(TRI_L));
   const t = target();
   const list = new cs.CommandList();
@@ -466,7 +638,7 @@ async function reds(texture) {
   return Array.from(all).filter((_, i) => i % 4 === 0);
 }
 
-test('msaa: a resolved edge has intermediate coverage', async () => {
+test('msaa: a resolved edge has intermediate coverage', STORAGE, async () => {
   assertEqual(cs.getSampleCounts(cs.R8G8B8A8_UNORM), [1, 4], 'WebGPU multisamples at 4');
   // A triangle whose long edge crosses the target at a slant, white on black.
   const slanted = verts([[-1, -1, 0, 1], [-1, 1, 0, 1], [0.8, -0.6, 0, 1]]);
@@ -500,7 +672,7 @@ test('msaa: a resolved edge has intermediate coverage', async () => {
   assert(resolved.includes(0) && resolved.includes(255), 'inside and outside are untouched');
 });
 
-test('msaa: refusals', async () => {
+test('msaa: refusals', STORAGE, async () => {
   const multi = new cs.Texture2D(16, 16, cs.R8G8B8A8_UNORM, { samples: 4 });
   const plain = target();
   await assertRejects(() => new cs.Texture2D(16, 16, cs.R8G8B8A8_UNORM, { samples: 3 }), /sample/);
@@ -517,7 +689,7 @@ test('msaa: refusals', async () => {
   await assertRejects(() => list.draw(r, 3), /sample/);
 });
 
-test('render pass: reverse-Z', async () => {
+test('render pass: reverse-Z', STORAGE, async () => {
   const greater = passRaster(verts(TRI_L), { dsvFormat: cs.D32_FLOAT, depth: { compare: 'greater-equal' } });
   // Cleared to 0: the nearer (bigger) draw wins.
   const t = await depthPass(0, [
@@ -530,7 +702,7 @@ test('render pass: reverse-Z', async () => {
   assertEqual(await pixel(t, 13, 8), [0, 0, 255, 255], 'reverse-Z kept the nearer draw');
 });
 
-test('render pass: viewport and scissor', async () => {
+test('render pass: viewport and scissor', STORAGE, async () => {
   const r = passRaster(verts(TRI_FULL));
   const a = target();
   const b = target();
@@ -552,7 +724,7 @@ test('render pass: viewport and scissor', async () => {
   assertEqual(await pixel(b, 12, 12), OFF, 'outside the scissor');
 });
 
-test('render pass: indexed draws', async () => {
+test('render pass: indexed draws', STORAGE, async () => {
   const r = passRaster(verts([...TRI_L, ...TRI_R]));
   const ib32 = u32s([0, 1, 2, 3, 4, 5]);
   const ib16 = u16s([3, 4, 5, 0]);
@@ -610,7 +782,7 @@ fn main() { a[0] = 3u; a[1] = 1u; a[2] = 3u; a[3] = 0u; a[4] = 0u; }`), { uav: [
   assertEqual(await lr(targets[5]), [...OFF, ...ON_RED], 'index buffer offset');
 });
 
-test('render pass: argument errors', async () => {
+test('render pass: argument errors', STORAGE, async () => {
   const t = target();
   const d = target(cs.D32_FLOAT);
   const list = new cs.CommandList();
@@ -637,7 +809,7 @@ async function presented(canvas) {
 }
 
 for (const [label, format] of [['copy', cs.B8G8R8A8_UNORM], ['converting blit', cs.R8G8B8A8_UNORM]]) {
-  test(`swapchain present (${label})`, async () => {
+  test(`swapchain present (${label})`, STORAGE, async () => {
     const canvas = document.createElement('canvas');
     canvas.width = 16;
     canvas.height = 16;
@@ -658,6 +830,27 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) { textureStore(dst, id.xy,
   });
 }
 
+test('swapchain present of an uploaded texture: position and orientation', async () => {
+  const canvas = document.createElement('canvas');
+  canvas.width = 16;
+  canvas.height = 16;
+  document.getElementById('canvases').appendChild(canvas);
+  // Row 0 (the top) red, the other rows green.
+  const t = new cs.Texture2D(8, 8, cs.R8G8B8A8_UNORM);
+  const up = new cs.Buffer(t.size, cs.HEAP_UPLOAD);
+  const data = new Uint8Array(8 * 8 * 4);
+  for (let i = 0; i < 64; i++) data.set(i < 8 ? [255, 0, 0, 255] : [0, 255, 0, 255], i * 4);
+  up.upload2d(data, t.rowPitch, 8, 8, 4);
+  up.copyTo(t);
+  const swapchain = new cs.Swapchain(canvas, cs.R8G8B8A8_UNORM);
+  swapchain.present(t, 4, 4);
+  const px = await presented(canvas);
+  const at = (x, y) => Array.from(px.slice((y * 16 + x) * 4, (y * 16 + x) * 4 + 4));
+  assertEqual(at(6, 4), [255, 0, 0, 255], 'top row');
+  assertEqual(at(6, 8), [0, 255, 0, 255], 'below');
+  assertEqual(at(1, 1), [0, 0, 0, 255], 'outside');
+});
+
 test('format caps', async () => {
   const caps = cs.getFormatCaps(cs.R8G8B8A8_UNORM);
   assert(caps.sampled && caps.render && caps.copy, `RGBA8 ${JSON.stringify(caps)}`);
@@ -671,7 +864,7 @@ test('format caps', async () => {
   }
 });
 
-test('views: one slice and one mip', async () => {
+test('views: one slice and one mip', STORAGE, async () => {
   const shader = cs.wgsl.compile(`
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
@@ -696,7 +889,7 @@ fn main() { output[0] = textureLoad(source, vec2<i32>(0, 0), 0); }`);
   await assertRejects(() => t.view({ format: cs.R32G32B32A32_UINT }), /family|format/i);
 });
 
-test('samplers: mip filter, border, errors', async () => {
+test('samplers: mip filter, border, errors', STORAGE, async () => {
   const shader = cs.wgsl.compile(`
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
@@ -742,7 +935,7 @@ fn main() {
   await assertRejects(() => new cs.Sampler({ lod_min: 2, lod_max: 1 }), /lod/i);
 });
 
-test('comparison sampler over a cleared depth target', async () => {
+test('comparison sampler over a cleared depth target', STORAGE, async () => {
   const shader = cs.wgsl.compile(`
 @group(0) @binding(0) var depth: texture_depth_2d;
 @group(0) @binding(1) var smp: sampler_comparison;
@@ -844,7 +1037,7 @@ test('timestamps (or Unsupported in browsers)', async () => {
   assert(t[0] !== 0n && t[0] <= t[1], `${t}`);
 });
 
-test('labels and debug groups', async () => {
+test('labels and debug groups', STORAGE, async () => {
   const b = new cs.Buffer(16);
   assert(b.label === null, 'no label yet');
   b.setLabel('shadow cascades');
@@ -887,7 +1080,7 @@ test('a lost device throws DeviceLost', async () => {
   assert(rejected instanceof cs.DeviceLost && rejected.reason === 'test hook', `readback: ${rejected}`);
 });
 
-test('a lost device with breadcrumbs carries a report', async () => {
+test('a lost device with breadcrumbs carries a report', STORAGE, async () => {
   const device = await cs.requestDevice({ breadcrumbs: true });
   const cl = device.createCommandList();
   cl.setLabel('frame');
@@ -910,7 +1103,7 @@ const COUNT_WGSL = `
 fn main() { data[0] = data[0] + 1u; }`;
 
 // Spec 2026-12-02 §8 tests 1, 2 and 4 for JS: WebGPU command buffers run once, so recorded lists replay.
-test('reusable lists: a counter runs once per submit', async () => {
+test('reusable lists: a counter runs once per submit', STORAGE, async () => {
   assert(cs.getCurrentDevice().hasReusableLists, 'WebGPU has reusable lists (replayed)');
   const data = gpuU32([0]);
   const count = new cs.Compute(cs.wgsl.compile(COUNT_WGSL), { uav: [data] });
@@ -929,7 +1122,7 @@ test('reusable lists: a counter runs once per submit', async () => {
   assertEqual(await readU32(data), [6]);
 });
 
-test('reusable lists: an upload between submits', async () => {
+test('reusable lists: an upload between submits', STORAGE, async () => {
   const up = new cs.Buffer(256, cs.HEAP_UPLOAD);
   const src = gpuU32(new Array(64).fill(0));
   const dst = gpuU32(new Array(64).fill(0));
@@ -945,7 +1138,7 @@ test('reusable lists: an upload between submits', async () => {
   }
 });
 
-test('reusable lists: a rebind after finish does not reach the recorded list', async () => {
+test('reusable lists: a rebind after finish does not reach the recorded list', STORAGE, async () => {
   const a = gpuU32([0]);
   const b = gpuU32([0]);
   const count = new cs.Compute(cs.wgsl.compile(COUNT_WGSL), { uav: [a] });
@@ -973,7 +1166,7 @@ test('reusable lists: finish errors', async () => {
 
 // Spec 2026-12-02-async-queues §8 for JS. WebGPU has one queue: the compute and copy queues
 // alias it, and the test passes the same way it would with real ones.
-test('queues: compute writes, main reads (aliased on WebGPU)', async () => {
+test('queues: compute writes, main reads (aliased on WebGPU)', STORAGE, async () => {
   const device = cs.getCurrentDevice();
   assert(device.hasAsyncCompute === false && device.hasCopyQueue === false, 'WebGPU aliases every queue');
   assert(device.hasCopyTimestamps === device.hasTimestamps, `hasCopyTimestamps ${device.hasCopyTimestamps}`);
@@ -1024,7 +1217,7 @@ test('queues: compute writes, main reads (aliased on WebGPU)', async () => {
   assertEqual(u32(await rb.readback(4)), [n + 3]);
 });
 
-test('dynamic offsets', async () => {
+test('dynamic offsets', STORAGE, async () => {
   const device = cs.getCurrentDevice();
   assert(device.hasDynamicConstantBuffers, 'dynamic constant buffers');
   const shader = cs.wgsl.compile(`
@@ -1056,7 +1249,7 @@ fn main() { output[0] += record.value; }`);
   await assertRejects(() => none.dispatch(compute, 1, 1, 1), /offset/);
 });
 
-test('buffer view offset', async () => {
+test('buffer view offset', STORAGE, async () => {
   const device = cs.getCurrentDevice();
   const offset = device.minBufferViewOffsetAlignment;
   assert(offset >= 16 && (offset & (offset - 1)) === 0, `alignment ${offset}`);
@@ -1085,23 +1278,33 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = id.x + arra
   await assertRejects(() => view.copyTo(rb), /view/);
 });
 
-export async function run(log) {
+let backend;
+
+/** Run every test on `options.backend` ('webgpu' or 'webgl2', default WebGPU). */
+export async function run(log, options = {}) {
   const started = performance.now();
-  await cs.init();
-  log(`device: ${cs.getCurrentDevice().name}`);
+  backend = options.backend;
+  await cs.init({ backend });
+  const device = cs.getCurrentDevice();
+  log(`device: ${device.name} (${device.backend})`);
   let failed = 0;
-  for (const { name, fn } of tests) {
+  let skipped = 0;
+  for (const { name, fn, storage } of tests) {
+    if (storage && !device.compute) {
+      skipped++;
+      continue;
+    }
     try {
       await fn();
       const messages = cs.getCurrentDevice().debugMessages();
-      if (messages.length) throw new Error(`WebGPU validation: ${messages.join('; ')}`);
+      if (messages.length) throw new Error(`${device.backend} validation: ${messages.join('; ')}`);
       log(`ok   ${name}`);
     } catch (e) {
       failed++;
       log(`FAIL ${name}: ${e.message || e}`);
     }
   }
-  const summary = `${tests.length - failed} passed, ${failed} failed in ${((performance.now() - started) / 1000).toFixed(2)}s`;
+  const summary = `${tests.length - failed - skipped} passed, ${failed} failed, ${skipped} skipped in ${((performance.now() - started) / 1000).toFixed(2)}s`;
   log(summary);
   return { failed, summary };
 }

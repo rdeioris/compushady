@@ -394,14 +394,7 @@ fn a_large_push_constant_read_by_two_stages() {
             &shaders::hlsl(BIG_PUSH, "ps", "ps_6_0"),
             RasterizerDesc { rtv: &[&target], named: &[("colors", &colors)], push_size: 128, ..Default::default() },
         );
-        let r = match r {
-            // WebGPU immediates may be smaller than 128 bytes.
-            Err(e) if backend == BackendKind::Wgpu => {
-                println!("skipped on wgpu: {e}");
-                continue;
-            }
-            r => r.unwrap_or_else(|e| panic!("{backend:?}: {e}")),
-        };
+        let r = r.unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         let mut push = [0.0f32; 32];
         push[0] = 1.0;
         push[28..32].copy_from_slice(&[1.0, 1.0, 0.0, 0.0]);
@@ -957,7 +950,7 @@ fn g() -> @location(0) vec4<f32> { return u + far; }
 @fragment
 fn h() -> @location(0) vec4<f32> { return far * f32(p.b) / 2.0; }
 "#;
-    for device in devices().into_iter().filter(|d| d.capabilities().rasterizer && d.capabilities().push_constants && d.backend() != BackendKind::Wgpu) {
+    for device in devices().into_iter().filter(|d| d.capabilities().rasterizer && d.capabilities().push_constants) {
         if device.backend() == BackendKind::D3D12 && !shaders::dxc::available() {
             continue;
         }

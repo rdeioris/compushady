@@ -10,7 +10,7 @@ publish = false
 # cargo run -p compushady-red-screen --bin sdl
 
 [dependencies]
-compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "wgpu"] }
+compushady = { workspace = true, features = ["vulkan", "d3d12", "metal"] }
 
 # Windows and macOS: nothing to install. glfw downloads a prebuilt GLFW; SDL3 is built from
 # source (needs CMake) and linked statically.

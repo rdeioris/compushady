@@ -21,7 +21,7 @@ use crate::{CommandList, Device, Error, QueueKind, Result};
 /// textures, which the GPU reads when it runs the list. Dropping it while submissions are in
 /// flight is safe: each submission's fence keeps it alive.
 ///
-/// D3D12 and Vulkan execute the recorded native lists again. Metal and wgpu, whose command
+/// D3D12 and Vulkan execute the recorded native lists again. Metal and WebGPU, whose command
 /// buffers run once, record the list again from its operation log at every submission: there
 /// the saving is the application's own recording, not the backend's encoding. Timestamp
 /// resolves are then decided again at each submission (a slot counts as written if a list

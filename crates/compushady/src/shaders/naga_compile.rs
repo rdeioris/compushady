@@ -137,7 +137,7 @@ pub fn to_spirv_with(module: &Module, entry_point: &str, options: crate::shaders
 
 /// `source` with every `override` replaced by a value: the one in `overrides` (by name, or by
 /// the decimal number of its `@id`), else its default. What is left has no overrides, so every
-/// compile of it (SPIR-V, HLSL, MSL, wgpu) is the ordinary one.
+/// compile of it (SPIR-V, HLSL, MSL, WGSL) is the ordinary one.
 pub fn resolve_overrides(source: &str, overrides: &[(&str, f64)]) -> Result<String> {
     let module = parse_wgsl(source)?;
     let info = validate(&module)?;
@@ -152,7 +152,7 @@ pub fn resolve_overrides(source: &str, overrides: &[(&str, f64)]) -> Result<Stri
     naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty()).map_err(|e| shader_error(format!("{e}"), Vec::new()))
 }
 
-/// WGSL text for a module (used by the wgpu/WebGPU path and for debugging).
+/// WGSL text for a module (used by the webgpu backend and for debugging).
 pub fn to_wgsl(module: &Module) -> Result<String> {
     let info = validate(module)?;
     naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty()).map_err(|e| shader_error(format!("{e}"), Vec::new()))
@@ -280,7 +280,7 @@ fn wide_literals(hlsl: &str) -> String {
 }
 
 /// naga declares samplers as entries of a 2048-wide sampler heap indexed through a per-group
-/// index buffer (wgpu's D3D12 model). compushady binds samplers at `register(s#)`, so turn
+/// index buffer (naga's D3D12 model). compushady binds samplers at `register(s#)`, so turn
 /// `static const SamplerState x = nagaSamplerHeap[nagaGroup0SamplerIndexArray[N]];` into
 /// `SamplerState x : register(sN);` and drop the heap declarations.
 fn direct_samplers(hlsl: &str) -> String {

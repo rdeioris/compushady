@@ -1,0 +1,574 @@
+//! Programs on WebGL2: each stage goes from naga to GLSL ES 3.00; uniform blocks bind by name
+//! (`uniformBlockBinding`) to the binding point of their CBV index, combined texture/sampler
+//! uniforms get one texture unit each, and push constants are plain uniforms.
+
+use std::sync::{Arc, Mutex};
+
+use web_sys::{WebGl2RenderingContext as Gl, WebGlProgram, WebGlShader, WebGlUniformLocation};
+
+use super::super::web_shaders::{group_of, split_binding, used_globals};
+use super::{as_gl, compare_function, format_name, gl_format, Gpu, Object, ResRef, WebGl2Sampler};
+use crate::backend::{RasterizerDescImpl, RasterizerImpl, RecordedBindings, ResourceImpl, SamplerImpl};
+use crate::raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, CullMode, Topology};
+use crate::render_pass::{AttributeFormat, VertexSlot};
+use crate::types::*;
+use crate::{Error, Result};
+
+/// A texture unit of the program: the SRV it samples and the sampler it samples it with.
+struct TextureUnit {
+    unit: u32,
+    srv: u32,
+    sampler: Option<u32>,
+}
+
+/// A push constant leaf: where it is in the push bytes and how to set it.
+struct Immediate {
+    location: WebGlUniformLocation,
+    ty: naga::back::glsl::GlslUniformType,
+    offset: u32,
+}
+
+struct Program {
+    program: WebGlProgram,
+    /// The CBV indices the program reads (each bound at its own binding point).
+    cbv: Vec<u32>,
+    textures: Vec<TextureUnit>,
+    immediates: Vec<Immediate>,
+}
+
+/// One stage's GLSL and what naga says about its names.
+struct Stage {
+    source: String,
+    reflection: naga::back::glsl::ReflectionInfo,
+    module: naga::Module,
+}
+
+fn translate(shader: &ShaderBlob, desc: &crate::backend::ComputeDescImpl<'_>, stage: naga::ShaderStage) -> Result<Stage> {
+    let mut module = super::super::web_shaders::parse_module(shader, desc, "webgl2")?;
+    let used = used_globals(&module);
+    let handles: Vec<_> = module.global_variables.iter().map(|(h, _)| h).collect();
+    for h in handles {
+        let Some(binding) = module.global_variables[h].binding else { continue };
+        let (class, index) = split_binding(binding.binding);
+        let is_used = used.as_ref().is_none_or(|u| u.contains(&h));
+        if is_used {
+            if class == BindingClass::Uav {
+                return Err(Error::Unsupported("UAVs on WebGL2 (no storage buffers or images)".into()));
+            }
+            if let naga::AddressSpace::Storage { .. } = module.global_variables[h].space {
+                return Err(Error::Unsupported("structured and byte address buffers on WebGL2 (no storage buffers): use constant buffers or textures".into()));
+            }
+        }
+        module.global_variables.get_mut(h).binding = Some(naga::ResourceBinding { group: group_of(class) as u32, binding: index });
+    }
+    let entry = module
+        .entry_points
+        .iter()
+        .find(|e| e.stage == stage && shader.entry_point.as_deref().is_none_or(|n| n == e.name))
+        .or_else(|| module.entry_points.iter().find(|e| e.stage == stage))
+        .map(|e| e.name.clone())
+        .ok_or_else(|| Error::Value(format!("the shader has no {stage:?} entry point")))?;
+    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+        .validate(&module)
+        .map_err(|e| Error::Value(format!("invalid shader: {}", e.emit_to_string(""))))?;
+    use naga::back::glsl;
+    let options = glsl::Options {
+        version: glsl::Version::Embedded { version: 300, is_webgl: true },
+        writer_flags: glsl::WriterFlags::ADJUST_COORDINATE_SPACE | glsl::WriterFlags::FORCE_POINT_SIZE,
+        binding_map: Default::default(),
+        zero_initialize_workgroup_memory: false,
+    };
+    let pipeline = glsl::PipelineOptions { shader_stage: stage, entry_point: entry, multiview: None };
+    let mut source = String::new();
+    let reflection = glsl::Writer::new(&mut source, &module, &info, &options, &pipeline, naga::proc::BoundsCheckPolicies::default())
+        .and_then(|mut w| w.write())
+        .map_err(|e| Error::Unsupported(format!("shader not expressible in GLSL ES 3.00 (WebGL2): {e}")))?;
+    Ok(Stage { source, reflection, module })
+}
+
+fn compile(gl: &Gl, kind: u32, source: &str) -> Result<WebGlShader> {
+    let shader = gl.create_shader(kind).ok_or_else(|| Error::Backend("unable to create a shader".into()))?;
+    gl.shader_source(&shader, source);
+    gl.compile_shader(&shader);
+    if !gl.get_shader_parameter(&shader, Gl::COMPILE_STATUS).as_bool().unwrap_or(false) {
+        let log = gl.get_shader_info_log(&shader).unwrap_or_default();
+        gl.delete_shader(Some(&shader));
+        return Err(Error::Value(format!("WebGL2 refused the GLSL of a shader: {log}\n{source}")));
+    }
+    Ok(shader)
+}
+
+impl Program {
+    fn new(gpu: &Gpu, vs: Stage, fs: Stage, desc: &crate::backend::ComputeDescImpl<'_>) -> Result<Self> {
+        let gl = &gpu.gl;
+        let (v, f) = (compile(gl, Gl::VERTEX_SHADER, &vs.source)?, compile(gl, Gl::FRAGMENT_SHADER, &fs.source)?);
+        let program = gl.create_program().ok_or_else(|| Error::Backend("unable to create a program".into()))?;
+        gl.attach_shader(&program, &v);
+        gl.attach_shader(&program, &f);
+        gl.link_program(&program);
+        gl.delete_shader(Some(&v));
+        gl.delete_shader(Some(&f));
+        if !gl.get_program_parameter(&program, Gl::LINK_STATUS).as_bool().unwrap_or(false) {
+            let log = gl.get_program_info_log(&program).unwrap_or_default();
+            gl.delete_program(Some(&program));
+            return Err(Error::Value(format!("WebGL2 refused to link the program: {log}")));
+        }
+        let mut this = Program { program, cbv: Vec::new(), textures: Vec::new(), immediates: Vec::new() };
+        gl.use_program(Some(&this.program));
+        let result = this.reflect(gpu, &[vs, fs], desc);
+        gl.use_program(None);
+        result.map(|()| this)
+    }
+
+    fn reflect(&mut self, gpu: &Gpu, stages: &[Stage], desc: &crate::backend::ComputeDescImpl<'_>) -> Result<()> {
+        let gl = &gpu.gl;
+        let binding = |s: &Stage, h: naga::Handle<naga::GlobalVariable>| s.module.global_variables[h].binding;
+        for s in stages {
+            for (h, name) in &s.reflection.uniforms {
+                let Some(b) = binding(s, *h) else { continue };
+                if b.group != group_of(BindingClass::Cbv) as u32 {
+                    continue;
+                }
+                if b.binding >= gpu.max.uniform_bindings {
+                    return Err(Error::Unsupported(format!("constant buffer {} on WebGL2 (at most {} binding points)", b.binding, gpu.max.uniform_bindings)));
+                }
+                let index = gl.get_uniform_block_index(&self.program, name);
+                if index == Gl::INVALID_INDEX {
+                    continue;
+                }
+                gl.uniform_block_binding(&self.program, index, b.binding);
+                if !self.cbv.contains(&b.binding) {
+                    self.cbv.push(b.binding);
+                }
+            }
+            let mut names: Vec<_> = s.reflection.texture_mapping.iter().collect();
+            names.sort_by(|a, b| a.0.cmp(b.0));
+            for (name, mapping) in names {
+                let Some(location) = gl.get_uniform_location(&self.program, name) else { continue };
+                let srv = binding(s, mapping.texture).map(|b| b.binding).ok_or_else(|| Error::Value(format!("texture {name} has no binding")))?;
+                let sampler = mapping.sampler.and_then(|h| binding(s, h)).map(|b| b.binding);
+                let unit = self.textures.len() as u32;
+                if unit >= gpu.max.combined_texture_units {
+                    return Err(Error::Unsupported(format!("more than {} texture/sampler pairs on WebGL2", gpu.max.combined_texture_units)));
+                }
+                gl.uniform1i(Some(&location), unit as i32);
+                self.textures.push(TextureUnit { unit, srv, sampler });
+            }
+            for item in &s.reflection.immediates_items {
+                if item.offset >= desc.push_size {
+                    continue;
+                }
+                if let Some(location) = gl.get_uniform_location(&self.program, &item.access_path) {
+                    self.immediates.push(Immediate { location, ty: item.ty, offset: item.offset });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Set the push constants from `push`.
+    fn push(&self, gl: &Gl, push: &[u8]) {
+        use naga::back::glsl::{GlslScalarKind as K, GlslUniformType as T};
+        for i in &self.immediates {
+            let size = i.ty.size() as usize;
+            let mut bytes = vec![0u8; size];
+            let start = (i.offset as usize).min(push.len());
+            let end = (i.offset as usize + size).min(push.len());
+            bytes[..end - start].copy_from_slice(&push[start..end]);
+            let words = |n: usize| bytes.chunks_exact(4).take(n).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<u32>>();
+            let floats = |w: Vec<u32>| w.into_iter().map(f32::from_bits).collect::<Vec<f32>>();
+            let ints = |w: Vec<u32>| w.into_iter().map(|x| x as i32).collect::<Vec<i32>>();
+            let loc = Some(&i.location);
+            let (n, kind) = match i.ty {
+                T::Scalar(s) => (1, s.kind),
+                T::Vector { size, scalar } => (size as usize, scalar.kind),
+                T::Matrix { columns, rows, .. } => {
+                    // Columns are padded to 2 or 4 floats in the push bytes, packed for GL.
+                    let (c, r, stride) = (columns as usize, rows as usize, rows.alignment() as usize);
+                    let all = floats(words(c * stride));
+                    let m: Vec<f32> = (0..c).flat_map(|col| all[col * stride..col * stride + r].to_vec()).collect();
+                    match (c, r) {
+                        (2, 2) => gl.uniform_matrix2fv_with_f32_array(loc, false, &m),
+                        (3, 3) => gl.uniform_matrix3fv_with_f32_array(loc, false, &m),
+                        (4, 4) => gl.uniform_matrix4fv_with_f32_array(loc, false, &m),
+                        (2, 3) => gl.uniform_matrix2x3fv_with_f32_array(loc, false, &m),
+                        (2, 4) => gl.uniform_matrix2x4fv_with_f32_array(loc, false, &m),
+                        (3, 2) => gl.uniform_matrix3x2fv_with_f32_array(loc, false, &m),
+                        (3, 4) => gl.uniform_matrix3x4fv_with_f32_array(loc, false, &m),
+                        (4, 2) => gl.uniform_matrix4x2fv_with_f32_array(loc, false, &m),
+                        _ => gl.uniform_matrix4x3fv_with_f32_array(loc, false, &m),
+                    }
+                    continue;
+                }
+            };
+            let w = words(n);
+            match (kind, n) {
+                (K::Float, 1) => gl.uniform1fv_with_f32_array(loc, &floats(w)),
+                (K::Float, 2) => gl.uniform2fv_with_f32_array(loc, &floats(w)),
+                (K::Float, 3) => gl.uniform3fv_with_f32_array(loc, &floats(w)),
+                (K::Float, _) => gl.uniform4fv_with_f32_array(loc, &floats(w)),
+                (K::Sint, 1) => gl.uniform1iv_with_i32_array(loc, &ints(w)),
+                (K::Sint, 2) => gl.uniform2iv_with_i32_array(loc, &ints(w)),
+                (K::Sint, 3) => gl.uniform3iv_with_i32_array(loc, &ints(w)),
+                (K::Sint, _) => gl.uniform4iv_with_i32_array(loc, &ints(w)),
+                (K::Uint, 1) => gl.uniform1uiv_with_u32_array(loc, &w),
+                (K::Uint, 2) => gl.uniform2uiv_with_u32_array(loc, &w),
+                (K::Uint, 3) => gl.uniform3uiv_with_u32_array(loc, &w),
+                (K::Uint, _) => gl.uniform4uiv_with_u32_array(loc, &w),
+            }
+        }
+    }
+}
+
+/// A frozen set of bindings of a pipeline.
+pub(crate) struct BindingVersion {
+    cbv: Vec<Option<Arc<dyn ResourceImpl>>>,
+    srv: Vec<Option<Arc<dyn ResourceImpl>>>,
+    samplers: Vec<Option<Arc<dyn SamplerImpl>>>,
+}
+
+struct Bindings {
+    resources: Mutex<[Vec<Option<Arc<dyn ResourceImpl>>>; 2]>,
+    samplers: Vec<Option<Arc<dyn SamplerImpl>>>,
+    current: Mutex<Option<Arc<BindingVersion>>>,
+    dynamic_cbv: Vec<u32>,
+}
+
+impl Bindings {
+    fn snapshot(&self) -> Arc<BindingVersion> {
+        let mut current = self.current.lock().unwrap();
+        if let Some(v) = current.as_ref() {
+            return v.clone();
+        }
+        let r = self.resources.lock().unwrap();
+        let v = Arc::new(BindingVersion { cbv: r[0].clone(), srv: r[1].clone(), samplers: self.samplers.clone() });
+        *current = Some(v.clone());
+        v
+    }
+
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        let slot = match class {
+            BindingClass::Cbv => 0,
+            BindingClass::Srv => 1,
+            BindingClass::Uav => return Err(Error::Unsupported("UAVs on WebGL2".into())),
+            BindingClass::Sampler => return Err(Error::Value("samplers cannot be rebound".into())),
+        };
+        as_gl(resource.as_ref())?;
+        let mut resources = self.resources.lock().unwrap();
+        let list = &mut resources[slot];
+        if index as usize >= list.len() {
+            list.resize(index as usize + 1, None);
+        }
+        list[index as usize] = Some(resource.clone());
+        drop(resources);
+        *self.current.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+/// The fixed-function state of a pipeline, as GL enums.
+struct State {
+    mode: u32,
+    cull: Option<u32>,
+    front_face: u32,
+    depth: Option<(u32, bool)>,
+    bias: Option<(f32, f32)>,
+    /// Blend (equal for every target): `None` when disabled.
+    blend: Option<[u32; 6]>,
+    write_mask: [bool; 4],
+    alpha_to_coverage: bool,
+    vertex: Vec<VertexSlot>,
+}
+
+pub struct WebGl2Rasterizer {
+    gpu: Arc<Gpu>,
+    program: Program,
+    bindings: Bindings,
+    state: State,
+    /// The targets of draws outside a render pass.
+    rtv: Vec<Arc<dyn ResourceImpl>>,
+    dsv: Option<Arc<dyn ResourceImpl>>,
+}
+
+single_threaded!(WebGl2Rasterizer, BindingVersion, Bindings);
+
+impl Drop for WebGl2Rasterizer {
+    fn drop(&mut self) {
+        self.gpu.gl.delete_program(Some(&self.program.program));
+    }
+}
+
+fn blend_factor(f: BlendFactor) -> Result<u32> {
+    Ok(match f {
+        BlendFactor::Zero => Gl::ZERO,
+        BlendFactor::One => Gl::ONE,
+        BlendFactor::Src => Gl::SRC_COLOR,
+        BlendFactor::OneMinusSrc => Gl::ONE_MINUS_SRC_COLOR,
+        BlendFactor::SrcAlpha => Gl::SRC_ALPHA,
+        BlendFactor::OneMinusSrcAlpha => Gl::ONE_MINUS_SRC_ALPHA,
+        BlendFactor::Dst => Gl::DST_COLOR,
+        BlendFactor::OneMinusDst => Gl::ONE_MINUS_DST_COLOR,
+        BlendFactor::DstAlpha => Gl::DST_ALPHA,
+        BlendFactor::OneMinusDstAlpha => Gl::ONE_MINUS_DST_ALPHA,
+        BlendFactor::SrcAlphaSaturated => Gl::SRC_ALPHA_SATURATE,
+        BlendFactor::Constant => Gl::CONSTANT_COLOR,
+        BlendFactor::OneMinusConstant => Gl::ONE_MINUS_CONSTANT_COLOR,
+        _ => return Err(Error::Unsupported("dual-source blending on WebGL2".into())),
+    })
+}
+
+fn blend_op(c: &BlendComponent) -> u32 {
+    match c.op {
+        BlendOp::Add => Gl::FUNC_ADD,
+        BlendOp::Subtract => Gl::FUNC_SUBTRACT,
+        BlendOp::ReverseSubtract => Gl::FUNC_REVERSE_SUBTRACT,
+        BlendOp::Min => Gl::MIN,
+        BlendOp::Max => Gl::MAX,
+    }
+}
+
+fn blend(b: &BlendState) -> Result<Option<[u32; 6]>> {
+    if b.is_disabled() {
+        return Ok(None);
+    }
+    Ok(Some([blend_factor(b.color.src)?, blend_factor(b.color.dst)?, blend_factor(b.alpha.src)?, blend_factor(b.alpha.dst)?, blend_op(&b.color), blend_op(&b.alpha)]))
+}
+
+impl WebGl2Rasterizer {
+    pub(super) fn new(gpu: Arc<Gpu>, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
+        let s = desc.state;
+        if desc.wireframe {
+            return Err(Error::Unsupported("wireframe rasterization on WebGL2".into()));
+        }
+        if s.conservative || s.depth_clamp || s.depth_bounds || s.views > 1 {
+            return Err(Error::Unsupported("conservative rasterization, depth clamping, depth bounds and multiview on WebGL2".into()));
+        }
+        if desc.bindings.bindless > 0 {
+            return Err(Error::Unsupported("bindless pipelines on WebGL2".into()));
+        }
+        if desc.bindings.uav.iter().any(Option::is_some) {
+            return Err(Error::Unsupported("UAVs on WebGL2".into()));
+        }
+        if s.rtv_formats.len() as u32 > gpu.max.draw_buffers {
+            return Err(Error::Unsupported(format!("{} colour targets on this WebGL2 device (at most {})", s.rtv_formats.len(), gpu.max.draw_buffers)));
+        }
+        for f in &s.rtv_formats {
+            let g = gl_format(*f).filter(|g| g.renderable(&gpu.ext) && !g.is_depth()).ok_or_else(|| Error::Value(format!("{} cannot be a render target on WebGL2", format_name(*f))))?;
+            if !s.blend.iter().all(|b| b.is_disabled()) && !g.blendable(&gpu.ext) {
+                return Err(Error::Value(format!("{} render targets cannot blend on WebGL2", format_name(*f))));
+            }
+        }
+        // ES 3.0 has one blend state and one write mask for every target.
+        if s.blend.windows(2).any(|w| w[0] != w[1]) {
+            return Err(Error::Unsupported("different blend states or write masks per target on WebGL2".into()));
+        }
+        let first = s.blend.first().copied().unwrap_or_default();
+        let bias = &s.depth.bias;
+        if bias.clamp != 0.0 {
+            return Err(Error::Unsupported("depth bias clamping on WebGL2".into()));
+        }
+        let mode = match s.topology {
+            Topology::TriangleList => Gl::TRIANGLES,
+            Topology::TriangleStrip => Gl::TRIANGLE_STRIP,
+            Topology::LineList => Gl::LINES,
+            Topology::LineStrip => Gl::LINE_STRIP,
+            Topology::PointList => Gl::POINTS,
+        };
+        for slot in &s.vertex {
+            for a in &slot.attributes {
+                if a.location >= gpu.max.vertex_attribs {
+                    return Err(Error::Unsupported(format!("vertex attribute location {} on this WebGL2 device (at most {})", a.location, gpu.max.vertex_attribs)));
+                }
+            }
+        }
+        let w = first.write_mask.0;
+        let state = State {
+            mode,
+            cull: match s.cull {
+                CullMode::None => None,
+                CullMode::Front => Some(Gl::FRONT),
+                CullMode::Back => Some(Gl::BACK),
+            },
+            // The Y flip in the vertex shader turns windings over.
+            front_face: if desc.ccw { Gl::CW } else { Gl::CCW },
+            depth: s.dsv_format.map(|_| (compare_function(s.depth.compare), s.depth.write)),
+            bias: (!bias.is_zero()).then_some((bias.slope, bias.constant as f32)),
+            blend: blend(&first)?,
+            write_mask: [w & 1 != 0, w & 2 != 0, w & 4 != 0, w & 8 != 0],
+            alpha_to_coverage: s.alpha_to_coverage,
+            vertex: s.vertex.clone(),
+        };
+        for r in desc.rtv.iter().chain(desc.dsv) {
+            as_gl(r.as_ref())?.r.texture()?;
+        }
+        let vstage = translate(vs, &desc.bindings, naga::ShaderStage::Vertex)?;
+        let fstage = translate(ps, &desc.bindings, naga::ShaderStage::Fragment)?;
+        let program = Program::new(&gpu, vstage, fstage, &desc.bindings)?;
+        let r = &desc.bindings;
+        let bindings = Bindings {
+            resources: Mutex::new([r.cbv.to_vec(), r.srv.to_vec()]),
+            samplers: r.samplers.to_vec(),
+            current: Mutex::new(None),
+            dynamic_cbv: r.dynamic_cbv.to_vec(),
+        };
+        Ok(Self { gpu, program, bindings, state, rtv: desc.rtv.to_vec(), dsv: desc.dsv.cloned() })
+    }
+
+    pub(super) fn mode(&self) -> u32 {
+        self.state.mode
+    }
+
+    pub(super) fn vertex_slots(&self) -> &[VertexSlot] {
+        &self.state.vertex
+    }
+
+    /// The baked targets at array layer `layer` (`None` for targets with fewer layers).
+    pub(super) fn targets(&self, layer: u32) -> Result<(Vec<Option<ResRef>>, Option<ResRef>)> {
+        let at = |r: &Arc<dyn ResourceImpl>| -> Result<Option<ResRef>> {
+            let mut r = as_gl(r.as_ref())?.r.clone();
+            let layers = r.slices.len() as u32;
+            if layer >= layers.max(1) {
+                return Ok(None);
+            }
+            r.slices = r.slices.start + layer..r.slices.start + layer + 1;
+            Ok(Some(r))
+        };
+        let colors = self.rtv.iter().map(at).collect::<Result<_>>()?;
+        let depth = self.dsv.as_ref().map(at).transpose()?.flatten();
+        Ok((colors, depth))
+    }
+
+    /// The most layers of the baked targets.
+    pub(super) fn layers(&self) -> u32 {
+        self.rtv.iter().chain(self.dsv.as_ref()).filter_map(|r| as_gl(r.as_ref()).ok()).map(|r| r.r.slices.len() as u32).max().unwrap_or(0)
+    }
+
+    /// Set the program, the fixed-function state and the bindings for a draw.
+    pub(super) fn apply(&self, version: &BindingVersion, offsets: &[u32], push: &[u8]) -> Result<()> {
+        let gpu = &*self.gpu;
+        let gl = &gpu.gl;
+        let s = &self.state;
+        gl.use_program(Some(&self.program.program));
+        match s.cull {
+            Some(face) => {
+                gl.enable(Gl::CULL_FACE);
+                gl.cull_face(face);
+            }
+            None => gl.disable(Gl::CULL_FACE),
+        }
+        gl.front_face(s.front_face);
+        match s.depth {
+            Some((func, write)) => {
+                gl.enable(Gl::DEPTH_TEST);
+                gl.depth_func(func);
+                gl.depth_mask(write);
+            }
+            None => gl.disable(Gl::DEPTH_TEST),
+        }
+        match s.bias {
+            Some((slope, constant)) => {
+                gl.enable(Gl::POLYGON_OFFSET_FILL);
+                gl.polygon_offset(slope, constant);
+            }
+            None => gl.disable(Gl::POLYGON_OFFSET_FILL),
+        }
+        match s.blend {
+            Some([cs, cd, as_, ad, cop, aop]) => {
+                gl.enable(Gl::BLEND);
+                gl.blend_func_separate(cs, cd, as_, ad);
+                gl.blend_equation_separate(cop, aop);
+            }
+            None => gl.disable(Gl::BLEND),
+        }
+        let [r, g, b, a] = s.write_mask;
+        gl.color_mask(r, g, b, a);
+        if s.alpha_to_coverage {
+            gl.enable(Gl::SAMPLE_ALPHA_TO_COVERAGE);
+        } else {
+            gl.disable(Gl::SAMPLE_ALPHA_TO_COVERAGE);
+        }
+
+        for &i in &self.program.cbv {
+            let r = version
+                .cbv
+                .get(i as usize)
+                .and_then(|r| r.as_ref())
+                .ok_or_else(|| Error::Value(format!("shader expects CBV {i} but it was not supplied")))?;
+            let r = &as_gl(r.as_ref())?.r;
+            let b = r.buffer()?;
+            let (offset, size) = match self.bindings.dynamic_cbv.get(i as usize) {
+                Some(&window) => (r.offset + offsets.get(i as usize).copied().unwrap_or(0) as u64, window as u64),
+                None => (r.offset, r.size.min(gpu.max.uniform_block_size as u64)),
+            };
+            gl.bind_buffer_range_with_f64_and_f64(Gl::UNIFORM_BUFFER, i, Some(&b.buffer), offset as f64, size as f64);
+        }
+        for t in &self.program.textures {
+            let r = version
+                .srv
+                .get(t.srv as usize)
+                .and_then(|r| r.as_ref())
+                .ok_or_else(|| Error::Value(format!("shader expects SRV {} but it was not supplied", t.srv)))?;
+            let r = &as_gl(r.as_ref())?.r;
+            let tex = match &r.inner.object {
+                Object::Texture(tex) => tex,
+                Object::Buffer(_) => return Err(Error::Unsupported("buffer SRVs on WebGL2 (no storage or texel buffers)".into())),
+            };
+            let Some(texture) = &tex.texture else { return Err(Error::Unsupported("sampling multisampled textures on WebGL2".into())) };
+            if tex.target != Gl::TEXTURE_3D && r.slices.len() as u32 != tex.desc.slices.max(1) {
+                return Err(Error::Unsupported("SRVs of some slices of a texture array on WebGL2 (no texture views)".into()));
+            }
+            gl.active_texture(Gl::TEXTURE0 + t.unit);
+            gl.bind_texture(tex.target, Some(texture));
+            gl.tex_parameteri(tex.target, Gl::TEXTURE_BASE_LEVEL, r.mips.start as i32);
+            gl.tex_parameteri(tex.target, Gl::TEXTURE_MAX_LEVEL, r.mips.end as i32 - 1);
+            let sampler = match t.sampler {
+                Some(i) => {
+                    let s = version.samplers.get(i as usize).and_then(|s| s.as_ref()).ok_or_else(|| Error::Value(format!("shader expects sampler {i} but it was not supplied")))?;
+                    Some(s.as_any().downcast_ref::<WebGl2Sampler>().ok_or_else(|| Error::Value("Expected a WebGL2 Sampler".into()))?.sampler.clone())
+                }
+                None => None,
+            };
+            gl.bind_sampler(t.unit, sampler.as_ref());
+        }
+        self.program.push(gl, push);
+        Ok(())
+    }
+}
+
+/// GL's description of a vertex attribute: components, type, normalized, integer.
+pub(super) fn attribute(f: AttributeFormat) -> (i32, u32, bool, bool) {
+    use AttributeFormat as F;
+    match f {
+        F::Float32 => (1, Gl::FLOAT, false, false),
+        F::Float32x2 => (2, Gl::FLOAT, false, false),
+        F::Float32x3 => (3, Gl::FLOAT, false, false),
+        F::Float32x4 => (4, Gl::FLOAT, false, false),
+        F::Float16x2 => (2, Gl::HALF_FLOAT, false, false),
+        F::Float16x4 => (4, Gl::HALF_FLOAT, false, false),
+        F::Snorm16x2 => (2, Gl::SHORT, true, false),
+        F::Snorm16x4 => (4, Gl::SHORT, true, false),
+        F::Unorm16x2 => (2, Gl::UNSIGNED_SHORT, true, false),
+        F::Unorm16x4 => (4, Gl::UNSIGNED_SHORT, true, false),
+        F::Snorm8x4 => (4, Gl::BYTE, true, false),
+        F::Unorm8x4 => (4, Gl::UNSIGNED_BYTE, true, false),
+        F::Uint8x4 => (4, Gl::UNSIGNED_BYTE, false, true),
+        F::Uint32 => (1, Gl::UNSIGNED_INT, false, true),
+        F::Uint32x2 => (2, Gl::UNSIGNED_INT, false, true),
+        F::Uint32x3 => (3, Gl::UNSIGNED_INT, false, true),
+        F::Uint32x4 => (4, Gl::UNSIGNED_INT, false, true),
+        F::Sint32 => (1, Gl::INT, false, true),
+        F::Sint32x2 => (2, Gl::INT, false, true),
+        F::Sint32x3 => (3, Gl::INT, false, true),
+        F::Sint32x4 => (4, Gl::INT, false, true),
+    }
+}
+
+impl RasterizerImpl for WebGl2Rasterizer {
+    fn snapshot(&self) -> RecordedBindings {
+        self.bindings.snapshot()
+    }
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        self.bindings.bind(class, index, resource)
+    }
+}
+

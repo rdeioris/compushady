@@ -28,9 +28,9 @@ pub struct DeviceLostReport {
     /// picked from the group events the GPU reached, numbered as they are recorded: exact only
     /// when lists are recorded in submission order, and a hang after a list's last group event,
     /// or in a list without groups, can be blamed on the next or the previous list with groups.
-    /// Without a reached event (no markers, wgpu, D3D12 without DRED output), the earliest of
+    /// Without a reached event (no markers, WebGPU, D3D12 without DRED output), the earliest of
     /// the last 64 lists whose fence is not done is named, or the last one when every fence
-    /// reads done (after a D3D12 removal, and on wgpu): that can be another list than the one
+    /// reads done (after a D3D12 removal, and on WebGPU): that can be another list than the one
     /// that failed.
     pub list: String,
     /// The debug groups the GPU had entered in that list and not left, outermost first.

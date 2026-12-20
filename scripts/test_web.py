@@ -12,6 +12,8 @@ into third_party/chrome-for-testing/. WebGPU runs on:
 
   python scripts/test_web.py --adapter swiftshader
   python scripts/test_web.py --adapter gpu --layer rust -- buffer::
+  python scripts/test_web.py --adapter swiftshader --layer js --backend webgl2
+--backend webgl2 runs the js layer on WebGL2 (its tests needing compute or storage are skipped).
 Arguments after `--` go to wasm-bindgen-test-runner (a test name filter).
 
 Needs the wasm32-unknown-unknown target, a wasm-bindgen-test-runner matching the
@@ -99,7 +101,8 @@ def chrome_args(adapter, headless):
     if headless:
         args.append("--headless=new")
     if adapter == "swiftshader":
-        args += ["--use-webgpu-adapter=swiftshader", "--enable-unsafe-swiftshader"]
+        # WebGPU and WebGL (ANGLE) both on SwiftShader.
+        args += ["--use-webgpu-adapter=swiftshader", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
     else:
         args.append("--ignore-gpu-blocklist")
         if sys.platform.startswith("linux"):
@@ -219,7 +222,7 @@ class WebDriver:
             self.proc.kill()
 
 
-def run_js(chrome, driver, adapter, timeout, release, headless):
+def run_js(chrome, driver, adapter, timeout, release, headless, backend):
     build = ["node", "build.mjs"] + ([] if release else ["--debug"])
     print("building: " + " ".join(build), flush=True)
     if subprocess.call(build, cwd=os.path.join(ROOT, "js")) != 0:
@@ -230,8 +233,8 @@ def run_js(chrome, driver, adapter, timeout, release, headless):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     web = WebDriver(driver, capabilities(chrome, adapter, headless))
     try:
-        web.command("POST", "/url", {"url": "http://127.0.0.1:{}/test/index.html".format(port)})
-        # What the browser's WebGPU runs on (wgpu names every browser adapter the same).
+        web.command("POST", "/url", {"url": "http://127.0.0.1:{}/test/index.html?backend={}".format(port, backend)})
+        # What the browser's WebGPU runs on, from its adapter's own info.
         adapter_info = web.script_async(
             "const done = arguments[arguments.length - 1];"
             "(navigator.gpu ? navigator.gpu.requestAdapter({powerPreference: 'high-performance'}) : Promise.resolve(null))"
@@ -264,6 +267,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=300, help="seconds per test module or page")
     parser.add_argument("--release", action="store_true", help="js layer: test the optimized package build")
     parser.add_argument("--headed", action="store_true", help="js layer: show the browser window")
+    parser.add_argument("--backend", choices=("webgpu", "webgl2"), default="webgpu", help="js layer: the browser API to test")
     parser.add_argument("extra", nargs="*", help="after --: arguments for wasm-bindgen-test-runner")
     args = parser.parse_args()
 
@@ -272,7 +276,7 @@ def main():
     if args.layer in ("all", "rust"):
         results.append(("rust", run_rust(chrome, driver, args.adapter, args.timeout, args.extra)))
     if args.layer in ("all", "js"):
-        results.append(("js", run_js(chrome, driver, args.adapter, args.timeout, args.release, not args.headed)))
+        results.append(("js", run_js(chrome, driver, args.adapter, args.timeout, args.release, not args.headed, args.backend)))
     for name, ok in results:
         print("{:5} {}".format(name, "ok" if ok else "FAILED"))
     sys.exit(0 if all(ok for _, ok in results) else 1)

@@ -240,7 +240,7 @@ fn pass_rules() {
         // An array is a multiview pass, one view per slice (tests/multiview.rs), where the device has views.
         let views = device.create_command_list().unwrap().begin_render(&RenderPassDesc { color: &[color(&array, Load::Load)], depth: None });
         assert!(if device.capabilities().max_views >= 2 { views.is_ok() } else { matches!(views, Err(Error::Unsupported(_))) }, "{backend:?}: an array target");
-        // 3D textures are never targets, in a pass or baked (wgpu passes no depth slice).
+        // 3D textures are never targets, in a pass or baked.
         let volume = device.create_texture(TextureDesc::d3(16, 16, 2, RGBA)).unwrap();
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&volume, Load::Load)], depth: None })), "{backend:?}: a 3D target");
         if shaders::dxc::available() {
@@ -489,12 +489,6 @@ fn blending() {
             let got = blended(&device, &v, b, "ps", dst, &src, None).unwrap();
             assert!(close(got, expected), "{backend:?}: {op:?} gave {got:?}, expected {expected:?}");
         }
-        if backend == BackendKind::Wgpu {
-            // WebGPU allows Min and Max with One/One factors only.
-            let min = BlendComponent { src: BlendFactor::SrcAlpha, dst: BlendFactor::One, op: BlendOp::Min };
-            let b = BlendState { color: min, alpha: min, ..Default::default() };
-            assert!(raster(&device, &v, St { blend: &[b], ..Default::default() }).is_none(), "{backend:?}: Min with a SrcAlpha factor");
-        }
         let over = BlendState { color: BlendComponent { src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add }, ..Default::default() };
         let got = blended(&device, &v, over, "ps", BLUE, &solid([1.0, 0.0, 0.0, 0.25]), None).unwrap();
         assert!(close(got, [64, 0, 191, 64]), "{backend:?}: alpha blending gave {got:?}");
@@ -626,24 +620,9 @@ fn topology() {
         let px = |x: f32, y: f32| [(x + 0.5) / 8.0 - 1.0, 1.0 - (y + 0.5) / 8.0, 0.0, 1.0];
         let pts = verts(&device, &[px(3.0, 3.0), px(12.0, 12.0)]);
         let point = |vs| raster(&device, &pts, St { vs: Some(vs), topology: Some(Topology::PointList), ..Default::default() });
-        let points = if backend == BackendKind::Wgpu {
-            // wgpu over D3D12 refuses PointSize at pipeline creation (naga's HLSL output has no
-            // such builtin): an error then, and plain `vs` (WebGPU points are always one pixel).
-            let vs = shaders::hlsl(SHADER, "vs_point", "vs_6_0");
-            let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
-            let desc = RasterizerDesc { rtv_formats: &[RGBA], topology: Topology::PointList, srv: &[&pts], push_size: 48, ..Default::default() };
-            match device.create_rasterizer(&vs, &ps, desc) {
-                Ok(r) => r,
-                Err(e) => {
-                    println!("{backend:?}: PointSize refused ({e:?}), points drawn with vs");
-                    point("vs").unwrap()
-                }
-            }
-        } else {
-            point("vs_point").unwrap()
-        };
+        let points = point("vs_point").unwrap();
         let (a, b, c) = (target(&device), target(&device), target(&device));
-        // Indexed strips, with both index formats (wgpu bakes the format into the pipeline).
+        // Indexed strips, with both index formats.
         let ib16 = gpu_bytes(&device, &[0u16, 1, 2, 3].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(), 2);
         let ib32 = u32s(&device, &[0, 1, 2, 3]);
         let indexed: Vec<(Texture, &Buffer, IndexFormat)> = vec![(target(&device), &ib16, IndexFormat::U16), (target(&device), &ib32, IndexFormat::U32)];
@@ -1258,8 +1237,7 @@ fn one_shot_draw_indexed_with_depth() {
     }
 }
 
-/// WebGPU allows depth bias on triangles only: wgpu refuses it on lines and points (`Value`),
-/// the other backends accept it. A clamp without a bias is accepted everywhere.
+/// Depth bias on lines and points is accepted, and so is a clamp without a bias.
 #[test]
 fn depth_bias_on_lines_and_points() {
     if !shaders::dxc::available() {
@@ -1273,18 +1251,13 @@ fn depth_bias_on_lines_and_points() {
         }
         let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
         for topology in [Topology::LineList, Topology::LineStrip, Topology::PointList] {
-            // Vulkan needs a point size for points; wgpu over D3D12 refuses one (see `topology`).
-            let vs = shaders::hlsl(SHADER, if topology == Topology::PointList && backend != BackendKind::Wgpu { "vs_point" } else { "vs" }, "vs_6_0");
+            // Vulkan needs a point size for points.
+            let vs = shaders::hlsl(SHADER, if topology == Topology::PointList { "vs_point" } else { "vs" }, "vs_6_0");
             let make = |bias| {
                 let depth = DepthState { bias, ..Default::default() };
                 device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], dsv_format: Some(D32), depth, topology, srv: &[&v], push_size: 48, ..Default::default() })
             };
-            let biased = make(DepthBias { constant: -1000, slope: 0.0, clamp: 0.0 });
-            if backend == BackendKind::Wgpu {
-                assert!(value(biased), "{backend:?}: depth bias on {topology:?}");
-            } else {
-                biased.unwrap_or_else(|e| panic!("{backend:?}: depth bias on {topology:?}: {e:?}"));
-            }
+            make(DepthBias { constant: -1000, slope: 0.0, clamp: 0.0 }).unwrap_or_else(|e| panic!("{backend:?}: depth bias on {topology:?}: {e:?}"));
             make(DepthBias { constant: 0, slope: 0.0, clamp: 0.5 }).unwrap_or_else(|e| panic!("{backend:?}: a clamp alone on {topology:?}: {e:?}"));
         }
     }

@@ -1,7 +1,7 @@
 //! Animated Mandelbrot in a window: an HLSL compute shader writes a texture every frame and a
 //! compushady swapchain presents it. Same shader as the Android example.
 //!
-//!     cargo run -p compushady --example mandelbrot -- [--backend d3d12|vulkan|wgpu] [--frames N]
+//!     cargo run -p compushady --example mandelbrot -- [--backend d3d12|vulkan] [--frames N]
 //!     cargo run -p compushady --example mandelbrot -- --kms [--frames N]   (Linux console, no X11/Wayland)
 //!
 //! Needs DXC (`python scripts/fetch_dxc.py`, or COMPUSHADY_DXC_PATH).

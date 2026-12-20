@@ -226,28 +226,17 @@ unsafe impl Send for Kept {}
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
 /// Keep `device` until the process ends, or the device is removed. D3D12 has one device per
-/// adapter and process, which every D3D12CreateDevice shares (wgpu's too), and NVIDIA's driver
+/// adapter and process, which every D3D12CreateDevice shares, and NVIDIA's driver
 /// (621.47) deadlocks in its last release while another thread compiles a pipeline: the one
 /// creating it, or one of D3D12's own background threads, which no lock of ours can stop. So
 /// that release never comes while the device works. Under the driver lock.
 pub(crate) fn keep_device(device: &ID3D12Device) {
     forget_removed();
     // The same device, not the same adapter: with the Agility SDK (agility.rs) an adapter has
-    // one device on its runtime and another on Windows' (wgpu's), and each is kept.
+    // one device on its runtime and another on Windows', and each is kept.
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     if !kept.iter().any(|k| k.device.as_raw() == device.as_raw()) {
         kept.push(Kept { device: device.clone(), video: device.cast().ok() });
-    }
-}
-
-/// [`keep_device`] for the device of an adapter of wgpu's, while wgpu holds it.
-#[cfg(feature = "wgpu")]
-pub(crate) fn keep_adapter_device(adapter: &IDXGIAdapter1) {
-    let mut device: Option<ID3D12Device> = None;
-    if unsafe { D3D12CreateDevice(adapter, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut device) }.is_ok()
-        && let Some(device) = device
-    {
-        keep_device(&device);
     }
 }
 
@@ -1472,6 +1461,7 @@ impl DeviceImpl for D3d12Device {
     fn capabilities(&self) -> Capabilities {
         let l = self.logical().ok();
         Capabilities {
+            compute: true,
             heaps: true,
             sparse: l.as_ref().is_some_and(|l| l.tiled_resources),
             bindless: l.as_ref().is_some_and(|l| l.bindless),

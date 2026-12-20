@@ -2350,8 +2350,8 @@ impl CommandList {
         if buffer.info().heap_type == HeapType::Readback {
             return Err(Error::Value("a READBACK buffer cannot be an index buffer".into()));
         }
-        // The offset must leave at least one byte: Vulkan requires offset < size, and wgpu
-        // panics on an empty slice.
+        // The offset must leave at least one byte: Vulkan requires offset < size, and WebGPU
+        // refuses an empty range.
         if offset % format.size() != 0 || offset >= buffer.size() {
             return Err(Error::Value(format!("invalid index buffer offset {offset}: a multiple of {} below the {} bytes of the buffer", format.size(), buffer.size())));
         }
@@ -3028,7 +3028,7 @@ impl CommandList {
     /// device, a source that is not a buffer or is a Readback buffer, an `offset` that is not a
     /// multiple of 4, a range past the end of `src` or past `instances.max_instances()`.
     /// `count == 0` records nothing. `Error::Unsupported` without ray tracing (D3D12, Vulkan and
-    /// Metal have it; wgpu doesn't).
+    /// Metal have it; WebGPU doesn't).
     pub fn write_tlas_transforms(&mut self, instances: &TlasInstances, src: &Buffer, offset: u64, first: u32, count: u32) -> Result<()> {
         let result = self.write_tlas_transforms_now(instances, src, offset, first, count);
         self.logged(result, || LoggedOp::WriteTlasTransforms { instances: instances.clone(), src: src.clone(), offset, first, count })
@@ -3918,7 +3918,7 @@ mod tests {
         assert_eq!((recorded.debug_replays(), recorded.debug_submit_count()), (1, 1));
     }
 
-    /// A fake device whose reusable lists have no native body (Metal and wgpu).
+    /// A fake device whose reusable lists have no native body (Metal and WebGPU).
     fn replaying(breadcrumbs: bool) -> (Device, Arc<Mutex<Log>>) {
         let log = Arc::new(Mutex::new(Log { no_native: true, ..Default::default() }));
         (Device::wrap(Arc::new(FakeDevice::new(log.clone())), breadcrumbs), log)

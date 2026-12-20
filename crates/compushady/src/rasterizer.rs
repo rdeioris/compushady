@@ -44,8 +44,8 @@
 //! Some checks go beyond the APIs' own, so that a backend limit fails early and the same way on
 //! every backend (all `Error::Value` unless noted):
 //! - mesh pipelines draw what the mesh shader outputs: their topology must be `TriangleList`;
-//! - wgpu allows `Min` and `Max` blending with `One` factors only (`Error::Unsupported`);
-//! - wgpu refuses depth bias on line and point topologies (WebGPU biases triangles only). The
+//! - WebGPU allows `Min` and `Max` blending with `One` factors only (`Error::Unsupported`);
+//! - WebGPU refuses depth bias on line and point topologies (it biases triangles only). The
 //!   other backends accept it, and whether lines and points move follows each API (Vulkan biases
 //!   polygons only). A clamp without a bias is accepted everywhere and does nothing;
 //! - a scissor outside the pass's targets, on every backend;
@@ -61,15 +61,13 @@
 //!
 //! # Other backend differences
 //!
-//! - In an indexed strip, index 0xFFFF (U16) or 0xFFFFFFFF (U32) restarts the strip on wgpu and
+//! - In an indexed strip, index 0xFFFF (U16) or 0xFFFFFFFF (U32) restarts the strip on WebGPU and
 //!   Metal, but not on Vulkan or D3D12: keep those values out of strips.
 //! - Vulkan and Metal need a vertex shader that writes the point size (`[[vk::builtin("PointSize")]]`)
-//!   for `PointList`. On wgpu points are always one pixel (WebGPU fixes the point size), and
-//!   wgpu over D3D12 refuses a shader that writes the point size (naga's HLSL backend has no
-//!   such builtin).
-//! - wgpu bakes the strip index format into a pipeline: each strip pipeline builds a U16 and a
+//!   for `PointList`. On WebGPU points are always one pixel (it fixes the point size).
+//! - WebGPU bakes the strip index format into a pipeline: each strip pipeline builds a U16 and a
 //!   U32 variant.
-//! - wgpu refuses a viewport wider or taller than the adapter's `max_texture_dimension_2d`
+//! - WebGPU refuses a viewport wider or taller than the adapter's `max_texture_dimension_2d`
 //!   (often 8192 or 16384), at submit rather than at `set_viewport`; D3D12 and Vulkan accept it.
 //! - Metal: a U16 index buffer read from an offset that is not a multiple of 4 (an odd
 //!   `first_index`, say) may be misaligned on Intel and AMD Macs (only Apple GPUs were tested).
@@ -226,7 +224,7 @@ pub struct DrawIndirect<'a> {
     /// A u32 in a buffer (and its byte offset) holding the number of draws, so the GPU can
     /// decide it too: the smaller of it and `draw_count` is drawn. Only with
     /// [`Capabilities::draw_indirect_count`](crate::Capabilities::draw_indirect_count)
-    /// (`Error::Unsupported` without); wgpu also wants the default stride then.
+    /// (`Error::Unsupported` without); WebGPU also wants the default stride then.
     pub count: Option<(&'a Resource, u64)>,
 }
 
@@ -428,7 +426,7 @@ impl Device {
 
     /// What variable rate shading can do on this device: the rates, and whether shading rate
     /// images are supported and the size of their tiles. `None` without
-    /// [`Capabilities::shading_rate`](crate::Capabilities::shading_rate) (Metal, wgpu, and D3D12
+    /// [`Capabilities::shading_rate`](crate::Capabilities::shading_rate) (Metal, WebGPU, and D3D12
     /// or Vulkan devices without the feature).
     ///
     /// # Variable rate shading

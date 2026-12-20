@@ -71,6 +71,9 @@ export interface InitOptions {
   /** Fill `DeviceLost.report` when the current device is lost (default false; the first
    * `init` only). */
   breadcrumbs?: boolean;
+  /** The browser API (default: WebGPU, WebGL2 where there is none; the first `init` only).
+   * WebGL2 only rasterizes: no compute pipelines or UAVs. */
+  backend?: 'webgpu' | 'webgl2';
 }
 
 /** Load the WebAssembly module and open the GPU; await it once before anything else. */
@@ -81,6 +84,8 @@ export interface RequestDeviceOptions {
   wasm?: InitOptions['wasm'];
   /** Fill `DeviceLost.report` when the device is lost (default false). */
   breadcrumbs?: boolean;
+  /** As in `init`. */
+  backend?: 'webgpu' | 'webgl2';
 }
 
 /** What the GPU was doing when the device was lost, with breadcrumbs (see `requestDevice`). */
@@ -107,7 +112,7 @@ export declare class DeviceLost extends Error {
   readonly report: DeviceLostReport | null;
 }
 
-/** A new device on the WebGPU adapter (not made current). */
+/** A new device (not made current), on `options.backend` as in `init`. */
 export declare function requestDevice(options?: RequestDeviceOptions): Promise<Device>;
 
 /** Timestamp slots made by `Device.createTimestamps`. */
@@ -117,11 +122,14 @@ export declare class Timestamps {
 export declare function getCurrentDevice(): Device;
 export declare function setCurrentDevice(device: Device): void;
 export declare function getDiscoveredDevices(): Device[];
-export declare function getBackend(): { name: 'wgpu'; getShaderBinaryType(): 'spirv' };
+/** The backend of the current device ('webgpu' before `init`). */
+export declare function getBackend(): { name: 'webgpu' | 'webgl2'; getShaderBinaryType(): 'spirv' };
 
 export declare class Device {
   readonly name: string;
   readonly backend: string;
+  /** Compute pipelines: false on WebGL2, which only rasterizes. */
+  readonly compute: boolean;
   /** WebGPU validation errors collected since the last call. */
   debugMessages(): string[];
   /** A new, empty command list for a queue of `kind` (default `'main'`): a kind, or
@@ -141,6 +149,8 @@ export declare class Device {
   readonly hasReusableLists: boolean;
   /** Pipelines take `dynamicCbv` (true on WebGPU). */
   readonly hasDynamicConstantBuffers: boolean;
+  /** Pipelines read vertex buffers (`vertexBuffers`, `CommandList.setVertexBuffer`); true on WebGPU and WebGL2. */
+  readonly hasVertexBuffers: boolean;
   /** What every buffer view offset (`Buffer.view`) is a multiple of (256 on WebGPU). */
   readonly minBufferViewOffsetAlignment: number;
   /** `count` timestamp slots for `CommandList.writeTimestamp`; throws Unsupported without `hasTimestamps` (browsers have none inside encoders). */
@@ -371,6 +381,15 @@ export interface DepthState { compare?: CompareOp; write?: boolean; bias?: { con
 export type CullMode = "none" | "front" | "back";
 export type Topology = "triangle-list" | "triangle-strip" | "line-list" | "line-strip" | "point-list";
 export type IndexFormat = "u16" | "u32";
+/** A vertex attribute format (WebGPU's GPUVertexFormat names). */
+export type AttributeFormat =
+  | "float32" | "float32x2" | "float32x3" | "float32x4" | "float16x2" | "float16x4"
+  | "snorm16x2" | "snorm16x4" | "unorm16x2" | "unorm16x4" | "snorm8x4" | "unorm8x4" | "uint8x4"
+  | "uint32" | "uint32x2" | "uint32x3" | "uint32x4" | "sint32" | "sint32x2" | "sint32x3" | "sint32x4";
+/** One vertex shader input (`@location(location)`), `offset` bytes into each vertex (or instance). */
+export interface VertexAttribute { location: number; format: AttributeFormat; offset?: number }
+/** A vertex buffer slot: bytes from one vertex (or instance) to the next, and its attributes. */
+export interface VertexBufferLayout { stride: number; perInstance?: boolean; attributes: VertexAttribute[] }
 /** The kind of a queue and of the command lists submitted to it. */
 export type QueueKind = "main" | "compute" | "copy";
 /** What a render pass does with a target at the start: keep it, don't care, or clear to a value (`[r, g, b, a]` or a depth number). */
@@ -399,6 +418,9 @@ export interface RasterizerOptions extends ComputeOptions {
   cull?: CullMode;
   /** Default `"triangle-list"`. */
   topology?: Topology;
+  /** One layout per vertex buffer slot (buffers set with `CommandList.setVertexBuffer`): the
+   * pipeline then draws in render passes only. */
+  vertexBuffers?: VertexBufferLayout[];
 }
 
 export interface RenderPassDesc {
@@ -447,6 +469,8 @@ export declare class CommandList {
   /** The colour of the `"constant"` blend factors. */
   setBlendConstant(color: number[]): void;
   setIndexBuffer(buffer: Buffer, offset?: number, format?: IndexFormat): void;
+  /** The buffer of vertex buffer slot `slot` for the following draws of the pass, from `offset` bytes. */
+  setVertexBuffer(slot: number, buffer: Buffer, offset?: number): void;
   drawIndexed(rasterizer: Rasterizer, indices: number, instances?: number, firstIndex?: number, baseVertex?: number, firstInstance?: number, push?: BytesLike): void;
   /** Indexed draws from 20 byte arguments (WebGPU has no draw counts: `drawCount` draws are issued). */
   drawIndexedIndirect(rasterizer: Rasterizer, args: Buffer, offset?: number, drawCount?: number, stride?: number, push?: BytesLike): void;

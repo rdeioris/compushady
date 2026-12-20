@@ -19,7 +19,7 @@ pub enum Load<T> {
     Load,
     /// Replace them with this value.
     Clear(T),
-    /// They are undefined (the pass overwrites them). wgpu clears to zero.
+    /// They are undefined (the pass overwrites them). WebGPU clears to zero.
     DontCare,
 }
 

@@ -10,7 +10,7 @@
 </style>
 </head>
 <body>
-<h1>compushady (WebGPU) tests</h1>
+<h1>compushady tests</h1>
 <pre id="log"></pre>
 <div id="canvases"></div>
 <script type="module">
@@ -22,11 +22,13 @@
     span.textContent = line + '\n';
     out.appendChild(span);
   };
-  if (!navigator.gpu) {
+  // ?backend=webgl2 runs the tests on WebGL2 (those needing compute or storage are skipped).
+  const backend = new URLSearchParams(location.search).get('backend') || undefined;
+  if (!navigator.gpu && backend !== 'webgl2') {
     log('FAIL this browser has no WebGPU');
     document.title = 'FAIL';
   } else {
-    run(log).then(({ failed, summary }) => { document.title = (failed ? 'FAIL ' : 'PASS ') + summary; },
+    run(log, { backend }).then(({ failed, summary }) => { document.title = (failed ? 'FAIL ' : 'PASS ') + summary; },
       (e) => { log(`FAIL ${e.stack || e}`); document.title = 'FAIL'; });
   }
 </script>

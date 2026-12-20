@@ -1,5 +1,5 @@
 //! Push constants (immediates) that HLSL cannot lay out, for naga modules written as HLSL:
-//! by wgpu over DX12, and by compushady for WGSL and GLSL shaders on D3D12.
+//! by compushady for WGSL and GLSL shaders on D3D12.
 //!
 //! The immediates of a module become an HLSL constant buffer, and HLSL packs those by its own
 //! rules whatever the offsets of the module: every array element and every nested struct

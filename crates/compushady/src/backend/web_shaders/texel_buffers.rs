@@ -1,4 +1,4 @@
-//! Typed buffers (`Buffer<T>` / `RWBuffer<T>`) on WebGPU (the webgpu and wgpu backends).
+//! Typed buffers (`Buffer<T>` / `RWBuffer<T>`) on WebGPU (the webgpu backend).
 //!
 //! WebGPU has no texel buffers and naga does not read SPIR-V `SampledBuffer`/`ImageBuffer`
 //! images. Before naga sees the module, every buffer image is turned into a storage buffer of
@@ -331,7 +331,7 @@ impl Rewriter {
     fn write(&mut self, out: &mut Vec<u32>, var: u32, layout: &Layout, coordinate: u32, texel: u32, component: u32, components: u32, num: Num) -> Result<()> {
         if layout.size % 4 != 0 {
             return Err(Error::Unsupported(format!(
-                "writing a typed buffer with {}-byte texels on wgpu (texels must fill whole 32-bit words)",
+                "writing a typed buffer with {}-byte texels on WebGPU (texels must fill whole 32-bit words)",
                 layout.size
             )));
         }
@@ -516,15 +516,15 @@ pub(crate) fn rewrite(code: &[u8], format_of: impl Fn(u32) -> Option<Format>) ->
     let mut variables = Vec::new();
     for (var, image) in &vars {
         let (sampled, storage) = buffer_images[image];
-        let binding = *bindings.get(var).ok_or_else(|| Error::Unsupported("typed buffer without a binding on wgpu".into()))?;
+        let binding = *bindings.get(var).ok_or_else(|| Error::Unsupported("typed buffer without a binding on WebGPU".into()))?;
         let slot = if binding >= 2048 { format!("u{}", binding - 2048) } else { format!("t{}", binding.saturating_sub(1024)) };
-        let format = format_of(binding).ok_or_else(|| Error::Value(format!("typed buffer {slot} needs a Buffer with a format on wgpu")))?;
-        let layout = layout(format).ok_or_else(|| Error::Unsupported(format!("typed buffer format {format:?} ({slot}) on wgpu")))?;
+        let format = format_of(binding).ok_or_else(|| Error::Value(format!("typed buffer {slot} needs a Buffer with a format on WebGPU")))?;
+        let layout = layout(format).ok_or_else(|| Error::Unsupported(format!("typed buffer format {format:?} ({slot}) on WebGPU")))?;
         let num = match (ints.get(&sampled), floats.contains_key(&sampled)) {
             (Some(true), _) => Num::Sint,
             (Some(false), _) => Num::Uint,
             (None, true) => Num::Float,
-            _ => return Err(Error::Unsupported(format!("typed buffer element type ({slot}) on wgpu"))),
+            _ => return Err(Error::Unsupported(format!("typed buffer element type ({slot}) on WebGPU"))),
         };
         let read_only = !storage;
         push(&mut variables, OP_VARIABLE, &[if read_only { ptr_ro } else { ptr_rw }, *var, STORAGE_STORAGE_BUFFER]);

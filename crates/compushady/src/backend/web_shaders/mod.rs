@@ -1,4 +1,4 @@
-//! Shaders for WebGPU, shared by the webgpu backend (browsers) and the wgpu backend: compushady's
+//! Shaders for the webgpu backend (browsers): compushady's
 //! SPIR-V or WGSL read into a naga module whose bindings follow compushady's binding model, ready
 //! to be remapped to one bind group per class (0: CBV, 1: SRV, 2: UAV, 3: samplers).
 

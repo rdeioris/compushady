@@ -1,6 +1,6 @@
 """Queues (spec docs/superpowers/specs/2026-12-02-async-queues-design.md §8 for Python): lists
 made for a ``QueueKind``, ``Device.queue``, ``Queue.submit``/``wait``, ``Device.wait_idle`` and
-the capabilities. Where a queue can't run concurrently with the main one (wgpu) it aliases it,
+the capabilities. Where a queue can't run concurrently with the main one it aliases it,
 and every test passes the same way."""
 import asyncio
 import struct

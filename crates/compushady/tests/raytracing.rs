@@ -546,7 +546,7 @@ fn rays_indirect_one_shot_forms() {
 
 /// Spec 2026-12-02 §8 test 6: each refusal is an Error::Value before the list changes, and a
 /// valid dispatch_rays_indirect on the same list then gives the right result. Without ray
-/// tracing pipelines (wgpu) no RayTracer exists: creating one is the Error::Unsupported (Q4).
+/// tracing pipelines no RayTracer exists: creating one is the Error::Unsupported (Q4).
 /// Rule 6 both ways: arguments in a Readback buffer are refused, in an Upload buffer accepted.
 #[test]
 fn rays_indirect_refusals_leave_the_list_usable() {

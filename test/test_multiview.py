@@ -60,13 +60,7 @@ class MultiviewTests(unittest.TestCase):
     def test_one_draw_fills_both_slices(self):
         if self.device.max_views < 2:
             self.skipTest("no multiview on this device")
-        try:
-            self.both_slices("vs", "ps")
-        except NotImplementedError as e:
-            # wgpu over Vulkan: a fragment shader cannot read the view index itself
-            if compushady.get_backend().name != "wgpu":
-                raise
-            self.skipTest(str(e))
+        self.both_slices("vs", "ps")
 
     def test_the_vertex_shader_passes_the_view_on(self):
         if self.device.max_views < 2:

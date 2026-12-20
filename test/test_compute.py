@@ -332,8 +332,6 @@ class ComputeTests(unittest.TestCase):
     def test_push_packed_layout(self):
         # Everything HLSL would move: a vector across a 16-byte row, a matrix after a
         # scalar, an array of structs.
-        if compushady.get_backend().name == "wgpu":
-            self.skipTest("naga reads no matrix with 12-byte columns")
         b0 = Buffer(16 * 8, format=R32G32B32A32_UINT)
         b1 = Buffer(b0.size, HEAP_READBACK)
         shader = hlsl.compile(

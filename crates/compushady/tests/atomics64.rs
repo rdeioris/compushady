@@ -3,7 +3,7 @@ mod debug_common;
 use compushady::*;
 
 fn devices() -> Vec<Device> {
-    // COMPUSHADY_TEST_BACKEND=vulkan|d3d12|metal|wgpu restricts the tests to one backend.
+    // COMPUSHADY_TEST_BACKEND=vulkan|d3d12|metal restricts the tests to one backend.
     let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
     let debug = std::env::var("COMPUSHADY_TEST_DEBUG").is_ok_and(|v| v == "1");
     BackendKind::available()
@@ -52,18 +52,6 @@ fn try_run(device: &Device, shader: &Shader, init: &[u64], stride: u32, groups: 
     compute.dispatch(groups, 1, 1, &[]).unwrap();
     out.copy_to(&rb, &CopyRegion::default()).unwrap();
     Ok(rb.readback(0, 0).unwrap().chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
-}
-
-/// Whether `result` is wgpu over DX12 refusing a 64-bit literal beyond 32 bits, which wgpu's HLSL
-/// would truncate (the shaders below have one); says so.
-fn wide_literal_refused(device: &Device, result: &Result<Vec<u64>>) -> bool {
-    match result {
-        Err(Error::Unsupported(m)) if device.backend() == BackendKind::Wgpu && m.contains("64-bit literal") && m.contains("wgpu over DX12") => {
-            println!("skipped: {m}");
-            true
-        }
-        _ => false,
-    }
 }
 
 /// Plain 64-bit integer arithmetic, without atomics: DXIL flagged INT64_OPS runs on D3D12 devices
@@ -209,7 +197,7 @@ fn signed_min_and_max() {
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {{
-    // 2^47, from a run-time value: wgpu over DX12 truncates folded 64-bit literals.
+    // 2^47, from a run-time value.
     int64_t v = (int64_t)value_of(id.x) - ((int64_t)(0x8000u + (id.x >> 31)) << 32);
     InterlockedMin(slots[id.x % 8], v);
     InterlockedMax(slots[8 + id.x % 8], v);
@@ -386,12 +374,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index :
         *s = (*s).min(value_of(i));
     }
     for device in atomic_devices(true) {
-        // 0xFFFFFFFFFFFFFFFF is refused on wgpu over DX12.
-        let result = try_run(&device, &shader, &[0; 256], 8, 64);
-        if wide_literal_refused(&device, &result) {
-            continue;
-        }
-        assert_eq!(result.unwrap_or_else(|e| panic!("{:?}: {e}", device.backend())), want, "{:?}", device.backend());
+        assert_eq!(run(&device, &shader, &[0; 256], 8, 64), want, "{:?}", device.backend());
         clean(&device);
     }
 }
@@ -428,12 +411,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             continue;
         }
         // naga leaves 0x100000000lu / 4096lu to run time: on D3D12 this checks that its HLSL keeps
-        // the literal 64-bit; wgpu over DX12 refuses it.
-        let result = try_run(&device, &shader, &init, 8, 64);
-        if wide_literal_refused(&device, &result) {
-            continue;
-        }
-        assert_eq!(result.unwrap_or_else(|e| panic!("{:?}: {e}", device.backend())), want, "{:?}", device.backend());
+        // the literal 64-bit.
+        assert_eq!(run(&device, &shader, &init, 8, 64), want, "{:?}", device.backend());
         clean(&device);
     }
 }
