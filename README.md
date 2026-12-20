@@ -123,9 +123,9 @@ the `metal` backend.
 pip install compushady
 ```
 
-Wheels are available for Windows x64, Linux x86_64 (manylinux_2_28) and macOS 11+ (universal2:
+Wheels are available for Windows x64, Linux x86_64 and aarch64 (manylinux_2_28) and macOS 11+ (universal2:
 Apple Silicon and Intel). They include the native library and DXC. On other platforms pip builds
-from source, which needs a [Rust toolchain](https://rustup.rs) (1.88 or newer). You obviously also
+from source, which needs a [Rust toolchain](https://rustup.rs) (1.96 or newer). You obviously also
 need a system with at least one GPU.
 
 ### Enumerate compute devices

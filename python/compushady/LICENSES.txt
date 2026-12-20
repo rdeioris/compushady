@@ -1,5 +1,6 @@
-The native library in lib/ is compushady (MIT, see LICENSE). Its HTML pages are drawn
-through Blitz (https://github.com/DioxusLabs/blitz, MIT or Apache-2.0) and the crates it uses,
+The native library in lib/ is compushady (MIT, see the LICENSE file of this package: in a
+wheel, in its .dist-info folder). Its HTML pages are drawn through Blitz
+(https://github.com/DioxusLabs/blitz, MIT or Apache-2.0) and the crates it uses,
 which are under MIT, Apache-2.0, 0BSD, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, BSL-1.0, IJG,
 Unicode-3.0 or Unlicense (many of them as one of several licences to choose from), except:
 

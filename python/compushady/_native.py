@@ -14,7 +14,6 @@ import types
 import platform
 import struct as _struct
 import sys
-import warnings
 
 __all__ = [
     "Backend",

@@ -365,7 +365,7 @@ pip to mix versions, to spare 18 MB.
   caller's device). Two copies of compushady cannot record into one command list, so `draw` would be
   lost and every HUD would be a submission of its own; every target would have to be exported and
   adopted, and would then rest in the common state between submissions; wgpu devices cannot be
-  adopted at all. The price of one library is 17 MB of it twice on disk.
+  adopted at all. The price of one library is Blitz (about 18 MB) in every wheel.
 - **API**: the calls of `HtmlView`, `compushady_html_*` in `crates/compushady-capi/src/html.rs`. Text
   and event lists given out are owned by the caller.
 - **Nodes**: Blitz's 64-bit id and the number of the document, as a struct in C and as one int in
@@ -382,11 +382,11 @@ pip to mix versions, to spare 18 MB.
   (`manylinux_2_28`) 25.3 MB, Linux aarch64 (`manylinux_2_28`, built on a Raspberry Pi 5) 25.0 MB,
   macOS universal2 44.1 MB. Smoke tested with a page on Vulkan and wgpu (AMD RX 6650 XT, Linux
   x86-64), Metal, wgpu and Vulkan (Apple M2 Pro, macOS), Vulkan and wgpu (V3D 7.1.7.0, Raspberry Pi
-  5), and D3D12's software adapter (Windows, Python 3.6 and 3.14); `test_html` on the Pi
-  (Debian 13 without a desktop: no fontconfig and no fonts at all): 8 of 9 pass on Vulkan and on
-  wgpu; `test_events` fails (Backspace leaves `aé` in a text field, which likely has no font to
-  lay out its text there; not confirmed). Android: the C library builds with HTML pages, and the Rust GPU tests pass on the
-  tablet's Mali GPU (`html_view` 11, `html_fidelity` 14).
+  5), and D3D12's software adapter (Windows, Python 3.6 and 3.14); `test_html` on the Pi (Debian 13
+  without a desktop: no fontconfig and no fonts at all): 8 of 9 pass on Vulkan and on wgpu;
+  `test_events` fails (Backspace leaves `aé` in a text field, which likely has no font to lay out
+  its text there; not confirmed). Android: the C library builds with HTML pages, and the Rust GPU
+  tests pass on the tablet's Mali GPU (`html_view` 11, `html_fidelity` 14).
 
 ## Testing
 

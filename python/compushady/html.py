@@ -1,8 +1,9 @@
 """HTML and CSS pages drawn into textures by the GPU: ``HtmlView``.
 
-Part of compushady's native library (the ``html`` feature of ``compushady-capi``, on by default).
-No JavaScript runs and nothing is fetched from the network. What CSS is not drawn is listed in the documentation of
-the Rust module ``compushady::html``; the first time a page uses any of it nothing is raised.
+Part of compushady's native library (the ``html`` feature of ``compushady-capi``, on by default). No
+JavaScript runs and nothing is fetched from the network. What CSS is not drawn is listed in the
+documentation of the Rust module ``compushady::html``; the first time a page uses any of it nothing
+is raised.
 
     hud = HtmlView(1280, 720)
     hud.load_html("<h1 id=speed>0</h1>")
