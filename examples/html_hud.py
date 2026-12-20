@@ -1,4 +1,4 @@
-"""An HTML and CSS HUD over a moving scene, in a window: pip install compushady[html].
+"""An HTML and CSS HUD over a moving scene, in a window.
 
 The scene (a horizon) is drawn by a compute shader and the HUD over it in the same command
 list. Click the warning line to acknowledge it; Escape closes the window.

@@ -2345,13 +2345,9 @@ with patches from 80 to 4000 nits in the best colour space the display lists; th
 ### compushady.html
 
 HTML and CSS drawn by the GPU into a texture you already have, over what it holds: HUDs, panels,
-menus. It is an optional package (a wheel of 13 to 27 MB: compushady's native library, built with the
-[Blitz](https://github.com/DioxusLabs/blitz) engine). Its wheels are for Windows x64, Linux x86_64 and
-macOS (universal2); while the 1.0 versions are pre-releases, pip needs `--pre`:
-
-```sh
-pip install --pre compushady[html]
-```
+menus, through the [Blitz](https://github.com/DioxusLabs/blitz) engine. It is part of compushady on
+Windows, Linux (x86_64 and aarch64) and macOS; on Android the C library has it (`compushady_html_*`).
+The browser package (npm) has no HTML pages.
 
 ```python
 from compushady import Texture2D
@@ -2386,8 +2382,8 @@ while running:
   HUD over a moving scene in a window. From C: `compushady_html_*` in
   [html.rs](https://github.com/rdeioris/compushady/blob/main/crates/compushady-capi/src/html.rs).
 
-In a source checkout, `cargo build --release -p compushady-capi --features html` (Rust 1.96) builds
-the library with it.
+In a source checkout, `cargo build --release -p compushady-capi` (Rust 1.96) builds the library with
+it; `--no-default-features` builds it without (about 18 MB smaller).
 
 ## Rust
 

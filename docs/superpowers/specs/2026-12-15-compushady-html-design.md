@@ -1,6 +1,6 @@
 # compushady::html: HTML/CSS drawn into compushady textures
 
-Date: 2026-12-15. Status: stages 1 to 5 implemented (headless page; GPU painter for rectangles, borders, clips, text, paths, gradients, box shadows, images and opacity groups; HUD examples and their cost on desktop and on the Quest 2; C ABI and `compushady.html` in Python). Blend modes are blended normally; filters, `mask` and `background-clip: text` are not applied, stroked text is filled and synthetic bold is drawn regular. D3D12 has run on the software adapter (WARP) only, never on a GPU. The Quest 2 is measured, with the headset asleep (low GPU clocks).
+Date: 2026-12-15. Status: stages 1 to 5 implemented (headless page; GPU painter for rectangles, borders, clips, text, paths, gradients, box shadows, images and opacity groups; HUD examples and their cost on desktop and on the Quest 2; C ABI and `compushady.html` in Python, part of every compushady wheel). Blend modes are blended normally; filters, `mask` and `background-clip: text` are not applied, stroked text is filled and synthetic bold is drawn regular. D3D12 has run on the software adapter (WARP) only, never on a GPU. The Quest 2 is measured, with the headset asleep (low GPU clocks).
 
 ## Goal
 
@@ -350,14 +350,16 @@ are all at depth 1, has one layer pass.
 
 ## C ABI and Python
 
-Blitz is large: `compushady_native` is 17.1 MB on Windows without it and 35.3 MB with it. So the
-Cargo feature `html` of `crates/compushady-capi` is off by default, and the `compushady-html` wheel
-carries `compushady_native` built with it: the whole library, not an addition. The wheels are 13.2 MB
-on Windows, 15.8 MB on Linux x86-64 and 27.2 MB on macOS (universal). `import compushady` loads that
-library in place of its own when a `VERSION` file says both are of the same version; another version
-is ignored with a warning, and so is a compushady-html that is broken (it fails to import, has no
-library or fails to load): compushady then runs on its own library. `compushady.html` is a module of
-the main package that raises `ImportError` when the loaded library has no `compushady_html_*`.
+Blitz is large: `compushady_native` is 17.1 MB on Windows without it and 35.3 MB with it. It is in
+the library anyway: the Cargo feature `html` of `crates/compushady-capi` is on by default, so the
+compushady wheels (Windows, Linux x86-64 and aarch64, macOS) and the Android C library have HTML
+pages; only the browser package (WebGPU, `crates/compushady-wasm`, which does not use
+`compushady-capi`) has none, and the Rust crate keeps `html` opt-in, like `utils`. `compushady.html`
+is a module of the package that raises `ImportError` when the loaded library has no
+`compushady_html_*` (a library built with `--no-default-features`). Stage 5 first made it a separate
+wheel, `compushady-html`, whose library `import compushady` loaded in place of its own; it was dropped
+before any upload (December 2026): a second package to keep in step with the first, and a way for
+pip to mix versions, to spare 18 MB.
 
 - **Why not a second library next to the first** (the first design: a cdylib that adopts the
   caller's device). Two copies of compushady cannot record into one command list, so `draw` would be
@@ -376,9 +378,8 @@ the main package that raises `ImportError` when the loaded library has no `compu
   headers. Without it there are no system fonts, only `add_font`.
 - **Licences**: Stylo and its helpers are MPL-2.0; `LICENSES.txt` in the wheel lists them with where
   their source is.
-- **Wheels built**: both wheels (`compushady` and `compushady-html`) were built on Windows, on Linux
-  x86-64 (`manylinux_2_28`) and on macOS (universal2), and smoke tested there. Linux arm64 was not
-  built.
+- **Wheels built**: see Task 5 of `docs/superpowers/plans/2026-12-20-compushady-html-in-compushady.md`
+  (filled in by it).
 
 ## Testing
 

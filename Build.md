@@ -34,18 +34,16 @@ Note: you will get errors about llvm-strip and clang-strip (they need to be exec
 
 ## Releasing (local machines, no CI)
 
-`scripts/release.py` builds the wheels from a git commit on four machines and smoke tests them. Each
-machine builds two wheels: `compushady` and `compushady-html` (the native library built with the
-`html` feature, what `pip install compushady[html]` adds; the build host needs Rust 1.96 for it,
-`--packages` picks one):
+`scripts/release.py` builds the wheels from a git commit on four machines and smoke tests them, one
+wheel per machine. The native library has HTML pages (the `html` feature of `compushady-capi`, on by
+default), so every build host needs Rust 1.96:
 
 * Windows: this machine (`py -3.6` builds, so old-Python builds keep working)
 * Linux x86_64: over ssh, native library built in the manylinux Docker image, checked with `auditwheel`
-* Linux aarch64 (`linux-arm64`): the same on an aarch64 host with Docker (a Raspberry Pi 5 works; the
-  html wheel has not been built there yet);
+* Linux aarch64 (`linux-arm64`): the same on an aarch64 host with Docker (a Raspberry Pi 5 works);
   its build Python needs setuptools and wheel, so point `linux_arm64_build_python` at a venv if
   the system one has none
-* macOS: over ssh, one `universal2` wheel of each (arm64 + x86_64 lipo'd)
+* macOS: over ssh, one `universal2` wheel (arm64 + x86_64 lipo'd)
 
 Put the hosts in `scripts/release.local.json` (gitignored, keys in `DEFAULT_CONFIG`), then:
 
