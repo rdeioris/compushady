@@ -378,8 +378,14 @@ pip to mix versions, to spare 18 MB.
   headers. Without it there are no system fonts, only `add_font`.
 - **Licences**: Stylo and its helpers are MPL-2.0; `LICENSES.txt` in the wheel lists them with where
   their source is.
-- **Wheels built**: see Task 5 of `docs/superpowers/plans/2026-12-20-compushady-html-in-compushady.md`
-  (filled in by it).
+- **Wheels built** (one per platform, December 2026): Windows x64 23.0 MB, Linux x86-64
+  (`manylinux_2_28`) 25.3 MB, Linux aarch64 (`manylinux_2_28`, built on a Raspberry Pi 5) 25.0 MB,
+  macOS universal2 44.1 MB. Smoke tested with a page on Vulkan and wgpu (AMD RX 6650 XT, Linux
+  x86-64), Metal, wgpu and Vulkan (Apple M2 Pro, macOS), Vulkan and wgpu (V3D 7.1.7.0, Raspberry Pi
+  5), and D3D12's software adapter (Windows, Python 3.6 and 3.14); `test_html` on the Pi: 8 of 9
+  pass on Vulkan and on wgpu, `test_events` fails (the text field keeps `aé` after Backspace,
+  open). Android: the C library builds with HTML pages, and the Rust GPU tests pass on the
+  tablet's Mali GPU (`html_view` 11, `html_fidelity` 14).
 
 ## Testing
 
