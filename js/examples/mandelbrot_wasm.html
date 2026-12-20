@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>compushady mandelbrot (wasm, WebGPU)</title>
+<title>compushady mandelbrot (wasm, WebGPU or WebGL2)</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #ddd; font: 13px system-ui, sans-serif; }
   canvas { display: block; width: 100vw; height: 100vh; cursor: grab; touch-action: none; }
@@ -15,22 +15,21 @@
 <canvas id="view"></canvas>
 <div id="info">loading…</div>
 <script type="module">
-// A Mandelbrot set computed by compushady's WebGPU backend: everything is in this page, which
-// loads the compushady module and its wasm build (js/dist, made by `node js/build.mjs`).
+// A Mandelbrot set drawn by compushady in the browser: everything is in this page, which loads
+// the compushady module and its wasm build (js/dist, made by `node js/build.mjs`). On WebGPU a
+// compute shader writes the image; without WebGPU compushady opens WebGL2, which has no compute,
+// and a fragment shader over a full-screen triangle draws it instead (?backend=webgl2 forces it).
 // Drag to move, wheel (or pinch) to zoom, double click to reset.
-import { init, getCurrentDevice, Buffer, Texture2D, Compute, Swapchain, HEAP_UPLOAD, R8G8B8A8_UNORM } from '../compushady.js';
+import { init, Buffer, Texture2D, Compute, Rasterizer, Swapchain, HEAP_UPLOAD, R8G8B8A8_UNORM } from '../compushady.js';
 import { wgsl } from '../shaders/index.js';
 
-const WGSL = `
-struct Params { center: vec2<f32>, scale: f32, iterations: u32 }
+// The colour of pixel `pixel` (from the top left) of an image of `size` pixels.
+const SHADE = `
+struct Params { center: vec2<f32>, scale: f32, iterations: u32, size: vec2<f32> }
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var image: texture_storage_2d<rgba8unorm, write>;
 
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = textureDimensions(image);
-    if (id.x >= size.x || id.y >= size.y) { return; }
-    let p = (vec2<f32>(id.xy) - vec2<f32>(size) * 0.5) * params.scale;
+fn shade(pixel: vec2<f32>) -> vec4<f32> {
+    let p = (pixel - params.size * 0.5) * params.scale;
     let c = params.center + vec2<f32>(p.x, -p.y);
     var z = vec2<f32>(0.0);
     var i = 0u;
@@ -45,20 +44,60 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let n = f32(i) - log2(log2(dot(z, z))) + 4.0;
         rgb = 0.5 + 0.5 * cos(3.0 + n * 0.15 + vec3<f32>(0.0, 0.6, 1.0));
     }
-    textureStore(image, id.xy, vec4<f32>(rgb, 1.0));
+    return vec4<f32>(rgb, 1.0);
 }`;
+
+const COMPUTE = SHADE + `
+@group(0) @binding(1) var image: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(image);
+    if (id.x >= size.x || id.y >= size.y) { return; }
+    textureStore(image, id.xy, shade(vec2<f32>(id.xy)));
+}`;
+
+// The same per pixel, without compute: a triangle covering the target.
+const RASTER = SHADE + `
+@vertex
+fn vs(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(-1.0, 3.0), vec2<f32>(3.0, -1.0));
+    return vec4<f32>(p[id], 0.0, 1.0);
+}
+
+// Fragment positions are pixel centres: (0.5, 0.5) is the top left one.
+@fragment
+fn ps(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> { return shade(floor(pos.xy)); }`;
 
 const info = document.getElementById('info');
 const canvas = document.getElementById('view');
 
 try {
-  await init(); // loads the wasm module and opens the GPU, which every object below uses
-  const shader = wgsl.compile(WGSL);
-  const params = new Buffer(16, HEAP_UPLOAD);
+  // Loads the wasm module and opens the GPU (WebGPU, else WebGL2), which every object below uses.
+  const device = await init({ backend: new URLSearchParams(location.search).get('backend') || undefined });
+  const params = new Buffer(32, HEAP_UPLOAD);
+  // draw() fills the image: a dispatch, or a draw where there is no compute.
+  let draw;
+  const pipeline = device.compute
+    ? (() => {
+      const shader = wgsl.compile(COMPUTE);
+      return (image) => {
+        const compute = new Compute(shader, { cbv: [params], uav: [image] });
+        return () => compute.dispatch(Math.ceil(image.width / 8), Math.ceil(image.height / 8), 1);
+      };
+    })()
+    : (() => {
+      const vs = wgsl.compile(RASTER, 'vs');
+      const ps = wgsl.compile(RASTER, 'ps');
+      return (image) => {
+        const raster = new Rasterizer(vs, ps, { rtv: [image], cbv: [params], cull: 'none' });
+        return () => raster.draw(3);
+      };
+    })();
 
   let center = [-0.6, 0.0];
   let scale = 0; // complex units per pixel, set by fit()
-  let image, compute, swapchain;
+  let image, swapchain;
 
   // (Re)create the image and the pipeline bound to it at the canvas's pixel size.
   const resize = () => {
@@ -69,7 +108,7 @@ try {
     canvas.width = width;
     canvas.height = height;
     image = new Texture2D(width, height, R8G8B8A8_UNORM);
-    compute = new Compute(shader, { cbv: [params], uav: [image] });
+    draw = pipeline(image);
     swapchain ??= new Swapchain(canvas, R8G8B8A8_UNORM, 2);
     if (!scale) fit(); else if (old) scale *= old / width;
   };
@@ -97,7 +136,7 @@ try {
   }, { passive: false });
   canvas.addEventListener('dblclick', fit);
 
-  const uniforms = new ArrayBuffer(16);
+  const uniforms = new ArrayBuffer(32);
   const floats = new Float32Array(uniforms);
   const words = new Uint32Array(uniforms);
   let frames = 0;
@@ -110,13 +149,14 @@ try {
     floats[1] = center[1];
     floats[2] = scale;
     words[3] = iterations;
+    floats[4] = image.width;
+    floats[5] = image.height;
     params.upload(new Uint8Array(uniforms), 0);
-    compute.dispatch(Math.ceil(image.width / 8), Math.ceil(image.height / 8), 1);
+    draw();
     swapchain.present(image, 0, 0);
     frames++;
     if (now - last > 500) {
       const fps = Math.round((frames * 1000) / (now - last));
-      const device = getCurrentDevice();
       info.textContent = `${device.name} [${device.backend}] ${image.width}x${image.height}, ${iterations} iterations, ${fps} fps`;
       frames = 0;
       last = now;
