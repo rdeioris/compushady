@@ -339,6 +339,14 @@ fn texture_usage(logical: &Logical, desc: &TextureDesc) -> Result<(vk::ImageUsag
         usage_of(features)
     };
     usage |= attachment_usage(desc, features);
+    if desc.transient {
+        // A target alone, which a tiler need never back with memory (`TextureDesc::transient`).
+        let target = attachment_usage(desc, features);
+        if target.is_empty() || desc.sparse || desc.shared || desc.mutable_format || desc.subsampled || desc.format.is_planar() {
+            return Err(Error::Unsupported(format!("a transient {} texture (a plain render or depth target only)", desc.format.name().unwrap_or("?"))));
+        }
+        return Ok((target | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, vk::ImageCreateFlags::empty()));
+    }
     if desc.samples > 1 || desc.no_storage {
         // A target, an SRV and a resolve or clear: never storage (Mali keeps such an image
         // AFBC-compressed).
@@ -595,6 +603,27 @@ impl VulkanResource {
         Ok(())
     }
 
+    /// Memory for a transient texture (`TextureDesc::transient`): of a `LAZILY_ALLOCATED` type
+    /// where the device has one the image allows (a tiler's, which commits pages only if the
+    /// image is ever written out), else of the Default heap's.
+    fn attach_lazy(&mut self, req: vk::MemoryRequirements, err: fn(String) -> Error) -> Result<()> {
+        let props = &self.logical.mem_props;
+        let lazy = (0..props.memory_type_count).find(|&i| {
+            req.memory_type_bits & (1 << i) != 0 && props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+        });
+        let Some(index) = lazy else {
+            return self.attach_memory(req, HeapType::Default, None, err);
+        };
+        let info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index);
+        let memory = self.logical.allocate_memory(&info).map_err(|e| err(format!("unable to allocate lazily allocated vulkan memory: {e}")))?;
+        self.owned_memory = memory;
+        self.memory = memory;
+        self.mapping = Some(Mapping::new(memory));
+        self.offset = 0;
+        self.memory_type = index;
+        Ok(())
+    }
+
     /// Dedicated memory for a `shared` resource, or the memory of `import`.
     fn attach_external(
         &mut self,
@@ -740,6 +769,7 @@ impl VulkanResource {
             };
             match external {
                 Some(handle_type) => res.attach_external(req, handle_type, Dedicated::Image(image), import, e)?,
+                None if desc.transient && heap.is_none() => res.attach_lazy(req, e)?,
                 None => res.attach_memory(req, HeapType::Default, heap, e)?,
             }
             unsafe { d.bind_image_memory(image, res.memory, res.offset) }.map_err(|e| err(format!("unable to bind vulkan Image memory: {e}")))?;

@@ -593,6 +593,13 @@ pub struct TextureDesc {
     /// reading it any other way gives the device's packed pixels. Needs
     /// [`Capabilities::density_map`](crate::Capabilities::density_map).
     pub subsampled: bool,
+    /// A render or depth target whose contents never outlive a render pass: every pass loads
+    /// it `Clear` or `DontCare` and stores nothing (or resolves it in the pass). It can only be
+    /// a target (no SRV, UAV, copy or resolve source outside a pass). A tiler then never
+    /// backs it with memory: Vulkan makes the image `TRANSIENT_ATTACHMENT` in
+    /// `LAZILY_ALLOCATED` memory where the device has such a type; the other backends make it
+    /// as they would otherwise (Metal's equivalent is `MTLStorageModeMemoryless`).
+    pub transient: bool,
 }
 
 /// The sample counts a texture can have ([`TextureDesc::samples`]).
@@ -600,13 +607,13 @@ pub const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 
 impl TextureDesc {
     pub fn d1(width: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false, subsampled: false }
+        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false, subsampled: false, transient: false }
     }
     pub fn d2(width: u32, height: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false, subsampled: false }
+        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false, subsampled: false, transient: false }
     }
     pub fn d3(width: u32, height: u32, depth: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false, subsampled: false }
+        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false, subsampled: false, transient: false }
     }
     /// `samples` samples per pixel (see [`samples`](Self::samples)).
     pub fn with_samples(mut self, samples: u32) -> Self {
@@ -616,6 +623,11 @@ impl TextureDesc {
     /// A target of passes with a density map (see [`subsampled`](Self::subsampled)).
     pub fn with_subsampled(mut self, subsampled: bool) -> Self {
         self.subsampled = subsampled;
+        self
+    }
+    /// Only ever a target within a pass (see [`transient`](Self::transient)).
+    pub fn with_transient(mut self, transient: bool) -> Self {
+        self.transient = transient;
         self
     }
     /// Never a UAV (see [`no_storage`](Self::no_storage)).
