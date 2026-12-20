@@ -1,7 +1,7 @@
 """ctypes bindings to the compushady native library (Rust, see crates/compushady-capi).
 
-ctypes keeps one binary compatible with every CPython from 3.6 on and releases the GIL during
-each call. The classes here mirror the objects of the legacy C extension modules
+ctypes keeps one binary compatible with every CPython from 3.6 on. Calls that can wait or take
+long release the GIL; short ones keep it (see _HOLD_GIL). The classes here mirror the objects of the legacy C extension modules
 (``Device.create_buffer``, resource ``upload``/``readback``/``copy_to``...), which the public
 ``compushady`` package wraps.
 """
@@ -129,6 +129,13 @@ def _load():
 
 
 _lib = _load()
+
+# The same library through PyDLL, with the same handle (nothing is loaded twice): its functions
+# keep the GIL during the call. A CDLL function releases it, and getting it back while another
+# Python thread is busy takes up to the switch interval (5 ms), so a call that takes
+# microseconds alone takes milliseconds. Functions in _HOLD_GIL go through _lib_gil, the rest
+# release the GIL. COMPUSHADY_GIL=release makes every call release it, as before.
+_lib_gil = ctypes.PyDLL(_lib._name, handle=_lib._handle)
 
 _c_u8_p = ctypes.POINTER(ctypes.c_uint8)
 _vp = ctypes.c_void_p
@@ -591,10 +598,151 @@ def _struct_from(cls, native):
     return cls.from_buffer_copy(native)
 
 
+# The functions that keep the GIL (see _lib_gil), without the compushady_ prefix: short calls
+# that never wait on the GPU, the OS or another thread's long work, and never call back into
+# Python. Everything else releases the GIL: waits, readbacks, copies that wait, video,
+# compilation, creation of devices, pipelines, resources and acceleration structures, HTML
+# load/layout/draw, file and image I/O, windows and the app loop (whose frame callback and
+# main-thread dispatch would deadlock against a held GIL), and frees of objects that may wait.
+_HOLD_GIL_PREFIXES = (
+    "device_has_",  # capability flags
+    "command_list_",  # recording into a list (but see _RELEASE_GIL)
+)
+_RELEASE_GIL = frozenset(
+    [
+        "command_list_finish",  # closes a reusable list: may record its native copy
+        "command_list_build_tlas",  # converts host arrays of any number of instances
+    ]
+)
+_HOLD_GIL = frozenset(
+    [
+        # strings, errors, diagnostics
+        "version",
+        "last_error",
+        "string_free",
+        "bytes_free",
+        "last_diagnostic_count",
+        "last_diagnostic",
+        "last_device_lost_report",
+        # what a device, queue or object is
+        "device_info",
+        "device_backend",
+        "device_debug_messages",
+        "device_format_caps",
+        "device_sample_counts",
+        "device_min_buffer_view_offset_alignment",
+        "device_mesh_shader_limits",
+        "device_max_views",
+        "device_shading_rate_limits",
+        "device_density_map_limits",
+        "device_cluster_limits",
+        "device_timestamp_period_ns",
+        "device_is_lost",
+        "heap_info",
+        "resource_info",
+        "resource_texture_desc",
+        "resource_mip_layout",
+        "texture_plane_layout",
+        "resource_samples",
+        "resource_same",
+        "resource_label",
+        "queue_label",
+        "queue_kind",
+        "queue_timestamp_period_ns",
+        "recorded_list_label",
+        "swapchain_format",
+        "swapchain_size",
+        "swapchain_present_mode",
+        "shading_rate_image_value",
+        "query_result_size",
+        "descriptor_heap_info",
+        "clusters_address",
+        "clusters_slot_size",
+        "clusters_size",
+        "blas_size",
+        "micromap_size",
+        "tlas_instances_max",
+        "tlas_resource",
+        "shared_timeline_value",
+        "fence_is_done",
+        # bindings and descriptors: CPU-side descriptor writes
+        "compute_bind",
+        "rasterizer_bind",
+        "raytracer_bind",
+        "descriptor_heap_add",
+        "descriptor_heap_add_sampler",
+        "descriptor_heap_set",
+        "descriptor_heap_set_sampler",
+        "descriptor_heap_remove",
+        # submits: they take the device's state mutex and the queue lock, which present and
+        # wait_idle hold while they block, but nothing holding either calls into Python, so a
+        # held GIL can make them wait, never deadlock
+        "device_submit",
+        "device_submit_recorded",
+        "queue_submit",
+        "queue_submit_recorded",
+        # frees of per-frame objects: a fence or list only drops references
+        "fence_free",
+        "recorded_list_free",
+        # host-visible writes (a memcpy), up to _UPLOAD_HOLD_GIL bytes: see Resource.upload
+        "resource_upload",
+        "resource_upload2d",
+        # HTML: DOM edits and queries, events on the last layout (a view is single-threaded)
+        "html_query",
+        "html_query_all",
+        "html_text",
+        "html_attribute",
+        "html_bounds",
+        "html_set_text",
+        "html_set_attribute",
+        "html_set_style",
+        "html_invalidate",
+        "html_pointer_move",
+        "html_pointer_button",
+        "html_wheel",
+        "html_key",
+        "html_text_input",
+        "html_poll_events",
+        "html_events_free",
+        # utils: lookups in memory
+        "utils_key_name",
+        "utils_mp4_frames",
+        "utils_texture_file_desc",
+        "utils_texture_file_subresource",
+        "utils_gamepads_count",
+        "utils_gamepad_info",
+        "utils_gamepad_state",
+    ]
+)
+
+# Uploads up to this size keep the GIL (a memcpy of 64 KiB takes a few microseconds).
+_UPLOAD_HOLD_GIL = 64 * 1024
+
+
+def _holds_gil(name):
+    """Whether the C function ``name`` keeps the GIL (it is called through _lib_gil)."""
+    if os.environ.get("COMPUSHADY_GIL", "").lower() == "release":
+        return False
+    short = name[len("compushady_"):] if name.startswith("compushady_") else name
+    if short in _RELEASE_GIL:
+        return False
+    return short in _HOLD_GIL or short.startswith(_HOLD_GIL_PREFIXES)
+
+
 def _sig(name, argtypes, restype=ctypes.c_int32):
-    f = getattr(_lib, name)
+    f = (_lib_gil if _holds_gil(name) else _lib)[name]  # AttributeError when the library lacks it
     f.argtypes = argtypes
     f.restype = restype
+    # every caller looks it up as _lib.<name>
+    setattr(_lib, name, f)
+    return f
+
+
+def _releasing(name):
+    """The GIL-releasing twin of a function declared with _sig (the same one if it releases)."""
+    f = _lib[name]
+    held = getattr(_lib, name)
+    f.argtypes, f.restype = held.argtypes, held.restype
     return f
 
 
@@ -773,6 +921,8 @@ _sig("compushady_resource_info", [_vp, ctypes.POINTER(_ResourceInfo)])
 _sig("compushady_resource_texture_desc", [_vp, ctypes.POINTER(_TextureDesc)])
 _sig("compushady_resource_upload", [_vp, _vp, _usize, _u64])
 _sig("compushady_resource_upload2d", [_vp, _vp, _usize, _u32, _u32, _u32, _u32])
+_upload_releasing = _releasing("compushady_resource_upload")
+_upload2d_releasing = _releasing("compushady_resource_upload2d")
 _sig("compushady_resource_upload_chunked", [_vp, _vp, _usize, _u32, _vp, _usize])
 _sig("compushady_resource_readback", [_vp, _u64, _u64, _vp, _usize, ctypes.POINTER(_usize)])
 _sig("compushady_resource_readback_into", [_vp, _vp, _usize, _u64])
@@ -2562,11 +2712,13 @@ class Resource(_Labelled):
 
     def upload(self, data, offset=0):
         ptr, length, keep = _readable(data)
-        _check(_lib.compushady_resource_upload(self, ptr, length, offset))
+        upload = _lib.compushady_resource_upload if length <= _UPLOAD_HOLD_GIL else _upload_releasing
+        _check(upload(self, ptr, length, offset))
 
     def upload2d(self, data, pitch, width, height, bytes_per_pixel):
         ptr, length, keep = _readable(data)
-        _check(_lib.compushady_resource_upload2d(self, ptr, length, pitch, width, height, bytes_per_pixel))
+        upload2d = _lib.compushady_resource_upload2d if length <= _UPLOAD_HOLD_GIL else _upload2d_releasing
+        _check(upload2d(self, ptr, length, pitch, width, height, bytes_per_pixel))
 
     def upload_chunked(self, data, stride, filler):
         ptr, length, keep = _readable(data)
