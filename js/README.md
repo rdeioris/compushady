@@ -206,3 +206,5 @@ npm run build      # or: node build.mjs [--debug]
 The output goes to `dist/`. `test/index.html` runs the test suite and `examples/mandelbrot.html`
 animates a compute shader on a canvas: serve this directory over HTTP (for example
 `python -m http.server -d js`) and open them in a WebGPU capable browser.
+`python scripts/test_web.py --layer js` runs the test page in headless Chrome instead (see
+`Build.md`, "Browser tests").

@@ -67,6 +67,28 @@ inside the manylinux_2_28 image, so the wheel is `manylinux_2_28` (Microsoft's p
 `libdxcompiler.so` would need glibc 2.38, and there is none for aarch64); on macOS as a universal library for macOS 11+, which
 stays on the Mac in `<mac_dir>/dxc/out`. Both ship with their license files.
 
+## Browser tests
+
+`scripts/test_web.py` runs the browser tests in headless Chrome, downloading a pinned Chrome for
+Testing and its chromedriver into `third_party/chrome-for-testing/` the first time:
+
+- `rust`: `crates/compushady/tests/portable`, built for wasm32 and run by `wasm-bindgen-test-runner`.
+  The same tests are ordinary `cargo test --test portable` tests natively, on every backend
+  (`COMPUSHADY_TEST_BACKEND` picks one). Write them with `portable_test!`: an async body over
+  one device, with `readback_async` instead of `readback`.
+- `js`: the npm package's `js/test/index.html`, driven over WebDriver.
+
+```sh
+python scripts/test_web.py --adapter swiftshader   # on the CPU: no GPU needed, slow
+python scripts/test_web.py --adapter gpu           # Dawn on the machine's GPU (Vulkan on Linux, no display needed)
+python scripts/test_web.py --layer rust -- buffer::  # one layer, a wasm-bindgen-test-runner filter
+```
+
+It needs the `wasm32-unknown-unknown` target, `cargo install wasm-bindgen-cli --version <the
+wasm-bindgen version in Cargo.lock>`, Node.js (the js layer builds the package) and, outside
+Windows, `unzip`. The js layer prints the adapter the browser chose (`google / swiftshader` on
+the CPU).
+
 ## DXC archives for the crate's `dxc-download` feature
 
 `crates/compushady/build.rs` downloads `dxc-<version>-<platform>.tar.gz` from the GitHub release

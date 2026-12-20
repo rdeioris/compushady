@@ -136,6 +136,13 @@ sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
 winit = "0.30"
+# tests/portable: async test bodies, run with pollster natively.
+pollster.workspace = true
+
+# tests/portable in a browser (scripts/test_web.py). Exact: it pins wasm-bindgen (keep it the
+# wasm-bindgen of compushady-wasm, or the npm build needs another wasm-bindgen CLI).
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "=0.3.77"
 
 # winit does not build for Android without one of its activity features.
 [target.'cfg(target_os = "android")'.dev-dependencies]
