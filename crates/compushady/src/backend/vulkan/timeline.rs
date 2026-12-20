@@ -180,7 +180,7 @@ impl Logical {
         let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
         let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).signal_semaphores(&signals).push_next(&mut values)];
         {
-            let _q = self.queue_lock.hold();
+            let _q = self.queue_lock_for(queue.queue);
             unsafe { self.device.queue_submit(queue.queue, &submit, vk::Fence::null()) }.map_err(submit_err)?;
         }
         inflight.value = next;
@@ -207,7 +207,7 @@ impl Logical {
         let signal_values = [value];
         let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
         let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).signal_semaphores(&signals).push_next(&mut values)];
-        let _q = self.queue_lock.hold();
+        let _q = self.queue_lock_for(queue.queue);
         unsafe { self.device.queue_submit(queue.queue, &submit, vk::Fence::null()) }.map_err(submit_err)
     }
 }

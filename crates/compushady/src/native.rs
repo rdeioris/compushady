@@ -103,7 +103,7 @@ pub struct NativeResource {
     pub state: u32,
 }
 
-/// A device's own queue lock: a mutex that outlives no guard (locked and unlocked by C calls).
+/// One mutex that outlives no guard (locked and unlocked by C calls).
 #[cfg_attr(not(any(feature = "vulkan", feature = "d3d12", feature = "metal", test)), allow(dead_code))]
 pub(crate) struct RawLock {
     held: Mutex<bool>,
@@ -111,26 +111,58 @@ pub(crate) struct RawLock {
 }
 
 #[cfg_attr(not(any(feature = "vulkan", feature = "d3d12", feature = "metal", test)), allow(dead_code))]
-unsafe extern "C" fn raw_lock(ctx: *const c_void) {
-    let l = unsafe { &*(ctx as *const RawLock) };
-    let mut held = l.held.lock().unwrap_or_else(|e| e.into_inner());
-    while *held {
-        held = l.free.wait(held).unwrap_or_else(|e| e.into_inner());
+impl RawLock {
+    fn new() -> Self {
+        RawLock { held: Mutex::new(false), free: Condvar::new() }
     }
-    *held = true;
+
+    fn lock(&self) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        while *held {
+            held = self.free.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        *held = true;
+    }
+
+    fn unlock(&self) {
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.free.notify_one();
+    }
+}
+
+/// A device's own queue lock: one mutex per queue of the device. This copy holds only the
+/// queue it calls ([`QueueLock::hold_queue`]), so a call that blocks on one queue (a present
+/// waiting for vsync, a queue's idle wait) leaves the others free. The exported lock (what
+/// another copy holds around its queue calls, and [`QueueLock::hold`]) takes all of them, in
+/// order: it is still one lock around every queue for the other copy.
+#[cfg_attr(not(any(feature = "vulkan", feature = "d3d12", feature = "metal", test)), allow(dead_code))]
+pub(crate) struct QueueLocks {
+    /// The queues' handles (`slots[i]` is the lock of `keys[i]`); empty: one slot, every queue.
+    keys: Box<[u64]>,
+    slots: Box<[RawLock]>,
+}
+
+#[cfg_attr(not(any(feature = "vulkan", feature = "d3d12", feature = "metal", test)), allow(dead_code))]
+unsafe extern "C" fn raw_lock(ctx: *const c_void) {
+    let l = unsafe { &*(ctx as *const QueueLocks) };
+    // Always in slot order, and this copy never holds two slots: no deadlock between the two.
+    for s in l.slots.iter() {
+        s.lock();
+    }
 }
 
 #[cfg_attr(not(any(feature = "vulkan", feature = "d3d12", feature = "metal", test)), allow(dead_code))]
 unsafe extern "C" fn raw_unlock(ctx: *const c_void) {
-    let l = unsafe { &*(ctx as *const RawLock) };
-    *l.held.lock().unwrap_or_else(|e| e.into_inner()) = false;
-    l.free.notify_one();
+    let l = unsafe { &*(ctx as *const QueueLocks) };
+    for s in l.slots.iter().rev() {
+        s.unlock();
+    }
 }
 
 thread_local! {
-    /// The queue locks (their `ctx`) this thread holds through this copy of the crate: a
-    /// nested `hold` of one of them is a no-op (a recorded body and its settle tail are
-    /// submitted under one hold, spec 2026-12-08-native-adopt R3).
+    /// The queue locks (their `ctx`, or the address of one queue's slot) this thread holds
+    /// through this copy of the crate: a nested `hold` of one of them is a no-op (a recorded
+    /// body and its settle tail are submitted under one hold, spec 2026-12-08-native-adopt R3).
     static HELD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -139,18 +171,32 @@ thread_local! {
 /// thread that holds it (this copy's holds only: the other copy never runs on our stack).
 #[cfg_attr(not(any(feature = "vulkan", feature = "d3d12", feature = "metal", test)), allow(dead_code))]
 pub(crate) enum QueueLock {
-    Own(Arc<RawLock>),
+    Own(Arc<QueueLocks>),
     Foreign(NativeLock),
 }
 
-/// `None`: a nested hold, which leaves the lock to the outer one.
+/// `None`: a nested hold, which leaves the lock to the outer one. The slot: one queue's lock,
+/// `None` all of them.
 #[cfg_attr(not(any(feature = "vulkan", feature = "d3d12", feature = "metal", test)), allow(dead_code))]
-pub(crate) struct QueueGuard<'a>(Option<&'a QueueLock>);
+pub(crate) struct QueueGuard<'a>(Option<(&'a QueueLock, Option<usize>)>);
 
 #[cfg_attr(not(any(feature = "vulkan", feature = "d3d12", feature = "metal", test)), allow(dead_code))]
 impl QueueLock {
+    /// One lock for every queue.
     pub fn new() -> Self {
-        QueueLock::Own(Arc::new(RawLock { held: Mutex::new(false), free: Condvar::new() }))
+        Self::per_queue(&[])
+    }
+
+    /// One lock per queue handle (duplicates share one), for [`QueueLock::hold_queue`].
+    pub fn per_queue(queues: &[u64]) -> Self {
+        let mut keys: Vec<u64> = Vec::new();
+        for q in queues {
+            if !keys.contains(q) {
+                keys.push(*q);
+            }
+        }
+        let slots = (0..keys.len().max(1)).map(|_| RawLock::new()).collect();
+        QueueLock::Own(Arc::new(QueueLocks { keys: keys.into(), slots }))
     }
 
     /// The lock of a Vulkan device to adopt: its owner's, or a new one when the owner has none
@@ -170,18 +216,44 @@ impl QueueLock {
         Ok(QueueLock::Foreign(native))
     }
 
+    /// Every queue: what another copy holds.
     pub fn hold(&self) -> QueueGuard<'_> {
         let n = self.native();
         let ctx = n.ctx as usize;
         if HELD.with_borrow(|h| h.contains(&ctx)) {
             return QueueGuard(None);
         }
+        // Taking the others while holding one queue could deadlock with the exported lock.
+        debug_assert!(!self.holds_a_queue(), "the whole queue lock taken while one queue's is held");
         unsafe { (n.lock.unwrap())(n.ctx) };
         HELD.with_borrow_mut(|h| h.push(ctx));
-        QueueGuard(Some(self))
+        QueueGuard(Some((self, None)))
     }
 
-    /// Whether this thread holds the lock (through this copy).
+    /// The queue `queue` (its handle) only, on a lock of our own with a slot for it; anywhere
+    /// else (a foreign lock, one slot, an unknown queue) the whole lock.
+    pub fn hold_queue(&self, queue: u64) -> QueueGuard<'_> {
+        let QueueLock::Own(l) = self else { return self.hold() };
+        let Some(i) = l.keys.iter().position(|k| *k == queue).filter(|_| l.slots.len() > 1) else { return self.hold() };
+        let (ctx, id) = (Arc::as_ptr(l) as usize, &l.slots[i] as *const RawLock as usize);
+        if HELD.with_borrow(|h| h.contains(&ctx) || h.contains(&id)) {
+            return QueueGuard(None);
+        }
+        // Two queues' slots held at once could deadlock with the exported lock (it takes them in
+        // order) or with another thread holding them the other way round.
+        debug_assert!(!self.holds_a_queue(), "a queue's lock taken while another queue's is held");
+        l.slots[i].lock();
+        HELD.with_borrow_mut(|h| h.push(id));
+        QueueGuard(Some((self, Some(i))))
+    }
+
+    /// Whether this thread holds the slot of one queue of this lock.
+    fn holds_a_queue(&self) -> bool {
+        let QueueLock::Own(l) = self else { return false };
+        HELD.with_borrow(|h| l.slots.iter().any(|s| h.contains(&(s as *const RawLock as usize))))
+    }
+
+    /// Whether this thread holds the whole lock (through this copy).
     #[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
     pub fn held(&self) -> bool {
         let ctx = self.native().ctx as usize;
@@ -199,15 +271,24 @@ impl QueueLock {
 
 impl Drop for QueueGuard<'_> {
     fn drop(&mut self) {
-        let Some(lock) = self.0 else { return };
-        let n = lock.native();
-        let ctx = n.ctx as usize;
+        let Some((lock, slot)) = self.0 else { return };
+        let own = match (lock, slot) {
+            (QueueLock::Own(l), Some(i)) => Some(&l.slots[i]),
+            _ => None,
+        };
+        let id = own.map_or(lock.native().ctx as usize, |s| s as *const RawLock as usize);
         HELD.with_borrow_mut(|h| {
-            if let Some(i) = h.iter().rposition(|c| *c == ctx) {
+            if let Some(i) = h.iter().rposition(|c| *c == id) {
                 h.remove(i);
             }
         });
-        unsafe { (n.unlock.unwrap())(n.ctx) };
+        match own {
+            Some(s) => s.unlock(),
+            None => {
+                let n = lock.native();
+                unsafe { (n.unlock.unwrap())(n.ctx) };
+            }
+        }
     }
 }
 
@@ -271,6 +352,59 @@ mod tests {
         drop(g);
         t.join().unwrap();
         assert_eq!(taken.load(Ordering::SeqCst), 1);
+    }
+
+    /// Whether `f` returns within 50 ms on another thread (it is joined either way, once `g`
+    /// drops).
+    fn runs_while<G>(g: G, f: impl FnOnce() + Send + 'static) -> bool {
+        let taken = Arc::new(AtomicU32::new(0));
+        let t = {
+            let taken = taken.clone();
+            std::thread::spawn(move || {
+                f();
+                taken.store(1, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let ran = taken.load(Ordering::SeqCst) == 1;
+        drop(g);
+        t.join().unwrap();
+        ran
+    }
+
+    #[test]
+    fn queues_hold_their_own_lock_the_export_all() {
+        let lock = Arc::new(QueueLock::per_queue(&[10, 20, 10, 30]));
+        let QueueLock::Own(l) = &*lock else { unreachable!() };
+        assert_eq!(l.slots.len(), 3);
+        let native = lock.native();
+        let ctx = native.ctx as usize;
+        let (nl, nu) = (native.lock.unwrap(), native.unlock.unwrap());
+        // Another queue is free while one is held (a present waiting for vsync).
+        let other = lock.clone();
+        assert!(runs_while(lock.hold_queue(10), move || drop(other.hold_queue(20))));
+        // The same queue waits.
+        let same = lock.clone();
+        assert!(!runs_while(lock.hold_queue(10), move || drop(same.hold_queue(10))));
+        // The exported lock (another copy) waits for any one queue, and any queue for it.
+        assert!(!runs_while(lock.hold_queue(30), move || unsafe {
+            nl(ctx as *const c_void);
+            nu(ctx as *const c_void);
+        }));
+        let one = lock.clone();
+        assert!(!runs_while(lock.hold(), move || drop(one.hold_queue(20))));
+        // Unknown queues take the whole lock; a queue under the whole lock nests.
+        let one = lock.clone();
+        assert!(!runs_while(lock.hold_queue(99), move || drop(one.hold_queue(20))));
+        let all = lock.hold();
+        drop(lock.hold_queue(10));
+        drop(all);
+        // Nested holds of one queue, then free again.
+        let g = lock.hold_queue(20);
+        drop(lock.hold_queue(20));
+        drop(g);
+        let again = lock.clone();
+        assert!(runs_while((), move || drop(again.hold_queue(20))));
     }
 
     #[test]

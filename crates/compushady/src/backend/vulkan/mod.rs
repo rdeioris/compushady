@@ -751,6 +751,7 @@ pub(crate) struct Logical {
     pub pipeline_cache: vk::PipelineCache,
     pipeline_cache_file: Option<(std::path::PathBuf, CacheContents)>,
     /// Held around every queue call (spec §4.1, D2, D3): this device's own, or the exporter's.
+    /// Taken through `queue_lock_for`, which holds only the called queue's mutex of our own lock.
     pub queue_lock: QueueLock,
     /// What the device was created with (exported as `NativeDevice::features`).
     pub chosen: Chosen,
@@ -2116,6 +2117,18 @@ impl VulkanDevice {
             // Not on another copy's device: that copy keeps the file.
             let (pipeline_cache, pipeline_cache_file) = if self.pipeline_cache && owned { open_pipeline_cache(i, self.physical, &device) } else { (vk::PipelineCache::null(), None) };
             let markers_alloc = matches!(markers, Some(Markers::Amd { .. }));
+            // Our own lock gets one mutex per queue (the other copy's stays one for all): a present
+            // or an idle wait on one queue leaves the others free.
+            let lock = match lock {
+                QueueLock::Own(_) => {
+                    use vk::Handle;
+                    let mut keys: Vec<u64> = made.iter().map(|q| q.queue.as_raw()).collect();
+                    keys.extend(video.iter().map(|v| v.queue.as_raw()));
+                    keys.extend(video_decode.iter().map(|v| v.queue.as_raw()));
+                    QueueLock::per_queue(&keys)
+                }
+                foreign => foreign,
+            };
             Ok(Logical {
                 video,
                 video_decode,
@@ -2303,7 +2316,7 @@ impl Logical {
             let cmds = [*cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
             let submitted = {
-                let _q = self.queue_lock.hold();
+                let _q = self.queue_lock_for(main.queue);
                 d.queue_submit(main.queue, &submit, main.fence)
             };
             submitted.map_err(submit_err)?;
@@ -2322,6 +2335,14 @@ impl Logical {
     /// work run on it.
     pub(crate) fn main(&self) -> &Queue {
         &self.queues[MAIN]
+    }
+
+    /// The queue lock around a call to `queue`: only that queue's own mutex on a device of ours,
+    /// so a call blocking on one queue (a present until vsync, an idle wait) never holds up
+    /// another queue's submissions; the whole lock on a device adopted from another copy.
+    pub(crate) fn queue_lock_for(&self, queue: vk::Queue) -> crate::native::QueueGuard<'_> {
+        use vk::Handle;
+        self.queue_lock.hold_queue(queue.as_raw())
     }
 
     /// Begin, record with `f` between full memory barriers (consecutive operations and host
@@ -2536,7 +2557,7 @@ impl Logical {
         let Some(timeline) = queue.timeline else {
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
             let submitted = {
-                let _q = self.queue_lock.hold();
+                let _q = self.queue_lock_for(queue.queue);
                 unsafe { d.queue_submit(queue.queue, &submit, queue.fence) }
             };
             let r = unsafe {
@@ -2616,7 +2637,7 @@ impl Logical {
         let Some(timeline) = queue.timeline else {
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
             let submitted = {
-                let _q = self.queue_lock.hold();
+                let _q = self.queue_lock_for(queue.queue);
                 unsafe { d.queue_submit(queue.queue, &submit, queue.fence) }
             };
             let r = unsafe {
@@ -2667,7 +2688,7 @@ impl Logical {
             let info = [vk::BindSparseInfo::default().buffer_binds(buffer_binds).image_binds(image_binds)];
             unsafe {
                 let bound = {
-                    let _q = self.queue_lock.hold();
+                    let _q = self.queue_lock_for(main.queue);
                     d.queue_bind_sparse(main.queue, &info, main.fence)
                 };
                 bound.map_err(vkerr)?;
@@ -2689,7 +2710,7 @@ impl Logical {
             .signal_semaphores(&semaphores)
             .push_next(&mut timeline_info)];
         let bound = {
-            let _q = self.queue_lock.hold();
+            let _q = self.queue_lock_for(main.queue);
             unsafe { d.queue_bind_sparse(main.queue, &info, vk::Fence::null()) }
         };
         bound.map_err(|e| Error::Backend(format!("unable to bind sparse memory: {e}")))?;
@@ -2769,7 +2790,7 @@ impl Logical {
     pub(crate) unsafe fn queue_idle(&self, queue: vk::Queue) {
         if !self.driver_lost() {
             // Not `device.queue_wait_idle` elsewhere: see above.
-            let _ = unsafe { self.device.queue_wait_idle(queue) }; // the caller's queue_lock.hold()
+            let _ = unsafe { self.device.queue_wait_idle(queue) }; // the caller's queue_lock_for(queue)
         }
     }
 
@@ -2777,7 +2798,7 @@ impl Logical {
     /// KMS, which only the main queue uses).
     pub fn wait_idle(&self) {
         let _queue = self.main().cmd.lock().unwrap();
-        let _q = self.queue_lock.hold();
+        let _q = self.queue_lock_for(self.main().queue);
         unsafe {
             self.queue_idle(self.main().queue);
         }
@@ -2808,7 +2829,7 @@ impl Logical {
                     let _ = unsafe { self.device.wait_semaphores(&info, u64::MAX) };
                 }
                 _ => {
-                    let _q = self.queue_lock.hold();
+                    let _q = self.queue_lock_for(q.queue);
                     unsafe {
                         self.queue_idle(q.queue);
                     }
@@ -2824,7 +2845,7 @@ impl Logical {
         for q in &self.queues {
             let _queue = q.cmd.lock().unwrap();
             {
-                let _q = self.queue_lock.hold();
+                let _q = self.queue_lock_for(q.queue);
                 unsafe {
                     self.queue_idle(q.queue);
                 }
@@ -2879,7 +2900,7 @@ impl Logical {
         if self.validation && self.driver_lost() {
             return Err(vk::Result::ERROR_DEVICE_LOST);
         }
-        let _q = self.queue_lock.hold();
+        let _q = self.queue_lock_for(queue.queue);
         unsafe { self.device.queue_submit(queue.queue, &submit, vk::Fence::null()) }
     }
 
@@ -3399,7 +3420,7 @@ impl DeviceImpl for VulkanDevice {
             }
         }
         let cmd = queue.cmd.lock().unwrap();
-        let lock = l.queue_lock.hold();
+        let lock = l.queue_lock_for(queue.queue);
         let restore = Restore(HELD_QUEUE.replace(queue as *const Queue as usize));
         Some(Box::new(Held { _restore: restore, _lock: lock, _cmd: cmd }))
     }
@@ -3563,7 +3584,7 @@ impl DeviceImpl for VulkanDevice {
                     d.end_command_buffer(cmd).map_err(vkerr)?;
                     let cmds = [cmd];
                     let _guard = queue.cmd.lock().unwrap();
-                    let _q = logical.queue_lock.hold();
+                    let _q = logical.queue_lock_for(queue.queue);
                     d.queue_submit(queue.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence).map_err(vkerr)?;
                 }
             }
@@ -4084,8 +4105,10 @@ mod queue_lock_tests {
                     continue;
                 }
                 assert!(!l.contains(".queue_wait_idle(") || l.contains("the caller's queue_lock"), "{name}:{}: `queue_idle`, which skips a lost device", i + 1);
+                // The lock of the queue called: `queue_lock_for(q)`, and `q` is what the call names.
                 let from = i.saturating_sub(3);
-                assert!(lines[from..i].iter().any(|p| p.contains("queue_lock.hold()")), "{name}:{} calls a queue without the queue lock", i + 1);
+                let held = lines[from..i].iter().filter_map(|p| p.split_once("queue_lock_for(")).filter_map(|(_, rest)| rest.split_once(");")).any(|(q, _)| l.contains(&format!("{q},")) || l.contains(&format!("{q})")));
+                assert!(held, "{name}:{} calls a queue without that queue's lock", i + 1);
             }
         }
     }

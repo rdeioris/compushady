@@ -1649,7 +1649,7 @@ impl ResourceImpl for VulkanResource {
                     let buffer_binds = [vk::SparseBufferMemoryBindInfo::default().buffer(buffer).binds(&binds)];
                     let info = [vk::BindSparseInfo::default().buffer_binds(&buffer_binds)];
                     let bound = {
-                        let _q = self.logical.queue_lock.hold();
+                        let _q = self.logical.queue_lock_for(main.queue);
                         d.queue_bind_sparse(main.queue, &info, fence)
                     };
                     bound.map_err(vkerr)?;
@@ -1664,7 +1664,7 @@ impl ResourceImpl for VulkanResource {
                     let image_binds = [vk::SparseImageMemoryBindInfo::default().image(image).binds(&binds)];
                     let info = [vk::BindSparseInfo::default().image_binds(&image_binds)];
                     let bound = {
-                        let _q = self.logical.queue_lock.hold();
+                        let _q = self.logical.queue_lock_for(main.queue);
                         d.queue_bind_sparse(main.queue, &info, fence)
                     };
                     bound.map_err(vkerr)?;

@@ -348,7 +348,7 @@ impl VulkanSwapchain {
 
 impl VulkanSwapchain {
     /// Present image `index` after `waits`, with the next present id on devices that can
-    /// wait for it. (The callers hold the queue lock over their submission and this: it nests.)
+    /// wait for it. (The callers hold the queue's lock over their submission and this: it nests.)
     unsafe fn queue_present(&self, state: &mut State, queue: vk::Queue, waits: &[vk::Semaphore], index: u32) -> ash::prelude::VkResult<bool> {
         let (swapchains, indices, ids) = ([state.swapchain], [index], [state.presented + 1]);
         let mut id = vk::PresentIdKHR::default().present_ids(&ids);
@@ -356,7 +356,7 @@ impl VulkanSwapchain {
         if self.logical.present_wait.is_some() {
             present = present.push_next(&mut id);
         }
-        let _q = self.logical.queue_lock.hold();
+        let _q = self.logical.queue_lock_for(queue);
         let presented = unsafe { self.loader.queue_present(queue, &present) };
         if presented.is_ok() {
             state.presented += 1;
@@ -452,7 +452,7 @@ impl VulkanSwapchain {
         let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals).push_next(&mut values)];
         let fence = if init.is_some() { main.fence } else { vk::Fence::null() };
         {
-            let _q = self.logical.queue_lock.hold();
+            let _q = self.logical.queue_lock_for(main.queue);
             unsafe { d.queue_submit(main.queue, &submit, fence) }.map_err(lost_or("unable to wait for a swapchain image"))?;
         }
         inflight.value = next;
@@ -676,7 +676,7 @@ impl SwapchainImpl for VulkanSwapchain {
             let signal_values = [0];
             let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
             let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).signal_semaphores(&rendered).push_next(&mut values)];
-            let _q = self.logical.queue_lock.hold();
+            let _q = self.logical.queue_lock_for(main.queue);
             unsafe { d.queue_submit(main.queue, &submit, vk::Fence::null()) }.map_err(lost_or("unable to submit to Queue"))?;
             unsafe { self.queue_present(&mut state, main.queue, &rendered, index) }
         };
@@ -826,7 +826,7 @@ impl SwapchainImpl for VulkanSwapchain {
                 let cmds = [cmd];
                 let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
                 let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals).push_next(&mut values)];
-                let _q = self.logical.queue_lock.hold();
+                let _q = self.logical.queue_lock_for(main.queue);
                 let submitted = unsafe { d.queue_submit(main.queue, &submit, vk::Fence::null()) };
                 // Presented right after its copy, under the same lock.
                 let presented = submitted.map(|()| unsafe { self.queue_present(&mut state, main.queue, &[rendered], index) });
@@ -855,12 +855,12 @@ impl SwapchainImpl for VulkanSwapchain {
                 let signals = [self.rendered];
                 let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals)];
                 let submitted = {
-                    let _q = self.logical.queue_lock.hold();
+                    let _q = self.logical.queue_lock_for(main.queue);
                     unsafe { d.queue_submit(main.queue, &submit, main.fence) }
                 };
                 submitted.map_err(lost_or("unable to copy image to Swapchain"))?;
                 let presented = {
-                    let _q = self.logical.queue_lock.hold();
+                    let _q = self.logical.queue_lock_for(main.queue);
                     unsafe { self.queue_present(&mut state, main.queue, &signals, index) }
                 };
                 unsafe {
@@ -869,7 +869,7 @@ impl SwapchainImpl for VulkanSwapchain {
                 }
                 // `cmd` already guards the queue: `Logical::wait_idle` would lock it again (deadlock).
                 {
-                    let _q = self.logical.queue_lock.hold();
+                    let _q = self.logical.queue_lock_for(main.queue);
                     unsafe { self.logical.queue_idle(main.queue) };
                 }
                 presented

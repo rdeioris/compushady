@@ -1066,7 +1066,7 @@ impl VulkanVideoDecoder {
             self.record_decode(vq, frame, p)?;
             {
                 let _queue = vq.lock.lock().unwrap();
-                let _q = self.logical.queue_lock.hold();
+                let _q = self.logical.queue_lock_for(vq.queue);
                 d.queue_submit(vq.queue, &[vk::SubmitInfo::default().command_buffers(&[self.cmd])], self.fence).map_err(lost_or("unable to submit the video decode"))?;
             }
             frame.started = true;
@@ -1135,7 +1135,7 @@ impl VideoDecoderImpl for VulkanVideoDecoder {
             let main = self.logical.main();
             {
                 let _queue = main.cmd.lock().unwrap();
-                let _q = self.logical.queue_lock.hold();
+                let _q = self.logical.queue_lock_for(main.queue);
                 d.queue_submit(main.queue, &[vk::SubmitInfo::default().command_buffers(&[self.copy_cmd])], self.fence).map_err(lost_or("unable to copy the video picture"))?;
             }
             d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(lost_or("unable to copy the video picture"))?;
@@ -1153,7 +1153,7 @@ impl Drop for VulkanVideoDecoder {
             // Every decode is waited for: only one that failed can be in flight.
             if let Some(vq) = logical.video_decode.as_ref() {
                 let _queue = vq.lock.lock().unwrap();
-                let _q = logical.queue_lock.hold();
+                let _q = logical.queue_lock_for(vq.queue);
                 logical.queue_idle(vq.queue);
                 let fns = vq.fns.fp();
                 if frame.params != vk::VideoSessionParametersKHR::null() {
