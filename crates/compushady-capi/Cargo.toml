@@ -3,7 +3,8 @@ name = "compushady-capi"
 description = "C ABI of compushady (used by the Python module through ctypes, usable from C/C++)"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# Blitz (the html feature, on by default) needs 1.96; the compushady crate itself needs 1.88.
+rust-version = "1.96"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -15,9 +16,11 @@ name = "compushady_native"
 crate-type = ["cdylib"]
 
 [features]
+default = ["html"]
 # Gamepads on Linux: they need libudev (headers to build, libudev.so.1 to run). Windows and macOS always have them.
 gamepad = ["compushady/utils-gamepad"]
-# HTML pages (compushady::html): the library of the compushady-html package. Needs Rust 1.96.
+# HTML pages (compushady::html, compushady_html_* in src/html.rs), in every build of the library:
+# the Python wheels and Android. --no-default-features leaves them out (Blitz is about 18 MB).
 html = ["compushady/html"]
 
 [dependencies]
