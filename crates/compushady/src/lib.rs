@@ -339,6 +339,12 @@ impl Device {
         *self.caps.lock().unwrap_or_else(|e| e.into_inner()).entry(format).or_insert(caps)
     }
 
+    /// The browser's `GPUDevice` behind a WebGPU device; `None` on the others.
+    #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+    pub fn webgpu_device(&self) -> Option<wasm_bindgen::JsValue> {
+        self.inner.js_device()
+    }
+
     /// Both handles are the same device.
     pub(crate) fn same(&self, other: &Device) -> bool {
         Arc::ptr_eq(&self.state, &other.state)
@@ -1720,6 +1726,17 @@ impl Resource {
                 data.len(),
                 self.size()
             )));
+        }
+        self.device.observe(self.inner.write(offset, data))
+    }
+
+    /// Write whole words into a default-heap buffer through the browser's queue
+    /// (`queue.writeBuffer`): ordered with the submits, with no staging copy. WebGPU only.
+    #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+    pub fn queue_write(&self, data: &[u8], offset: u64) -> Result<()> {
+        self.device.alive()?;
+        if self.inner.is_view() || offset + data.len() as u64 > self.size() {
+            return Err(Error::Value("a queue write past the buffer, or to a view of one".into()));
         }
         self.device.observe(self.inner.write(offset, data))
     }

@@ -129,7 +129,7 @@ pub async fn request(_options: BackendOptions) -> Result<Arc<dyn DeviceImpl>> {
         })
         .unwrap_or_else(|| "WebGPU adapter".into());
     let fallback = js::get(&info, "isFallbackAdapter").as_bool().unwrap_or(false);
-    let gpu = Arc::new(Gpu { queue: device.queue(), device, features, errors: Mutex::new(Vec::new()), lost: Mutex::new(None) });
+    let gpu = Arc::new(Gpu { queue: device.queue(), device, features, modules: Mutex::default(), errors: Mutex::new(Vec::new()), lost: Mutex::new(None) });
 
     let weak = Arc::downgrade(&gpu);
     let on_error = wasm_bindgen::closure::Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
@@ -159,6 +159,8 @@ pub(crate) struct Gpu {
     device: js::GpuDevice,
     queue: js::GpuQueue,
     features: std::collections::HashSet<String>,
+    /// Shader modules made, by the stage's WGSL as given: its remapped module is the same each time.
+    modules: Mutex<std::collections::HashMap<Vec<u8>, js::GpuShaderModule>>,
     errors: Mutex<Vec<String>>,
     lost: Mutex<Option<String>>,
 }
@@ -852,6 +854,14 @@ impl ResourceImpl for WebGpuResource {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
+        // A default-heap buffer: straight through the queue, which orders it with the submits.
+        if let (Kind::Buffer { buffer, upload: None, .. }, HeapType::Default) = (&self.kind, self.info.heap_type) {
+            return if offset % 4 == 0 && data.len() % 4 == 0 {
+                self.gpu.queue.write_buffer(buffer, offset as f64, data).map_err(js_err)
+            } else {
+                Err(Error::Value("queue writes are whole words on WebGPU".into()))
+            };
+        }
         let Kind::Buffer { buffer, alloc, upload: Some(shadow) } = &self.kind else {
             return Err(Error::Unsupported("writing to buffers other than HEAP_UPLOAD ones on WebGPU".into()));
         };
@@ -1407,7 +1417,18 @@ impl WebGpuRasterizer {
         let mut pm = super::web_shaders::parse_module(ps, &desc.bindings, "webgpu")?;
         pair_blend_src(&mut pm);
         let (bindings, layout) = Bindings::new(gpu.clone(), &mut [(&mut vm, js::stage::VERTEX), (&mut pm, js::stage::FRAGMENT)], &desc.bindings)?;
-        let (vsm, psm) = (shader_module(&gpu, &vm)?, shader_module(&gpu, &pm)?);
+        let made = |s: &ShaderBlob, m: &naga::Module, stage: u8| -> Result<js::GpuShaderModule> {
+            // A vertex and a fragment stage of one source are remapped together, so the pair is the key.
+            let key = [&vs.code[..], &[0, stage], vs.entry_point.as_deref().unwrap_or("").as_bytes(), &[0], &ps.code[..], ps.entry_point.as_deref().unwrap_or("").as_bytes()].concat();
+            let _ = s;
+            if let Some(m) = gpu.modules.lock().unwrap().get(&key) {
+                return Ok(m.clone());
+            }
+            let made = shader_module(&gpu, m)?;
+            gpu.modules.lock().unwrap().insert(key, made.clone());
+            Ok(made)
+        };
+        let (vsm, psm) = (made(vs, &vm, 0)?, made(ps, &pm, 1)?);
         let entry = |s: &ShaderBlob| s.entry_point.as_deref().map_or(JsValue::UNDEFINED, v);
         let buffers = array(state.vertex.iter().map(|slot| {
             let attributes = array(slot.attributes.iter().map(|a| obj(&[("format", v(vertex_format(a.format))), ("offset", v(a.offset)), ("shaderLocation", v(a.location))])));
@@ -1431,12 +1452,14 @@ impl WebGpuRasterizer {
 
     /// Bind the pipeline (with strip topologies, the variant for `index`) and the recorded bind
     /// groups (with the draw's dynamic `offsets`) on `pass`.
-    fn prepare(&self, pass: &js::GpuRenderPassEncoder, groups: &[js::GpuBindGroup], offsets: &[u32], index: Option<&str>) {
+    fn prepare(&self, pass: &js::GpuRenderPassEncoder, groups: &[js::GpuBindGroup], offsets: &[u32], index: Option<&str>, pipeline_set: bool) {
         let pipeline = match (&self.strip16, index) {
             (Some(p), Some("uint16")) => p,
             _ => &self.pipeline,
         };
-        pass.set_pipeline(pipeline);
+        if !pipeline_set {
+            pass.set_pipeline(pipeline);
+        }
         let dynamic = self.bindings.dynamic_offsets(offsets);
         let none = js_sys::Array::new();
         for (i, g) in groups.iter().enumerate() {
@@ -1574,6 +1597,9 @@ pub struct WebGpuDevice {
 }
 
 impl DeviceImpl for WebGpuDevice {
+    fn js_device(&self) -> Option<JsValue> {
+        Some(self.gpu.device.clone().into())
+    }
     /// WebGPU's copy rules for depth and stencil.
     fn check_plane_copy(&self, format: crate::Format, plane: crate::Plane, into_texture: bool, texture_to_texture: bool) -> Result<()> {
         use crate::{Format as F, Plane as P};
