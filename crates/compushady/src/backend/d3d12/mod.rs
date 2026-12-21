@@ -502,17 +502,15 @@ impl PipelineLibrary {
         Some(Self { library: Mutex::new(library), path, changed: AtomicBool::new(false), _data: data })
     }
 
-    /// Write the library to its file, when a pipeline was added to it.
-    fn save(&self) {
+    /// Write the library to its file, when a pipeline was added to it. Whether it was written.
+    fn save(&self) -> bool {
         if !self.changed.swap(false, Ordering::Relaxed) {
-            return;
+            return false;
         }
         let library = self.library.lock().unwrap_or_else(|e| e.into_inner());
         let size = unsafe { library.GetSerializedSize() };
         let mut data = vec![0u8; size];
-        if unsafe { library.Serialize(&mut data) }.is_ok() {
-            crate::shaders::cache::write_file(&self.path, &data);
-        }
+        unsafe { library.Serialize(&mut data) }.is_ok() && crate::shaders::cache::write_file(&self.path, &data)
     }
 }
 
@@ -1452,6 +1450,9 @@ impl D3d12Device {
 }
 
 impl DeviceImpl for D3d12Device {
+    fn save_pipeline_cache(&self) -> bool {
+        matches!(self.logical.get(), Some(Ok(l)) if l.pipeline_library.as_ref().is_some_and(PipelineLibrary::save))
+    }
     fn backend(&self) -> BackendKind {
         BackendKind::D3D12
     }

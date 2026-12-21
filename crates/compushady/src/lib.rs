@@ -279,6 +279,16 @@ impl Device {
         self.lost.is_lost()
     }
 
+    /// Write the driver's pipeline cache ([`BackendOptions::pipeline_cache`]) to its file now,
+    /// if pipelines were added since it was read or last written. Dropping the device does the
+    /// same; this is for a program that never drops it, or that the system ends without notice
+    /// (an Android app). Callable from any thread, while others create pipelines. Returns
+    /// whether a file was written: `false` with the option off, on a lost device, and on a
+    /// backend with no such cache.
+    pub fn save_pipeline_cache(&self) -> bool {
+        !self.is_lost() && self.inner.save_pipeline_cache()
+    }
+
     /// `Err(DeviceLost)` once the device is lost.
     pub(crate) fn alive(&self) -> Result<()> {
         self.lost.check()

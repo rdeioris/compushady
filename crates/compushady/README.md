@@ -1654,7 +1654,8 @@ when a pipeline is created. With `BackendOptions { pipeline_cache: true, ..Defau
 (or `COMPUSHADY_PIPELINE_CACHE=1`) compushady also keeps the driver's result: a
 `VkPipelineCache` on Vulkan, an `ID3D12PipelineLibrary` on D3D12 (compute and graphics
 pipelines; ray tracing pipelines are state objects, which it cannot hold). The file is read
-when the device opens and written when it is dropped, in `pipelines/` of the cache directory
+when the device opens and written when it is dropped (or by `Device::save_pipeline_cache`, for a
+program that never drops its device or is killed, as Android apps are), in `pipelines/` of the cache directory
 (so this, too, is off while the shader cache is off), one per adapter, device and driver
 version. A file the driver does not take (another driver build, a damaged file) is ignored and
 replaced. It is off by default: the drivers keep caches of their own, so what it saves depends

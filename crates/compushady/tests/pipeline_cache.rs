@@ -154,6 +154,40 @@ fn saved_when_the_device_is_dropped_and_loaded_by_the_next() {
 }
 
 #[test]
+fn saved_on_demand_while_the_device_lives() {
+    if !shaders::dxc::available() {
+        println!("skipped: no dxc");
+        return;
+    }
+    for backend in backends() {
+        let fresh = Fresh::new("on-demand");
+        let Some(first) = device(backend, true) else { continue };
+        assert_eq!(compute(&first, 11), expected(11), "{backend:?}");
+        assert!(first.save_pipeline_cache(), "{backend:?}: a new pipeline is written");
+        let files = fresh.files(backend);
+        assert_eq!(files.len(), 1, "{backend:?}");
+        let saved = std::fs::read(&files[0]).unwrap();
+        assert!(!first.save_pipeline_cache(), "{backend:?}: nothing new since");
+        assert_eq!(compute(&first, 12), expected(12), "{backend:?}");
+        assert!(first.save_pipeline_cache(), "{backend:?}: another pipeline");
+        let grown = std::fs::read(&files[0]).unwrap();
+        assert!(grown.len() > saved.len(), "{backend:?}: {} then {} bytes", saved.len(), grown.len());
+        // A device that is never dropped (a killed process): what it saved is what the next one
+        // reads. (On D3D12 a second device on the adapter is the same one while it lives.)
+        drop(first);
+        let second = device(backend, true).unwrap();
+        assert_eq!(compute(&second, 11), expected(11), "{backend:?}");
+        assert_eq!(compute(&second, 12), expected(12), "{backend:?}");
+        assert!(!second.save_pipeline_cache(), "{backend:?}: both were in the file");
+        drop(second);
+        // Off: nothing to write.
+        let off = device(backend, false).unwrap();
+        assert_eq!(compute(&off, 13), expected(13), "{backend:?}");
+        assert!(!off.save_pipeline_cache(), "{backend:?}");
+    }
+}
+
+#[test]
 fn a_file_the_driver_refuses_is_replaced() {
     if !shaders::dxc::available() {
         println!("skipped: no dxc");

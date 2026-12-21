@@ -190,8 +190,8 @@ pub struct BackendOptions {
     /// `VkPipelineCache` on Vulkan, an `ID3D12PipelineLibrary` on D3D12 (compute and graphics
     /// pipelines; ray tracing pipelines are state objects, which it cannot hold). Metal and
     /// WebGPU devices ignore it. The file is read when the device opens and written when it is
-    /// dropped, in `pipelines/` of the shader cache's directory ([`crate::shaders::cache`]):
-    /// nothing is kept while that cache is off. One file per adapter, device and driver
+    /// dropped, or by [`crate::Device::save_pipeline_cache`], in `pipelines/` of the shader
+    /// cache's directory ([`crate::shaders::cache`]): nothing is kept while that cache is off. One file per adapter, device and driver
     /// version; a file the driver does not take is ignored and replaced. Off by default;
     /// `COMPUSHADY_PIPELINE_CACHE=1` also enables it.
     pub pipeline_cache: bool,
@@ -316,6 +316,11 @@ pub trait DeviceImpl: Send + Sync {
     }
     fn create_blas(&self, _desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
+    }
+    /// Write the driver's pipeline cache (`BackendOptions::pipeline_cache`) to its file now,
+    /// where it holds more than the file does. Whether it wrote one.
+    fn save_pipeline_cache(&self) -> bool {
+        false
     }
     /// An unbuilt opacity micromap with room for `usage` (`Op::BuildMicromap` builds it).
     fn create_micromap(&self, _usage: &[crate::MicromapUsage]) -> Result<Arc<dyn ResourceImpl>> {

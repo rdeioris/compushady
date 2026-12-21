@@ -749,7 +749,8 @@ pub(crate) struct Logical {
     /// `BackendOptions::pipeline_cache`: what every pipeline is created with (null without the
     /// option), and the file it is saved to with what it started from.
     pub pipeline_cache: vk::PipelineCache,
-    pipeline_cache_file: Option<(std::path::PathBuf, CacheContents)>,
+    /// Its file, and what that holds: as loaded, then as last written.
+    pipeline_cache_file: Option<(std::path::PathBuf, Mutex<CacheContents>)>,
     /// Held around every queue call (spec §4.1, D2, D3): this device's own, or the exporter's.
     /// Taken through `queue_lock_for`, which holds only the called queue's mutex of our own lock.
     pub queue_lock: QueueLock,
@@ -3215,12 +3216,7 @@ impl Drop for Logical {
                 self.device.free_memory(b.memory, None);
             }
             if self.pipeline_cache != vk::PipelineCache::null() {
-                // Written only when a pipeline added something to what was loaded.
-                if let (Some((path, loaded)), Ok(data)) = (&self.pipeline_cache_file, self.device.get_pipeline_cache_data(self.pipeline_cache)) {
-                    if CacheContents::of(&data) != *loaded {
-                        crate::shaders::cache::write_file(path, &data);
-                    }
-                }
+                self.save_pipeline_cache();
                 self.device.destroy_pipeline_cache(self.pipeline_cache, None);
             }
             if self.owned {
@@ -3228,6 +3224,23 @@ impl Drop for Logical {
                 self.device.destroy_device(None);
             }
         }
+    }
+}
+
+impl Logical {
+    /// Write the pipeline cache to its file, only when a pipeline added something to what the
+    /// file holds. Whether it was written. Reading a cache needs no synchronization with the
+    /// pipelines being created into it; the lock keeps two saves apart.
+    fn save_pipeline_cache(&self) -> bool {
+        let Some((path, held)) = &self.pipeline_cache_file else { return false };
+        let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(data) = (unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) }) else { return false };
+        let contents = CacheContents::of(&data);
+        if contents == *held || !crate::shaders::cache::write_file(path, &data) {
+            return false;
+        }
+        *held = contents;
+        true
     }
 }
 
@@ -3253,7 +3266,7 @@ impl CacheContents {
 /// `BackendOptions::pipeline_cache`: the device's `VkPipelineCache`, started from the file kept
 /// for this adapter and driver when it has one the driver would take, with the file to save it
 /// to and what it started from. Null when the shader cache is off.
-unsafe fn open_pipeline_cache(instance: &ash::Instance, physical: vk::PhysicalDevice, device: &ash::Device) -> (vk::PipelineCache, Option<(std::path::PathBuf, CacheContents)>) {
+unsafe fn open_pipeline_cache(instance: &ash::Instance, physical: vk::PhysicalDevice, device: &ash::Device) -> (vk::PipelineCache, Option<(std::path::PathBuf, Mutex<CacheContents>)>) {
     use crate::shaders::cache;
     let props = unsafe { instance.get_physical_device_properties(physical) };
     let name = props.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -3271,12 +3284,15 @@ unsafe fn open_pipeline_cache(instance: &ash::Instance, physical: vk::PhysicalDe
     let create = |data: &[u8]| unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(data), None) };
     // Data the driver refuses all the same: an empty cache.
     match create(&initial).or_else(|_| create(&[])) {
-        Ok(handle) => (handle, Some((path, CacheContents::of(&initial)))),
+        Ok(handle) => (handle, Some((path, Mutex::new(CacheContents::of(&initial))))),
         Err(_) => (vk::PipelineCache::null(), None),
     }
 }
 
 impl DeviceImpl for VulkanDevice {
+    fn save_pipeline_cache(&self) -> bool {
+        matches!(self.logical.get(), Some(Ok(l)) if l.save_pipeline_cache())
+    }
     fn backend(&self) -> BackendKind {
         BackendKind::Vulkan
     }
