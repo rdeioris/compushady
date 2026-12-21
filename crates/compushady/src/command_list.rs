@@ -908,6 +908,14 @@ impl CommandList {
         self.resources.entry(resource_key(&target)).or_insert(target);
     }
 
+    /// An index or vertex buffer (no view) set in the open pass: its use added to the pass's.
+    fn pass_buffer(&mut self, r: &Arc<dyn ResourceImpl>, access: Access) -> Result<()> {
+        let u = Use { key: resource_key(r), sub: Sub::Whole, subs: r.info().subresources(), state: State::new(access, Stages::INDEX) };
+        self.not_resolved_late(std::slice::from_ref(&u))?;
+        self.resources.entry(u.key).or_insert_with(|| r.clone());
+        self.pass.as_mut().unwrap().add_buffer_use(u)
+    }
+
     /// The uses of a pipeline's bound resources (spec §5). A bound TLAS also reads the BLASes
     /// of its last build (spec 2026-12-02-async-queues §4.5), which `tlases` lists.
     fn binding_uses(&mut self, uses: &mut Vec<Use>, tlases: &mut Vec<(ResourceKey, Option<crate::tracker::TlasBlases>)>, table: &BindingTable, stages: Stages) {
@@ -2357,11 +2365,8 @@ impl CommandList {
         if offset % format.size() != 0 || offset >= buffer.size() {
             return Err(Error::Value(format!("invalid index buffer offset {offset}: a multiple of {} below the {} bytes of the buffer", format.size(), buffer.size())));
         }
-        let mut uses = Vec::new();
-        self.touch(&mut uses, &buffer.inner, Access::Index, Stages::INDEX);
-        self.not_resolved_late(&uses)?;
+        self.pass_buffer(&buffer.inner, Access::Index)?;
         let pass = self.pass.as_mut().unwrap();
-        pass.add_uses(&uses)?;
         pass.index = Some((format, offset, buffer.size()));
         pass.commands.push(PassCommand::SetIndexBuffer { buffer: buffer.inner.clone(), offset, format });
         Ok(())
@@ -2396,11 +2401,8 @@ impl CommandList {
         if offset % 4 != 0 || offset >= buffer.size() {
             return Err(Error::Value(format!("invalid vertex buffer offset {offset}: a multiple of 4 below the {} bytes of the buffer", buffer.size())));
         }
-        let mut uses = Vec::new();
-        self.touch(&mut uses, &buffer.inner, Access::Vertex, Stages::INDEX);
-        self.not_resolved_late(&uses)?;
+        self.pass_buffer(&buffer.inner, Access::Vertex)?;
         let pass = self.pass.as_mut().unwrap();
-        pass.add_uses(&uses)?;
         if pass.vertex.len() <= slot as usize {
             pass.vertex.resize(slot as usize + 1, None);
         }

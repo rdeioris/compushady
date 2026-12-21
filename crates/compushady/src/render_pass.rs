@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::backend::{Op, RasterizerImpl, RecordedBindings, ResourceImpl};
-use crate::tracker::{Sub, Use};
+use crate::tracker::{KeyMap, ResourceKey, Sub, Use};
 use crate::{Error, Format, Result, Texture};
 
 /// Size of the arguments of one indexed indirect draw: 5 x u32 (index count, instance count,
@@ -326,10 +326,18 @@ pub(crate) struct OpenPass {
     pipelines: Vec<Arc<dyn RasterizerImpl>>,
     binding_versions: Vec<RecordedBindings>,
     uses: Vec<Use>,
+    /// The entries of `uses` of each resource: the first and the last, chained by `next_use`
+    /// (`NO_USE` ends a chain). A pass over hundreds of parts, each with buffers of its own,
+    /// has as many entries, looked up at every buffer set.
+    by_key: KeyMap<ResourceKey, (u32, u32)>,
+    next_use: Vec<u32>,
     /// The last command's uses, once merged: a draw repeating them, reads only, changes
     /// nothing in `uses` (reads merge into themselves), so it is not scanned again.
     last: Vec<Use>,
 }
+
+/// The end of a chain of `OpenPass::next_use`.
+const NO_USE: u32 = u32::MAX;
 
 impl OpenPass {
     pub fn new(
@@ -339,7 +347,38 @@ impl OpenPass {
         size: (u32, u32),
         target_uses: Vec<Use>,
     ) -> Self {
-        Self { color, resolves_after: Vec::new(), depth, formats, size, samples: 1, views: 1, index: None, vertex: Vec::new(), untracked: false, declared: false, shading_rate_image: None, density_map: None, shading_rate_set: false, drawn: false, queries_open: Vec::new(), queries_begun: Vec::new(), commands: Vec::new(), pipelines: Vec::new(), binding_versions: Vec::new(), uses: target_uses, last: Vec::new() }
+        let mut pass = Self { color, resolves_after: Vec::new(), depth, formats, size, samples: 1, views: 1, index: None, vertex: Vec::new(), untracked: false, declared: false, shading_rate_image: None, density_map: None, shading_rate_set: false, drawn: false, queries_open: Vec::new(), queries_begun: Vec::new(), commands: Vec::new(), pipelines: Vec::new(), binding_versions: Vec::new(), uses: Vec::new(), by_key: Default::default(), next_use: Vec::new(), last: Vec::new() };
+        for u in target_uses {
+            pass.push_use(u);
+        }
+        pass
+    }
+
+    fn push_use(&mut self, u: Use) {
+        let i = self.uses.len() as u32;
+        match self.by_key.get_mut(&u.key) {
+            Some((_, last)) => {
+                self.next_use[*last as usize] = i;
+                *last = i;
+            }
+            None => {
+                self.by_key.insert(u.key, (i, i));
+            }
+        }
+        self.uses.push(u);
+        self.next_use.push(NO_USE);
+    }
+
+    /// The first entry of `uses` of resource `key` that `is` accepts.
+    fn find_use(&self, key: ResourceKey, is: impl Fn(&Use) -> bool) -> Option<usize> {
+        let mut at = self.by_key.get(&key)?.0;
+        while at != NO_USE {
+            if is(&self.uses[at as usize]) {
+                return Some(at as usize);
+            }
+            at = self.next_use[at as usize];
+        }
+        None
     }
 
     /// The index of `p` among the pass's pipelines, added if it is not the last one.
@@ -377,8 +416,22 @@ impl OpenPass {
         if !uses.is_empty() && uses.len() == self.last.len() && uses.iter().zip(&self.last).all(|(a, b)| same(a, b) && !a.state.access.writes()) {
             return Ok(());
         }
+        self.merge_uses(uses)?;
+        self.last.clear();
+        self.last.extend_from_slice(uses);
+        Ok(())
+    }
+
+    /// `add_uses` for a buffer set between the draws: `last` stays the last draw's, still merged
+    /// (nothing leaves `uses`), so a draw changing only its buffers is not scanned again.
+    pub fn add_buffer_use(&mut self, u: Use) -> Result<()> {
+        self.merge_uses(std::slice::from_ref(&u))
+    }
+
+    fn merge_uses(&mut self, uses: &[Use]) -> Result<()> {
         for u in uses {
-            if let Some(e) = self.uses.iter().find(|e| e.key == u.key && overlaps(e.sub, u.sub) && (e.state.access.writes() || u.state.access.writes())) {
+            if let Some(e) = self.find_use(u.key, |e| overlaps(e.sub, u.sub) && (e.state.access.writes() || u.state.access.writes())) {
+                let e = &self.uses[e];
                 return Err(Error::Value(format!(
                     "a resource used as {:?} earlier in this render pass is used as {:?}: that needs a barrier, which cannot be recorded inside a pass (end the pass first)",
                     e.state.access, u.state.access
@@ -386,16 +439,15 @@ impl OpenPass {
             }
         }
         for u in uses {
-            match self.uses.iter_mut().find(|e| e.key == u.key && e.sub == u.sub) {
-                Some(e) => {
+            match self.find_use(u.key, |e| e.sub == u.sub) {
+                Some(i) => {
+                    let e = &mut self.uses[i];
                     e.state.access = e.state.access.merge_reads(u.state.access);
                     e.state.stages = e.state.stages.union(u.state.stages);
                 }
-                None => self.uses.push(u.clone()),
+                None => self.push_use(u.clone()),
             }
         }
-        self.last.clear();
-        self.last.extend_from_slice(uses);
         Ok(())
     }
 
@@ -481,6 +533,28 @@ mod tests {
         p.add_uses(&[u(1, Access::Storage)]).unwrap();
         assert!(p.add_uses(&[u(2, Access::ShaderRead), u(1, Access::ShaderRead)]).is_err());
         assert_eq!(p.uses().len(), 2);
+    }
+
+    #[test]
+    fn a_buffer_set_between_draws_merges_and_still_conflicts() {
+        let mut p = pass();
+        let draw = [u(1, Access::ShaderRead), u(2, Access::Constant)];
+        p.add_uses(&draw).unwrap();
+        for key in 1000..1400 {
+            p.add_buffer_use(u(key, Access::Vertex)).unwrap();
+            p.add_buffer_use(u(key, Access::Index)).unwrap();
+            p.add_uses(&draw).unwrap();
+        }
+        // The target, the draw's two, and one per buffer, in the order they came.
+        assert_eq!(p.uses().iter().map(|u| u.key).collect::<Vec<_>>(), [100, 1, 2].into_iter().chain(1000..1400).collect::<Vec<_>>());
+        assert_eq!(p.uses()[3].state.access.kinds().collect::<Vec<_>>().len(), 2);
+        // A buffer read by a draw joins its kinds; a written one, or a target, is refused.
+        p.add_buffer_use(u(1, Access::Vertex)).unwrap();
+        assert_eq!(p.uses()[1].state.access.kinds().count(), 2);
+        p.add_uses(&[u(500, Access::Storage)]).unwrap();
+        assert!(p.add_buffer_use(u(500, Access::Vertex)).is_err());
+        assert!(p.add_buffer_use(u(100, Access::Vertex)).is_err());
+        assert!(p.add_uses(&[u(1399, Access::Storage)]).is_err());
     }
 
     #[test]
