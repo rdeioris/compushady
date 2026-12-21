@@ -10,6 +10,8 @@ from compushady.formats import (
     R16G16B16A16_FLOAT,
     R16_FLOAT,
     R32_UINT,
+    R32G32B32A32_FLOAT,
+    R8G8B8A8_UNORM,
 )
 import compushady.config
 import platform
@@ -582,3 +584,33 @@ void main(uint3 tid : SV_DispatchThreadID)
         self.assertEqual(a.to_numpy()[3, 3].tolist(), [1, -2, 3, 4])
         self.assertEqual(b.to_numpy()[3, 3].tolist(), [5, 6, 7, 8])
         self.assertEqual(c.to_numpy()[3, 3].tolist(), [9])
+
+    def test_uavs_of_one_type(self):
+        # several UAVs of one HLSL type share one SPIR-V image type: each is written in the
+        # format of its own view (V3D cannot write to images of an unknown format)
+        shader = hlsl.compile(
+            """
+RWTexture2D<float4> a : register(u0);
+RWTexture2D<float4> b : register(u1);
+[numthreads(4, 4, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    a[tid.xy] = float4(1, 0, 1, 0);
+    b[tid.xy] = float4(0, 1, 0, 1);
+}
+"""
+        )
+        for first, second in (
+            (R8G8B8A8_UNORM, R8G8B8A8_UNORM),
+            (R16G16B16A16_FLOAT, R16G16B16A16_FLOAT),
+            (R32G32B32A32_FLOAT, R8G8B8A8_UNORM),
+        ):
+            with self.subTest(first=first, second=second):
+                a = Texture2D(4, 4, first)
+                b = Texture2D(4, 4, second)
+                Compute(shader, uav=[a, b]).dispatch(1, 1, 1)
+                for texture, format, expected in ((a, first, (1, 0, 1, 0)), (b, second, (0, 1, 0, 1))):
+                    readback = Buffer(texture.size, HEAP_READBACK)
+                    texture.copy_to(readback)
+                    kind, one = {R8G8B8A8_UNORM: ("4B", 255), R16G16B16A16_FLOAT: ("4e", 1), R32G32B32A32_FLOAT: ("4f", 1)}[format]
+                    self.assertEqual(struct.unpack_from(kind, readback.readback()), tuple(v * one for v in expected))

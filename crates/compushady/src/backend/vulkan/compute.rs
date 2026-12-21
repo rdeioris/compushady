@@ -175,8 +175,9 @@ fn spirv_image_format(f: vk::Format) -> Option<u32> {
 
 /// Retype the storage image at `binding` (set 0) to the format of the bound view. Images whose
 /// format has no SPIR-V name (BGRA) become Unknown, with the "without format" capabilities.
-/// `None` when nothing changes (format already right, not a storage image, an image type other
-/// variables use too: those keep the compiler's format, Unknown with `-fspv-use-unknown-image-format`).
+/// A variable that shares its image type with others gets a type of its own.
+/// `None` when nothing changes (format already right, not a storage image, a shared image the
+/// shader passes around as a value: that keeps the compiler's format).
 pub fn patch_storage_format(words: &[u32], binding: u32, format: vk::Format, read_without_format: bool) -> Option<Vec<u32>> {
     let wanted = spirv_image_format(format).unwrap_or(0);
     let instructions = || {
@@ -200,22 +201,28 @@ pub fn patch_storage_format(words: &[u32], binding: u32, format: vk::Format, rea
     let ptr_type = instructions().find(|&(at, op, len)| op == 59 && len >= 4 && words[at + 2] == var).map(|(at, _, _)| words[at + 1])?;
     // OpTypePointer %ptr storage %image (32)
     let image_type = instructions().find(|&(at, op, len)| op == 32 && len >= 4 && words[at + 1] == ptr_type).map(|(at, _, _)| words[at + 3])?;
-    // The image type must not be shared with another variable bound elsewhere. Count the
-    // variables (OpVariable, 59), not the pointer types: one pointer type serves every variable
-    // of the type, and RWTexture2D<float> and RWTexture2D<float4> share one image type (its
-    // sampled type is the scalar), so retyping it for one binding would retype the others.
-    let pointers: Vec<u32> = instructions().filter(|&(at, op, len)| op == 32 && len >= 4 && words[at + 3] == image_type).map(|(at, _, _)| words[at + 1]).collect();
-    let users = instructions().filter(|&(at, op, len)| op == 59 && len >= 4 && pointers.contains(&words[at + 1])).count();
-    if users != 1 {
-        return None;
-    }
     // OpTypeImage (25): result, sampled type, dim, depth, arrayed, ms, sampled (2 = storage), format
-    let (image_at, _, _) = instructions().find(|&(at, op, len)| op == 25 && len >= 9 && words[at + 1] == image_type && words[at + 7] == 2)?;
+    let (image_at, _, image_len) = instructions().find(|&(at, op, len)| op == 25 && len >= 9 && words[at + 1] == image_type && words[at + 7] == 2)?;
     if words[image_at + 8] == wanted {
         return None;
     }
-    let mut out = words.to_vec();
-    out[image_at + 8] = wanted;
+    // Retype the image in place only when no other variable uses it. Count the variables
+    // (OpVariable, 59), not the pointer types: one pointer type serves every variable of the
+    // type, and RWTexture2D<float> and RWTexture2D<float4> share one image type (its sampled type
+    // is the scalar), so retyping it for one binding would retype the others.
+    let pointers: Vec<u32> = instructions().filter(|&(at, op, len)| op == 32 && len >= 4 && words[at + 3] == image_type).map(|(at, _, _)| words[at + 1]).collect();
+    let users = instructions().filter(|&(at, op, len)| op == 59 && len >= 4 && pointers.contains(&words[at + 1])).count();
+    let mut retyped = words[image_at..image_at + image_len].to_vec();
+    retyped[8] = wanted;
+    // SPIR-V has no two equal image types: an existing one is used instead.
+    let existing = instructions().any(|(at, op, len)| op == 25 && len == image_len && words[at + 2..at + len] == retyped[2..]);
+    let mut out = if users == 1 && !existing {
+        let mut out = words.to_vec();
+        out[image_at + 8] = wanted;
+        out
+    } else {
+        move_to_image_type(words, var, image_at, &retyped)?
+    };
     let has = |cap: u32| instructions().any(|(at, op, len)| op == 17 && len == 2 && words[at + 1] == cap);
     // Only Rgba32f, Rgba16f, R32f, Rgba8, Rgba8Snorm, Rgba32i, Rgba16i, Rgba8i, R32i, Rgba32ui,
     // Rgba16ui, Rgba8ui and R32ui are core: every other format needs OpCapability (17)
@@ -234,6 +241,77 @@ pub fn patch_storage_format(words: &[u32], binding: u32, format: vk::Format, rea
         }
         out.splice(5..5, extra);
     }
+    Some(out)
+}
+
+/// Give the storage image variable %`var`, now of the image type at `image_at`, the type `retyped`
+/// (an OpTypeImage whose result id is replaced): the one the module has, or a new one. Its loads
+/// follow. `None` when the image is used as a value of its old type elsewhere (as a function
+/// argument, for example): those types would have to change too.
+fn move_to_image_type(words: &[u32], var: u32, image_at: usize, retyped: &[u32]) -> Option<Vec<u32>> {
+    // (offset, opcode, length)
+    let mut instructions = Vec::new();
+    let mut offset = 5;
+    while offset < words.len() {
+        let len = (words[offset] >> 16) as usize;
+        if len == 0 || offset + len > words.len() {
+            return None;
+        }
+        instructions.push((offset, words[offset] & 0xffff, len));
+        offset += len;
+    }
+    // OpLoad (61): result type, result, pointer
+    let loads: Vec<usize> = instructions.iter().filter(|&&(at, op, len)| op == 61 && len >= 4 && words[at + 3] == var).map(|&(at, _, _)| at).collect();
+    let is_image = |id: &u32| *id == var || loads.iter().any(|&at| words[at + 2] == *id);
+    // OpFunctionCall, OpStore, OpAccessChain, OpInBoundsAccessChain, OpCopyObject, OpSelect, OpPhi,
+    // OpReturnValue, OpCopyLogical: their operands are ids.
+    if instructions.iter().any(|&(at, op, len)| matches!(op, 57 | 62 | 65 | 66 | 83 | 169 | 245 | 254 | 400) && words[at + 1..at + len].iter().any(is_image)) {
+        return None;
+    }
+    let (var_at, _, var_len) = *instructions.iter().find(|&&(at, op, len)| op == 59 && len >= 4 && words[at + 2] == var)?;
+    let storage_class = words[var_at + 3];
+    let mut bound = words[3];
+    let mut new_id = || {
+        bound += 1;
+        bound - 1
+    };
+    // The image type, and where it is defined (a new one: right after the old one).
+    let existing = instructions.iter().find(|&&(at, op, len)| op == 25 && len == retyped.len() && words[at + 2..at + len] == retyped[2..]);
+    let (image, defined_at) = existing.map_or_else(|| (new_id(), image_at), |&(at, _, _)| (words[at + 1], at));
+    // The pointer type (32: result, storage class, type), new right after the image type.
+    let pointer = instructions.iter().find(|&&(at, op, len)| op == 32 && len == 4 && words[at + 2] == storage_class && words[at + 3] == image);
+    let (pointer_id, pointer_at) = pointer.map_or_else(|| (new_id(), defined_at), |&(at, _, _)| (words[at + 1], at));
+    let mut variable = words[var_at..var_at + var_len].to_vec();
+    variable[1] = pointer_id;
+    // Types come before their uses: the variable moves down when its new type is below it.
+    let moves = pointer_at > var_at;
+
+    let mut out = Vec::with_capacity(words.len() + retyped.len() + 4);
+    out.extend_from_slice(&words[..5]);
+    for &(at, _, len) in &instructions {
+        if at == var_at {
+            if !moves {
+                out.extend_from_slice(&variable);
+            }
+            continue;
+        }
+        let start = out.len();
+        out.extend_from_slice(&words[at..at + len]);
+        if loads.contains(&at) {
+            out[start + 1] = image;
+        }
+        if at == image_at && existing.is_none() {
+            out.extend_from_slice(&[retyped[0], image]);
+            out.extend_from_slice(&retyped[2..]);
+        }
+        if at == defined_at && pointer.is_none() {
+            out.extend_from_slice(&[(4 << 16) | 32, pointer_id, storage_class, image]);
+        }
+        if at == pointer_at && moves {
+            out.extend_from_slice(&variable);
+        }
+    }
+    out[3] = bound;
     Some(out)
 }
 
@@ -1874,24 +1952,29 @@ mod tests {
     }
 
     /// A storage image module: %ids 20.. are variables at bindings 0.., all of one image type
-    /// (%2, Unknown format) through one pointer type (%3) when `shared`, else each its own.
+    /// (%2, Unknown format) through one pointer type (%3) when `shared`, else each its own
+    /// (told apart by its arrayed operand: SPIR-V has no two equal image types).
     fn storage_images(count: u32, shared: bool) -> Vec<u32> {
         let mut words = vec![0x0723_0203, 0x0001_0000, 0, 100, 0];
         // OpTypeFloat %1 32
         words.extend([(3 << 16) | 22, 1, 32]);
         let types = if shared { 1 } else { count };
         for t in 0..types {
-            let (image, pointer) = (2 + 10 * t, 3 + 10 * t);
-            // OpTypeImage %image %1 2D depth 0 arrayed 0 ms 0 sampled 2 (storage) format Unknown
-            words.extend([(9 << 16) | 25, image, 1, 1, 0, 0, 0, 2, 0]);
+            let (image, pointer) = (2 + 2 * t, 3 + 2 * t);
+            // OpTypeImage %image %1 2D depth 0 arrayed t ms 0 sampled 2 (storage) format Unknown
+            words.extend([(9 << 16) | 25, image, 1, 1, 0, t, 0, 2, 0]);
             // OpTypePointer %pointer UniformConstant %image
             words.extend([(4 << 16) | 32, pointer, 0, image]);
         }
         for v in 0..count {
-            let pointer = if shared { 3 } else { 3 + 10 * v };
+            let pointer = if shared { 3 } else { 3 + 2 * v };
             // OpDecorate %v Binding v; OpVariable %pointer %v UniformConstant
             words.extend([(4 << 16) | 71, 20 + v, 33, v]);
             words.extend([(4 << 16) | 59, pointer, 20 + v, 0]);
+        }
+        for v in 0..count {
+            // OpLoad %image %(40 + v) %(20 + v)
+            words.extend([(4 << 16) | 61, if shared { 2 } else { 2 + 2 * v }, 40 + v, 20 + v]);
         }
         words
     }
@@ -1926,21 +2009,94 @@ mod tests {
         panic!("no image type for %{var}");
     }
 
+    /// The words of every instruction of opcode `op`.
+    fn all_of(words: &[u32], op: u32) -> Vec<&[u32]> {
+        let mut at = 5;
+        let mut found = Vec::new();
+        while at < words.len() {
+            let len = (words[at] >> 16) as usize;
+            if words[at] & 0xffff == op {
+                found.push(&words[at..at + len]);
+            }
+            at += len;
+        }
+        found
+    }
+
+    /// No two image types alike (SPIR-V forbids it), every type before its use, every load of the
+    /// type of its variable, every id under the bound.
+    fn check_storage_images(words: &[u32]) {
+        let images = all_of(words, 25);
+        for (i, a) in images.iter().enumerate() {
+            assert!(a[1] < words[3]);
+            assert!(images[..i].iter().all(|b| a[2..] != b[2..]), "two equal image types");
+        }
+        let position = |op: u32, id_at: usize, id: u32| {
+            let mut at = 5;
+            while at < words.len() {
+                if words[at] & 0xffff == op && words[at + id_at] == id {
+                    return at;
+                }
+                at += (words[at] >> 16) as usize;
+            }
+            panic!("%{id} is not defined");
+        };
+        for pointer in all_of(words, 32) {
+            assert!(pointer[1] < words[3]);
+            assert!(position(25, 1, pointer[3]) < position(32, 1, pointer[1]));
+        }
+        let image_of = |var: u32| {
+            let pointer = words[position(59, 2, var) + 1];
+            assert!(position(32, 1, pointer) < position(59, 2, var));
+            words[position(32, 1, pointer) + 3]
+        };
+        for load in all_of(words, 61) {
+            assert_eq!(load[1], image_of(load[3]));
+        }
+    }
+
     /// RWTexture2D<float> and RWTexture2D<float4> share one image type (and DXC one pointer
-    /// type): retyping it for one binding would declare the other R16f too (RADV then writes
-    /// only red). A shared type keeps its format; an image of its own takes the view's.
+    /// type). Retyping it for one binding would declare the other R16f too (RADV then writes
+    /// only red), and leaving it Unknown breaks devices without
+    /// shaderStorageImageWriteWithoutFormat (V3D): every variable gets the type of its view.
     #[test]
-    fn storage_format_patch_leaves_shared_image_types() {
-        let shared = storage_images(2, true);
-        assert!(patch_storage_format(&shared, 0, vk::Format::R16_SFLOAT, true).is_none());
-        assert_eq!(image_format_of(&shared, 21), 0);
-        let own = storage_images(2, false);
-        let patched = patch_storage_format(&own, 0, vk::Format::R16_SFLOAT, true).unwrap();
-        assert_eq!((image_format_of(&patched, 20), image_format_of(&patched, 21)), (9, 0));
-        let patched = patch_storage_format(&patched, 1, vk::Format::R16G16B16A16_SFLOAT, true).unwrap();
-        assert_eq!((image_format_of(&patched, 20), image_format_of(&patched, 21)), (9, 2));
-        let single = storage_images(1, true);
-        assert_eq!(image_format_of(&patch_storage_format(&single, 0, vk::Format::R8G8B8A8_UNORM, true).unwrap(), 20), 4);
+    fn storage_format_patch_splits_shared_image_types() {
+        let formats = |words: &[u32], count: u32| (0..count).map(|v| image_format_of(words, 20 + v)).collect::<Vec<_>>();
+        let patch_all = |words: &[u32], views: &[vk::Format]| {
+            let mut words = words.to_vec();
+            for (binding, &format) in views.iter().enumerate() {
+                if let Some(patched) = patch_storage_format(&words, binding as u32, format, true) {
+                    words = patched;
+                }
+                check_storage_images(&words);
+            }
+            words
+        };
+        const R16: vk::Format = vk::Format::R16_SFLOAT;
+        const RGBA16: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+        const RGBA8: vk::Format = vk::Format::R8G8B8A8_UNORM;
+        const BGRA8: vk::Format = vk::Format::B8G8R8A8_UNORM;
+        for shared in [true, false] {
+            let two = storage_images(2, shared);
+            let one = patch_storage_format(&two, 0, R16, true).unwrap();
+            assert_eq!(formats(&one, 2), [9, 0], "the other binding keeps its format");
+            assert_eq!(formats(&patch_all(&two, &[R16, RGBA16]), 2), [9, 2]);
+            assert_eq!(formats(&patch_all(&two, &[RGBA16, RGBA16]), 2), [2, 2]);
+            assert_eq!(formats(&patch_all(&two, &[RGBA8, BGRA8]), 2), [4, 0]);
+            let four = storage_images(4, shared);
+            assert_eq!(formats(&patch_all(&four, &[RGBA16, R16, RGBA16, RGBA8]), 4), [2, 9, 2, 4]);
+        }
+        assert_eq!(formats(&patch_all(&storage_images(1, true), &[RGBA8]), 1), [4]);
+    }
+
+    /// An image handed on as a value (a function argument) would need new types there too.
+    #[test]
+    fn storage_format_patch_leaves_shared_images_passed_to_functions() {
+        let mut words = storage_images(2, true);
+        // OpFunctionCall %type %result %function %loaded (the load of variable %20)
+        words.extend([(5 << 16) | 57, 1, 70, 71, 40]);
+        assert!(patch_storage_format(&words, 0, vk::Format::R16_SFLOAT, true).is_none());
+        assert_eq!(image_format_of(&patch_storage_format(&words, 1, vk::Format::R16_SFLOAT, true).unwrap(), 21), 9);
     }
 
     /// Dynamic constant buffers move to set 1: only set 0's variables at that binding.
