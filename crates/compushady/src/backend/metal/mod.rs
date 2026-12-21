@@ -1018,6 +1018,9 @@ impl DeviceImpl for MetalDevice {
     unsafe fn adopt_texture(&self, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(unsafe { resource::MetalResource::adopt_texture(self.gpu.clone(), native, desc)? }))
     }
+    unsafe fn adopt_accel(&self, native: &crate::NativeResource, tlas: Option<u32>) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(unsafe { raytracing::MetalAccel::adopt(self.gpu.clone(), native, tlas)? }))
+    }
     /// The queue lock, until the result drops: a recorded body and its settle tail are committed
     /// back to back (ruling R3). Each commit inside takes the queue's own `lock` after it, the
     /// order of every commit.

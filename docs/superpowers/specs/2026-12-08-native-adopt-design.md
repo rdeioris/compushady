@@ -120,11 +120,18 @@ Both copies submit to the same queues and use the same memory. There are three r
 ## Acceleration structures
 
 Added 2026-12-10, so a host's scene can be traced, and its BLASes reused, by user shaders on the
-adopted device. Vulkan and D3D12; Metal and wgpu return Unsupported.
+adopted device. Vulkan, D3D12 and (since 2026-12-21) Metal.
 
 - **Rust:** `Blas::export_native()`, `Tlas::export_native()`, `Device::adopt_blas(native)` and
   `Device::adopt_tlas(native, max_instances)`. Handles: Vulkan the `VkAccelerationStructureKHR`
-  and its storage `VkBuffer`; D3D12 the `ID3D12Resource` (AddRef'd by the adopter).
+  and its storage `VkBuffer`; D3D12 the `ID3D12Resource` (AddRef'd by the adopter); Metal the
+  `MTLAccelerationStructure` and, for a TLAS, the list of its BLASes (both retained by the
+  adopter).
+- **Metal's list of BLASes:** whoever traces a TLAS must make its BLASes resident
+  (`useResource`), and they change with its builds. An exported TLAS has an `NSMutableArray` of
+  them, which each submitted build replaces and the adopter reads when it records a trace, both
+  under the array's Objective-C lock (`objc_sync_enter`), which every copy shares. So the adopter
+  records its trace after the exporter's build is submitted if the build changed the BLASes.
 - **Built by the exporter only:** an adopted BLAS counts as built, so it can go in the adopter's
   own TLASes; an adopted TLAS is traced. Building or updating either on the adopter is a Value
   error.

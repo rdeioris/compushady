@@ -836,6 +836,13 @@ fn adopted_blas_and_tlas() {
         own.build(&[TlasInstance::new(&blas, up, 9)]).unwrap();
         let r = trace(&adopter, &own, &[[0.25, 0.25]], "RAY_FLAG_NONE", false)[0];
         assert!((r[0] - 7.5).abs() < 1e-5 && r[2] == 9.0, "{:?}: {r:?}", exporter.backend());
+        // The exporter rebuilds its TLAS from a BLAS made after the adoption, 4 lower with id 6,
+        // and drops the first one's instance: the adopter traces the new one.
+        let later = exporter.create_blas(&[BlasGeometry::Triangles { vertices: &vertices, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 }]).unwrap();
+        let down = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, -4.0], [0.0, 0.0, 1.0, 0.0]];
+        exported_tlas.build(&[TlasInstance::new(&later, down, 6)]).unwrap();
+        let r = trace(&adopter, &tlas, &[[0.25, 0.25]], "RAY_FLAG_NONE", false)[0];
+        assert!((r[0] - 13.5).abs() < 1e-5 && r[2] == 6.0, "{:?}: after a rebuild: {r:?}", exporter.backend());
         // The adopter never builds them.
         assert!(matches!(tlas.build(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 1)]), Err(Error::Value(_))));
         let mine = gpu_buffer(&adopter, &bytes(&tri.concat()), 0);

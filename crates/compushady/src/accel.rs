@@ -897,7 +897,7 @@ impl Blas {
     }
 
     /// This BLAS for another copy of compushady sharing its device ([`Device::adopt_blas`]),
-    /// which can put it in its own TLASes. Vulkan and D3D12; `Unsupported` elsewhere. The
+    /// which can put it in its own TLASes. Vulkan, D3D12 and Metal; `Unsupported` elsewhere. The
     /// adopter must not use it once this BLAS is dropped or rebuilt with other geometry.
     pub fn export_native(&self) -> Result<NativeResource> {
         self.device.alive()?;
@@ -958,9 +958,10 @@ impl Tlas {
     }
 
     /// This TLAS for another copy of compushady sharing its device ([`Device::adopt_tlas`]),
-    /// which can trace it. Vulkan and D3D12; `Unsupported` elsewhere. The adopter sees every
-    /// later build and update of it in submission order; it must not use it once this TLAS is
-    /// dropped.
+    /// which can trace it. Vulkan, D3D12 and Metal; `Unsupported` elsewhere. The adopter sees
+    /// every later build and update of it in submission order (on Metal, work it records after a
+    /// build with other BLASes is submitted: recording makes the BLASes resident); it must not
+    /// use it once this TLAS is dropped.
     pub fn export_native(&self) -> Result<NativeResource> {
         self.resource.device.alive()?;
         self.resource.inner.export_native()

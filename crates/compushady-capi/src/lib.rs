@@ -2751,7 +2751,7 @@ pub unsafe extern "C" fn compushady_blas_size(blas: *const CompushadyBlas) -> u6
 }
 
 /// Writes `blas` as a NativeResource (40 bytes) for another copy of compushady sharing its
-/// device (`compushady_device_adopt_blas`). Vulkan and D3D12; UNSUPPORTED elsewhere.
+/// device (`compushady_device_adopt_blas`). Vulkan, D3D12 and Metal; UNSUPPORTED elsewhere.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_blas_export_native(blas: *const CompushadyBlas, native: *mut cs::NativeResource) -> i32 {
     guard(|| {
@@ -2762,7 +2762,7 @@ pub unsafe extern "C" fn compushady_blas_export_native(blas: *const CompushadyBl
 }
 
 /// Writes `tlas` as a NativeResource (40 bytes) for another copy of compushady sharing its
-/// device (`compushady_device_adopt_tlas`). Vulkan and D3D12; UNSUPPORTED elsewhere.
+/// device (`compushady_device_adopt_tlas`). Vulkan, D3D12 and Metal; UNSUPPORTED elsewhere.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_tlas_export_native(tlas: *const CompushadyTlas, native: *mut cs::NativeResource) -> i32 {
     guard(|| {

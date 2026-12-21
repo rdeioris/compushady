@@ -88,7 +88,10 @@ pub struct NativeDevice {
 /// A buffer or texture as another copy adopts it ([`crate::Resource::export_native`]).
 /// `handles`: Vulkan VkBuffer or VkImage, then its VkDeviceMemory (0 allowed for a texture
 /// adopted in a render target state); D3D12 ID3D12Resource;
-/// Metal MTLBuffer or MTLTexture, then the chroma texture of an NV12 texture.
+/// Metal MTLBuffer or MTLTexture, then the chroma texture of an NV12 texture. An acceleration
+/// structure ([`crate::Blas::export_native`], [`crate::Tlas::export_native`]): Vulkan
+/// VkAccelerationStructureKHR, then its VkBuffer; D3D12 ID3D12Resource; Metal
+/// MTLAccelerationStructure, then for a TLAS compushady's own list of its BLASes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NativeResource {

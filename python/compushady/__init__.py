@@ -2324,8 +2324,8 @@ class BLAS(_Labelled):
     def adopt(cls, device, native, owner=None):
         """A built BLAS another copy of compushady sharing ``device`` exported (``native``: the
         40 bytes of ``export_native``; see ``Device.adopt``). Put it in this copy's TLASes; it
-        is never built here. ``owner`` stays referenced: it must keep the BLAS alive. Vulkan
-        and D3D12."""
+        is never built here. ``owner`` stays referenced: it must keep the BLAS alive.
+        Vulkan, D3D12 and Metal."""
         self = cls.__new__(cls)
         self.device = device
         self.handle = device.adopt_blas(native, owner)
@@ -2339,7 +2339,7 @@ class BLAS(_Labelled):
 
     def export_native(self):
         """This BLAS as the 40 bytes of a NativeResource, for ``BLAS.adopt`` in another copy of
-        compushady sharing its device. Vulkan and D3D12."""
+        compushady sharing its device. Vulkan, D3D12 and Metal."""
         return self.handle.export_native()
 
 
@@ -2402,7 +2402,7 @@ class TLAS(Resource):
         exported (``native``: the 40 bytes of ``export_native``; see ``Device.adopt``). Bind it
         as an SRV and trace it; it is never built here. Work submitted on the shared queue sees
         the exporter's builds submitted before it. ``owner`` stays referenced: it must keep the
-        TLAS and its BLASes alive. Vulkan and D3D12."""
+        TLAS and its BLASes alive. Vulkan, D3D12 and Metal."""
         self = cls.__new__(cls)
         self.device = device
         self.tlas = device.adopt_tlas(native, max_instances, owner)
@@ -2411,7 +2411,7 @@ class TLAS(Resource):
 
     def export_native(self):
         """This TLAS as the 40 bytes of a NativeResource, for ``TLAS.adopt`` in another copy of
-        compushady sharing its device. Vulkan and D3D12."""
+        compushady sharing its device. Vulkan, D3D12 and Metal."""
         return self.tlas.export_native()
 
 

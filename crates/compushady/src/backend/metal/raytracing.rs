@@ -12,14 +12,17 @@
 //! region the list gives each build (`crate::scratch`). The BLASes a TLAS references (kept alive
 //! and made resident when it is bound) change when the list holding the build is submitted, in
 //! submission order; work recorded later in the same list already sees them.
+//!
+//! Another copy of the crate that adopts a TLAS must make those BLASes resident too: an exported
+//! TLAS comes with their list (`BlasList`), which every submitted build brings up to date.
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 
 use objc2::Message;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSArray, NSString};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2_foundation::{NSArray, NSMutableArray, NSString};
 use objc2_metal::*;
 
 use super::Gpu;
@@ -49,6 +52,44 @@ struct TlasState {
     /// BLASes of the last submitted build: kept alive, and made resident when the TLAS is bound.
     blases: Vec<Arc<dyn ResourceImpl>>,
     resident: Vec<Accel>,
+    /// `resident` for the copies that adopted this TLAS, once exported; or for an adopted TLAS,
+    /// its exporter's (`resident` is then unused).
+    list: Option<BlasList>,
+    adopted: bool,
+}
+
+/// The BLASes of an exported TLAS, shared by the copies of the crate that use it: an
+/// `NSMutableArray` (its pointer is the second handle), read and written only under its
+/// Objective-C lock (`objc_sync_enter`), which belongs to the object and so to every copy.
+struct BlasList(Retained<NSMutableArray<ProtocolObject<dyn MTLAccelerationStructure>>>);
+
+impl BlasList {
+    fn new(blases: &[Accel]) -> Self {
+        Self(NSMutableArray::from_retained_slice(blases))
+    }
+
+    fn locked<T>(&self, f: impl FnOnce(&NSMutableArray<ProtocolObject<dyn MTLAccelerationStructure>>) -> T) -> T {
+        struct Unlock(*mut AnyObject);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                unsafe { objc2::ffi::objc_sync_exit(self.0) };
+            }
+        }
+        let object = Retained::as_ptr(&self.0) as *mut AnyObject;
+        // SAFETY: a live object; the lock is released on this thread when `_unlock` drops.
+        unsafe { objc2::ffi::objc_sync_enter(object) };
+        let _unlock = Unlock(object);
+        f(&self.0)
+    }
+
+    fn set(&self, blases: &[Accel]) {
+        let blases = NSArray::from_retained_slice(blases);
+        self.locked(|list| list.setArray(&blases));
+    }
+
+    fn get(&self) -> Vec<Accel> {
+        self.locked(|list| list.to_vec())
+    }
 }
 
 /// The BLASes of a TLAS build recorded in a command list, handed to the TLAS at submit.
@@ -64,6 +105,9 @@ impl PendingTlas {
         let mut state = self.state.lock().unwrap();
         state.blases = self.blases;
         state.resident = self.resident;
+        if let Some(list) = &state.list {
+            list.set(&state.resident);
+        }
     }
 }
 
@@ -362,9 +406,32 @@ impl MetalAccel {
             Ok(())
         })?;
         drop(scratch);
-        let state = TlasState { max_instances, blases: Vec::new(), resident: Vec::new() };
+        let state = TlasState { max_instances, blases: Vec::new(), resident: Vec::new(), list: None, adopted: false };
         let scratch = [sizes.buildScratchBufferSize as u64, sizes.refitScratchBufferSize as u64];
         Ok(Self { gpu, accel, info: info(size), tlas: Some(Arc::new(Mutex::new(state))), scratch, descs: Vec::new(), flags: desc.flags })
+    }
+
+    /// A BLAS (`tlas: None`) or a TLAS of room for `tlas` instances exported by another copy of
+    /// the crate (`export_native`: its `MTLAccelerationStructure`, then a TLAS's `BlasList`),
+    /// both retained here. Only traced and referenced from TLASes here: the core refuses its
+    /// builds.
+    ///
+    /// # Safety
+    /// `native` comes from `export_native` of a live structure of this `MTLDevice`.
+    pub unsafe fn adopt(gpu: Arc<Gpu>, native: &crate::NativeResource, tlas: Option<u32>) -> Result<Self> {
+        let accel: Accel = unsafe { Retained::retain(native.handles[0] as usize as *mut _) }
+            .ok_or_else(|| Error::Value("the native acceleration structure has a null MTLAccelerationStructure".into()))?;
+        let tlas = match tlas {
+            Some(max_instances) => {
+                let list = unsafe { Retained::retain(native.handles[1] as usize as *mut _) }
+                    .ok_or_else(|| Error::Value("the native acceleration structure is not a TLAS (it has no list of BLASes)".into()))?;
+                Some(Arc::new(Mutex::new(TlasState { max_instances, blases: Vec::new(), resident: Vec::new(), list: Some(BlasList(list)), adopted: true })))
+            }
+            None if native.handles[1] != 0 => return Err(Error::Value("the native acceleration structure is a TLAS, not a BLAS".into())),
+            None => None,
+        };
+        let size = accel.size() as u64;
+        Ok(Self { gpu, accel, info: info(size), tlas, scratch: [0, 0], descs: Vec::new(), flags: AccelFlags::default() })
     }
 
     /// Record the build (or in-place refit) of this BLAS from `geometry`, with its scratch
@@ -476,7 +543,13 @@ impl MetalAccel {
         let Some(shared) = &self.tlas else { return Vec::new() };
         match residency.pending.iter().rev().find(|p| Arc::ptr_eq(&p.state, shared)) {
             Some(p) => p.resident.clone(),
-            None => shared.lock().unwrap().resident.clone(),
+            None => {
+                let state = shared.lock().unwrap();
+                match &state.list {
+                    Some(list) if state.adopted => list.get(),
+                    _ => state.resident.clone(),
+                }
+            }
         }
     }
 
@@ -531,7 +604,66 @@ impl ResourceImpl for MetalAccel {
     fn is_acceleration_structure(&self) -> bool {
         true
     }
+    /// The structure, and for a TLAS the list of the BLASes its adopters make resident (kept up
+    /// to date from here on).
+    fn export_native(&self) -> Result<crate::NativeResource> {
+        let list = self.tlas.as_ref().map_or(0, |shared| {
+            let mut state = shared.lock().unwrap();
+            let state = &mut *state;
+            let list = state.list.get_or_insert_with(|| BlasList::new(&state.resident));
+            Retained::as_ptr(&list.0) as usize as u64
+        });
+        let accel = Retained::as_ptr(&self.accel) as *const () as usize as u64;
+        Ok(crate::NativeResource { version: crate::NATIVE_VERSION, handles: [accel, list], offset: 0, state: crate::NATIVE_STATE_COMMON })
+    }
     fn scratch_size(&self, mode: BuildMode) -> u64 {
         self.scratch[(mode == BuildMode::Update) as usize]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::command_list::Residency;
+    use super::MetalAccel;
+    use crate::*;
+
+    /// The BLASes work recorded now makes resident for `tlas`, as addresses.
+    fn resident(tlas: &Tlas) -> Vec<usize> {
+        let accel = tlas.resource().inner.as_any().downcast_ref::<MetalAccel>().unwrap();
+        accel.resident(&Residency { pending: &[], keep: &mut Vec::new() }).iter().map(|a| objc2::rc::Retained::as_ptr(a) as *const () as usize).collect()
+    }
+
+    /// An adopted TLAS makes resident the BLASes of its exporter's last submitted build (tracing
+    /// it may work by luck when they are not: they can be resident for other reasons).
+    #[test]
+    fn adopted_tlas_follows_its_blases() {
+        let Some(exporter) = Device::discover(BackendKind::Metal).ok().and_then(|d| d.into_iter().next()).filter(|d| d.capabilities().raytracing) else {
+            println!("skipped: no Metal device with ray tracing");
+            return;
+        };
+        let vertices = exporter.create_buffer(BufferDesc { size: 36, ..Default::default() }).unwrap();
+        let blas = || exporter.create_blas(&[BlasGeometry::Triangles { vertices: &vertices, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 }]).unwrap();
+        let (a, b, c) = (blas(), blas(), blas());
+        let native = |b: &Blas| b.export_native().unwrap().handles[0] as usize;
+        let place = |b| TlasInstance::new(b, TlasInstance::IDENTITY, 0);
+        let tlas = exporter.create_tlas(2).unwrap();
+        tlas.build(&[place(&a)]).unwrap();
+        let exported = tlas.export_native().unwrap();
+        assert_eq!(tlas.export_native().unwrap(), exported, "one list, however often it is exported");
+        let adopter = unsafe { Device::adopt_native(&exporter.export_native().unwrap()) }.unwrap();
+        let adopted = unsafe { adopter.adopt_tlas(&exported, 2) }.unwrap();
+        assert_eq!(resident(&adopted), [native(&a)]);
+        tlas.build(&[place(&b), place(&c)]).unwrap();
+        assert_eq!(resident(&adopted), [native(&b), native(&c)]);
+        // Recorded builds count once submitted; an adopted TLAS exports the same list.
+        let mut list = exporter.create_command_list().unwrap();
+        list.build_tlas(&tlas, &[place(&c)], BuildMode::Build).unwrap();
+        assert_eq!(resident(&adopted), [native(&b), native(&c)]);
+        exporter.submit(list).unwrap().wait().unwrap();
+        assert_eq!(resident(&adopted), [native(&c)]);
+        assert_eq!(adopted.export_native().unwrap(), exported);
+        // A BLAS is not adopted as a TLAS, nor the other way round.
+        assert!(matches!(unsafe { adopter.adopt_tlas(&a.export_native().unwrap(), 2) }, Err(Error::Value(_))));
+        assert!(matches!(unsafe { adopter.adopt_blas(&exported) }, Err(Error::Value(_))));
     }
 }
