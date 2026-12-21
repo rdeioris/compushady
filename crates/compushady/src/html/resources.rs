@@ -107,13 +107,16 @@ impl NetProvider for LocalNet {
     }
 }
 
-/// System fonts plus these font files, or `None` (Blitz's default) when there are none.
+/// System fonts, the marker font and these font files, or `None` (Blitz's default) when there are none.
 pub(crate) fn font_context(fonts: &[Vec<u8>]) -> Option<FontContext> {
     use parley::fontique::Blob;
     if fonts.is_empty() {
         return None;
     }
     let mut ctx = FontContext::default();
+    // The list markers and <details> arrows: Blitz adds this font only to its own default.
+    ctx.collection
+        .register_fonts(Blob::new(Arc::new(blitz_dom::BULLET_FONT) as _), None);
     for font in fonts {
         let decoded = blitz_dom::decode_font_bytes(font).into_owned();
         ctx.collection
@@ -152,6 +155,13 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_with_their_own_fonts_have_the_marker_font() {
+        assert!(font_context(&[]).is_none(), "Blitz's default has it");
+        let mut ctx = font_context(&[Vec::new()]).unwrap();
+        assert!(ctx.collection.family_id("Bullet").is_some());
+    }
 
     const REFUSED: &str = "file URLs with a host are not loaded";
 

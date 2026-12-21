@@ -217,6 +217,40 @@ fn text_is_drawn_and_a_change_repaints() {
 }
 
 #[test]
+fn markers_look_the_same_with_and_without_own_fonts() {
+    let html = "<style>html,body,ul{margin:0}ul{padding-left:32px}body{color:#fff;font-size:24px}</style>\
+<ul><li>&nbsp;<li style='list-style:circle'>&nbsp;<li style='list-style:square'>&nbsp;</ul>\
+<details><summary></summary></details><details open><summary></summary></details>";
+    for device in devices() {
+        let backend = device.backend();
+        let texture = target(&device, 64, 192);
+        let mut draw = |own_font: bool| {
+            let mut view = view(&device, 64, 192, "");
+            if own_font {
+                // Not a font: that no family comes from it is fine here.
+                view.add_font(Vec::new());
+            }
+            view.load_html(html);
+            assert!(view.update(Duration::ZERO));
+            view.render_to(
+                &texture,
+                DrawDesc {
+                    clear: Some([0.0; 4]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            read(&device, &texture)
+        };
+        let expected = draw(false);
+        let lit = expected.chunks(4).filter(|p| p[3] > 128).count();
+        assert!(lit > 100, "{backend:?}: markers cover pixels ({lit})");
+        assert!(draw(true) == expected, "{backend:?}: other markers");
+        clean(&device);
+    }
+}
+
+#[test]
 fn many_glyphs_grow_the_atlas() {
     for device in devices() {
         let backend = device.backend();
