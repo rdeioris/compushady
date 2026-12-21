@@ -1,10 +1,12 @@
 """Write the licence texts of the Rust crates in the wheels' native library into
-python/compushady/LICENSES.txt, after the part written by hand.
+python/compushady/LICENSES.txt, and of those in the npm package's WebAssembly module into
+js/LICENSES.txt, after the part written by hand.
 
     python scripts/licenses.py            (after every change of Cargo.lock)
-    python scripts/licenses.py --check    (fails when the file is not what it would write)
+    python scripts/licenses.py --check    (fails when a file is not what it would write)
 
-The crates are those compushady-capi links on the platforms wheels are built for. Of several
+The crates are those compushady-capi links on the platforms wheels are built for, and those
+compushady-wasm links. Of several
 licences to choose from, MIT is taken where it is one. Equal texts are written once.
 """
 import argparse
@@ -15,9 +17,13 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PATH = os.path.join(ROOT, "python", "compushady", "LICENSES.txt")
-MARK = "=" * 80 + "\nLicence texts of the Rust crates in the native library (scripts/licenses.py)\n" + "=" * 80 + "\n"
-TARGETS = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin")
+MARK = "=" * 80 + "\nLicence texts of the Rust crates in the {0} (scripts/licenses.py)\n" + "=" * 80 + "\n"
+WHEEL_TARGETS = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin")
+# File, crate, targets, and what the crates are in.
+FILES = (
+    ("python/compushady/LICENSES.txt", "compushady-capi", WHEEL_TARGETS, "native library"),
+    ("js/LICENSES.txt", "compushady-wasm", ("wasm32-unknown-unknown",), "WebAssembly module"),
+)
 LICENCE_FILE = re.compile(r"(licen[cs]e|copying|notice|copyright|unlicense)", re.I)
 MIT = """Permission is hereby granted, free of charge, to any person obtaining a copy of this software
 and associated documentation files (the "Software"), to deal in the Software without
@@ -41,10 +47,10 @@ def output(*cmd):
     return subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, check=True).stdout.decode("utf8")
 
 
-def linked_crates():
+def linked_crates(package, targets):
     crates = set()
-    for target in TARGETS:
-        tree = output("cargo", "tree", "--locked", "-p", "compushady-capi", "--target", target, "-e", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}")
+    for target in targets:
+        tree = output("cargo", "tree", "--locked", "-p", package, "--target", target, "-e", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}")
         crates.update(tuple(line.split(" ")[:2]) for line in tree.splitlines() if line)
     return sorted((name, version[1:]) for name, version in crates if not name.startswith("compushady"))
 
@@ -64,10 +70,10 @@ def texts(directory, licence):
     return [read(os.path.join(directory, n)) for n in names]
 
 
-def generate():
+def generate(package, targets):
     metadata = json.loads(output("cargo", "metadata", "--locked", "--format-version", "1", "--all-features"))
     packages = {(p["name"], p["version"]): p for p in metadata["packages"]}
-    crates = [packages[c] for c in linked_crates()]
+    crates = [packages[c] for c in linked_crates(package, targets)]
     # Text -> the crates under it. The key ignores line breaks.
     groups, without = {}, []
     for p in crates:
@@ -105,14 +111,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    with open(PATH, encoding="utf8") as f:
-        now = f.read()
-    new = now.split(MARK)[0].rstrip("\n") + "\n\n" + MARK + "\n" + generate()
-    if args.check:
-        sys.exit(0 if new == now else "python/compushady/LICENSES.txt is out of date: run scripts/licenses.py")
-    with open(PATH, "w", encoding="utf8", newline="\n") as f:
-        f.write(new)
-    print("{0}: {1} KB".format(PATH, len(new) // 1024))
+    stale = []
+    for name, package, targets, where in FILES:
+        path = os.path.join(ROOT, *name.split("/"))
+        mark = MARK.format(where)
+        with open(path, encoding="utf8") as f:
+            now = f.read()
+        new = now.split(mark)[0].rstrip("\n") + "\n\n" + mark + "\n" + generate(package, targets)
+        if new != now:
+            stale.append(name)
+        if not args.check:
+            with open(path, "w", encoding="utf8", newline="\n") as f:
+                f.write(new)
+            print("{0}: {1} KB".format(name, len(new) // 1024))
+    if args.check and stale:
+        sys.exit("{0} out of date: run scripts/licenses.py".format(", ".join(stale)))
 
 
 if __name__ == "__main__":

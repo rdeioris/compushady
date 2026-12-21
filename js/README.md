@@ -1,6 +1,6 @@
 # compushady for the web
 
-GPU compute in the browser through WebGPU, with the same small API as the
+GPU compute and drawing in the browser through WebGPU, with the same small API as the
 [compushady](https://github.com/rdeioris/compushady) Python module. The core is the compushady
 Rust crate (its `webgpu` backend, which calls the browser's WebGPU directly) compiled to WebAssembly.
 
