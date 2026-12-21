@@ -214,3 +214,79 @@ fn layouts_are_checked() {
         assert!(value(device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&target], vertex_buffers: &ok, ..Default::default() })), "{backend:?}: baked targets");
     }
 }
+
+/// HLSL names its inputs by semantic: they take the locations 0, 1, 2 in their order, system
+/// values left out, on every backend.
+#[cfg(feature = "dxc")]
+#[test]
+fn hlsl_inputs_are_numbered_in_order() {
+    const HLSL: &str = r#"
+struct In { float2 pos : POSITION; uint id : SV_InstanceID; float2 shift : TEXCOORD1; float4 colour : COLOR0; };
+struct Out { float4 pos : SV_Position; float4 colour : COLOR0; };
+Out vs(In i) { Out o; o.pos = float4(i.pos + i.shift, 0, 1); o.colour = i.id < 2 ? i.colour : 0; return o; }
+float4 ps(Out i) : SV_Target0 { return i.colour; }
+"#;
+    for device in devices().into_iter().filter(|d| d.capabilities().vertex_buffers) {
+        let backend = device.backend();
+        if !matches!(backend, BackendKind::Vulkan | BackendKind::D3D12 | BackendKind::Metal) {
+            continue;
+        }
+        let instances = [VertexAttribute { location: 1, ..INSTANCES[0] }, VertexAttribute { location: 2, ..INSTANCES[1] }];
+        let layouts = [layouts()[0], VertexBufferLayout { stride: 12, per_instance: true, attributes: &instances }];
+        let make = |layouts: &[VertexBufferLayout<'_>]| {
+            device.create_rasterizer(
+                &shaders::hlsl(HLSL, "vs", "vs_6_0"),
+                &shaders::hlsl(HLSL, "ps", "ps_6_0"),
+                RasterizerDesc { rtv_formats: &[RGBA], cull: CullMode::None, vertex_buffers: layouts, ..Default::default() },
+            )
+        };
+        let r = make(&layouts).unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+        let target = device.create_texture(TextureDesc::d2(SIZE, SIZE, RGBA)).unwrap();
+        let (vertices, instances) = (upload(&device, &vertex_bytes()), upload(&device, &instance_bytes()));
+        let mut list = device.create_command_list().unwrap();
+        record(&mut list, &r, &target, &vertices, &instances);
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(pixels(&device, &target), expected(), "{backend:?}");
+        if backend == BackendKind::D3D12 {
+            let e = make(&layouts[..1]).err().expect("inputs no vertex buffer has").to_string();
+            assert!(e.contains("location 1"), "{e}");
+        }
+    }
+}
+
+/// Two pipelines read one binding with their own strides, a stride of 0 giving every vertex the
+/// same bytes.
+#[test]
+fn a_pipeline_reads_with_its_own_strides() {
+    for device in devices().into_iter().filter(|d| d.capabilities().vertex_buffers) {
+        let backend = device.backend();
+        let make = |stride: u32| {
+            let layouts = [layouts()[0], VertexBufferLayout { stride, per_instance: true, attributes: &INSTANCES }];
+            let desc = RasterizerDesc { rtv_formats: &[RGBA], cull: CullMode::None, vertex_buffers: &layouts, ..Default::default() };
+            device.create_rasterizer(&shaders::wgsl(SHADER, "vs"), &shaders::wgsl(SHADER, "ps"), desc).unwrap_or_else(|e| panic!("{backend:?}: stride {stride}: {e}"))
+        };
+        let (each, same) = (make(12), make(0));
+        let target = device.create_texture(TextureDesc::d2(SIZE, SIZE, RGBA)).unwrap();
+        let (vertices, instances) = (upload(&device, &vertex_bytes()), upload(&device, &instance_bytes()));
+        let blue = upload(&device, &[0.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), [0, 0, 255, 255]].concat());
+        // `each` covers both halves; `same` draws its two instances over the left one.
+        let draw = |first: &Rasterizer, second: &Rasterizer| {
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget::new(&target, Load::Clear(BLACK), true)], depth: None }).unwrap();
+            list.set_vertex_buffer(0, &vertices, LEAD).unwrap();
+            list.set_vertex_buffer(1, &instances, 0).unwrap();
+            list.draw(first, 6, 2, 0, 0, &[]).unwrap();
+            list.draw(second, 6, 2, 0, 0, &[]).unwrap();
+            list.set_vertex_buffer(1, &blue, 0).unwrap();
+            list.draw(&same, 6, 2, 0, 0, &[]).unwrap();
+            list.end_render().unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            pixels(&device, &target)
+        };
+        let halves = |left: [u8; 4], right: [u8; 4]| (0..SIZE * SIZE).map(|i| if i % SIZE < SIZE / 2 { left } else { right }).collect::<Vec<_>>();
+        let (blue_px, green, black) = ([0, 0, 255, 255], [0, 255, 0, 255], [0, 0, 0, 255]);
+        assert_eq!(draw(&same, &each), halves(blue_px, green), "{backend:?}: stride 0, then 12");
+        assert_eq!(draw(&each, &same), halves(blue_px, green), "{backend:?}: stride 12, then 0");
+        assert_eq!(draw(&same, &same), halves(blue_px, black), "{backend:?}: stride 0 alone");
+    }
+}

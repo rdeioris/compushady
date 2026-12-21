@@ -59,7 +59,7 @@ use objc2_foundation::{NSRange, NSString};
 use objc2_metal::*;
 
 use super::compute::{MetalBindingVersion, MetalCompute, MetalRayTracer};
-use super::rasterizer::{IndexBinding, MetalRasterizer, RenderOp, index_type};
+use super::rasterizer::{IndexBinding, MetalRasterizer, RenderOp, VertexBinding, VertexBindings, index_type};
 use super::raytracing::{Buffer, MetalAccel, MetalTlasInstances, PendingTlas};
 use super::resource::{MetalResource, is_untracked};
 use super::timestamps::{self, Attachment, ListSamples, MetalTimestamps, Planned, Sample};
@@ -201,6 +201,8 @@ pub(crate) struct MetalCommandList {
     pass_formats: Vec<MTLPixelFormat>,
     /// The index buffer of the open pass.
     index: Option<IndexBinding>,
+    /// The vertex buffers of the open pass.
+    vertex: VertexBindings,
     /// The occlusion queries of the pass (`Op::ResetQuery` before it opens): where each one's
     /// result goes when the pass ends. Query `i` of the list counts at `8 * i` of `visibility`.
     queries: Vec<(Buffer, u32)>,
@@ -268,6 +270,7 @@ impl MetalCommandList {
             tile_resolves: Vec::new(),
             pass_formats: Vec::new(),
             index: None,
+            vertex: Default::default(),
             queries: Vec::new(),
             visibility: None,
             groups: Vec::new(),
@@ -950,6 +953,7 @@ impl MetalCommandList {
                 self.close();
                 self.in_pass = false;
                 self.index = None;
+                self.vertex = Default::default();
                 self.store_queries()
             }
             Op::SetViewport(v) => {
@@ -1012,7 +1016,13 @@ impl MetalCommandList {
                 self.index = Some(IndexBinding { buffer: b, offset: offset as usize, format: index_type(format), size: format.size() as usize, untracked: r.is_untracked() });
                 Ok(())
             }
-            Op::SetVertexBuffer { .. } => Err(Error::Unsupported("vertex buffers on the Metal backend".into())),
+            Op::SetVertexBuffer { slot, buffer, offset } => {
+                self.pass_encoder()?;
+                let r = resource(buffer)?;
+                let b = r.buffer.clone().ok_or_else(|| Error::Value("Expected a Buffer object".into()))?;
+                self.vertex[slot as usize] = Some(VertexBinding { buffer: b, offset: offset as usize, untracked: r.is_untracked() });
+                Ok(())
+            }
             Op::Clear { pipeline: p, color, depth } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 self.render_op(r, None, &[], RenderOp::Clear { color, depth }, &[], &[])
@@ -1297,6 +1307,7 @@ impl MetalCommandList {
         self.pass_formats = formats;
         self.pass_untracked = pass.untracked;
         self.index = None;
+        self.vertex = Default::default();
         Ok(())
     }
 
@@ -1358,13 +1369,14 @@ impl MetalCommandList {
         let touches = (r.is_bindless() && self.pass_untracked)
             || bindings.untracked().0
             || buffers.iter().flatten().any(|b| is_untracked(*b))
-            || (indexed && self.index.as_ref().is_some_and(|i| i.untracked));
+            || (indexed && self.index.as_ref().is_some_and(|i| i.untracked))
+            || self.vertex.iter().flatten().any(|v| v.untracked);
         let index = if indexed { self.index.as_ref() } else { None };
         let Some(Open { encoder: Encoder::Render(enc), touched, .. }) = self.open.as_mut().filter(|_| self.in_pass) else {
             return Err(Error::Value("draws of a render pass need the pass open".into()));
         };
         let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
-        r.encode_in_pass(enc, &mut residency, bindings, op, push, offsets, index)?;
+        r.encode_in_pass(enc, &mut residency, bindings, op, push, offsets, index, &self.vertex)?;
         *touched |= touches;
         Ok(())
     }

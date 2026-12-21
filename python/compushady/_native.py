@@ -351,9 +351,18 @@ class _RasterizerDesc(ctypes.Structure):
     ]
 
 
+class _VertexAttribute(ctypes.Structure):
+    _fields_ = [("location", ctypes.c_uint32), ("format", ctypes.c_uint32), ("offset", ctypes.c_uint32)]
+
+
+class _VertexBufferLayout(ctypes.Structure):
+    _fields_ = [("attributes", ctypes.POINTER(_VertexAttribute))] + [(name, ctypes.c_uint32) for name in ("attributes_count", "stride", "per_instance", "reserved")]
+
+
 class _RasterizerDesc2(ctypes.Structure):
     _fields_ = [("struct_size", ctypes.c_size_t), ("desc", _RasterizerDesc), ("dynamic_cbv", ctypes.POINTER(ctypes.c_uint32)), ("dynamic_cbv_count", ctypes.c_uint32), ("samples", ctypes.c_uint32), ("views", ctypes.c_uint32)]
     _fields_ += [(name, ctypes.c_uint32) for name in ("reserved", "alpha_to_coverage", "depth_clamp", "depth_bounds", "density_map", "conservative", "reserved2")]
+    _fields_ += [("vertex_buffers", ctypes.POINTER(_VertexBufferLayout)), ("vertex_buffers_count", ctypes.c_uint32), ("reserved3", ctypes.c_uint32)]
 
 
 class _ComputeDesc(ctypes.Structure):
@@ -987,6 +996,7 @@ _sig("compushady_command_list_set_shading_rate_image", [_vp, _vp])
 _sig("compushady_device_has_depth_clamp", [_vp], _u32)
 _sig("compushady_device_has_conservative_rasterization", [_vp], _u32)
 _sig("compushady_device_has_depth_bounds", [_vp], _u32)
+_sig("compushady_device_has_vertex_buffers", [_vp], _u32)
 _sig("compushady_command_list_set_depth_bounds", [_vp, ctypes.c_float, ctypes.c_float])
 _sig("compushady_resource_generate_mips", [_vp, _vp])
 _sig("compushady_command_list_generate_mips", [_vp, _vp])
@@ -1103,6 +1113,7 @@ _sig("compushady_command_list_set_viewport", [_vp, _f32, _f32, _f32, _f32, _f32,
 _sig("compushady_command_list_set_scissor", [_vp, _u32, _u32, _u32, _u32])
 _sig("compushady_command_list_set_blend_constant", [_vp, ctypes.POINTER(_f32)])
 _sig("compushady_command_list_set_index_buffer", [_vp, _vp, _u64, _u32])
+_sig("compushady_command_list_set_vertex_buffer", [_vp, _u32, _vp, _u64])
 _sig("compushady_command_list_draw_indexed", [_vp, _vp, _u32, _u32, _u32, ctypes.c_int32, _u32, _vp, _usize])
 _sig("compushady_command_list_draw_indexed_indirect", [_vp, _vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize])
 _sig("compushady_device_submit", [_vp, _vp, _out])
@@ -2003,6 +2014,7 @@ class Device(_Handle):
         hs=None,
         ds=None,
         control_points=0,
+        vertex_buffers=(),
     ):
         """``blend``: one ((src, dst, op), (src, dst, op), write_mask) per colour target (colour,
         then alpha); ``depth``: (compare, write, bias constant, bias slope, bias clamp) or None
@@ -2066,6 +2078,13 @@ class Device(_Handle):
         desc2.depth_bounds = 1 if depth_bounds else 0
         desc2.density_map = 1 if density_map else 0
         desc2.conservative = 1 if conservative else 0
+        layouts = []
+        for stride, per_instance, attributes in vertex_buffers:
+            attributes = [_VertexAttribute(*a) for a in attributes]
+            array = (_VertexAttribute * max(len(attributes), 1))(*attributes)
+            layouts.append(_VertexBufferLayout(array, len(attributes), stride, 1 if per_instance else 0, 0))
+        desc2.vertex_buffers = (_VertexBufferLayout * max(len(layouts), 1))(*layouts)
+        desc2.vertex_buffers_count = len(layouts)
         if hs or ds:
             stages = tuple(vs_args + hs_args + ds_args + ps_args)
             rasterizer = Rasterizer(_create(_lib.compushady_device_create_tessellation_rasterizer, self, *(stages + (control_points, ctypes.byref(desc2)))))
@@ -2312,6 +2331,12 @@ class Device(_Handle):
         """Pipelines can draw every pixel a triangle touches
         (``Capabilities::conservative_rasterization``)."""
         return bool(_lib.compushady_device_has_conservative_rasterization(self))
+
+    @property
+    def has_vertex_buffers(self):
+        """Pipelines read vertex buffers (``Rasterizer(vertex_buffers=...)``,
+        ``CommandList.set_vertex_buffer``)."""
+        return bool(_lib.compushady_device_has_vertex_buffers(self))
 
     @property
     def has_depth_bounds(self):
@@ -3509,6 +3534,9 @@ class CommandList(_Handle):
 
     def resolve_queries(self, queries, start, stop, buffer, offset=0):
         _check(_lib.compushady_command_list_resolve_queries(self, queries, start, stop, buffer, offset))
+
+    def set_vertex_buffer(self, slot, buffer, offset=0):
+        _check(_lib.compushady_command_list_set_vertex_buffer(self, slot, buffer, offset))
 
     def set_index_buffer(self, buffer, offset=0, format=1):
         _check(_lib.compushady_command_list_set_index_buffer(self, buffer, offset, format))

@@ -60,7 +60,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
   compiler and no numpy needed; with numpy, or any DLPack library such as PyTorch, mapped
   buffers are arrays with no copy.
 * **HTML and CSS pages** drawn into textures by the GPU, for HUDs and panels
-  ([compushady.html](#compushadyhtml), an optional package).
+  ([compushady.html](#compushadyhtml)).
 * **GPU memory sharing:** shared buffers and textures export their memory as an OS handle, for
   another device or API; [CUDA frameworks](#sharing-gpu-memory-cuda-and-other-devices)
   (CuPy, PyTorch, Numba) see a shared buffer as a CUDA array, with no copy and no CUDA toolkit,
@@ -78,6 +78,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | Sparse (tiled) resources | ✅ | ✅ | ❌ |
 | Push constants | ✅ | ✅ | ✅ |
 | Rasterizer | ✅ | ✅ | ✅ |
+| [Vertex buffers](#vertex-buffers) (`device.has_vertex_buffers`) | ✅ | ✅ | ✅ |
 | Indirect draws / dispatches | ✅ | ✅ | ✅ |
 | Multisampling (MSAA) with resolve | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (up to 8 samples) |
 | GPU draw counts (`count_buffer`, `device.has_draw_indirect_count`) | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ |
@@ -1161,8 +1162,8 @@ A graphics pipeline: a vertex shader and a pixel shader drawing triangle lists i
 render targets (2D textures of the same size), with an optional `dsv` depth target (a
 `D32_FLOAT` texture, depth test LESS).
 
-There are no vertex buffers. Vertex shaders read their data from SRVs, indexed by
-`SV_VertexID` / `SV_InstanceID`. Back faces are culled; clockwise is the front face unless you
+Vertex shaders read their data from SRVs, indexed by `SV_VertexID` / `SV_InstanceID`, or from
+[vertex buffers](#vertex-buffers). Back faces are culled; clockwise is the front face unless you
 pass `ccw=True`.
 
 ```py
@@ -1174,6 +1175,33 @@ rasterizer = Rasterizer(vs, ps, rtv=[target], dsv=depth, srv=[vertices], cbv=[ca
 rasterizer.clear((0.1, 0.1, 0.1, 1.0))
 rasterizer.draw(num_vertices=36, num_instances=10)
 ```
+
+#### Vertex buffers
+
+A rasterizer with `vertex_buffers` reads the inputs of its vertex shader through the GPU's vertex
+fetch (`device.has_vertex_buffers`). Each slot has a layout; its buffer is set in a render pass,
+so such a pipeline has `rtv_formats` / `dsv_format` and draws in `CommandList` render passes only:
+
+```py
+from compushady import ATTRIBUTE_FLOAT32X2, ATTRIBUTE_UNORM8X4, VertexAttribute, VertexBufferLayout
+
+rasterizer = Rasterizer(vs, ps, rtv_formats=[R8G8B8A8_UNORM], vertex_buffers=[
+    VertexBufferLayout(8, [VertexAttribute(0, ATTRIBUTE_FLOAT32X2)]),
+    VertexBufferLayout(4, [VertexAttribute(1, ATTRIBUTE_UNORM8X4)], per_instance=True),
+])
+command_list.begin_render(color=[(target, (0, 0, 0, 1))])
+command_list.set_vertex_buffer(0, positions)
+command_list.set_vertex_buffer(1, colors)
+command_list.draw(rasterizer, 3, 2)
+command_list.end_render()
+```
+
+`VertexAttribute(location, format, offset=0)`: the location is `@location(n)` in WGSL and
+`layout(location = n)` in GLSL. HLSL inputs count from 0 in their order, system values left out;
+on D3D12, inputs that are all `TEXCOORD<n>` have the location `n`. Strides and offsets are
+multiples of 4, and a pipeline has at most 16 slots and 16 attributes.
+
+#### Other draws and options
 
 * `wireframe=True`: draws the triangles' edges only
 * `draw_indirect(buffer, offset=0, draw_count=1, stride=16, count_buffer=None, count_offset=0)`:

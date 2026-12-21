@@ -1396,6 +1396,7 @@ impl CommandListImpl for D3d12CommandList {
                     discard(&list, &r, sub);
                 }
                 self.reset_shading_rate()?;
+                self.bound.clear_vertex_buffers();
                 self.in_pass = false;
                 // What the pass's heap or bindless draws promoted decays before the rest.
                 untracked = std::mem::take(&mut self.pass_untracked);
@@ -1443,7 +1444,14 @@ impl CommandListImpl for D3d12CommandList {
                 let view = D3D12_INDEX_BUFFER_VIEW { BufferLocation: unsafe { r.resource.GetGPUVirtualAddress() } + offset, SizeInBytes: size, Format: super::compute::index_format(format) };
                 unsafe { self.list()?.IASetIndexBuffer(Some(&view)) };
             }
-            Op::SetVertexBuffer { .. } => return Err(Error::Unsupported("vertex buffers on the D3D12 backend".into())),
+            Op::SetVertexBuffer { slot, buffer, offset } => {
+                let r = resource(buffer)?;
+                if !r.is_buffer() {
+                    return Err(Error::Value("Expected a Buffer object".into()));
+                }
+                let bytes = r.info().size.saturating_sub(offset).min(u32::MAX as u64) as u32;
+                self.bound.set_vertex_buffer(slot, unsafe { r.resource.GetGPUVirtualAddress() } + offset, bytes);
+            }
             Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push, offsets } => {
                 let (v, u) = self.begin_draw(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;

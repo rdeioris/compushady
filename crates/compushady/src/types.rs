@@ -192,8 +192,9 @@ pub struct Capabilities {
     pub draw_indirect_count: bool,
     /// Pipelines read vertex buffers through the GPU's vertex fetch
     /// ([`RasterizerDesc::vertex_buffers`](crate::RasterizerDesc::vertex_buffers),
-    /// [`CommandList::set_vertex_buffer`](crate::CommandList::set_vertex_buffer)). Vulkan, WebGPU
-    /// and WebGL2 for now; elsewhere a vertex shader reads its vertices from buffers it binds.
+    /// [`CommandList::set_vertex_buffer`](crate::CommandList::set_vertex_buffer)). Every backend
+    /// has them. On D3D12 an input of HLSL has the location DXC's SPIR-V gives it: its place
+    /// among the inputs that are not system values, or `n` when all of them are `TEXCOORDn`.
     pub vertex_buffers: bool,
     /// Draws take a shading rate ([`CommandList::set_shading_rate`](crate::CommandList::set_shading_rate),
     /// [`Rasterizer::draw_shaded`](crate::Rasterizer::draw_shaded)): one pixel shader invocation

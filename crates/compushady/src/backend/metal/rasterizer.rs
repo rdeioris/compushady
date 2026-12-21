@@ -21,8 +21,9 @@ use super::raytracing::MetalAccel;
 use super::resource::{MetalResource, is_untracked};
 use crate::backend::msl_graphics as slots;
 use crate::backend::{MSL_BUFFER_SIZES, MSL_RESOURCE_HEAP_BUFFER, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
+use crate::render_pass::VertexSlot;
 use crate::types::*;
-use crate::{BlendFactor, BlendOp, CompareOp, CullMode, DepthBias, Error, Format, IndexFormat, Result, Topology};
+use crate::{AttributeFormat, BlendFactor, BlendOp, CompareOp, CullMode, DepthBias, Error, Format, IndexFormat, Result, Topology};
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 
@@ -43,6 +44,8 @@ pub struct MetalRasterizer {
     wireframe: bool,
     depth_clamp: bool,
     ccw: bool,
+    /// The buffer index of each vertex buffer slot.
+    vertex: Vec<usize>,
     /// Mesh pipelines: threads per object (if any) and per mesh threadgroup.
     mesh: Option<(Option<MTLSize>, MTLSize)>,
     /// Bindless slots per class (0 = classic binding).
@@ -228,6 +231,83 @@ fn check_slot(class: usize, index: usize, r: &Arc<dyn ResourceImpl>, bindless: u
     Ok(())
 }
 
+/// The buffer indices the functions of the MSL `source` name (`[[buffer(n)]]`).
+fn used_buffers(source: &str) -> u32 {
+    let index = |s: &str| s[..s.find(')')?].trim().parse::<u32>().ok().filter(|i| *i < 31);
+    source.split("buffer(").skip(1).filter_map(index).fold(0, |used, i| used | 1 << i)
+}
+
+/// The buffer index each vertex buffer slot takes. Metal has 31 indices per stage, all of them
+/// given to a class by [`msl_graphics`](crate::backend::msl_graphics): vertex buffers take, from
+/// the last, those the vertex shader does not read, and are bound after the resources.
+fn vertex_indices(slots: usize, vs: &ShaderBlob) -> Result<Vec<usize>> {
+    let used = std::str::from_utf8(&vs.code).map_or(0, used_buffers);
+    let free: Vec<usize> = (0..31).rev().filter(|i| used & (1 << i) == 0).take(slots).collect();
+    if free.len() < slots {
+        return Err(Error::Unsupported(format!("{slots} vertex buffers on Metal with a vertex shader that leaves {} of the 31 buffer indices free", free.len())));
+    }
+    Ok(free)
+}
+
+fn attribute_format(f: AttributeFormat) -> MTLVertexFormat {
+    use AttributeFormat as F;
+    match f {
+        F::Float32 => MTLVertexFormat::Float,
+        F::Float32x2 => MTLVertexFormat::Float2,
+        F::Float32x3 => MTLVertexFormat::Float3,
+        F::Float32x4 => MTLVertexFormat::Float4,
+        F::Float16x2 => MTLVertexFormat::Half2,
+        F::Float16x4 => MTLVertexFormat::Half4,
+        F::Snorm16x2 => MTLVertexFormat::Short2Normalized,
+        F::Snorm16x4 => MTLVertexFormat::Short4Normalized,
+        F::Unorm16x2 => MTLVertexFormat::UShort2Normalized,
+        F::Unorm16x4 => MTLVertexFormat::UShort4Normalized,
+        F::Snorm8x4 => MTLVertexFormat::Char4Normalized,
+        F::Unorm8x4 => MTLVertexFormat::UChar4Normalized,
+        F::Uint8x4 => MTLVertexFormat::UChar4,
+        F::Uint32 => MTLVertexFormat::UInt,
+        F::Uint32x2 => MTLVertexFormat::UInt2,
+        F::Uint32x3 => MTLVertexFormat::UInt3,
+        F::Uint32x4 => MTLVertexFormat::UInt4,
+        F::Sint32 => MTLVertexFormat::Int,
+        F::Sint32x2 => MTLVertexFormat::Int2,
+        F::Sint32x3 => MTLVertexFormat::Int3,
+        F::Sint32x4 => MTLVertexFormat::Int4,
+    }
+}
+
+/// The vertex fetch of `slots`, whose buffers are bound at `indices`.
+fn vertex_descriptor(slots: &[VertexSlot], indices: &[usize]) -> Result<Retained<MTLVertexDescriptor>> {
+    let d = MTLVertexDescriptor::vertexDescriptor();
+    for (s, index) in slots.iter().zip(indices) {
+        let Some(end) = s.attributes.iter().map(|a| a.offset + a.format.size()).max() else { continue };
+        for a in &s.attributes {
+            if a.location > 30 {
+                return Err(Error::Unsupported(format!("vertex attribute location {} on Metal (at most 30)", a.location)));
+            }
+            unsafe {
+                let m = d.attributes().objectAtIndexedSubscript(a.location as usize);
+                m.setFormat(attribute_format(a.format));
+                m.setOffset(a.offset as usize);
+                m.setBufferIndex(*index);
+            }
+        }
+        unsafe {
+            let l = d.layouts().objectAtIndexedSubscript(*index);
+            // Stride 0: every vertex (or instance) reads the same bytes.
+            if s.stride == 0 {
+                l.setStride(end as usize);
+                l.setStepFunction(MTLVertexStepFunction::Constant);
+                l.setStepRate(0);
+            } else {
+                l.setStride(s.stride as usize);
+                l.setStepFunction(if s.per_instance { MTLVertexStepFunction::PerInstance } else { MTLVertexStepFunction::PerVertex });
+            }
+        }
+    }
+    Ok(d)
+}
+
 impl MetalRasterizer {
     pub fn new(gpu: Arc<Gpu>, geometry: GraphicsStages<'_>, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
         let rtv = desc.rtv.iter().map(|r| texture_of(r, "render targets")).collect::<Result<Vec<_>>>()?;
@@ -267,12 +347,19 @@ impl MetalRasterizer {
         }
 
         let state = desc.state;
+        let vertex = match geometry {
+            GraphicsStages::Vertex(vs) => vertex_indices(state.vertex.len(), vs)?,
+            GraphicsStages::Mesh(..) => Vec::new(),
+        };
         let ff = function(&gpu, ps, "pixel")?;
         let (pipeline, mesh) = match geometry {
             GraphicsStages::Vertex(vs) => {
                 let pd = MTLRenderPipelineDescriptor::new();
                 let vf = function(&gpu, vs, "vertex")?;
                 pd.setVertexFunction(Some(&vf));
+                if !vertex.is_empty() {
+                    pd.setVertexDescriptor(Some(&*vertex_descriptor(&state.vertex, &vertex)?));
+                }
                 pd.setFragmentFunction(Some(&ff));
                 if let Some(d) = set_targets(&pd.colorAttachments(), state)? {
                     pd.setDepthAttachmentPixelFormat(d);
@@ -359,6 +446,7 @@ impl MetalRasterizer {
             dynamic: b.dynamic_cbv.len(),
             targets_untracked,
             views: state.views.max(1),
+            vertex,
         })
     }
 
@@ -451,11 +539,18 @@ impl MetalRasterizer {
         op: RenderOp<'_>,
         push: &[u8],
         index: Option<&IndexBinding>,
+        vertex: &VertexBindings,
     ) {
         if let Some(table) = planned.heap {
             self.bind_heap(enc, table, residency);
         }
         self.prepare(enc, planned.resources, push, planned.offsets, residency);
+        // After the resources: one bound at an index the vertex shader does not read may have it.
+        for (at, b) in self.vertex.iter().zip(vertex) {
+            if let Some(b) = b {
+                unsafe { enc.setVertexBuffer_offset_atIndex(Some(&b.buffer), b.offset, *at) };
+            }
+        }
         let primitive = self.primitive;
         match op {
             RenderOp::Clear { .. } => {}
@@ -542,12 +637,13 @@ impl MetalRasterizer {
         push: &[u8],
         offsets: &[u32],
         index: Option<&IndexBinding>,
+        vertex: &VertexBindings,
     ) -> Result<()> {
         if matches!(op, RenderOp::Clear { .. }) {
             return Err(Error::Value("a clear is not a draw of a render pass".into()));
         }
         let planned = self.plan(resources, op, push, offsets, index)?;
-        self.encode_draw(enc, residency, planned, op, push, index);
+        self.encode_draw(enc, residency, planned, op, push, index, vertex);
         Ok(())
     }
 
@@ -637,7 +733,7 @@ impl MetalRasterizer {
         }
         // The encoder's defaults are the whole target and a zero blend constant.
         if let Some(planned) = planned {
-            self.encode_draw(&enc, residency, planned, op, push, None);
+            self.encode_draw(&enc, residency, planned, op, push, None, &VertexBindings::default());
         }
         if let Some(f) = fence {
             enc.updateFence_afterStages(f, MTLRenderStages::Fragment);
@@ -781,6 +877,20 @@ pub(crate) struct IndexBinding {
     /// Placed in a heap (untracked by Metal).
     pub untracked: bool,
 }
+
+/// A vertex buffer of a render pass (`Op::SetVertexBuffer`): the pipeline that draws says at
+/// which index.
+#[derive(Clone)]
+pub(crate) struct VertexBinding {
+    pub buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// Bytes.
+    pub offset: usize,
+    /// Placed in a heap (untracked by Metal).
+    pub untracked: bool,
+}
+
+/// By slot.
+pub(crate) type VertexBindings = [Option<VertexBinding>; crate::raster_state::MAX_VERTEX_BUFFERS];
 
 /// A graphics operation: in a render pass, or in a render pass of its own (not the indexed draws).
 #[derive(Clone, Copy)]

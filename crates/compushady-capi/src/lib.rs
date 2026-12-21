@@ -3926,6 +3926,7 @@ struct RasterExtra<'a> {
     depth_bounds: bool,
     density_map: bool,
     conservative: bool,
+    vertex_buffers: &'a [CompushadyVertexBufferLayout],
 }
 
 /// Run `create` with the `cs::RasterizerDesc` of `x` (None: all zero) and `extra`.
@@ -3941,7 +3942,15 @@ unsafe fn with_raster_desc(x: Option<&CompushadyRasterizerDesc>, extra: RasterEx
         write: x.depth_write_disable == 0,
         bias: cs::DepthBias { constant: x.depth_bias_constant, slope: x.depth_bias_slope, clamp: x.depth_bias_clamp },
     };
+    let mut attributes = Vec::new();
+    for l in extra.vertex_buffers {
+        let list = unsafe { array_arg(l.attributes, l.attributes_count, "vertex attributes")? };
+        attributes.push(list.iter().map(|a| Ok(cs::VertexAttribute { location: a.location, format: attribute_format(a.format)?, offset: a.offset })).collect::<Result<Vec<_>, i32>>()?);
+    }
+    let vertex_buffers: Vec<_> =
+        extra.vertex_buffers.iter().zip(&attributes).map(|(l, attributes)| cs::VertexBufferLayout { stride: l.stride, per_instance: l.per_instance != 0, attributes }).collect();
     let desc = cs::RasterizerDesc {
+        vertex_buffers: &vertex_buffers,
         rtv_formats: &rtv_formats,
         dsv_format: if x.dsv_format == 0 { None } else { Some(cs::Format(x.dsv_format)) },
         blend: &blend,
@@ -4025,6 +4034,45 @@ pub struct CompushadyRasterizerDesc2 {
     pub conservative: u32,
     /// The padding after `conservative`: never read.
     pub reserved2: u32,
+    /// The vertex buffers the vertex shader's inputs read, by slot (none: it reads its vertices
+    /// itself), bound by `compushady_command_list_set_vertex_buffer`: the pipeline then draws in
+    /// render passes only (`compushady_device_has_vertex_buffers`).
+    pub vertex_buffers: *const CompushadyVertexBufferLayout,
+    pub vertex_buffers_count: u32,
+    /// The padding after `vertex_buffers_count`: never read.
+    pub reserved3: u32,
+}
+
+/// One input of a vertex shader: its location, read `offset` bytes into each vertex.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CompushadyVertexAttribute {
+    pub location: u32,
+    /// 0..3 float32 x1 to x4, 4 and 5 float16 x2 and x4, 6 and 7 snorm16 x2 and x4, 8 and 9
+    /// unorm16 x2 and x4, 10 snorm8x4, 11 unorm8x4, 12 uint8x4, 13..16 uint32 x1 to x4, 17..20
+    /// sint32 x1 to x4.
+    pub format: u32,
+    pub offset: u32,
+}
+
+/// A vertex buffer slot: bytes from one vertex (or, `per_instance`, instance) to the next, and
+/// the attributes read from it.
+#[repr(C)]
+pub struct CompushadyVertexBufferLayout {
+    pub attributes: *const CompushadyVertexAttribute,
+    pub attributes_count: u32,
+    pub stride: u32,
+    pub per_instance: u32,
+    pub reserved: u32,
+}
+
+fn attribute_format(v: u32) -> Result<cs::AttributeFormat, i32> {
+    use cs::AttributeFormat::*;
+    const FORMATS: [cs::AttributeFormat; 21] = [
+        Float32, Float32x2, Float32x3, Float32x4, Float16x2, Float16x4, Snorm16x2, Snorm16x4, Unorm16x2, Unorm16x4, Snorm8x4, Unorm8x4, Uint8x4, Uint32, Uint32x2, Uint32x3, Uint32x4, Sint32, Sint32x2,
+        Sint32x3, Sint32x4,
+    ];
+    FORMATS.get(v as usize).copied().ok_or_else(|| value_error(format!("invalid vertex attribute format {v} (0..20)")))
 }
 
 /// The `CompushadyRasterizerDesc` of `desc` (NULL: all zero), with what the struct adds to it.
@@ -4048,9 +4096,15 @@ unsafe fn raster_desc2<'a>(desc: *const CompushadyRasterizerDesc2) -> Result<(Op
     let depth_bounds = flag(std::mem::offset_of!(CompushadyRasterizerDesc2, depth_bounds));
     let density_map = flag(std::mem::offset_of!(CompushadyRasterizerDesc2, density_map));
     let conservative = flag(std::mem::offset_of!(CompushadyRasterizerDesc2, conservative));
+    let vertex_buffers = if size >= std::mem::offset_of!(CompushadyRasterizerDesc2, vertex_buffers_count) + std::mem::size_of::<u32>() {
+        let (list, count) = unsafe { ((&raw const (*desc).vertex_buffers).read_unaligned(), (&raw const (*desc).vertex_buffers_count).read_unaligned()) };
+        unsafe { array_arg(list, count, "vertex_buffers")? }
+    } else {
+        &[]
+    };
     let (inner, dynamic_cbv, count) = unsafe { (&(*desc).desc, (*desc).dynamic_cbv, (*desc).dynamic_cbv_count) };
     let dynamic_cbv = unsafe { dynamic_cbv_arg(dynamic_cbv, count)? };
-    Ok((Some(inner), RasterExtra { dynamic_cbv, samples, views, alpha_to_coverage, depth_clamp, depth_bounds, density_map, conservative }))
+    Ok((Some(inner), RasterExtra { dynamic_cbv, samples, views, alpha_to_coverage, depth_clamp, depth_bounds, density_map, conservative, vertex_buffers }))
 }
 
 /// `compushady_device_create_rasterizer2` with a size-prefixed `desc` (NULL: all zero), which
@@ -5908,6 +5962,23 @@ pub unsafe extern "C" fn compushady_command_list_set_index_buffer(list: *mut Com
     })
 }
 
+/// 1 when pipelines read vertex buffers (`CompushadyRasterizerDesc2.vertex_buffers`,
+/// `Capabilities::vertex_buffers`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_vertex_buffers(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().vertex_buffers) as u32
+}
+
+/// The buffer of vertex buffer slot `slot` for the following draws of the open pass: `buffer`
+/// from byte `offset` (a multiple of 4). A pass starts with none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_set_vertex_buffer(list: *mut CompushadyCommandList, slot: u32, buffer: *const CompushadyResource, offset: u64) -> i32 {
+    guard(|| {
+        let b = unsafe { obj(buffer)? };
+        unsafe { with_list(list, |l| l.set_vertex_buffer(slot, &b.0, offset).check()) }
+    })
+}
+
 /// Record an indexed draw in the open pass, from its index buffer. On D3D12 `SV_VertexID` does
 /// not include `base_vertex` (on Vulkan, Metal and WebGPU it does).
 #[unsafe(no_mangle)]
@@ -7758,6 +7829,16 @@ float4 ps() : SV_Target0 { return 1; }
             if !caps.depth_clamp {
                 assert_eq!(pipeline(full, &|d| d.depth_clamp = 1), COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
             }
+            // A stride of 6 is refused: the refusal shows the layouts were read.
+            assert_eq!(unsafe { compushady_device_has_vertex_buffers(&d) }, caps.vertex_buffers as u32);
+            let layout = CompushadyVertexBufferLayout { attributes: ptr::null(), attributes_count: 0, stride: 6, per_instance: 0, reserved: 0 };
+            let odd = |d: &mut CompushadyRasterizerDesc2| (d.vertex_buffers, d.vertex_buffers_count) = (&layout, 1);
+            assert_eq!(pipeline(full, &odd), COMPUSHADY_ERROR_VALUE, "{backend:?}: {}", last_error());
+            assert_eq!(pipeline(std::mem::offset_of!(CompushadyRasterizerDesc2, vertex_buffers), &odd), COMPUSHADY_OK, "{backend:?}: {}", last_error());
+            let attribute = CompushadyVertexAttribute { location: 0, format: 21, offset: 0 };
+            let unknown = CompushadyVertexBufferLayout { attributes: &attribute, attributes_count: 1, stride: 16, per_instance: 0, reserved: 0 };
+            assert_eq!(pipeline(full, &|d| (d.vertex_buffers, d.vertex_buffers_count) = (&unknown, 1)), COMPUSHADY_ERROR_VALUE, "{backend:?}");
+            assert!(last_error().contains("attribute format 21"), "{}", last_error());
         }
     }
 

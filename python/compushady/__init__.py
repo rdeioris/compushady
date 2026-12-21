@@ -76,6 +76,30 @@ LOAD, DONT_CARE = "load", "dont_care"
 # Index format codes for draws and GeometryDesc; INDEX_NONE (2) is only for GeometryDesc.
 # _native._INDEX_CODE maps them to the C API's own codes (0 U32, 1 U16, 2 none).
 INDEX_U16, INDEX_U32 = 0, 1
+# Vertex attribute formats (``VertexAttribute``).
+(
+    ATTRIBUTE_FLOAT32,
+    ATTRIBUTE_FLOAT32X2,
+    ATTRIBUTE_FLOAT32X3,
+    ATTRIBUTE_FLOAT32X4,
+    ATTRIBUTE_FLOAT16X2,
+    ATTRIBUTE_FLOAT16X4,
+    ATTRIBUTE_SNORM16X2,
+    ATTRIBUTE_SNORM16X4,
+    ATTRIBUTE_UNORM16X2,
+    ATTRIBUTE_UNORM16X4,
+    ATTRIBUTE_SNORM8X4,
+    ATTRIBUTE_UNORM8X4,
+    ATTRIBUTE_UINT8X4,
+    ATTRIBUTE_UINT32,
+    ATTRIBUTE_UINT32X2,
+    ATTRIBUTE_UINT32X3,
+    ATTRIBUTE_UINT32X4,
+    ATTRIBUTE_SINT32,
+    ATTRIBUTE_SINT32X2,
+    ATTRIBUTE_SINT32X3,
+    ATTRIBUTE_SINT32X4,
+) = range(21)
 # Shading rates (variable rate shading): how many pixels, wide x high, one pixel shader
 # invocation shades. ``device.shading_rate_limits.rates`` lists the ones a device has.
 (
@@ -1583,6 +1607,29 @@ class BlendState:
         self.write_mask = write_mask
 
 
+class VertexAttribute:
+    """One input of a vertex shader: its ``location``, the ``format`` (ATTRIBUTE_*) it has in the
+    buffer, and its ``offset`` in bytes into each vertex (or instance).
+
+    The location is ``@location(n)`` in WGSL and ``layout(location = n)`` in GLSL. HLSL inputs
+    count from 0 in their order, system values (``SV_VertexID``...) left out."""
+
+    def __init__(self, location, format, offset=0):
+        self.location = location
+        self.format = format
+        self.offset = offset
+
+
+class VertexBufferLayout:
+    """A vertex buffer slot of a ``Rasterizer``: ``stride`` bytes from one vertex to the next (or
+    one instance to the next, ``per_instance``), and its ``VertexAttribute`` list."""
+
+    def __init__(self, stride, attributes, per_instance=False):
+        self.stride = stride
+        self.attributes = attributes
+        self.per_instance = per_instance
+
+
 class DepthBias:
     def __init__(self, constant=0, slope=0.0, clamp=0.0):
         self.constant = constant
@@ -1747,8 +1794,10 @@ class Rasterizer(_NamedBind):
     (CULL_*; back faces by default, clockwise is front unless ``ccw``) and ``topology``
     (TOPOLOGY_*; triangle lists by default).
 
-    There is no vertex input: vertex shaders read their data from SRVs by ``SV_VertexID`` /
-    ``SV_InstanceID``.
+    Vertex shaders read their data from SRVs by ``SV_VertexID`` / ``SV_InstanceID``, or from
+    vertex buffers: ``vertex_buffers`` (one ``VertexBufferLayout`` per slot) with
+    ``rtv_formats`` / ``dsv_format``, the buffers bound in each render pass by
+    ``CommandList.set_vertex_buffer`` (``device.has_vertex_buffers``).
 
     With ``ms`` (a mesh shader, ``ms_6_5``) instead of ``vs``, and optionally ``amplification``
     (``as_6_5``), it is a mesh pipeline: draw it with ``dispatch_mesh``. Mesh pipelines need
@@ -1800,6 +1849,7 @@ class Rasterizer(_NamedBind):
         ds=b"",
         control_points=0,
         conservative=False,
+        vertex_buffers=None,
     ):
         """``samples``: samples per pixel of the targets the pipeline draws into; 0 (default)
         takes those of ``rtv``/``dsv``, or 1 for a pipeline of ``rtv_formats``/``dsv_format``. A
@@ -1844,6 +1894,8 @@ class Rasterizer(_NamedBind):
         cbv, srv, uav, samplers, self._names = _resolve_bindings([s for s in stages if s], bindings, cbv, srv, uav, samplers)
         self.device = device if device else get_current_device()
         if ms:
+            if vertex_buffers:
+                raise ValueError("a mesh pipeline takes no vertex buffers")
             if rtv_formats or dsv_format or blend or depth is not None or cull != CULL_BACK or topology != TOPOLOGY_TRIANGLE_LIST:
                 raise NotImplementedError("mesh pipelines take no raster state from Python")
             create = functools.partial(self.device.create_mesh_rasterizer, amplification or None, ms, ps)
@@ -1865,6 +1917,7 @@ class Rasterizer(_NamedBind):
                 hs=hs or None,
                 ds=ds or None,
                 control_points=control_points,
+                vertex_buffers=[(v.stride, v.per_instance, [(a.location, a.format, a.offset) for a in v.attributes]) for v in vertex_buffers or []],
             )
         self.handle = create(
             rtv=[resource.handle for resource in rtv],
@@ -2843,6 +2896,12 @@ class CommandList:
         the targets, and its contents are read as the pass is recorded (``end_render``): they
         are there by then. NotImplementedError without ``device.has_density_map``."""
         self.handle.set_density_map(map.handle)
+
+    def set_vertex_buffer(self, slot, buffer, offset=0):
+        """The buffer of slot ``slot`` (of the pipelines' ``vertex_buffers``) for the following
+        draws of the open pass, from byte ``offset`` (a multiple of 4). A pass starts with
+        none."""
+        self.handle.set_vertex_buffer(slot, buffer.handle, offset)
 
     def set_index_buffer(self, buffer, offset=0, format=INDEX_U32):
         """Index buffer of the open pass, from byte ``offset`` (INDEX_U16 or INDEX_U32)."""

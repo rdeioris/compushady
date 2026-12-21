@@ -56,7 +56,7 @@ Browsers cannot block, so:
 - `new Rasterizer(vs, ps, { rtv: [color], dsv: depth, cbv: [...] })` draws triangle lists
   (`draw(numVertices)`, `clear(color)`) with a vertex and a fragment shader, e.g. two entry
   points of one WGSL source (`wgsl.compile(source, 'vs')`, `wgsl.compile(source, 'ps')`). Vertex
-  shaders read `@builtin(vertex_index)` and SRVs, or vertex buffers (Python has none: see
+  shaders read `@builtin(vertex_index)` and SRVs, or vertex buffers (see
   below). Back faces are culled (clockwise
   front unless `ccw: true`), clip space is y-up and `dsv` is a `D32_FLOAT` texture with a
   less-than depth test. See `examples/pyramid.html`.

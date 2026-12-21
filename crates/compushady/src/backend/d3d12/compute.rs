@@ -14,6 +14,7 @@ use super::raytracing::D3d12AccelerationStructure;
 use super::resource::D3d12Resource;
 use super::{Logical, hr, set_name};
 use crate::backend::{ComputeDescImpl, ComputeImpl, QueueIndex, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl, ResourceImpl, SamplerImpl};
+use crate::raster_state::MAX_VERTEX_BUFFERS;
 use crate::stamps::{QUEUES, Stamp, Stamps};
 use crate::types::*;
 use crate::{BlendFactor, BlendOp, BlendState, CompareOp, CullMode, Error, IndexFormat, Result, Topology};
@@ -75,6 +76,90 @@ fn dxil_bindings(code: &[u8]) -> Vec<(BindingClass, u32, u32, Declared)> {
         return out;
     }
     out
+}
+
+/// The vertex inputs a DXIL container declares, from its input signature (the ISG1 part):
+/// `(semantic, semantic index, location)`, system values left out. The location is the one the
+/// SPIR-V of the same shader has. naga names an input `LOC<location>` and SPIRV-Cross
+/// `TEXCOORD<location>`; the inputs of other HLSL count from 0 in their order, as in DXC's SPIR-V.
+/// `None`: no readable signature.
+fn vertex_inputs(code: &[u8]) -> Option<Vec<(String, u32, u32)>> {
+    let u32_at = |o: usize| Some(u32::from_le_bytes(code.get(o..o.checked_add(4)?)?.try_into().unwrap()));
+    if code.get(0..4)? != b"DXBC" {
+        return None;
+    }
+    let part = (0..u32_at(28)? as usize).find_map(|i| u32_at(32 + i * 4).map(|o| o as usize).filter(|o| code.get(*o..*o + 4) == Some(b"ISG1")))?;
+    let data = part + 8;
+    let (count, first) = (u32_at(data)? as usize, u32_at(data + 4)? as usize);
+    // Per element: stream, name (an offset), semantic index, system value, type, register, masks.
+    let mut inputs = Vec::new();
+    for i in 0..count {
+        let e = data + first + i * 32;
+        let name = code.get(data + u32_at(e + 4)? as usize..)?;
+        let name = String::from_utf8(name[..name.iter().position(|b| *b == 0)?].to_vec()).ok()?;
+        if u32_at(e + 12)? == 0 {
+            inputs.push((u32_at(e + 20)?, name, u32_at(e + 8)?));
+        }
+    }
+    inputs.sort_by_key(|i| i.0);
+    let indexed = ["LOC", "TEXCOORD"].iter().any(|n| inputs.iter().all(|i| i.1 == *n));
+    Some(inputs.into_iter().enumerate().map(|(i, (_, name, index))| (name, index, if indexed { index } else { i as u32 })).collect())
+}
+
+fn attribute_format(f: crate::AttributeFormat) -> DXGI_FORMAT {
+    use crate::AttributeFormat as F;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    match f {
+        F::Float32 => DXGI_FORMAT_R32_FLOAT,
+        F::Float32x2 => DXGI_FORMAT_R32G32_FLOAT,
+        F::Float32x3 => DXGI_FORMAT_R32G32B32_FLOAT,
+        F::Float32x4 => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        F::Float16x2 => DXGI_FORMAT_R16G16_FLOAT,
+        F::Float16x4 => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        F::Snorm16x2 => DXGI_FORMAT_R16G16_SNORM,
+        F::Snorm16x4 => DXGI_FORMAT_R16G16B16A16_SNORM,
+        F::Unorm16x2 => DXGI_FORMAT_R16G16_UNORM,
+        F::Unorm16x4 => DXGI_FORMAT_R16G16B16A16_UNORM,
+        F::Snorm8x4 => DXGI_FORMAT_R8G8B8A8_SNORM,
+        F::Unorm8x4 => DXGI_FORMAT_R8G8B8A8_UNORM,
+        F::Uint8x4 => DXGI_FORMAT_R8G8B8A8_UINT,
+        F::Uint32 => DXGI_FORMAT_R32_UINT,
+        F::Uint32x2 => DXGI_FORMAT_R32G32_UINT,
+        F::Uint32x3 => DXGI_FORMAT_R32G32B32_UINT,
+        F::Uint32x4 => DXGI_FORMAT_R32G32B32A32_UINT,
+        F::Sint32 => DXGI_FORMAT_R32_SINT,
+        F::Sint32x2 => DXGI_FORMAT_R32G32_SINT,
+        F::Sint32x3 => DXGI_FORMAT_R32G32B32_SINT,
+        F::Sint32x4 => DXGI_FORMAT_R32G32B32A32_SINT,
+    }
+}
+
+/// The input layout of `slots` for the vertex shader `vs`, with the names its elements point at.
+fn input_layout(slots: &[crate::render_pass::VertexSlot], vs: &ShaderBlob) -> Result<(Vec<D3D12_INPUT_ELEMENT_DESC>, Vec<std::ffi::CString>)> {
+    let (mut elements, mut names) = (Vec::new(), Vec::new());
+    if slots.is_empty() {
+        return Ok((elements, names));
+    }
+    let inputs = vertex_inputs(&vs.code).ok_or_else(|| Error::Value("the vertex shader has no input signature to match its vertex buffers with".into()))?;
+    for (name, index, location) in inputs {
+        let found = slots.iter().enumerate().find_map(|(slot, s)| s.attributes.iter().find(|a| a.location == location).map(|a| (slot, s, a)));
+        let Some((slot, s, a)) = found else {
+            return Err(Error::Value(format!("the vertex shader reads location {location} ({name}{index}), which no vertex buffer has")));
+        };
+        let name = std::ffi::CString::new(name).map_err(|_| Error::Value("invalid semantic name".into()))?;
+        elements.push(D3D12_INPUT_ELEMENT_DESC {
+            // The heap storage of `name`, which stays put when it moves into `names`.
+            SemanticName: windows::core::PCSTR(name.as_ptr() as *const u8),
+            SemanticIndex: index,
+            Format: attribute_format(a.format),
+            InputSlot: slot as u32,
+            AlignedByteOffset: a.offset,
+            InputSlotClass: if s.per_instance { D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA } else { D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA },
+            InstanceDataStepRate: s.per_instance as u32,
+        });
+        names.push(name);
+    }
+    Ok((elements, names))
 }
 
 pub struct D3d12Sampler {
@@ -346,6 +431,24 @@ pub(crate) struct Bound {
     tables: [Option<[u64; 2]>; 2],
     /// The primitive topology set (0, `D3D_PRIMITIVE_TOPOLOGY_UNDEFINED`: none yet).
     topology: i32,
+    /// The vertex buffers of the pass by slot: address and bytes. A view of one has the stride
+    /// of the pipeline that reads it, so the draws set the views.
+    vertex: [(u64, u32); MAX_VERTEX_BUFFERS],
+    /// How many views are set, with which strides (`None`: set them again).
+    strides: Option<(usize, [u32; MAX_VERTEX_BUFFERS])>,
+}
+
+impl Bound {
+    pub(crate) fn set_vertex_buffer(&mut self, slot: u32, address: u64, bytes: u32) {
+        self.vertex[slot as usize] = (address, bytes);
+        self.strides = None;
+    }
+
+    /// A pass starts and ends with no vertex buffers.
+    pub(crate) fn clear_vertex_buffers(&mut self) {
+        self.vertex = Default::default();
+        self.strides = None;
+    }
 }
 
 enum Pipeline {
@@ -439,6 +542,8 @@ struct Graphics {
     height: u32,
     /// What `IASetPrimitiveTopology` sets before each draw.
     topology: D3D_PRIMITIVE_TOPOLOGY,
+    /// The vertex buffer slots: how many, and the stride of each.
+    strides: (usize, [u32; MAX_VERTEX_BUFFERS]),
 }
 
 /// The D3D12 blend factor of `f` in the colour equation, or in the alpha equation (`alpha`),
@@ -906,6 +1011,7 @@ impl D3d12Compute {
             width,
             height,
             topology: ia_topology,
+            strides: (state.vertex.len(), std::array::from_fn(|i| state.vertex.get(i).map_or(0, |s| s.stride))),
         };
         // Baked targets: the view's first mip over all of its slices (a whole array texture is
         // cleared on every slice), in the view's format.
@@ -991,6 +1097,7 @@ impl D3d12Compute {
         // signature: everything the state structs above were made from.
         let state_name = format!("{state:?} {:?} {} {}", rtv_formats.iter().map(|f| f.0).collect::<Vec<_>>(), dsv_format.0, topology_type.0);
         let library_logical = logical.clone();
+        let vertex = &state.vertex;
         Self::build(logical.clone(), &shaders, &visibility, &desc.bindings, Some(graphics), move |d, root_signature, root_bytes| {
             let bytecode = |b: &ShaderBlob| D3D12_SHADER_BYTECODE { pShaderBytecode: b.code.as_ptr() as *const _, BytecodeLength: b.code.len() };
             let tessellation = match stages {
@@ -1031,6 +1138,9 @@ impl D3d12Compute {
                     return pipeline.map(Pipeline::State).map_err(|e| Error::Value(format!("Unable to create Mesh Pipeline State: {e}")));
                 }
             };
+            // The names live as long as the elements that point at them.
+            let (elements, _names) = input_layout(vertex, vs)?;
+            let input_layout = D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: if elements.is_empty() { std::ptr::null() } else { elements.as_ptr() }, NumElements: elements.len() as u32 };
             if views > 1 || depth_bounds {
                 // View instancing exists only in pipeline state streams: view `i` goes to slice
                 // `i` of the targets, through the one viewport.
@@ -1039,6 +1149,7 @@ impl D3d12Compute {
                 let mut stream = PipelineStream::default();
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &root_signature.as_raw());
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &bytecode(vs));
+                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, &input_layout);
                 if let Some((hull, domain)) = tessellation {
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, &bytecode(hull));
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, &bytecode(domain));
@@ -1075,6 +1186,7 @@ impl D3d12Compute {
                 HS: tessellation.map(|(hull, _)| bytecode(hull)).unwrap_or_default(),
                 DS: tessellation.map(|(_, domain)| bytecode(domain)).unwrap_or_default(),
                 PS: bytecode(ps),
+                InputLayout: input_layout,
                 BlendState: blend,
                 SampleMask: u32::MAX,
                 RasterizerState: rasterizer,
@@ -1385,6 +1497,14 @@ impl D3d12Compute {
                 "root signature too large: {dwords} DWORDs (at most {MAX_ROOT_DWORDS}; tables cost 1, push constants 1 per 4 bytes per stage that reads them, dynamic constant buffers 2 each)"
             )));
         }
+        let heap_flags = if global_heaps.is_some() {
+            D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+        } else if desc.bindless > 0 {
+            D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        } else {
+            D3D12_ROOT_SIGNATURE_FLAG_NONE
+        };
+        let input_flags = if graphics.as_ref().is_some_and(|g| g.strides.0 > 0) { D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT } else { D3D12_ROOT_SIGNATURE_FLAG_NONE };
         let root_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1393,13 +1513,7 @@ impl D3d12Compute {
                     pParameters: params.as_ptr(),
                     NumStaticSamplers: 0,
                     pStaticSamplers: std::ptr::null(),
-                    Flags: if global_heaps.is_some() {
-                        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
-                    } else if desc.bindless > 0 {
-                        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    } else {
-                        D3D12_ROOT_SIGNATURE_FLAG_NONE
-                    },
+                    Flags: heap_flags | input_flags,
                 },
             },
         };
@@ -1835,6 +1949,13 @@ impl D3d12Compute {
                 if bound.topology != g.topology.0 {
                     list.IASetPrimitiveTopology(g.topology);
                     bound.topology = g.topology.0;
+                }
+                let (slots, strides) = g.strides;
+                if slots > 0 && bound.strides != Some(g.strides) {
+                    let views: [D3D12_VERTEX_BUFFER_VIEW; MAX_VERTEX_BUFFERS] =
+                        std::array::from_fn(|i| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: bound.vertex[i].0, SizeInBytes: bound.vertex[i].1, StrideInBytes: strides[i] });
+                    list.IASetVertexBuffers(0, Some(&views[..slots]));
+                    bound.strides = Some(g.strides);
                 }
             } else {
                 if new_root {

@@ -1499,7 +1499,7 @@ impl DeviceImpl for D3d12Device {
             shared_memory: l.is_some(),
             shared_fences: l.is_some(),
             draw_indirect_count: self.draw_indirect_count(),
-            vertex_buffers: false,
+            vertex_buffers: true,
             shading_rate: l.as_ref().is_some_and(|l| l.shading_rates.is_some()),
             shading_rate_image: l.as_ref().is_some_and(|l| l.shading_rates.is_some_and(|s| s.image)),
             max_views: if l.as_ref().is_some_and(|l| l.view_instancing) { D3D12_MAX_VIEW_INSTANCE_COUNT } else { 0 },
