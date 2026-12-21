@@ -21,6 +21,9 @@ Fourth alpha of the Rust rewrite.
 * **HDR swapchains**, frame pacing, and drawing straight into swapchain images.
 * **Debugging**: timestamps, labels and lost-device reports.
 
-`pip install compushady==1.0.0a4`. The wheels are attached below: Windows x64, Linux x86_64, Linux aarch64 and macOS universal2, for Python 3.6+.
+## Install
+
+* **Python**: `pip install compushady==1.0.0a4`. The wheels are attached below: Windows x64, Linux x86_64 and macOS universal2, for Python 3.6+. There is no Linux aarch64 wheel yet: on a Raspberry Pi stay on 1.0.0a3 for now.
+* **Browsers**: `npm install compushady@alpha`, the first release [on npm](https://www.npmjs.com/package/compushady).
 
 **Full changelog:** https://github.com/rdeioris/compushady/compare/v1.0.0a3...v1.0.0a4
