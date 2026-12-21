@@ -185,6 +185,19 @@ class RayTracingTests(unittest.TestCase):
             self.assertEqual(read_words(dims), [13, 7, 2, 0xFFFFFFFF], form)
 
     def test_hit_groups_miss_and_callables(self):
+        self._hit_groups_miss_and_callables(LIBRARY)
+
+    def test_hit_objects(self):
+        self.assertIsInstance(compushady.get_current_device().has_hit_objects, bool)
+        trace = "TraceRay(scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, payload);"
+        self.assertIn(trace, LIBRARY)
+        self._hit_groups_miss_and_callables(LIBRARY.replace(
+            trace,
+            "dx::HitObject hit = dx::HitObject::" + trace
+            + "dx::MaybeReorderThread(hit); dx::HitObject::Invoke(hit, payload); if (hit.IsMiss() != (i == 2)) payload.value = -5;",
+        ))
+
+    def _hit_groups_miss_and_callables(self, library):
         triangle = gpu_buffer(struct.pack("9f", 0, 0, 0, 1, 0, 0, 0, 0, 1))
         try:
             blas = BLAS(triangle)
@@ -194,6 +207,7 @@ class RayTracingTests(unittest.TestCase):
         tlas = TLAS([TLASInstance(blas, id=3), TLASInstance(blas, far, id=4, hit_group=1)])
         out = Buffer(12, stride=4)
         raytracer = self._raytracer(
+            library=library,
             srv=[tlas],
             uav=[out],
             raygen="raygen",

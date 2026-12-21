@@ -423,6 +423,9 @@ pub(crate) struct Logical {
     pub opacity_micromap: bool,
     /// Shader Model 6.9 and a device that reorders (`Capabilities::shader_execution_reordering`).
     pub shader_execution_reordering: bool,
+    /// Shader Model 6.9 with its `dx::HitObject` (`Capabilities::hit_objects`; off with
+    /// `COMPUSHADY_NO_HIT_OBJECTS=1`, tests).
+    pub hit_objects: bool,
     /// Whether the runtime takes the flags that let pre-Shader Model 6.9 ray queries honour
     /// micromaps, for pipeline states and for state objects (`with_ray_query_omm_flag`):
     /// 0 untried, 1 yes, 2 no.
@@ -1350,9 +1353,10 @@ impl D3d12Device {
                 max_1d_dispatch_mesh_size: u32,
             }
             let mut options22 = Options22::default();
-            let shader_execution_reordering = raytracing
-                && sm69
-                && options5.RaytracingTier.0 >= 12
+            // Tier 1.2 has hit objects whether they reorder or not.
+            let sm69_reorder = raytracing && sm69 && options5.RaytracingTier.0 >= 12;
+            let hit_objects = sm69_reorder && !crate::shaders::hit_object::turned_off();
+            let shader_execution_reordering = sm69_reorder
                 && device.CheckFeatureSupport(D3D12_FEATURE(65), &mut options22 as *mut _ as *mut _, std::mem::size_of_val(&options22) as u32).is_ok()
                 && options22.shader_execution_reordering_actually_reorders.as_bool();
             let mut options13 = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();
@@ -1413,6 +1417,7 @@ impl D3d12Device {
                 raytracing,
                 opacity_micromap,
                 shader_execution_reordering,
+                hit_objects,
                 ray_query_omm_flags: Default::default(),
                 bindless: sm66 && options.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0,
                 binding_tier: options.ResourceBindingTier.0,
@@ -1476,6 +1481,7 @@ impl DeviceImpl for D3d12Device {
             cluster_acceleration: false,
             // Shader Model 6.9: the Agility SDK (`COMPUSHADY_D3D12_SDK`, see agility.rs).
             shader_execution_reordering: l.as_ref().is_some_and(|l| l.shader_execution_reordering),
+            hit_objects: l.as_ref().is_some_and(|l| l.hit_objects),
             rasterizer: true,
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh_shader),
             // Every D3D12 device blends with a second pixel shader output (on target 0).

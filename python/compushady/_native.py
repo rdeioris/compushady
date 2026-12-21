@@ -1162,6 +1162,7 @@ _sig("compushady_device_has_int64_atomics", [_vp], _u32)
 _sig("compushady_device_has_int64_atomics_shared", [_vp], _u32)
 _sig("compushady_device_has_int64_atomics_min_max", [_vp], _u32)
 _sig("compushady_device_has_shader_execution_reordering", [_vp], _u32)
+_sig("compushady_device_has_hit_objects", [_vp], _u32)
 _sig("compushady_command_list_set_label", [_vp, _cstr])
 _sig("compushady_command_list_push_group", [_vp, _cstr])
 _sig("compushady_command_list_pop_group", [_vp])
@@ -2265,6 +2266,15 @@ class Device(_Handle):
         the Agility SDK, ``COMPUSHADY_D3D12_SDK``). Every device compiles the call; elsewhere it
         does nothing."""
         return bool(_lib.compushady_device_has_shader_execution_reordering(self))
+
+    @property
+    def has_hit_objects(self):
+        """``dx::HitObject`` in ray tracing libraries uses the device's own hit objects
+        (``Capabilities::hit_objects``: Vulkan with VK_EXT_ray_tracing_invocation_reorder or its
+        NV twin; D3D12 with Shader Model 6.9 through the Agility SDK, ``COMPUSHADY_D3D12_SDK``).
+        ``dx::MaybeReorderThread(hit)`` regroups threads where ``has_shader_execution_reordering``
+        is True too. Every device compiles it; elsewhere ``dx::HitObject::Invoke`` traces the ray."""
+        return bool(_lib.compushady_device_has_hit_objects(self))
 
     @property
     def has_dynamic_constant_buffers(self):

@@ -116,6 +116,13 @@ pub struct Capabilities {
     /// twin; on D3D12 Shader Model 6.9, through the Agility SDK: `COMPUSHADY_D3D12_SDK`). Every
     /// backend compiles the call; without this it does nothing.
     pub shader_execution_reordering: bool,
+    /// Ray tracing libraries' `dx::HitObject` uses the device's own hit objects: Vulkan with
+    /// VK_EXT_ray_tracing_invocation_reorder or its NV twin, D3D12 with Shader Model 6.9 (the
+    /// Agility SDK). `dx::MaybeReorderThread(hit)` regroups threads where
+    /// `shader_execution_reordering` is true too. Without this the library still runs, and
+    /// `dx::HitObject::Invoke` traces the ray; on Vulkan and D3D12 a library that queries its hit
+    /// objects then takes no any hit or intersection shaders (`Error::Unsupported`).
+    pub hit_objects: bool,
     /// Graphics pipelines ([`Rasterizer`](crate::Rasterizer)).
     pub rasterizer: bool,
     /// Mesh pipelines ([`Device::create_mesh_rasterizer`](crate::Device::create_mesh_rasterizer)):

@@ -721,10 +721,13 @@ pub(crate) struct Logical {
     pub name: String,
     /// An NVIDIA device: shaders get `compute::patch_object_ray_direction`.
     pub nvidia: bool,
-    /// What shaders' `OpReorderThreadWithHintEXT` becomes (`shaders::reorder::patch`).
+    /// What shaders' SPV_EXT_shader_invocation_reorder becomes (`shaders::reorder::patch`).
     pub(crate) reorder: crate::shaders::reorder::Reorder,
     /// The device really reorders (its reordering hint is not NONE).
     pub(crate) reorders: bool,
+    /// `dx::HitObject` uses the device's hit objects (`reorder` is not None; off with
+    /// `COMPUSHADY_NO_HIT_OBJECTS=1`, tests).
+    pub(crate) hit_objects: bool,
     /// Without dynamic rendering: render passes (they live as long as the device) and
     /// framebuffers (until one of their views is destroyed, see `forget_view`).
     pub(crate) render_passes: Mutex<HashMap<render_pass::RenderPassKey, vk::RenderPass>>,
@@ -1456,7 +1459,8 @@ impl VulkanDevice {
                 extensions.push(ash::khr::ray_tracing_pipeline::NAME);
             }
             // Shader Execution Reordering (`dx::MaybeReorderThread` in ray generation shaders):
-            // the EXT extension, else NVIDIA's original (shaders::reorder rewrites the hint).
+            // the EXT extension, else NVIDIA's original (shaders::reorder translates to it),
+            // which `COMPUSHADY_VULKAN_NV_REORDER=1` prefers (tests: NVIDIA drivers have both).
             let reorder_feature = |name: &CStr, s_type: i32| {
                 rt_pipeline && has(name) && {
                     // The EXT feature struct is the NV one under another sType (ash 0.38 predates it).
@@ -1466,8 +1470,10 @@ impl VulkanDevice {
                     r.ray_tracing_invocation_reorder != 0
                 }
             };
-            let reorder_ext = reorder_feature(REORDER_EXT_NAME, REORDER_EXT_FEATURES);
-            let reorder_nv = !reorder_ext && reorder_feature(ash::nv::ray_tracing_invocation_reorder::NAME, vk::StructureType::PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV.as_raw());
+            let has_reorder_nv = || reorder_feature(ash::nv::ray_tracing_invocation_reorder::NAME, vk::StructureType::PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV.as_raw());
+            let nv_first = std::env::var("COMPUSHADY_VULKAN_NV_REORDER").is_ok_and(|v| v == "1") && has_reorder_nv();
+            let reorder_ext = !nv_first && reorder_feature(REORDER_EXT_NAME, REORDER_EXT_FEATURES);
+            let reorder_nv = nv_first || (!reorder_ext && has_reorder_nv());
             if reorder_ext {
                 extensions.push(REORDER_EXT_NAME);
             }
@@ -2197,6 +2203,7 @@ impl VulkanDevice {
                     crate::shaders::reorder::Reorder::None
                 },
                 reorders,
+                hit_objects: (chosen.reorder_ext || chosen.reorder_nv) && !crate::shaders::hit_object::turned_off(),
                 render_passes: Mutex::new(HashMap::new()),
                 framebuffers: Mutex::new(HashMap::new()),
                 debug_utils,
@@ -3315,6 +3322,7 @@ impl DeviceImpl for VulkanDevice {
             opacity_micromap: l.as_ref().is_some_and(|l| l.micromap.is_some()),
             cluster_acceleration: l.as_ref().is_some_and(|l| l.clusters.is_some()),
             shader_execution_reordering: l.as_ref().is_some_and(|l| l.reorders),
+            hit_objects: l.as_ref().is_some_and(|l| l.hit_objects),
             rasterizer: true,
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh.is_some()),
             // Every supported feature is enabled at device creation, dualSrcBlend included.

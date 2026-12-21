@@ -734,6 +734,13 @@ pub unsafe extern "C" fn compushady_device_has_shader_execution_reordering(devic
     unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().shader_execution_reordering) as u32
 }
 
+/// 1 when `dx::HitObject` in ray tracing libraries uses the device's own hit objects
+/// (`Capabilities::hit_objects`); every device with ray tracing pipelines compiles it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_hit_objects(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().hit_objects) as u32
+}
+
 /// Create a buffer. `format` 0 = untyped; `heap` may be NULL.
 /// Dynamic constant buffers (`dynamic_cbv` of the create functions, `Capabilities::dynamic_constant_buffers`).
 #[unsafe(no_mangle)]

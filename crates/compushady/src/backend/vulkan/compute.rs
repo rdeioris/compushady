@@ -1239,7 +1239,7 @@ impl VulkanCompute {
             }
         }
         for (words, _, _) in sources.iter_mut() {
-            if let Some(patched) = crate::shaders::reorder::patch(words, logical.reorder) {
+            if let Some(patched) = crate::shaders::reorder::patch(words, logical.reorder, logical.hit_objects)? {
                 *words = patched;
             }
         }

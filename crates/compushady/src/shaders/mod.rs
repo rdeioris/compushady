@@ -62,6 +62,8 @@ pub(crate) mod msl_view_index;
 pub mod spirv_cross_compile;
 /// Shader Execution Reordering's hint (`dx::MaybeReorderThread`) on every backend.
 pub(crate) mod reorder;
+/// Shader Execution Reordering's hit objects (`dx::HitObject`) on every backend.
+pub(crate) mod hit_object;
 #[cfg(all(feature = "dxc", feature = "spirv-cross"))]
 pub(crate) mod rt_emulation;
 
@@ -309,18 +311,26 @@ pub trait ShaderSource {
     fn hlsl_spirv(&self) -> Option<Result<Arc<ShaderBlob>>> {
         None
     }
-    /// An HLSL ray tracing library whose source calls `dx::MaybeReorderThread` with a target
-    /// below lib_6_9: its DXIL compiled as lib_6_9, where the call reaches the driver instead of
-    /// doing nothing (D3D12 devices with `shader_execution_reordering`).
+    /// An HLSL ray tracing library whose source calls `dx::MaybeReorderThread` or uses
+    /// `dx::HitObject` with a target below lib_6_9: its DXIL compiled as lib_6_9, where they
+    /// reach the driver (D3D12 devices with `shader_execution_reordering`, `hit_objects`).
     #[doc(hidden)]
     fn reorder_dxil(&self) -> Option<Result<Arc<ShaderBlob>>> {
         None
+    }
+    /// An HLSL source that uses `dx::HitObject`.
+    #[doc(hidden)]
+    fn uses_hit_objects(&self) -> bool {
+        false
     }
 }
 
 impl ShaderSource for Shader {
     fn blob_for(&self, target: ShaderBinaryType) -> Result<Arc<ShaderBlob>> {
         self.compile(target)
+    }
+    fn uses_hit_objects(&self) -> bool {
+        matches!(&*self.source, Source::Hlsl { source, .. } if hit_object::uses_hit_objects(source))
     }
     fn reorder_dxil(&self) -> Option<Result<Arc<ShaderBlob>>> {
         self.reorder

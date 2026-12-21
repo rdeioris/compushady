@@ -327,6 +327,7 @@ cbuffer cs_rt_dispatch : register(b1023) { uint3 cs_rt_dimensions; uint cs_rt_pa
 // never changes a result, so here (one compute shader) it does nothing.
 namespace dx { static void cs_rt_MaybeReorderThread(uint hint, uint bits) {} }
 #define MaybeReorderThread cs_rt_MaybeReorderThread
+#define HitObject cs_rt_HitObject
 
 struct cs_rt_State
 {
@@ -357,6 +358,8 @@ static float cs_rt_report_t;
 static uint cs_rt_report_kind;
 static bool cs_rt_end;
 static uint cs_rt_committed_kind;
+// How many rays were traced: the procedural attributes kept are the last one's.
+static uint cs_rt_traced;
 
 struct cs_rt_TriangleAttributes { float2 barycentrics; };
 
@@ -389,10 +392,13 @@ struct cs_rt_TriangleAttributes { float2 barycentrics; };
 #define CallShader(i, p) cs_rt_CallShader(i, p)
 #define ReportHit(t, k, a) cs_rt_ReportHit(t, k, a)
 
+// Finds the ray's hit, running the any hit and intersection shaders: true with the hit in cs_rt
+// and its hit group, false (a miss) with cs_rt.t at TMax.
 template<typename P>
-void cs_rt_TraceRay(RaytracingAccelerationStructure scene, uint flags, uint mask, uint hit_offset, uint geometry_stride, uint miss_index, RayDesc ray, inout P payload)
+bool cs_rt_traverse(RaytracingAccelerationStructure scene, uint flags, uint mask, uint hit_offset, uint geometry_stride, RayDesc ray, inout P payload, out uint group)
 {
-    cs_rt_State saved = cs_rt;
+    group = 0;
+    ++cs_rt_traced;
     cs_rt.world_origin = ray.Origin;
     cs_rt.world_direction = ray.Direction;
     cs_rt.tmin = ray.TMin;
@@ -447,32 +453,112 @@ void cs_rt_TraceRay(RaytracingAccelerationStructure scene, uint flags, uint mask
     if (q.CommittedStatus() == COMMITTED_NOTHING)
     {
         cs_rt.t = ray.TMax;
-        cs_rt_miss(miss_index, payload);
+        return false;
     }
-    else if ((flags & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) == 0)
+    uint user = q.CommittedInstanceID();
+    cs_rt.t = q.CommittedRayT();
+    cs_rt.instance_index = q.CommittedInstanceIndex();
+    cs_rt.instance_id = user & 0xFFFFFFu;
+    cs_rt.geometry_index = q.CommittedGeometryIndex();
+    cs_rt.primitive_index = q.CommittedPrimitiveIndex();
+    cs_rt.object_origin = q.CommittedObjectRayOrigin();
+    cs_rt.object_direction = q.CommittedObjectRayDirection();
+    cs_rt.object_to_world = q.CommittedObjectToWorld3x4();
+    cs_rt.world_to_object = q.CommittedWorldToObject3x4();
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
-        uint user = q.CommittedInstanceID();
-        cs_rt.t = q.CommittedRayT();
-        cs_rt.instance_index = q.CommittedInstanceIndex();
-        cs_rt.instance_id = user & 0xFFFFFFu;
-        cs_rt.geometry_index = q.CommittedGeometryIndex();
-        cs_rt.primitive_index = q.CommittedPrimitiveIndex();
-        cs_rt.object_origin = q.CommittedObjectRayOrigin();
-        cs_rt.object_direction = q.CommittedObjectRayDirection();
-        cs_rt.object_to_world = q.CommittedObjectToWorld3x4();
-        cs_rt.world_to_object = q.CommittedWorldToObject3x4();
-        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-        {
-            cs_rt.barycentrics = q.CommittedTriangleBarycentrics();
-            cs_rt.hit_kind = q.CommittedTriangleFrontFace() ? HIT_KIND_TRIANGLE_FRONT_FACE : HIT_KIND_TRIANGLE_BACK_FACE;
-        }
-        else
-        {
-            cs_rt.hit_kind = cs_rt_committed_kind;
-        }
-        cs_rt_closest_hit(hit_offset + (user >> 24) + geometry_stride * cs_rt.geometry_index, payload);
+        cs_rt.barycentrics = q.CommittedTriangleBarycentrics();
+        cs_rt.hit_kind = q.CommittedTriangleFrontFace() ? HIT_KIND_TRIANGLE_FRONT_FACE : HIT_KIND_TRIANGLE_BACK_FACE;
     }
+    else
+    {
+        cs_rt.hit_kind = cs_rt_committed_kind;
+    }
+    group = hit_offset + (user >> 24) + geometry_stride * cs_rt.geometry_index;
+    return true;
+}
+
+template<typename P>
+void cs_rt_shade(bool hit, uint flags, uint group, uint miss_index, inout P payload)
+{
+    if (!hit)
+        cs_rt_miss(miss_index, payload);
+    else if ((flags & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) == 0)
+        cs_rt_closest_hit(group, payload);
+}
+
+template<typename P>
+void cs_rt_TraceRay(RaytracingAccelerationStructure scene, uint flags, uint mask, uint hit_offset, uint geometry_stride, uint miss_index, RayDesc ray, inout P payload)
+{
+    cs_rt_State saved = cs_rt;
+    uint group;
+    bool hit = cs_rt_traverse(scene, flags, mask, hit_offset, geometry_stride, ray, payload, group);
+    cs_rt_shade(hit, flags, group, miss_index, payload);
     cs_rt = saved;
+}
+
+// Shader Execution Reordering's hit objects: the hit is kept until Invoke runs its shader.
+namespace dx {
+struct cs_rt_HitObject
+{
+    RaytracingAccelerationStructure scene;
+    RayDesc ray;
+    uint flags, mask, offset, stride, miss, group, traced;
+    bool hit, procedural;
+    cs_rt_State state;
+
+    // TraceRay is a macro here.
+    template<typename P>
+    static cs_rt_HitObject cs_rt_TraceRay(RaytracingAccelerationStructure scene, uint flags, uint mask, uint hit_offset, uint geometry_stride, uint miss_index, RayDesc ray, inout P payload)
+    {
+        cs_rt_HitObject h;
+        h.scene = scene;
+        h.ray = ray;
+        h.flags = flags;
+        h.mask = mask;
+        h.offset = hit_offset;
+        h.stride = geometry_stride;
+        h.miss = miss_index;
+        cs_rt_State saved = cs_rt;
+        h.hit = cs_rt_traverse(scene, flags, mask, hit_offset, geometry_stride, ray, payload, h.group);
+        h.traced = cs_rt_traced;
+        h.procedural = h.hit && cs_rt.hit_kind != HIT_KIND_TRIANGLE_FRONT_FACE && cs_rt.hit_kind != HIT_KIND_TRIANGLE_BACK_FACE;
+        h.state = cs_rt;
+        cs_rt = saved;
+        return h;
+    }
+
+    template<typename P>
+    static void Invoke(cs_rt_HitObject h, inout P payload)
+    {
+        cs_rt_State saved = cs_rt;
+        if (h.procedural && h.traced != cs_rt_traced)
+        {
+            // Another ray replaced its attributes: found again, leaving the payload alone.
+            P copy = payload;
+            uint group;
+            cs_rt_traverse(h.scene, h.flags, h.mask, h.offset, h.stride, h.ray, copy, group);
+        }
+        cs_rt = h.state;
+        cs_rt_shade(h.hit, h.flags, h.group, h.miss, payload);
+        cs_rt = saved;
+    }
+
+    bool IsHit() { return hit; }
+    bool IsMiss() { return !hit; }
+    uint GetInstanceIndex() { return hit ? state.instance_index : 0; }
+    uint GetInstanceID() { return hit ? state.instance_id : 0; }
+    uint GetGeometryIndex() { return hit ? state.geometry_index : 0; }
+    uint GetPrimitiveIndex() { return hit ? state.primitive_index : 0; }
+    uint GetHitKind() { return hit ? state.hit_kind : 0; }
+    float GetRayTCurrent() { return state.t; }
+    uint GetRayFlags() { return flags; }
+    float GetRayTMin() { return ray.TMin; }
+    float3 GetWorldRayOrigin() { return ray.Origin; }
+    float3 GetWorldRayDirection() { return ray.Direction; }
+};
+static void cs_rt_MaybeReorderThread(cs_rt_HitObject h) {}
+static void cs_rt_MaybeReorderThread(cs_rt_HitObject h, uint hint, uint bits) {}
 }
 
 template<typename A>
@@ -782,7 +868,7 @@ mod tests {
     }
 
     // Every generated path: miss, triangle and procedural hit groups (intersection, any hit,
-    // ReportHit), a callable shader, TraceRay and the reordering hint.
+    // ReportHit), a callable shader, TraceRay, the reordering hint and hit objects.
     const EMULATED_LIBRARY: &str = r#"
 RaytracingAccelerationStructure scene : register(t0);
 RWStructuredBuffer<float> result : register(u0);
@@ -805,6 +891,11 @@ void raygen()
     Params p;
     p.value = payload.value;
     CallShader(0, p);
+    dx::HitObject hit = dx::HitObject::TraceRay(scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, payload);
+    dx::MaybeReorderThread(hit);
+    dx::MaybeReorderThread(hit, hit.GetInstanceIndex(), 1);
+    dx::HitObject::Invoke(hit, payload);
+    p.value += payload.value + (hit.IsHit() ? hit.GetInstanceID() + hit.GetGeometryIndex() + hit.GetPrimitiveIndex() + hit.GetHitKind() : hit.GetRayTCurrent());
     result[DispatchRaysIndex().x] = p.value;
 }
 

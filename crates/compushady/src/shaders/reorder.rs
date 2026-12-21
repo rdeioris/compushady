@@ -16,10 +16,12 @@
 //!   lib_6_9 instead ([`raised_profile`]), when the call is in the library's own source, with
 //!   payload access qualifiers off as below 6.7.
 //!
-//! The hit object forms (`dx::HitObject`) are left to DXC: D3D12 Shader Model 6.9 only.
+//! The hit object forms (`dx::HitObject`) are `hit_object`'s; [`patch`] does their SPIR-V too.
+
+use crate::{Error, Result};
 
 /// The name the call is renamed to (inside namespace `dx`).
-const RENAMED: &str = "compushady_MaybeReorderThread";
+pub(crate) const RENAMED: &str = "compushady_MaybeReorderThread";
 
 /// HLSL text calling `MaybeReorderThread`.
 pub(crate) fn uses_reorder(text: &str) -> bool {
@@ -27,14 +29,14 @@ pub(crate) fn uses_reorder(text: &str) -> bool {
 }
 
 /// lib_6_9 for a ray tracing library `target` below it whose `text` calls
-/// `MaybeReorderThread` (D3D12 devices that reorder compile it so; see
+/// `MaybeReorderThread` or uses `dx::HitObject` (D3D12 devices that have them compile it so; see
 /// `ShaderSource::reorder_dxil`).
 pub(crate) fn raised_profile(target: &str, text: &str) -> Option<String> {
-    (target.starts_with("lib_") && shader_model(target).is_some_and(|sm| sm < (6, 9)) && uses_reorder(text)).then(|| "lib_6_9".to_string())
+    (target.starts_with("lib_") && shader_model(target).is_some_and(|sm| sm < (6, 9)) && (uses_reorder(text) || super::hit_object::uses_hit_objects(text))).then(|| "lib_6_9".to_string())
 }
 
 /// Shader model of a DXC profile (`lib_6_9` -> (6, 9)).
-fn shader_model(target: &str) -> Option<(u32, u32)> {
+pub(crate) fn shader_model(target: &str) -> Option<(u32, u32)> {
     let mut parts = target.rsplit('_');
     let minor = parts.next()?.parse().ok()?;
     let major = parts.next()?.parse().ok()?;
@@ -72,14 +74,58 @@ pub(crate) enum Reorder {
     None,
 }
 
+const OP_NAME: u32 = 5;
 const OP_EXTENSION: u32 = 10;
+const OP_ENTRY_POINT: u32 = 15;
 const OP_CAPABILITY: u32 = 17;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_CONSTANT_FALSE: u32 = 42;
+const OP_SPEC_CONSTANT_TRUE: u32 = 48;
+const OP_VARIABLE: u32 = 59;
+const OP_DECORATE: u32 = 71;
+const DECORATION_SPEC_ID: u32 = 1;
+const OP_UNDEF: u32 = 1;
 const CAPABILITY_EXT: u32 = 5388;
 const CAPABILITY_NV: u32 = 5383;
 const OP_REORDER_HINT_EXT: u32 = 5314;
-const OP_REORDER_HINT_NV: u32 = 5280;
+/// `OpTypeHitObjectEXT`.
+pub(crate) const HIT_OBJECT_TYPE_EXT: u32 = 5313;
 const EXTENSION_EXT: &str = "SPV_EXT_shader_invocation_reorder";
 const EXTENSION_NV: &str = "SPV_NV_shader_invocation_reorder";
+
+/// SPV_EXT_shader_invocation_reorder's instructions and the ones of SPV_NV_shader_invocation_reorder
+/// that take the same operands and do the same.
+const EXT_TO_NV: [(u32, u32); 23] = [
+    (HIT_OBJECT_TYPE_EXT, 5281),
+    (OP_REORDER_HINT_EXT, 5280),
+    (5315, 5279), // OpReorderThreadWithHitObject
+    (5316, 5260), // OpHitObjectTraceRay
+    (5318, 5259), // OpHitObjectRecordEmpty
+    (5319, 5264), // OpHitObjectExecuteShader
+    (5322, 5267), // OpHitObjectGetHitKind
+    (5323, 5268), // OpHitObjectGetPrimitiveIndex
+    (5324, 5269), // OpHitObjectGetGeometryIndex
+    (5325, 5270), // OpHitObjectGetInstanceId
+    (5326, 5271), // OpHitObjectGetInstanceCustomIndex
+    (5327, 5255), // OpHitObjectGetObjectRayOrigin
+    (5328, 5254), // OpHitObjectGetObjectRayDirection
+    (5329, 5272), // OpHitObjectGetWorldRayDirection
+    (5330, 5273), // OpHitObjectGetWorldRayOrigin
+    (5331, 5253), // OpHitObjectGetObjectToWorld
+    (5332, 5252), // OpHitObjectGetWorldToObject
+    (5333, 5274), // OpHitObjectGetRayTMax
+    (5347, 5275), // OpHitObjectGetRayTMin
+    (5348, 5258), // OpHitObjectGetShaderBindingTableRecordIndex
+    (5350, 5276), // OpHitObjectIsEmpty
+    (5351, 5277), // OpHitObjectIsHit
+    (5352, 5278), // OpHitObjectIsMiss
+];
+
+/// An instruction of SPV_EXT_shader_invocation_reorder on hit objects (every one but the type
+/// and the hint).
+fn is_hit_object_op(op: u32) -> bool {
+    matches!(op, 5304..=5312 | 5315..=5333 | 5347..=5352)
+}
 
 /// A SPIR-V literal string's words (nul terminated, padded to a word).
 fn string_words(s: &str) -> Vec<u32> {
@@ -91,52 +137,125 @@ fn string_words(s: &str) -> Vec<u32> {
     bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
-/// The module rewritten for a device that takes `to`, or None when it needs no change (no
-/// reordering in it, or a device with the EXT extension).
-pub(crate) fn patch(words: &[u32], to: Reorder) -> Option<Vec<u32>> {
-    if to == Reorder::Ext || words.len() < 5 {
-        return None;
+/// The instructions of a SPIR-V module, each with its first word; None (the last one) where it
+/// is malformed.
+pub(crate) fn instructions(words: &[u32]) -> impl Iterator<Item = Option<&[u32]>> {
+    let mut rest = words.get(5..).unwrap_or(&[]);
+    std::iter::from_fn(move || {
+        let len = (*rest.first()? >> 16) as usize;
+        if len == 0 || len > rest.len() {
+            rest = &[];
+            return Some(None);
+        }
+        let (instruction, after) = rest.split_at(len);
+        rest = after;
+        Some(Some(instruction))
+    })
+}
+
+/// The module rewritten for a device that takes `to`, with or without hit objects, or None when
+/// it needs no change (no reordering in it, or a device with the EXT extension).
+///
+/// Without hit objects, a library compiled from `dx::HitObject` (`hit_object`) is switched to its
+/// other path. One that declares the instructions itself has none: `Error::Unsupported`.
+pub(crate) fn patch(words: &[u32], to: Reorder, hit_objects: bool) -> Result<Option<Vec<u32>>> {
+    let hit_objects = hit_objects && to != Reorder::None;
+    if words.len() < 5 {
+        return Ok(None);
+    }
+    // The hit objects, and what else goes with them: the type, its pointers and their variables.
+    let mut hit_ids = Vec::new();
+    let mut spec_ids = Vec::new();
+    let mut native = None;
+    let mut uses_extension = false;
+    for instruction in instructions(words) {
+        let Some(i) = instruction else { return Ok(None) };
+        match (i[0] & 0xffff, i.len()) {
+            (OP_CAPABILITY, 2) if i[1] == CAPABILITY_EXT => uses_extension = true,
+            (OP_DECORATE, 4) if i[2] == DECORATION_SPEC_ID => spec_ids.push(i[1]),
+            // The constant that chooses the path: the only one DXC leaves without a SpecId
+            // (`hit_object::finish_spirv`).
+            (OP_SPEC_CONSTANT_TRUE, 3) if !spec_ids.contains(&i[2]) => native = Some(i[2]),
+            (HIT_OBJECT_TYPE_EXT, 2) => hit_ids.push(i[1]),
+            (OP_TYPE_POINTER, 4) if hit_ids.contains(&i[3]) => hit_ids.push(i[1]),
+            (OP_VARIABLE, 4..) if hit_ids.contains(&i[1]) => hit_ids.push(i[2]),
+            _ => {}
+        }
+    }
+    let has_hit_objects = !hit_ids.is_empty();
+    if !uses_extension || (to == Reorder::Ext && (hit_objects || !has_hit_objects)) {
+        return Ok(None);
+    }
+    if has_hit_objects && !hit_objects && native.is_none() {
+        return Err(Error::Unsupported(
+            "hit object instructions (SPV_EXT_shader_invocation_reorder) on this device (Capabilities::hit_objects): a library using HLSL's dx::HitObject instead also runs without them".into(),
+        ));
     }
     let extension_ext = string_words(EXTENSION_EXT);
     let mut out = words[..5].to_vec();
-    let mut changed = false;
-    let mut offset = 5;
-    while offset < words.len() {
-        let len = (words[offset] >> 16) as usize;
-        if len == 0 || offset + len > words.len() {
-            return None;
-        }
-        let op = words[offset] & 0xffff;
-        let instruction = &words[offset..offset + len];
-        offset += len;
-        let replacement: Option<Vec<u32>> = match op {
-            OP_CAPABILITY if len == 2 && instruction[1] == CAPABILITY_EXT => Some(if to == Reorder::Nv { vec![instruction[0], CAPABILITY_NV] } else { vec![] }),
-            OP_EXTENSION if instruction[1..] == extension_ext[..] => Some(if to == Reorder::Nv {
-                let name = string_words(EXTENSION_NV);
-                let mut i = vec![((name.len() as u32 + 1) << 16) | OP_EXTENSION];
-                i.extend(name);
-                i
-            } else {
-                vec![]
-            }),
-            OP_REORDER_HINT_EXT if len == 3 => Some(if to == Reorder::Nv { vec![(3 << 16) | OP_REORDER_HINT_NV, instruction[1], instruction[2]] } else { vec![] }),
-            _ => None,
-        };
-        match replacement {
-            Some(r) => {
-                out.extend(r);
-                changed = true;
+    for i in instructions(words).flatten() {
+        let op = i[0] & 0xffff;
+        if !hit_objects && has_hit_objects {
+            match op {
+                OP_NAME | HIT_OBJECT_TYPE_EXT | OP_TYPE_POINTER if hit_ids.contains(&i[1]) => continue,
+                OP_VARIABLE if hit_ids.contains(&i[2]) => continue,
+                OP_ENTRY_POINT => {
+                    // Execution model, function, name (nul terminated), then the interface.
+                    let name = i[3..].iter().position(|w| w.to_le_bytes().contains(&0)).map_or(i.len(), |n| n + 4);
+                    let mut kept = i[..name].to_vec();
+                    kept.extend(i[name..].iter().filter(|id| !hit_ids.contains(id)));
+                    kept[0] = ((kept.len() as u32) << 16) | op;
+                    out.extend(kept);
+                    continue;
+                }
+                OP_SPEC_CONSTANT_TRUE if native == Some(i[2]) => {
+                    out.extend([(3 << 16) | OP_CONSTANT_FALSE, i[1], i[2]]);
+                    continue;
+                }
+                // The queries' results go unused.
+                _ if is_hit_object_op(op) => {
+                    if matches!(op, 5320 | 5322..=5333 | 5347..=5352) {
+                        out.extend([(3 << 16) | OP_UNDEF, i[1], i[2]]);
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            None => out.extend_from_slice(instruction),
+        }
+        match (op, to) {
+            (_, Reorder::Ext) => out.extend_from_slice(i),
+            (OP_CAPABILITY, _) if i.get(1) == Some(&CAPABILITY_EXT) => {
+                if to == Reorder::Nv {
+                    out.extend([i[0], CAPABILITY_NV]);
+                }
+            }
+            (OP_EXTENSION, _) if i[1..] == extension_ext[..] => {
+                if to == Reorder::Nv {
+                    let name = string_words(EXTENSION_NV);
+                    out.push(((name.len() as u32 + 1) << 16) | OP_EXTENSION);
+                    out.extend(name);
+                }
+            }
+            (OP_REORDER_HINT_EXT, Reorder::None) => {}
+            (_, Reorder::Nv) if op == HIT_OBJECT_TYPE_EXT || op == OP_REORDER_HINT_EXT || is_hit_object_op(op) => {
+                let Some((_, nv)) = EXT_TO_NV.iter().find(|(ext, _)| *ext == op) else {
+                    return Err(Error::Unsupported(format!("SPIR-V instruction {op} of SPV_EXT_shader_invocation_reorder on a device with only VK_NV_ray_tracing_invocation_reorder")));
+                };
+                out.push((i[0] & 0xffff_0000) | nv);
+                out.extend_from_slice(&i[1..]);
+            }
+            _ => out.extend_from_slice(i),
         }
     }
-    changed.then_some(out)
+    Ok(Some(out))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::shaders::dxc::{self, DxcOutput};
+
+    const OP_REORDER_HINT_NV: u32 = 5280;
 
     const RAYGEN: &str = r#"
 RWStructuredBuffer<uint> output : register(u0);
@@ -179,17 +298,17 @@ void main()
         }
         let code = words(&dxc::compile(RAYGEN, "", "lib_6_6", DxcOutput::Spirv, &[]).unwrap());
         assert!(ops(&code).contains(&OP_REORDER_HINT_EXT));
-        assert!(patch(&code, Reorder::Ext).is_none());
-        let nv = patch(&code, Reorder::Nv).unwrap();
+        assert!(patch(&code, Reorder::Ext, true).unwrap().is_none());
+        let nv = patch(&code, Reorder::Nv, true).unwrap().unwrap();
         assert!(ops(&nv).contains(&OP_REORDER_HINT_NV) && !ops(&nv).contains(&OP_REORDER_HINT_EXT));
         assert!(nv.windows(2).any(|w| w == [(2 << 16) | OP_CAPABILITY, CAPABILITY_NV]));
-        let none = patch(&code, Reorder::None).unwrap();
+        let none = patch(&code, Reorder::None, false).unwrap().unwrap();
         assert!(!ops(&none).contains(&OP_REORDER_HINT_EXT));
         assert!(!none.windows(2).any(|w| w == [(2 << 16) | OP_CAPABILITY, CAPABILITY_EXT]));
         assert_eq!(none.len(), code.len() - 2 - 3 - (1 + string_words(EXTENSION_EXT).len()));
         // A library without the call is left alone.
         let plain = words(&dxc::compile(&RAYGEN.replace("dx::MaybeReorderThread(i & 7, 3);", ""), "", "lib_6_6", DxcOutput::Spirv, &[]).unwrap());
-        assert!(patch(&plain, Reorder::None).is_none());
+        assert!(patch(&plain, Reorder::None, false).unwrap().is_none());
     }
 
     #[test]

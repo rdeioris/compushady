@@ -495,24 +495,52 @@ pub(crate) fn compile_recording(source: &str, entry_point: &str, target: &str, o
 }
 
 /// [`compile_recording`] without the cache: the output, and what DXC asked the include handler
-/// for (over every attempt). A ray tracing library calling `dx::MaybeReorderThread` gets
-/// `reorder`'s prelude where DXC cannot compile the call itself; when only an include calls
-/// it, that shows once DXC has loaded the include, so a failed compile is tried again with it.
+/// for (over every attempt). A ray tracing library calling `dx::MaybeReorderThread` or using
+/// `dx::HitObject` gets the prelude of `reorder` or `hit_object` where DXC cannot compile them
+/// itself; when only an include does, that shows once DXC has loaded the include, so a failed
+/// compile is tried again with the prelude the includes need.
 fn compile_uncached(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], options: &CompileOptions) -> (Result<Vec<u8>>, Asked) {
-    let Some(prelude) = super::reorder::prelude(target, output != DxcOutput::Dxil) else {
+    let spirv = output != DxcOutput::Dxil;
+    let Some(hint_prelude) = super::reorder::prelude(target, spirv) else {
         return compile_plain(source, entry_point, target, output, extra_args, options);
     };
-    if super::reorder::uses_reorder(source) {
-        return compile_plain(&format!("{prelude}{source}"), entry_point, target, output, extra_args, options);
+    // The prelude for these texts, whether it is the hit objects', and the profile.
+    let prelude_for = |texts: &[&str]| {
+        if texts.iter().any(|t| super::hit_object::uses_hit_objects(t)) {
+            // What the library calls, macros and includes resolved (DXC's `-P`): a query left out
+            // by an `#if` must not cost it the pipelines that queries cannot have.
+            let args: Vec<&str> = extra_args.iter().copied().chain(["-P"]).collect();
+            let text = compile_plain(source, entry_point, target, output, &args, options).0.ok().and_then(|text| String::from_utf8(text).ok());
+            let texts = text.as_deref().map_or(texts.to_vec(), |text| vec![text]);
+            let (prelude, profile) = super::hit_object::prelude(target, spirv, &texts);
+            (prelude, true, profile)
+        } else if texts.iter().any(|t| super::reorder::uses_reorder(t)) {
+            (hint_prelude.clone(), false, target.to_string())
+        } else {
+            (String::new(), false, target.to_string())
+        }
+    };
+    let compile = |(prelude, hit_objects, profile): &(String, bool, String)| {
+        if *hit_objects && (1..2021).contains(&options.hlsl_version) {
+            let message = format!("dx::HitObject with hlsl_version {} for {target}: outside D3D12's Shader Model 6.9 it needs HLSL 2021 or later (hlsl_version 0, the DXC default, or 2021 and later)", options.hlsl_version);
+            return (Err(Error::Unsupported(message)), Asked::default());
+        }
+        let (result, asked) = compile_plain(&format!("{prelude}{source}"), entry_point, profile, output, extra_args, options);
+        (if *hit_objects { super::hit_object::finish(result, spirv) } else { result }, asked)
+    };
+    let first = prelude_for(&[source]);
+    let (result, asked) = compile(&first);
+    if result.is_ok() || asked.loaded.is_empty() {
+        return (result, asked);
     }
-    let (result, asked) = compile_plain(source, entry_point, target, output, extra_args, options);
-    if result.is_err() && asked.loaded.iter().any(|(_, text)| super::reorder::uses_reorder(text)) {
-        let (result, again) = compile_plain(&format!("{prelude}{source}"), entry_point, target, output, extra_args, options);
-        let mut all = again;
-        all.merge(asked);
-        return (result, all);
+    let texts: Vec<&str> = std::iter::once(source).chain(asked.loaded.iter().map(|(_, text)| text.as_str())).collect();
+    let second = prelude_for(&texts);
+    if second == first {
+        return (result, asked);
     }
-    (result, asked)
+    let (result, mut all) = compile(&second);
+    all.merge(asked);
+    (result, all)
 }
 
 /// [`compile_uncached`] without the reordering prelude.
@@ -545,16 +573,24 @@ fn compile_plain(source: &str, entry_point: &str, target: &str, output: DxcOutpu
     // The automatic Vulkan 1.2 applies only when the caller chose no target (spec §3.2).
     let may_pick = output != DxcOutput::Dxil && options.spirv_env.is_none() && !extra.iter().any(|a| a.starts_with("-fspv-target-env"));
     let auto = (ray_query || mesh) && may_pick;
+    // DXC crashes describing an opaque type (dx::HitObject's prelude has one) in the extended
+    // debug info: such a source gets its text and line numbers only.
+    let opaque = source.contains("SpirvOpaqueType");
+    let tail_of = |extra: &[&str], auto_env| {
+        let mut tail = tail_args(options, output, extra, auto_env);
+        tail.retain(|a| !(opaque && a == "-fspv-debug=vulkan-with-source"));
+        tail
+    };
     if auto {
         extra.push("-fspv-target-env=vulkan1.2");
     }
-    let tail = tail_args(options, output, &extra, auto.then_some(SpirvEnv::Vulkan1_2));
+    let tail = tail_of(&extra, auto.then_some(SpirvEnv::Vulkan1_2));
     let (result, asked) = compile_retrying(source, entry_point, target, output, &extra, &mut optional, options, &tail);
     // Ray queries only an include uses show up once DXC has loaded it: compile again for Vulkan
     // 1.2, whether the first compile failed or not (only these shaders pay a second compile).
     if may_pick && !auto && asked.loaded.iter().any(|(_, text)| uses_ray_queries(text)) {
         extra.push("-fspv-target-env=vulkan1.2");
-        let tail = tail_args(options, output, &extra, Some(SpirvEnv::Vulkan1_2));
+        let tail = tail_of(&extra, Some(SpirvEnv::Vulkan1_2));
         let (result, again) = compile_retrying(source, entry_point, target, output, &extra, &mut optional, options, &tail);
         // The files of the second compile first: they are the ones its output was made from.
         let mut all = again;
@@ -771,6 +807,10 @@ fn compile_with(dxc: &Dxc, handler: &OwnedHandler, source: &str, entry_point: &s
             return Err(Error::Compiler("DXC returned no output".into()));
         }
         let blob = Com(blob);
+        if extra_args.contains(&"-P") {
+            // Preprocessed text, not a shader.
+            return Ok(blob_bytes(&blob));
+        }
         if output == DxcOutput::Dxil {
             validate_in_place(dxc, &blob);
         }

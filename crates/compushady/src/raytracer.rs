@@ -174,14 +174,19 @@ impl Device {
             // shader tracing with inline ray queries.
             Self::emulated_library(library, &desc_impl)?
         } else if self.backend() == crate::BackendKind::D3D12
-            && self.capabilities().shader_execution_reordering
+            && (self.capabilities().shader_execution_reordering && !library.uses_hit_objects() || self.capabilities().hit_objects && library.uses_hit_objects())
             && let Some(raised) = library.reorder_dxil()
         {
-            // Shader Model 6.9: the reordering hint reaches the driver.
+            // Shader Model 6.9: the reordering hint and the hit objects reach the driver.
             self.pipeline_blob(&*raised?)?
         } else {
             self.pipeline_blob(library)?
         };
+        if desc.hit_groups.iter().any(|g| g.any_hit.is_some() || g.intersection.is_some()) && crate::shaders::hit_object::needs_plain_hits(&library, self.capabilities().hit_objects) {
+            return Err(Error::Unsupported(
+                "dx::HitObject's queries (IsHit, GetInstanceIndex...) with any hit or intersection shaders on this device (Capabilities::hit_objects): without hit objects, or in DXIL compiled below lib_6_9, a ray query answers them, and it runs neither".into(),
+            ));
+        }
         let inner = self.observe(self.inner.create_raytracer(&library, &desc_impl))?;
         let bindings = BindingTable::new(&cbv, &srv, &uav);
         Ok(RayTracer { inner, push_size: desc.push_size, bindings: Bindings::new(bindings), _samplers: samplers.into_iter().flatten().collect(), reflection: lists.reflection, heap: desc.heap.cloned(), dynamic_cbv: desc.dynamic_cbv.to_vec(), device: self.clone() })

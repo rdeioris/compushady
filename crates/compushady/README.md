@@ -65,6 +65,7 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 | [Variable rate shading](#variable-rate-shading) | ✅ (tier 1; images on tier 2) | ✅ (`VK_KHR_fragment_shading_rate`) | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) |
 | [Shader Execution Reordering](#shader-execution-reordering-on-d3d12) (`shader_execution_reordering`) | ✅ (SM 6.9: the Agility SDK) | ✅ (`VK_EXT_ray_tracing_invocation_reorder`, or the NV one) | ❌ (the call does nothing) |
+| [Hit objects](#hit-objects) (`hit_objects`) | ✅ (SM 6.9: the Agility SDK) | ✅ (`VK_EXT_ray_tracing_invocation_reorder`, or the NV one) | ❌ (emulated, same image) |
 | Bindless slots | ✅ | ✅ (not MoltenVK) | ✅ |
 | `DescriptorHeap` | ✅ | ✅ (not MoltenVK) | ❌ |
 | [Declared heap accesses](#declaring-heap-accesses) | ✅ | ✅ | ✅ (bindless slots) |
@@ -1068,6 +1069,52 @@ everywhere. A `d3d10warp.dll` in the same folder (the
 [WARP package](https://www.nuget.org/packages/Microsoft.Direct3D.WARP)'s) replaces Windows' WARP,
 the software adapter: WARP 1.0.23 has Shader Model 6.9 and reorders, which is how the tests run
 it without a GPU (`COMPUSHADY_D3D12_WARP=1` opens WARP alone).
+
+### Hit objects
+
+A hint must be known before the ray is traced. A hit object lets the GPU regroup threads by what
+their rays hit, after the traversal and before the closest hit or miss shader. Write Shader Model
+6.9's `dx::HitObject` in any ray tracing library, whatever its target:
+
+```hlsl
+Payload payload = (Payload)0;
+dx::HitObject hit = dx::HitObject::TraceRay(scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, payload);
+dx::MaybeReorderThread(hit); // or (hit, hint, bits)
+dx::HitObject::Invoke(hit, payload);
+```
+
+`Capabilities::hit_objects` says whether the device has hit objects of its own: Vulkan with
+`VK_EXT_ray_tracing_invocation_reorder` or NVIDIA's older `VK_NV_ray_tracing_invocation_reorder`,
+D3D12 with Shader Model 6.9 (the Agility SDK, as above). They regroup threads only where
+`Capabilities::shader_execution_reordering` is true too. Elsewhere the same library draws the same
+image without reordering: on Vulkan and D3D12 `Invoke` does the whole `TraceRay`, and on Metal the
+emulation keeps the hit until `Invoke`. There is nothing to gain there, so a renderer may prefer
+its plain `TraceRay` library.
+
+On D3D12 the library is raised to `lib_6_9` as for the hint, when its own source has the type. DXIL
+given as bytes (the C API) has the hit objects only if it was compiled as `lib_6_9`.
+
+Outside D3D12's Shader Model 6.9:
+
+* The queries are `IsHit`, `IsMiss`, `GetInstanceIndex`, `GetInstanceID`, `GetGeometryIndex`,
+  `GetPrimitiveIndex`, `GetHitKind`, `GetRayTCurrent`, `GetRayTMin`, `GetRayFlags`,
+  `GetWorldRayOrigin` and `GetWorldRayDirection`. The rest of `dx::HitObject` (`MakeMiss`,
+  `MakeNop`, `FromRayQuery`, `GetAttributes`, the shader table...) does not compile.
+* The library needs HLSL 2021 (DXC's default).
+* On Vulkan one hit object at a time is the device's own. Invoking one that a later
+  `dx::HitObject::TraceRay` replaced traces its ray again (the payload is not touched twice), and
+  reordering by it uses only the hint: trace, reorder and invoke one ray before tracing the next.
+* On Vulkan a `dx::HitObject` comes from one `TraceRay` call: choose the ray in the branches of an
+  `if`, not the call.
+
+Without hit objects, on Vulkan and D3D12:
+
+* A library that queries what was hit finds it with a ray query first, so the ray is traced twice,
+  and pipelines with any hit or intersection shaders are refused (`Error::Unsupported`): a ray
+  query runs neither.
+* Any hit shaders run in `Invoke`: what they write to the payload is not there before it.
+
+`COMPUSHADY_NO_HIT_OBJECTS=1` turns the device's hit objects off, to test a library without them.
 
 ### Indirect ray dispatches
 
@@ -2327,6 +2374,8 @@ compushady = { version = "1.0.0-alpha.5", default-features = false, features = [
 | `COMPUSHADY_CACHE_MAX_MB` | the shader cache's size cap in MB (256 by default) |
 | `COMPUSHADY_PIPELINE_CACHE` | `1` keeps the driver pipeline caches on disk for every device |
 | `COMPUSHADY_D3D12_SDK` | folder with the [Agility SDK](#shader-execution-reordering-on-d3d12)'s `D3D12Core.dll` (and optionally WARP's `d3d10warp.dll`): every D3D12 device is created on that runtime (Shader Model 6.9) |
+| `COMPUSHADY_NO_HIT_OBJECTS` | `1` runs ray tracing libraries without the device's [hit objects](#hit-objects) |
+| `COMPUSHADY_VULKAN_NV_REORDER` | `1` prefers `VK_NV_ray_tracing_invocation_reorder` where Vulkan has the EXT extension too (tests) |
 | `COMPUSHADY_D3D12_WARP` | `1` makes D3D12 list only WARP, the software adapter (no GPU is probed or opened) |
 | `COMPUSHADY_HTML_FLAT` | `1` makes the `html` page shader take its instances as flat varyings, `0` makes it load them from the buffer, on any device (by default flat on Adreno only); for measuring and testing either shader |
 
