@@ -412,7 +412,9 @@ impl Device {
                 extra_resources.insert(*key, blas.clone());
             }
         }
-        let fix = {
+        let fix = if self.inner.tracks_hazards() {
+            crate::tracker::Fixups { barriers: Vec::new(), full: false, waits: Vec::new(), transitions: Vec::new() }
+        } else {
             let receiver = list.as_deref().and_then(|l| l.as_any()).or_else(|| body.and_then(|b| b.as_any()));
             let mut oracle = Oracle { device: self, list: receiver, resources: &parts.resources, extra: &extra_resources, queue, done: [None; crate::stamps::QUEUES] };
             let fix = state.fixups_on(&parts.tracker, queue, &extra, &mut oracle, true);

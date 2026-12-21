@@ -30,8 +30,20 @@ pub mod vulkan;
 pub(crate) mod web_shaders;
 #[cfg(all(feature = "webgl2", target_arch = "wasm32"))]
 pub mod webgl2;
-#[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+#[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
 pub mod webgpu;
+
+/// The bind group of a class, where compushady lays a WebGPU pipeline out itself.
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+pub(crate) fn group_of(class: BindingClass) -> usize {
+    match class {
+        BindingClass::Cbv => 0,
+        BindingClass::Srv => 1,
+        BindingClass::Uav => 2,
+        BindingClass::Sampler => 3,
+    }
+}
 
 /// Caps for the formats of earlier releases, as every backend handled them before step 3:
 /// a backend that does not query the device yet returns this. New formats get nothing.
@@ -88,7 +100,7 @@ impl BackendKind {
         v.push(BackendKind::Metal);
         #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
         v.push(BackendKind::Vulkan);
-        #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+        #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
         v.push(BackendKind::WebGpu);
         #[cfg(all(feature = "webgl2", target_arch = "wasm32"))]
         v.push(BackendKind::WebGl2);
@@ -203,7 +215,7 @@ pub struct BackendOptions {
 
 pub trait DeviceImpl: Send + Sync {
     /// The browser's `GPUDevice` (WebGPU only).
-    #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+    #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
     fn js_device(&self) -> Option<wasm_bindgen::JsValue> {
         None
     }
@@ -217,6 +229,11 @@ pub trait DeviceImpl: Send + Sync {
     }
     fn limits(&self) -> crate::Limits;
     fn shader_binary_type(&self) -> ShaderBinaryType;
+    /// The API orders the uses of a resource itself, on its one queue: lists are submitted with
+    /// no fix-ups, none being worked out.
+    fn tracks_hazards(&self) -> bool {
+        false
+    }
     /// What the device can do with `format` (spec §5).
     fn format_caps(&self, format: Format) -> FormatCaps;
     /// The sample counts above 1 a 2D target of `format` can have, as a mask of the counts
@@ -1542,6 +1559,9 @@ pub struct RasterizerDescImpl<'a> {
     pub ccw: bool,
     /// Resolved formats and raster state.
     pub(crate) state: &'a crate::raster_state::RasterState,
+    /// WebGPU: both stages as WGSL with the application's layout, instead of blobs.
+    #[allow(dead_code)]
+    pub(crate) laid_out: Option<(&'a crate::shaders::LaidOutWgsl, &'a crate::shaders::LaidOutWgsl)>,
 }
 
 pub trait RasterizerImpl: Any + Send + Sync {
@@ -1747,7 +1767,7 @@ pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dy
         BackendKind::D3D12 => d3d12::discover(options),
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         BackendKind::Metal => metal::discover(options),
-        #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+        #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
         BackendKind::WebGpu => self::webgpu::discover(options),
         #[cfg(all(feature = "webgl2", target_arch = "wasm32"))]
         BackendKind::WebGl2 => self::webgl2::discover(options),

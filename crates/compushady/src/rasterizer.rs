@@ -717,7 +717,15 @@ impl Device {
             desc.named_samplers,
         )?;
         crate::check_dynamic_cbv(self, desc.dynamic_cbv, &lists.cbv, stages, desc.bindless > 0)?;
-        let blobs = stages.iter().map(|s| self.pipeline_blob(*s)).collect::<Result<Vec<_>>>()?;
+        let laid_out = match *stages {
+            [vs, ps] if self.backend() == crate::BackendKind::WebGpu && !mesh => vs.laid_out().zip(ps.laid_out()),
+            _ => None,
+        };
+        // The browser takes a laid out pipeline's WGSL itself: no blobs.
+        let blobs = match laid_out {
+            Some(_) => vec![Arc::new(crate::ShaderBlob { binary_type: crate::ShaderBinaryType::Wgsl, code: Vec::new(), entry_point: None, workgroup_size: [0; 3] }); 2],
+            None => stages.iter().map(|s| self.pipeline_blob(*s)).collect::<Result<Vec<_>>>()?,
+        };
         let color_targets: Vec<Texture> = desc.rtv.iter().map(|t| (*t).clone()).collect();
         let depth_target = desc.dsv.cloned();
         let rtv: Vec<_> = desc.rtv.iter().map(|r| r.backend_impl().clone()).collect();
@@ -744,6 +752,7 @@ impl Device {
                 wireframe: desc.wireframe,
                 ccw: desc.ccw,
                 state: &state,
+                laid_out,
             },
         ))?;
         let bindings = BindingTable::new(&cbv, &srv, &uav);
