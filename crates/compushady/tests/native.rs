@@ -271,12 +271,15 @@ fn video_encode_on_an_adopted_device() {
             staging.copy_to(&nv12, &CopyRegion { dst_plane: plane, ..Default::default() }).unwrap();
         }
         let picture = unsafe { adopter.adopt_texture(&nv12.export_native().unwrap(), TextureDesc::d2(w, h, Format::NV12)) }.unwrap();
-        let enc = adopter.create_video_encoder(desc).unwrap();
-        for frame in 0..3 {
+        // As many as the GPU may have encode queues (the exporter's are the adopter's too), all of
+        // which one encoder never uses.
+        let mut encoders = vec![adopter.create_video_encoder(desc).unwrap()];
+        encoders.extend((1..4).map_while(|_| adopter.create_video_encoder(desc).ok()));
+        for (frame, enc) in (0..3).flat_map(|f| encoders.iter().map(move |e| (f, e))) {
             let data = enc.encode(&picture).unwrap();
             assert!(data.len() > 4 && (data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])), "{:?}: frame {frame} is not Annex B", exporter.backend());
         }
-        drop((enc, picture));
+        drop((encoders, picture));
         clean(&adopter);
     }
 }

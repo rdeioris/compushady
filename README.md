@@ -2071,7 +2071,9 @@ The GPU's video engines encode H.264 from `NV12` textures, and decode H.264 (Hig
 (Main and Main 10) and AV1 (profile 0), all 4:2:0: to `NV12` textures, or to `P010` ones from streams of
 10 bits a sample. `VideoEncoder` and `VideoDecoder` raise `NotImplementedError` where there is none. On
 Vulkan the device opens its video queues only when asked: set `COMPUSHADY_VIDEO=1`
-(`BackendOptions::video` in Rust) before the first device is made.
+(`BackendOptions::video` in Rust) before the first device is made. A GPU with several encoder engines
+runs several encoders at once: each `VideoEncoder` keeps to one of them, the least loaded when it is
+made, so encode from one thread per stream to use them all.
 
 ```python
 from compushady import VideoEncoder, VideoDecoder, video_info, video_access_units

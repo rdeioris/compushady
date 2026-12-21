@@ -125,6 +125,50 @@ fn video_encode_idr_cadence_and_request() {
     }
 }
 
+/// Several encoders at once, each from its own thread (Vulkan spreads them over its encode
+/// queues), of two sizes, some made after others are gone: every stream is whole.
+#[test]
+fn video_encode_many_at_once() {
+    for device in video_devices() {
+        let name = format!("{:?}", device.backend());
+        for round in 0..2 {
+            // Opened one by one: a GPU may allow only a few sessions.
+            let mut encoders = Vec::new();
+            for i in 0..7u32 {
+                let (w, h) = if i % 2 == 0 { (320, 240) } else { (640, 368) };
+                match device.create_video_encoder(VideoEncoderDesc { width: w, height: h, fps: 30, bitrate: 2_000_000, gop: 5, ..Default::default() }) {
+                    Ok(e) => encoders.push((e, Picture::new(&device, w, h), w, h)),
+                    Err(e) => {
+                        println!("{name}: {i} encoders: {e}");
+                        break;
+                    }
+                }
+            }
+            let streams: Vec<(Vec<u8>, u32, u32)> = std::thread::scope(|s| {
+                let threads: Vec<_> = encoders
+                    .iter()
+                    .map(|(enc, picture, w, h)| {
+                        s.spawn(move || {
+                            let mut stream = Vec::new();
+                            for f in 0..12 {
+                                picture.draw(f);
+                                let au = enc.encode(&picture.nv12).unwrap();
+                                assert_eq!(nal_types(&au).contains(&5), f % 5 == 0, "frame {f}: an IDR every 5 frames");
+                                stream.extend_from_slice(&au);
+                            }
+                            (stream, *w, *h)
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            for (i, (stream, w, h)) in streams.iter().enumerate() {
+                ffmpeg_decodes(stream, *w, *h, 12, &format!("{name}_round{round}_encoder{i}"));
+            }
+        }
+    }
+}
+
 #[test]
 fn video_encode_checks_sizes() {
     for device in video_devices() {

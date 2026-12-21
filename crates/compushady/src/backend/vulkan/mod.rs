@@ -255,7 +255,7 @@ pub(crate) unsafe fn adopt(native: &crate::NativeDevice) -> Result<Arc<dyn Devic
         let physical = vk::PhysicalDevice::from_raw(native.handles[1]);
         // What the exporter created the device with, never re-derived here (D6).
         let mut chosen = Chosen::from_bits(native.features);
-        chosen.video_family = QueuePlan::decode(native.handles[7]).map(|(f, _)| f).filter(|_| chosen.video);
+        chosen.video_family = QueuePlan::decode(native.handles[7]).map(|(f, last)| (f, last.saturating_add(1))).filter(|_| chosen.video);
         chosen.video = chosen.video_family.is_some();
         let instance = Arc::new(Instance::foreign(entry, instance, &chosen));
         let device = ash::Device::load(instance.instance.fp_v1_0(), vk::Device::from_raw(native.handles[2]));
@@ -1078,8 +1078,9 @@ macro_rules! chosen {
             pub markers: Option<bool>,
             /// VK_EXT_device_fault (creator only, D8).
             pub fault: bool,
-            /// The video encode family (adopters: from the exported queues).
-            pub video_family: Option<u32>,
+            /// The video encode family and how many of its queues the device has (adopters: from
+            /// the exported queues).
+            pub video_family: Option<(u32, u32)>,
             /// The video decode family, and whether it answers result status queries (creator
             /// only).
             pub decode_family: Option<crate::backend::vulkan::video_decode::DecodeFamily>,
@@ -1553,7 +1554,7 @@ impl VulkanDevice {
                 // The instance asks for Vulkan 1.2: synchronization2 is an extension there.
                 && has(ash::khr::synchronization2::NAME)
             {
-                video::encode_family(i, self.physical).filter(|f| !self.plan.families().contains(f))
+                video::encode_family(i, self.physical).filter(|(f, _)| !self.plan.families().contains(f))
             } else {
                 None
             };
@@ -1762,13 +1763,15 @@ impl VulkanDevice {
             // One create info per family, with as many queues as the plan takes from it.
             let in_use = plan.families();
             let counts: Vec<u32> = in_use.iter().map(|f| plan.queues.iter().filter(|q| q.0 == *f).count() as u32).collect();
-            let priorities = vec![1.0f32; counts.iter().copied().max().unwrap_or(1) as usize];
+            // Every encode queue: each is an encoder engine of its own where the GPU has several.
+            let encode_queues = c.video_family.map_or(1, |(_, n)| n);
+            let priorities = vec![1.0f32; counts.iter().copied().chain([encode_queues]).max().unwrap_or(1) as usize];
             let mut queues: Vec<vk::DeviceQueueCreateInfo> =
                 in_use.iter().zip(&counts).map(|(f, n)| vk::DeviceQueueCreateInfo::default().queue_family_index(*f).queue_priorities(&priorities[..*n as usize])).collect();
-            if let Some(f) = c.video_family {
-                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&priorities[..1]));
+            if let Some((f, n)) = c.video_family {
+                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&priorities[..n as usize]));
             }
-            if let Some(f) = c.decode_family.map(|f| f.index).filter(|f| Some(*f) != c.video_family) {
+            if let Some(f) = c.decode_family.map(|f| f.index).filter(|f| Some(*f) != c.video_family.map(|v| v.0)) {
                 queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&priorities[..1]));
             }
             let mut mutable_features = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
@@ -2103,10 +2106,10 @@ impl VulkanDevice {
                 Some(false) => Some(Markers::Nv { loader: ash::nv::device_diagnostic_checkpoints::Device::new(i, &device) }),
                 None => None,
             };
-            let video = chosen.video_family.filter(|_| chosen.video).map(|f| video::VideoQueue {
-                queue: device.get_device_queue(f, 0),
+            let video = chosen.video_family.filter(|_| chosen.video).map(|(f, n)| video::VideoQueue {
+                queues: (0..n).map(|q| video::EncodeQueue { queue: device.get_device_queue(f, q), lock: Default::default() }).collect(),
+                load: Mutex::new(vec![0; n as usize]),
                 family: f,
-                lock: Default::default(),
                 instance_fns: ash::khr::video_queue::Instance::new(&self.instance.entry, i),
                 fns: ash::khr::video_queue::Device::new(i, &device),
                 encode_fns: ash::khr::video_encode_queue::Device::new(i, &device),
@@ -2114,7 +2117,7 @@ impl VulkanDevice {
             let video_decode = chosen.decode_family.map(|f| video_decode::DecodeQueue {
                 queue: device.get_device_queue(f.index, 0),
                 family: f.index,
-                lock: video.as_ref().filter(|v| v.family == f.index).map(|v| v.lock.clone()).unwrap_or_default(),
+                lock: video.as_ref().filter(|v| v.family == f.index).map(|v| v.queues[0].lock.clone()).unwrap_or_default(),
                 status: f.status,
                 codecs: f.codecs,
                 instance_fns: ash::khr::video_queue::Instance::new(&self.instance.entry, i),
@@ -2130,7 +2133,7 @@ impl VulkanDevice {
                 QueueLock::Own(_) => {
                     use vk::Handle;
                     let mut keys: Vec<u64> = made.iter().map(|q| q.queue.as_raw()).collect();
-                    keys.extend(video.iter().map(|v| v.queue.as_raw()));
+                    keys.extend(video.iter().flat_map(|v| &v.queues).map(|q| q.queue.as_raw()));
                     keys.extend(video_decode.iter().map(|v| v.queue.as_raw()));
                     QueueLock::per_queue(&keys)
                 }
@@ -3384,7 +3387,7 @@ impl DeviceImpl for VulkanDevice {
                 main,
                 compute,
                 copy,
-                QueuePlan::encode(l.video.as_ref().map(|v| (v.family, 0))),
+                QueuePlan::encode(l.video.as_ref().map(|v| (v.family, v.queues.len() as u32 - 1))),
             ],
             features: l.chosen.bits(),
             queue_lock: l.queue_lock.native(),

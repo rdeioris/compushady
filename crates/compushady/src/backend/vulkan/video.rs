@@ -1,11 +1,12 @@
 //! H.264 encoding through Vulkan Video (VK_KHR_video_encode_queue + VK_KHR_video_encode_h264).
 //!
 //! An encoder copies each NV12 picture into an image of its own on the main queue (the
-//! picture's size rounded up to macroblocks, cropped back by the SPS), then encodes it on the
-//! device's video encode queue: an IDR frame, or a P frame referencing the previous frame. Two
-//! DPB slots alternate as the reconstructed picture and the reference. The bitstream buffer is
-//! host visible and read once the encode fence signals; IDR frames get the SPS and PPS, which
-//! Vulkan never writes, from `vkGetEncodedVideoSessionParametersKHR`.
+//! picture's size rounded up to macroblocks, cropped back by the SPS), then encodes it on one of
+//! the device's video encode queues (the encoders spread over them): an IDR frame, or a P frame
+//! referencing the previous frame. Two DPB slots alternate as the reconstructed picture and the
+//! reference. The bitstream buffer is host visible and read once the encode fence signals; IDR
+//! frames get the SPS and PPS, which Vulkan never writes, from
+//! `vkGetEncodedVideoSessionParametersKHR`.
 
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -18,30 +19,62 @@ use super::{Logical, lost_or, vkerr};
 use crate::backend::{HeapType, ResourceImpl, VideoEncoderImpl};
 use crate::{Error, Result, VideoEncoderDesc};
 
-/// The device's video encode queue (a family of its own, with H.264 encode).
-pub(crate) struct VideoQueue {
+/// One queue of the encode family.
+pub(crate) struct EncodeQueue {
     pub queue: vk::Queue,
-    pub family: u32,
     /// Guards the queue (external synchronization).
     pub lock: Arc<Mutex<()>>,
+}
+
+/// The device's video encode queues (a family of its own, with H.264 encode). A GPU with several
+/// encoder engines has a queue for each, and a queue uses one engine only: every encoder keeps to
+/// one queue, the least loaded when it is created.
+pub(crate) struct VideoQueue {
+    /// Never empty.
+    pub queues: Vec<EncodeQueue>,
+    /// What the live encoders of each queue ask of it, in pixels a second.
+    pub load: Mutex<Vec<u64>>,
+    pub family: u32,
     pub instance_fns: ash::khr::video_queue::Instance,
     pub fns: ash::khr::video_queue::Device,
     pub encode_fns: ash::khr::video_encode_queue::Device,
 }
 
+impl VideoQueue {
+    /// The least loaded queue (the first of equals), with `load` added to it.
+    fn take(&self, load: u64) -> usize {
+        let mut all = self.load.lock().unwrap_or_else(|e| e.into_inner());
+        let index = least_loaded(&all);
+        all[index] += load;
+        index
+    }
+
+    fn give_back(&self, index: usize, load: u64) {
+        self.load.lock().unwrap_or_else(|e| e.into_inner())[index] -= load;
+    }
+}
+
+/// The index of the smallest load, the first of equals.
+fn least_loaded(loads: &[u64]) -> usize {
+    (0..loads.len()).min_by_key(|&i| loads[i]).unwrap_or(0)
+}
+
 /// The device extensions video encoding needs (synchronization2 too below Vulkan 1.3).
 pub(crate) const EXTENSIONS: [&std::ffi::CStr; 3] = [ash::khr::video_queue::NAME, ash::khr::video_encode_queue::NAME, ash::khr::video_encode_h264::NAME];
 
-/// The first family with H.264 encode, from the video properties of each family.
-pub(crate) unsafe fn encode_family(i: &ash::Instance, physical: vk::PhysicalDevice) -> Option<u32> {
+/// The first family with H.264 encode, from the video properties of each family, and its number
+/// of queues.
+pub(crate) unsafe fn encode_family(i: &ash::Instance, physical: vk::PhysicalDevice) -> Option<(u32, u32)> {
     unsafe {
         let n = i.get_physical_device_queue_family_properties2_len(physical);
         let mut video = vec![vk::QueueFamilyVideoPropertiesKHR::default(); n];
         let mut props: Vec<vk::QueueFamilyProperties2> = video.iter_mut().map(|v| vk::QueueFamilyProperties2::default().push_next(v)).collect();
         i.get_physical_device_queue_family_properties2(physical, &mut props);
-        let flags: Vec<vk::QueueFlags> = props.iter().map(|p| p.queue_family_properties.queue_flags).collect();
+        let families: Vec<(vk::QueueFlags, u32)> = props.iter().map(|p| (p.queue_family_properties.queue_flags, p.queue_family_properties.queue_count)).collect();
         drop(props);
-        (0..n).find(|&f| flags[f].contains(vk::QueueFlags::VIDEO_ENCODE_KHR) && video[f].video_codec_operations.contains(vk::VideoCodecOperationFlagsKHR::ENCODE_H264)).map(|f| f as u32)
+        (0..n)
+            .find(|&f| families[f].0.contains(vk::QueueFlags::VIDEO_ENCODE_KHR) && families[f].1 > 0 && video[f].video_codec_operations.contains(vk::VideoCodecOperationFlagsKHR::ENCODE_H264))
+            .map(|f| (f as u32, families[f].1))
     }
 }
 
@@ -100,6 +133,9 @@ pub struct VulkanVideoEncoder {
     logical: Arc<Logical>,
     desc: VideoEncoderDesc,
     coded: vk::Extent2D,
+    /// The encode queue it uses (`VideoQueue::queues`) and its share of that queue's load.
+    queue: usize,
+    load: u64,
     session: vk::VideoSessionKHR,
     params: vk::VideoSessionParametersKHR,
     memory: Memory,
@@ -201,10 +237,13 @@ impl VulkanVideoEncoder {
             }
         }
 
+        let load = (coded.width as u64 * coded.height as u64).saturating_mul(desc.fps.max(1) as u64);
         let mut enc = Self {
             logical: logical.clone(),
             desc: *desc,
             coded,
+            queue: vq.take(load),
+            load,
             session: vk::VideoSessionKHR::null(),
             params: vk::VideoSessionParametersKHR::null(),
             memory: Memory(Vec::new()),
@@ -539,9 +578,10 @@ impl VideoEncoderImpl for VulkanVideoEncoder {
             d.end_command_buffer(self.cmd).map_err(at("end_command_buffer (encode)"))?;
             let cmds = [self.cmd];
             {
-                let _queue = vq.lock.lock().unwrap();
-                let _q = self.logical.queue_lock_for(vq.queue);
-                d.queue_submit(vq.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence).map_err(lost_or("unable to submit the video encode"))?;
+                let q = &vq.queues[self.queue];
+                let _queue = q.lock.lock().unwrap();
+                let _q = self.logical.queue_lock_for(q.queue);
+                d.queue_submit(q.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence).map_err(lost_or("unable to submit the video encode"))?;
             }
             d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(lost_or("unable to encode the video frame"))?;
             d.reset_fences(&[self.fence]).map_err(at("reset_fences"))?;
@@ -582,9 +622,11 @@ impl Drop for VulkanVideoEncoder {
         let d = &self.logical.device;
         unsafe {
             if let Some(vq) = self.logical.video.as_ref() {
-                let _queue = vq.lock.lock().unwrap();
-                let _q = self.logical.queue_lock_for(vq.queue);
-                self.logical.queue_idle(vq.queue);
+                vq.give_back(self.queue, self.load);
+                let q = &vq.queues[self.queue];
+                let _queue = q.lock.lock().unwrap();
+                let _q = self.logical.queue_lock_for(q.queue);
+                self.logical.queue_idle(q.queue);
                 let fns = vq.fns.fp();
                 if self.params != vk::VideoSessionParametersKHR::null() {
                     (fns.destroy_video_session_parameters_khr)(d.handle(), self.params, ptr::null());
@@ -607,5 +649,24 @@ impl Drop for VulkanVideoEncoder {
                 self.logical.free_memory(m);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::least_loaded;
+
+    #[test]
+    fn encoders_spread_over_the_queues() {
+        let mut loads = [0u64; 3];
+        let mut place = |load: u64| {
+            let q = least_loaded(&loads);
+            loads[q] += load;
+            q
+        };
+        assert_eq!([place(1), place(1), place(1), place(1)], [0, 1, 2, 0]);
+        // A big one, then small ones around it.
+        assert_eq!([place(10), place(1), place(1), place(1)], [1, 2, 0, 2]);
+        assert_eq!(least_loaded(&[5]), 0);
     }
 }

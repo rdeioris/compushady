@@ -67,7 +67,8 @@ unsafe impl Sync for NativeLock {}
 
 /// A device as another copy adopts it ([`crate::Device::export_native`]). `handles` per backend:
 /// - Vulkan: VkInstance, VkPhysicalDevice, VkDevice, vkGetInstanceProcAddr, then main, compute,
-///   copy and video queue as `family | index << 32` (`u64::MAX`: none of its own).
+///   copy and video queue as `family | index << 32` (`u64::MAX`: none of its own). The video
+///   queue is the last one the device has of the encode family: the ones before it are used too.
 /// - D3D12: ID3D12Device, then the DIRECT, COMPUTE and COPY ID3D12CommandQueue.
 /// - Metal: MTLDevice, then the main, compute and copy MTLCommandQueue.
 ///

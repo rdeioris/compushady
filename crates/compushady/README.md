@@ -1959,7 +1959,7 @@ public contract:
 | Backend | `handles[0..]` |
 |---|---|
 | D3D12 | `ID3D12Device`, then the DIRECT, COMPUTE and COPY `ID3D12CommandQueue` |
-| Vulkan | `VkInstance`, `VkPhysicalDevice`, `VkDevice`, `vkGetInstanceProcAddr`, then the main, compute, copy and video queue as `family \| index << 32` (`u64::MAX`: none of its own) |
+| Vulkan | `VkInstance`, `VkPhysicalDevice`, `VkDevice`, `vkGetInstanceProcAddr`, then the main, compute, copy and video queue as `family \| index << 32` (`u64::MAX`: none of its own; video is the last encode queue of the device, the ones before it are used too) |
 | Metal | `MTLDevice`, then the main, compute and copy `MTLCommandQueue` |
 
 Whoever calls a queue directly holds `NativeDevice::queue_lock` for the call.
