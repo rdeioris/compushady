@@ -9,7 +9,7 @@ use wasm_bindgen::JsValue;
 
 use super::js::{self, array, obj};
 use super::{Gpu, Kind, WebGpuBindingVersion, WebGpuCompute, WebGpuRasterizer, as_web, color, has_stencil, js_err, texture_view, v};
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RasterizerImpl, RenderPassImpl, ResourceImpl};
 use crate::render_pass::{IndexFormat, Load};
 use crate::{Error, Result};
 
@@ -22,6 +22,10 @@ pub(crate) struct WebGpuCommandList {
     render: Option<js::GpuRenderPassEncoder>,
     /// The index format of the open render pass's index buffer.
     index_format: Option<&'static str>,
+    /// The pipeline (with its strip index format) and bindings the open render pass last drew
+    /// with, kept alive so their addresses stay theirs: a draw sets only what changed.
+    last: Option<(Arc<dyn RasterizerImpl>, Option<&'static str>)>,
+    last_bindings: Option<RecordedBindings>,
 }
 
 single_threaded!(WebGpuCommandList);
@@ -29,7 +33,7 @@ single_threaded!(WebGpuCommandList);
 impl WebGpuCommandList {
     pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
         let encoder = gpu.device.create_command_encoder(&obj(&[("label", v("compushady command list"))])).map_err(js_err)?;
-        Ok(Self { gpu, encoder, pass: None, render: None, index_format: None })
+        Ok(Self { gpu, encoder, pass: None, render: None, index_format: None, last: None, last_bindings: None })
     }
 
     /// The open compute pass, begun if the last operation was not a dispatch.
@@ -124,6 +128,20 @@ impl WebGpuCommandList {
         render.set_blend_constant(&color([0.0; 4]));
         self.render = Some(render);
         self.index_format = None;
+        self.last = None;
+        self.last_bindings = None;
+        Ok(())
+    }
+
+    /// Bind what `pipeline` and `bindings` change on the open pass.
+    fn bind(&mut self, pipeline: &Arc<dyn RasterizerImpl>, r: &WebGpuRasterizer, bindings: &RecordedBindings, offsets: &[u32], index: Option<&'static str>) -> Result<()> {
+        let same = self.last.as_ref().is_some_and(|(p, i)| Arc::ptr_eq(p, pipeline) && *i == index);
+        if same && offsets.is_empty() && self.last_bindings.as_ref().is_some_and(|b| Arc::ptr_eq(b, bindings)) {
+            return Ok(());
+        }
+        r.prepare(self.render()?, version(bindings)?, offsets, index, same);
+        self.last = Some((pipeline.clone(), index));
+        self.last_bindings = Some(bindings.clone());
         Ok(())
     }
 
@@ -132,13 +150,15 @@ impl WebGpuCommandList {
     fn draw(&mut self, r: &WebGpuRasterizer, groups: &[js::GpuBindGroup], offsets: &[u32], draw: impl FnOnce(&js::GpuRenderPassEncoder)) -> Result<()> {
         match &self.render {
             Some(pass) => {
-                r.prepare(pass, groups, offsets, None);
+                self.last = None;
+                self.last_bindings = None;
+                r.prepare(pass, groups, offsets, None, false);
                 draw(pass);
             }
             None => {
                 let enc = self.encoder()?;
                 if let Some(pass) = r.baked_pass(enc, 0, None)? {
-                    r.prepare(&pass, groups, offsets, None);
+                    r.prepare(&pass, groups, offsets, None, false);
                     draw(&pass);
                     pass.end();
                 }
@@ -220,6 +240,11 @@ impl CommandListImpl for WebGpuCommandList {
             }
             Op::Draw { pipeline, bindings, vertices, instances, first_vertex, first_instance, push: _, offsets } => {
                 let (r, groups) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?);
+                if self.render.is_some() {
+                    self.bind(pipeline, r, bindings, offsets, None)?;
+                    self.render()?.draw(vertices, instances, first_vertex, first_instance);
+                    return Ok(());
+                }
                 self.draw(r, groups, offsets, |p| p.draw(vertices, instances, first_vertex, first_instance))?;
             }
             Op::DrawIndirect { pipeline, bindings, args, offset, draw_count, stride, count, push: _, offsets } => {
@@ -232,16 +257,15 @@ impl CommandListImpl for WebGpuCommandList {
                 })?;
             }
             Op::DrawIndexed { pipeline, bindings, indices, instances, first_index, base_vertex, first_instance, push: _, offsets } => {
-                let (r, groups) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?);
+                self.bind(pipeline, rasterizer(pipeline.as_ref() as &dyn Any)?, bindings, offsets, self.index_format)?;
                 let pass = self.render()?;
-                r.prepare(pass, groups, offsets, self.index_format);
                 pass.draw_indexed(indices, instances, first_index, base_vertex, first_instance);
             }
             Op::DrawIndexedIndirect { pipeline, bindings, args, offset, draw_count, stride, count, push: _, offsets } => {
                 no_count(count)?;
-                let (r, groups, buffer) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?, indirect(args)?);
+                self.bind(pipeline, rasterizer(pipeline.as_ref() as &dyn Any)?, bindings, offsets, self.index_format)?;
+                let buffer = indirect(args)?;
                 let pass = self.render()?;
-                r.prepare(pass, groups, offsets, self.index_format);
                 for i in 0..draw_count as u64 {
                     pass.draw_indexed_indirect(buffer, (offset + i * stride as u64) as f64);
                 }

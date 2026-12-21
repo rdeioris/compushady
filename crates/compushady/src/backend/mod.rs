@@ -202,6 +202,11 @@ pub struct BackendOptions {
 }
 
 pub trait DeviceImpl: Send + Sync {
+    /// The browser's `GPUDevice` (WebGPU only).
+    #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+    fn js_device(&self) -> Option<wasm_bindgen::JsValue> {
+        None
+    }
     fn backend(&self) -> BackendKind;
     fn info(&self) -> &DeviceInfo;
     fn capabilities(&self) -> Capabilities;

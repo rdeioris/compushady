@@ -210,7 +210,7 @@ pub(crate) fn parse_module(shader: &ShaderBlob, desc: &ComputeDescImpl<'_>, back
         }
         ShaderBinaryType::Wgsl => {
             let text = std::str::from_utf8(&shader.code).map_err(|_| Error::Value("WGSL must be UTF-8".into()))?;
-            naga::front::wgsl::parse_str(text).map_err(|e| Error::Value(e.emit_to_string(text)))
+            crate::shaders::naga_compile::cached_wgsl(text)
         }
         other => Err(Error::Value(format!("the {backend} backend expects SPIR-V or WGSL shaders, got {other:?}"))),
     }
