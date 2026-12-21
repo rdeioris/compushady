@@ -15,7 +15,7 @@ Join the Discord server for support: https://discord.gg/2WvdpkYXHW
 
 ```toml
 [dependencies]
-compushady = "1.0.0-alpha.4"
+compushady = "1.0.0-alpha.5"
 ```
 
 The version must be written in full: Cargo never picks a pre-release on its own. On Windows,
@@ -2310,7 +2310,7 @@ window part on Android) and in Python as `compushady.utils`. File and device err
 To keep only what you need, turn off the defaults:
 
 ```toml
-compushady = { version = "1.0.0-alpha.4", default-features = false, features = ["vulkan", "naga"] }
+compushady = { version = "1.0.0-alpha.5", default-features = false, features = ["vulkan", "naga"] }
 ```
 
 ## Environment variables

@@ -2419,7 +2419,7 @@ The Python module is a thin ctypes layer over the `compushady` crate, which you 
 
 ```toml
 [dependencies]
-compushady = "1.0.0-alpha.4"
+compushady = "1.0.0-alpha.5"
 ```
 
 DXC is too big to ship inside a crate, so HLSL needs it at run time. The `dxc-download` feature,
