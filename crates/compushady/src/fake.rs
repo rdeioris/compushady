@@ -53,6 +53,8 @@ pub(crate) struct Log {
     pub(crate) declared: Vec<bool>,
     /// The dynamic offsets of each pipeline operation (dispatch, draw, ray dispatch), in order.
     pub(crate) dynamic_offsets: Vec<Vec<u32>>,
+    /// The device's lists take render passes directly (`CommandListImpl::direct_passes`).
+    pub(crate) direct_passes: bool,
     /// The device reports no dynamic constant buffers.
     pub(crate) no_dynamic_cbv: bool,
     /// (class, offset, size) of each buffer view a created compute pipeline binds.
@@ -242,6 +244,9 @@ impl CommandListImpl for FakeList {
         log.barrier_after.extend(barriers.iter().map(|b| b.after.access));
         log.barrier_log.extend(barriers.iter().map(|b| (b.before.access, b.after.access, b.sub)));
         Ok(())
+    }
+    fn direct_passes(&self) -> bool {
+        self.0.lock().unwrap().direct_passes
     }
     fn full_barrier(&mut self) -> Result<()> {
         let mut log = self.0.lock().unwrap();

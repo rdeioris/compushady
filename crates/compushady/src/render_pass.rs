@@ -213,7 +213,8 @@ impl DynamicOffsets {
     }
 }
 
-/// A command buffered inside an open pass (owned: the pass reaches the backend at `end_render`).
+/// A command of an open pass, owned: it is buffered until `end_render`, but for a backend that
+/// takes passes directly (`OpenPass::direct`).
 pub(crate) enum PassCommand {
     SetViewport(Viewport),
     SetScissor(Rect),
@@ -321,6 +322,13 @@ pub(crate) struct OpenPass {
     /// Every query begun in the pass: (set, index).
     pub queries_begun: Vec<(usize, u32)>,
     pub commands: Vec<PassCommand>,
+    /// The commands went to the backend as they were made
+    /// (`CommandListImpl::direct_passes`): `commands` stays empty.
+    pub direct: bool,
+    /// The pipeline (its address) and bindings stamp of the last draw, when a draw repeating
+    /// them has nothing more to check or to keep: no storage writes, no acceleration
+    /// structures, nothing untracked, no dynamic offsets.
+    pub repeats: Option<(usize, u64)>,
     /// The distinct pipelines and binding versions of the commands, which name them by index:
     /// a draw repeating the last ones copies no `Arc` (the list holds them all anyway).
     pipelines: Vec<Arc<dyn RasterizerImpl>>,
@@ -347,7 +355,7 @@ impl OpenPass {
         size: (u32, u32),
         target_uses: Vec<Use>,
     ) -> Self {
-        let mut pass = Self { color, resolves_after: Vec::new(), depth, formats, size, samples: 1, views: 1, index: None, vertex: Vec::new(), untracked: false, declared: false, shading_rate_image: None, density_map: None, shading_rate_set: false, drawn: false, queries_open: Vec::new(), queries_begun: Vec::new(), commands: Vec::new(), pipelines: Vec::new(), binding_versions: Vec::new(), uses: Vec::new(), by_key: Default::default(), next_use: Vec::new(), last: Vec::new() };
+        let mut pass = Self { color, resolves_after: Vec::new(), depth, formats, size, samples: 1, views: 1, index: None, vertex: Vec::new(), untracked: false, declared: false, shading_rate_image: None, density_map: None, shading_rate_set: false, drawn: false, queries_open: Vec::new(), queries_begun: Vec::new(), commands: Vec::new(), direct: false, repeats: None, pipelines: Vec::new(), binding_versions: Vec::new(), uses: Vec::new(), by_key: Default::default(), next_use: Vec::new(), last: Vec::new() };
         for u in target_uses {
             pass.push_use(u);
         }
@@ -395,6 +403,11 @@ impl OpenPass {
             self.binding_versions.push(b.clone());
         }
         (self.binding_versions.len() - 1) as u32
+    }
+
+    /// The last pipeline and binding version interned.
+    pub fn last_interned(&self) -> (u32, u32) {
+        ((self.pipelines.len() - 1) as u32, (self.binding_versions.len() - 1) as u32)
     }
 
     pub fn pipeline(&self, i: u32) -> &Arc<dyn RasterizerImpl> {

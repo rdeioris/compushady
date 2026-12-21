@@ -1685,10 +1685,10 @@ impl WebGpuRasterizer {
 
     /// Bind the pipeline (with strip topologies, the variant for `index`) and the recorded bind
     /// groups (with the draw's dynamic `offsets`) on `pass`, but for those `set` says it has.
-    fn prepare(&self, pass: &js::GpuRenderPassEncoder, groups: &[Arc<Group>], offsets: &[u32], index: Option<&str>, pipeline_set: bool, set: &mut [Option<Arc<Group>>; 8]) {
+    fn prepare(&self, pass: &js::GpuRenderPassEncoder, groups: &[Arc<Group>], offsets: &[u32], index: Option<js::GpuIndexFormat>, pipeline_set: bool, set: &mut [Option<Arc<Group>>; 8]) {
         if !pipeline_set {
             pass.set_pipeline(match (&self.strip16, index) {
-                (Some(p), Some("uint16")) => p,
+                (Some(p), Some(js::GpuIndexFormat::Uint16)) => p,
                 _ => &self.pipeline,
             });
         }
