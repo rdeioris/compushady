@@ -180,6 +180,9 @@ def build_windows(config, source, out):
     if not os.path.isfile(os.path.join(dxc, "dxcompiler.dll")):
         sys.exit("no DXC in {0}: run python scripts/fetch_dxc.py windows-x64".format(dxc))
     env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(BUILD, "windows", "target"))
+    # The panic messages name source files: without this machine's folders (and user).
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(["--remap-path-prefix={0}=~".format(os.path.expanduser("~")),
+                                                  "--remap-path-prefix={0}=compushady".format(src)])
     run(["cargo", "build", "--release", "--locked", "-p", "compushady-capi"], cwd=src, env=env)
     native = os.path.join(env["CARGO_TARGET_DIR"], "release", "compushady_native.dll")
     env.update(COMPUSHADY_NATIVE_LIB=native, COMPUSHADY_DXC_DIR=dxc)
@@ -252,6 +255,8 @@ def build_macos(config, source, out):
 set -e
 export PATH="$HOME/.cargo/bin:$PATH" MACOSX_DEPLOYMENT_TARGET={target}
 export CARGO_TARGET_DIR="$HOME/{remote}/target"
+# The panic messages name source files: without this machine's folders (and user).
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~"
 cd "$HOME/{remote}/src"
 for arch in aarch64 x86_64; do
     cargo build --release --locked -p compushady-capi --target $arch-apple-darwin
@@ -259,6 +264,8 @@ done
 lipo -create -output "$HOME/{remote}/libcompushady_native.dylib" \\
     "$CARGO_TARGET_DIR"/aarch64-apple-darwin/release/libcompushady_native.dylib \\
     "$CARGO_TARGET_DIR"/x86_64-apple-darwin/release/libcompushady_native.dylib
+# Its install name is the path it was built at.
+install_name_tool -id @rpath/libcompushady_native.dylib "$HOME/{remote}/libcompushady_native.dylib"
 DXC={dxc}
 case "$DXC" in /*) ;; *) DXC="$HOME/$DXC" ;; esac
 for arch in arm64 x86_64; do
