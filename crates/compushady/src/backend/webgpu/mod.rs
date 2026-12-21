@@ -157,7 +157,20 @@ pub async fn request(_options: BackendOptions) -> Result<Arc<dyn DeviceImpl>> {
         }
     });
     let info = DeviceInfo { name: format!("{name} (WebGPU)"), is_hardware: !fallback, is_discrete: false, ..Default::default() };
-    Ok(Arc::new(WebGpuDevice { gpu, info }))
+    // Worked out once: recording a draw checks them, and each feature is looked up by name.
+    let capabilities = Capabilities {
+        compute: true,
+        texture1d: true,
+        rasterizer: true,
+        dual_source_blending: gpu.has("dual-source-blending"),
+        shader_16bit: gpu.has("shader-f16"),
+        reusable_lists: true,
+        dynamic_constant_buffers: true,
+        depth_clamp: gpu.has("depth-clip-control"),
+        vertex_buffers: true,
+        ..Default::default()
+    };
+    Ok(Arc::new(WebGpuDevice { gpu, info, capabilities }))
 }
 
 pub(crate) struct Gpu {
@@ -1823,6 +1836,7 @@ impl RasterizerImpl for WebGpuRasterizer {
 pub struct WebGpuDevice {
     gpu: Arc<Gpu>,
     info: DeviceInfo,
+    capabilities: Capabilities,
 }
 
 impl DeviceImpl for WebGpuDevice {
@@ -1848,19 +1862,7 @@ impl DeviceImpl for WebGpuDevice {
         &self.info
     }
     fn capabilities(&self) -> Capabilities {
-        let gpu = &self.gpu;
-        Capabilities {
-            compute: true,
-            texture1d: true,
-            rasterizer: true,
-            dual_source_blending: gpu.has("dual-source-blending"),
-            shader_16bit: gpu.has("shader-f16"),
-            reusable_lists: true,
-            dynamic_constant_buffers: true,
-            depth_clamp: gpu.has("depth-clip-control"),
-            vertex_buffers: true,
-            ..Default::default()
-        }
+        self.capabilities
     }
     fn limits(&self) -> crate::Limits {
         let l = |name| self.gpu.limit(name);
