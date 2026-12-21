@@ -3,13 +3,18 @@
 // optimizations; wasm-opt runs when it is on the PATH.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import os from 'node:os';
 import path from 'node:path';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 const debug = process.argv.includes('--debug');
 const profile = debug ? 'dev' : 'wasm-release';
-const run = (cmd, args) => execFileSync(cmd, args, { cwd: root, stdio: 'inherit' });
+// The module is published: keep the folders of the machine that built it out of its panic messages.
+const flags = process.env.CARGO_ENCODED_RUSTFLAGS?.split('\x1f') ?? process.env.RUSTFLAGS?.split(/\s+/) ?? [];
+flags.push(`--remap-path-prefix=${os.homedir()}=~`, `--remap-path-prefix=${root}=compushady`);
+const env = { ...process.env, CARGO_ENCODED_RUSTFLAGS: flags.filter((f) => f).join('\x1f') };
+const run = (cmd, args) => execFileSync(cmd, args, { cwd: root, stdio: 'inherit', env });
 
 run('cargo', ['build', '--profile', profile, '--target', 'wasm32-unknown-unknown', '-p', 'compushady-wasm']);
 // Cargo's target directory: CARGO_TARGET_DIR or `build.target-dir` move it from <root>/target.
