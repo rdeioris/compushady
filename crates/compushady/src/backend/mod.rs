@@ -854,6 +854,14 @@ pub trait CommandListImpl: Send {
     fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()>;
     fn full_barrier(&mut self) -> Result<()>;
     fn record(&mut self, op: Op<'_>) -> Result<()>;
+    /// The list needs no barriers (`barriers` and `full_barrier` do nothing), so a render pass
+    /// may begin before the core knows what it uses: the pass's operations are recorded as they
+    /// are made, `BeginRender` first, where other backends get them all at `end_render`, after
+    /// the pass's barriers. Only for a backend without queries, shading rates and density maps,
+    /// whose state comes before the pass.
+    fn direct_passes(&self) -> bool {
+        false
+    }
     /// Prepend `fixups` (and a full barrier if `full`), end the list with the host-visibility
     /// barrier, submit after the GPU `waits` (other queues' values: none while every kind
     /// aliases the main queue).

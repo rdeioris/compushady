@@ -11,6 +11,14 @@ use wasm_bindgen::prelude::*;
 #[cfg(target_feature = "atomics")]
 compile_error!("the webgpu backend needs single-threaded wasm (no `atomics`): its JS objects belong to one thread");
 
+/// `GPUIndexFormat`: crosses to JS as a number, where a `&str` is decoded at every call.
+#[wasm_bindgen]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuIndexFormat {
+    Uint16 = "uint16",
+    Uint32 = "uint32",
+}
+
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(extends = Object, js_name = GPU)]
@@ -219,7 +227,7 @@ extern "C" {
     #[wasm_bindgen(method, js_name = setBlendConstant)]
     pub fn set_blend_constant(this: &GpuRenderPassEncoder, color: &Array);
     #[wasm_bindgen(method, js_name = setIndexBuffer)]
-    pub fn set_index_buffer(this: &GpuRenderPassEncoder, buffer: &GpuBuffer, format: &str, offset: f64);
+    pub fn set_index_buffer(this: &GpuRenderPassEncoder, buffer: &GpuBuffer, format: GpuIndexFormat, offset: f64);
     #[wasm_bindgen(method, js_name = setVertexBuffer)]
     pub fn set_vertex_buffer(this: &GpuRenderPassEncoder, slot: u32, buffer: &GpuBuffer, offset: f64);
     #[wasm_bindgen(method)]

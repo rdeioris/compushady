@@ -21,10 +21,10 @@ pub(crate) struct WebGpuCommandList {
     /// The open render pass (`BeginRender` to `EndRender`).
     render: Option<js::GpuRenderPassEncoder>,
     /// The index format of the open render pass's index buffer.
-    index_format: Option<&'static str>,
+    index_format: Option<js::GpuIndexFormat>,
     /// The pipeline (with its strip index format) and bindings the open render pass last drew
     /// with, kept alive so their addresses stay theirs: a draw sets only what changed.
-    last: Option<(Arc<dyn RasterizerImpl>, Option<&'static str>)>,
+    last: Option<(Arc<dyn RasterizerImpl>, Option<js::GpuIndexFormat>)>,
     last_bindings: Option<RecordedBindings>,
     /// The bind groups set on the open render pass: they stay set from pipeline to pipeline.
     set: [Option<Arc<Group>>; 8],
@@ -158,7 +158,7 @@ impl WebGpuCommandList {
     }
 
     /// Bind what `pipeline` and `bindings` change on the open pass.
-    fn bind(&mut self, pipeline: &Arc<dyn RasterizerImpl>, r: &WebGpuRasterizer, bindings: &RecordedBindings, offsets: &[u32], index: Option<&'static str>) -> Result<()> {
+    fn bind(&mut self, pipeline: &Arc<dyn RasterizerImpl>, r: &WebGpuRasterizer, bindings: &RecordedBindings, offsets: &[u32], index: Option<js::GpuIndexFormat>) -> Result<()> {
         let same = self.last.as_ref().is_some_and(|(p, i)| Arc::ptr_eq(p, pipeline) && *i == index);
         if same && offsets.is_empty() && self.last_bindings.as_ref().is_some_and(|b| Arc::ptr_eq(b, bindings)) {
             return Ok(());
@@ -249,6 +249,11 @@ impl CommandListImpl for WebGpuCommandList {
         Ok(())
     }
 
+    /// The browser places the barriers.
+    fn direct_passes(&self) -> bool {
+        true
+    }
+
     fn record(&mut self, op: Op<'_>) -> Result<()> {
         match op {
             Op::Dispatch { pipeline, bindings, groups: [x, y, z], push: _, offsets } => {
@@ -307,8 +312,8 @@ impl CommandListImpl for WebGpuCommandList {
             Op::SetIndexBuffer { buffer, offset, format } => {
                 let b = as_web(buffer)?.buffer().ok_or_else(|| Error::Value("index buffers must be Buffers".into()))?;
                 let format = match format {
-                    IndexFormat::U16 => "uint16",
-                    IndexFormat::U32 => "uint32",
+                    IndexFormat::U16 => js::GpuIndexFormat::Uint16,
+                    IndexFormat::U32 => js::GpuIndexFormat::Uint32,
                 };
                 self.render()?.set_index_buffer(b, format, offset as f64);
                 self.index_format = Some(format);
