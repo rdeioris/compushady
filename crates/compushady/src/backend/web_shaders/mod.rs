@@ -19,15 +19,8 @@ pub(crate) fn split_binding(binding: u32) -> (BindingClass, u32) {
     }
 }
 
-/// The bind group of a class.
-pub(crate) fn group_of(class: BindingClass) -> usize {
-    match class {
-        BindingClass::Cbv => 0,
-        BindingClass::Srv => 1,
-        BindingClass::Uav => 2,
-        BindingClass::Sampler => 3,
-    }
-}
+#[cfg(feature = "webgl2")]
+pub(crate) use super::group_of;
 
 /// naga cannot read storage images declared with an Unknown format (what DXC emits with
 /// `-fspv-use-unknown-image-format`): give them a placeholder of the right scalar kind

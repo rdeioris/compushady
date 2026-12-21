@@ -340,7 +340,7 @@ impl Device {
     }
 
     /// The browser's `GPUDevice` behind a WebGPU device; `None` on the others.
-    #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+    #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
     pub fn webgpu_device(&self) -> Option<wasm_bindgen::JsValue> {
         self.inner.js_device()
     }
@@ -379,7 +379,7 @@ impl Device {
         options.breadcrumbs |= breadcrumbs_from_env();
         options.video |= std::env::var("COMPUSHADY_VIDEO").is_ok_and(|v| v == "1");
         options.pipeline_cache |= std::env::var("COMPUSHADY_PIPELINE_CACHE").is_ok_and(|v| v == "1");
-        #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+        #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
         if kind == BackendKind::WebGpu {
             return Ok(Device::wrap(backend::webgpu::request(options).await?, options.breadcrumbs));
         }
@@ -1732,7 +1732,7 @@ impl Resource {
 
     /// Write whole words into a default-heap buffer through the browser's queue
     /// (`queue.writeBuffer`): ordered with the submits, with no staging copy. WebGPU only.
-    #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+    #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
     pub fn queue_write(&self, data: &[u8], offset: u64) -> Result<()> {
         self.device.alive()?;
         if self.inner.is_view() || offset + data.len() as u64 > self.size() {

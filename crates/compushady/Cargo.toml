@@ -16,7 +16,10 @@ categories = ["graphics", "rendering::graphics-api"]
 default = ["vulkan", "d3d12", "metal", "webgpu", "webgl2", "kms", "dxc", "dxc-download", "naga", "spirv-cross"]
 vulkan = ["dep:ash", "dep:ash-window"]
 # The browser's WebGPU, straight through `navigator.gpu`. Only effective on wasm32.
-webgpu = ["dep:naga", "dep:wasm-bindgen", "dep:js-sys", "dep:wasm-bindgen-futures"]
+webgpu = ["webgpu-wgsl", "naga"]
+# ...with no shader compiler: pipelines are made of WGSL whose bind group layout the application
+# gives (`shaders::wgsl_laid_out`), handed to the browser as it is. No compute pipelines.
+webgpu-wgsl = ["dep:wasm-bindgen", "dep:js-sys", "dep:wasm-bindgen-futures"]
 # The browser's WebGL2, for browsers without WebGPU: rasterizer only (no compute). Only effective
 # on wasm32.
 webgl2 = ["dep:naga", "dep:wasm-bindgen", "dep:js-sys", "dep:wasm-bindgen-futures", "dep:web-sys"]

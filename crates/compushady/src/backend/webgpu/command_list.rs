@@ -8,7 +8,7 @@ use std::sync::Arc;
 use wasm_bindgen::JsValue;
 
 use super::js::{self, array, obj};
-use super::{Gpu, Kind, WebGpuBindingVersion, WebGpuCompute, WebGpuRasterizer, as_web, color, has_stencil, js_err, texture_view, v};
+use super::{Gpu, Group, Kind, WebGpuBindingVersion, WebGpuCompute, WebGpuRasterizer, as_web, color, has_stencil, js_err, texture_view, v};
 use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RasterizerImpl, RenderPassImpl, ResourceImpl};
 use crate::render_pass::{IndexFormat, Load};
 use crate::{Error, Result};
@@ -26,14 +26,16 @@ pub(crate) struct WebGpuCommandList {
     /// with, kept alive so their addresses stay theirs: a draw sets only what changed.
     last: Option<(Arc<dyn RasterizerImpl>, Option<&'static str>)>,
     last_bindings: Option<RecordedBindings>,
+    /// The bind groups set on the open render pass: they stay set from pipeline to pipeline.
+    set: [Option<Arc<Group>>; 8],
 }
 
 single_threaded!(WebGpuCommandList);
 
 impl WebGpuCommandList {
     pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
-        let encoder = gpu.device.create_command_encoder(&obj(&[("label", v("compushady command list"))])).map_err(js_err)?;
-        Ok(Self { gpu, encoder, pass: None, render: None, index_format: None, last: None, last_bindings: None })
+        let encoder = gpu.device.create_command_encoder().map_err(js_err)?;
+        Ok(Self { gpu, encoder, pass: None, render: None, index_format: None, last: None, last_bindings: None, set: Default::default() })
     }
 
     /// The open compute pass, begun if the last operation was not a dispatch.
@@ -89,47 +91,69 @@ impl WebGpuCommandList {
                 _ => Err(Error::Value("render and depth targets must be textures".into())),
             }
         };
-        let store = |s: bool| v(if s { "store" } else { "discard" });
-        let colors = js_sys::Array::new();
-        for c in pass.color {
-            let (view, _) = view(c.view)?;
-            // DontCare clears to zero.
-            let (load, clear) = match c.load {
-                Load::Load => ("load", JsValue::UNDEFINED),
-                Load::Clear(rgba) => ("clear", color(rgba).into()),
-                Load::DontCare => ("clear", color([0.0; 4]).into()),
-            };
-            colors.push(&obj(&[("view", view), ("loadOp", v(load)), ("clearValue", clear), ("storeOp", store(c.store))]));
-        }
-        let depth = match &pass.depth {
-            Some(d) => {
+        let desc = js::PASS.with(|n| -> Result<js_sys::Object> {
+            let store = |s: bool| if s { &n.store } else { &n.discard };
+            let colors = js_sys::Array::new();
+            for c in pass.color {
+                let (target, _) = view(c.view)?;
+                let a = js_sys::Object::new();
+                js::set(&a, &n.view, &target);
+                match c.load {
+                    Load::Load => js::set(&a, &n.load_op, &n.load),
+                    // DontCare clears to zero, WebGPU's default colour.
+                    Load::DontCare => js::set(&a, &n.load_op, &n.clear),
+                    Load::Clear(rgba) => {
+                        js::set(&a, &n.load_op, &n.clear);
+                        if rgba != [0.0; 4] {
+                            js::set(&a, &n.clear_value, &n.color(rgba));
+                        }
+                    }
+                }
+                js::set(&a, &n.store_op, store(c.store));
+                if let Some(r) = c.resolve {
+                    js::set(&a, &n.resolve_target, &view(r)?.0);
+                }
+                colors.push(&a);
+            }
+            let desc = js_sys::Object::new();
+            js::set(&desc, &n.color_attachments, &colors);
+            if let Some(d) = &pass.depth {
                 let (view, format) = view(d.view)?;
-                let (load, clear) = match d.load {
-                    Load::Load => ("load", JsValue::UNDEFINED),
-                    Load::Clear(z) => ("clear", v(z)),
-                    Load::DontCare => ("clear", v(0.0)),
+                let a = js_sys::Object::new();
+                js::set(&a, &n.view, &view);
+                let clear = match d.load {
+                    Load::Load => None,
+                    Load::Clear(z) => Some(z),
+                    Load::DontCare => Some(0.0),
                 };
-                let mut entries = vec![("view", view), ("depthLoadOp", v(load)), ("depthClearValue", clear), ("depthStoreOp", store(d.store))];
+                js::set(&a, &n.depth_load_op, if clear.is_some() { &n.clear } else { &n.load });
+                if let Some(z) = clear {
+                    js::set(&a, &n.depth_clear_value, &v(z));
+                }
+                js::set(&a, &n.depth_store_op, store(d.store));
                 if has_stencil(format) {
                     let (load, clear) = match d.stencil {
                         Load::Load => ("load", JsValue::UNDEFINED),
                         Load::Clear(s) => ("clear", v(s as u32)),
                         Load::DontCare => ("clear", v(0)),
                     };
-                    entries.extend([("stencilLoadOp", v(load)), ("stencilClearValue", clear), ("stencilStoreOp", v("store"))]);
+                    for (k, x) in [("stencilLoadOp", v(load)), ("stencilClearValue", clear), ("stencilStoreOp", v("store"))] {
+                        if !x.is_undefined() {
+                            js::set(&a, &v(k), &x);
+                        }
+                    }
                 }
-                obj(&entries).into()
+                js::set(&desc, &n.depth_stencil_attachment, &a);
             }
-            None => JsValue::UNDEFINED,
-        };
-        let render = self.encoder()?.begin_render_pass(&obj(&[("colorAttachments", colors.into()), ("depthStencilAttachment", depth)])).map_err(js_err)?;
-        render.set_viewport(0.0, 0.0, pass.width as f32, pass.height as f32, 0.0, 1.0);
-        render.set_scissor_rect(0, 0, pass.width, pass.height);
-        render.set_blend_constant(&color([0.0; 4]));
+            Ok(desc)
+        })?;
+        // The whole target, depth 0 to 1 and a zero blend constant are what a pass begins with.
+        let render = self.encoder()?.begin_render_pass(&desc).map_err(js_err)?;
         self.render = Some(render);
         self.index_format = None;
         self.last = None;
         self.last_bindings = None;
+        self.set = Default::default();
         Ok(())
     }
 
@@ -139,7 +163,8 @@ impl WebGpuCommandList {
         if same && offsets.is_empty() && self.last_bindings.as_ref().is_some_and(|b| Arc::ptr_eq(b, bindings)) {
             return Ok(());
         }
-        r.prepare(self.render()?, version(bindings)?, offsets, index, same);
+        let pass = self.render.as_ref().ok_or_else(|| Error::Value("no open render pass".into()))?;
+        r.prepare(pass, version(bindings)?, offsets, index, same, &mut self.set);
         self.last = Some((pipeline.clone(), index));
         self.last_bindings = Some(bindings.clone());
         Ok(())
@@ -147,18 +172,18 @@ impl WebGpuCommandList {
 
     /// A draw: in the open render pass, or in a render pass of its own over the pipeline's
     /// baked targets.
-    fn draw(&mut self, r: &WebGpuRasterizer, groups: &[js::GpuBindGroup], offsets: &[u32], draw: impl FnOnce(&js::GpuRenderPassEncoder)) -> Result<()> {
+    fn draw(&mut self, r: &WebGpuRasterizer, groups: &[Arc<Group>], offsets: &[u32], draw: impl FnOnce(&js::GpuRenderPassEncoder)) -> Result<()> {
         match &self.render {
             Some(pass) => {
                 self.last = None;
                 self.last_bindings = None;
-                r.prepare(pass, groups, offsets, None, false);
+                r.prepare(pass, groups, offsets, None, false, &mut self.set);
                 draw(pass);
             }
             None => {
                 let enc = self.encoder()?;
                 if let Some(pass) = r.baked_pass(enc, 0, None)? {
-                    r.prepare(&pass, groups, offsets, None, false);
+                    r.prepare(&pass, groups, offsets, None, false, &mut Default::default());
                     draw(&pass);
                     pass.end();
                 }
@@ -169,7 +194,7 @@ impl WebGpuCommandList {
 }
 
 /// The bind groups a command was recorded with (or the error building them gave).
-fn version(bindings: &RecordedBindings) -> Result<&[js::GpuBindGroup]> {
+fn version(bindings: &RecordedBindings) -> Result<&[Arc<Group>]> {
     let v = bindings.downcast_ref::<WebGpuBindingVersion>().ok_or_else(|| Error::Value("Expected WebGPU bindings".into()))?;
     v.0.as_deref().map_err(Clone::clone)
 }
