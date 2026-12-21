@@ -18,6 +18,9 @@ portable_test!(
 portable_test!(
     /// A compute shader writing a storage texture, read back through a buffer.
     async fn compute_writes_a_storage_texture(device) {
+        if !device.capabilities().compute {
+            return;
+        }
         const FILL: &str = r#"
 @group(0) @binding(0) var image: texture_storage_2d<rgba8unorm, write>;
 @compute @workgroup_size(8, 8)

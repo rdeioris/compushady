@@ -7,7 +7,11 @@ pub fn native_devices() -> Vec<Device> {
 
 #[cfg(target_arch = "wasm32")]
 pub async fn web_device() -> Device {
-    Device::request_async(BackendKind::platform_default()).await.unwrap_or_else(|e| panic!("no WebGPU device: {e}"))
+    // Set when the tests are built: a browser has no environment.
+    let kind = option_env!("COMPUSHADY_TEST_WEB_BACKEND").map_or(BackendKind::platform_default(), |b| BackendKind::from_name(b).expect("COMPUSHADY_TEST_WEB_BACKEND"));
+    let device = Device::request_async(kind).await.unwrap_or_else(|e| panic!("no {kind:?} device: {e}"));
+    assert_eq!(device.backend(), kind);
+    device
 }
 
 pub fn f32_bytes(values: &[f32]) -> Vec<u8> {

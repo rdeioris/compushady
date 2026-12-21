@@ -4,7 +4,8 @@
 //! blocking readbacks (`readback_async`), devices from `Device::request_async`. Natively it is
 //! a `#[test]` that runs the body on every backend `BackendKind::for_tests()` lists
 //! (`COMPUSHADY_TEST_BACKEND` picks one); on wasm32 a `#[wasm_bindgen_test]` on the browser's
-//! WebGPU device.
+//! WebGPU device, or its WebGL2 one (`COMPUSHADY_TEST_WEB_BACKEND=webgl2` when building; what
+//! needs compute is skipped there).
 
 #[cfg(target_arch = "wasm32")]
 wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);

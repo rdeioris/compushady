@@ -3,7 +3,8 @@
 
 Two layers, both by default:
   rust  crates/compushady/tests/portable built for wasm32 and run by wasm-bindgen-test-runner
-  js    the npm package's test page (js/test/index.html), driven over WebDriver
+  js    the npm package's test page (js/test/index.html), driven over WebDriver (--no-build:
+        with the js/dist already there)
 
 The browser and its chromedriver are downloaded once (pinned version, or --chrome-version)
 into third_party/chrome-for-testing/. WebGPU runs on:
@@ -13,7 +14,9 @@ into third_party/chrome-for-testing/. WebGPU runs on:
   python scripts/test_web.py --adapter swiftshader
   python scripts/test_web.py --adapter gpu --layer rust -- buffer::
   python scripts/test_web.py --adapter swiftshader --layer js --backend webgl2
---backend webgl2 runs the js layer on WebGL2 (its tests needing compute or storage are skipped).
+--backend webgl2 runs both layers on WebGL2 (tests needing compute or storage are skipped).
+--browser firefox runs the js layer in the installed Firefox (needs geckodriver on the PATH),
+--browser safari in Safari: the page opens in a tab, which stays, and posts its result back.
 Arguments after `--` go to wasm-bindgen-test-runner (a test name filter).
 
 Needs the wasm32-unknown-unknown target, a wasm-bindgen-test-runner matching the
@@ -43,7 +46,7 @@ CHROME_VERSION = "159.0.8154.112"
 CFT_URL = "https://storage.googleapis.com/chrome-for-testing-public/{version}/{platform}/{name}-{platform}.zip"
 WASM_TARGET = "wasm32-unknown-unknown"
 # The features the browser build uses (compushady-wasm's): no native backends or compilers.
-FEATURES = "webgpu,naga"
+FEATURES = "webgpu,webgl2,naga"
 
 
 def cft_platform():
@@ -135,12 +138,13 @@ def check_runner():
     return runner
 
 
-def build_rust_tests():
-    """The wasm32 test modules of crates/compushady/tests/portable."""
+def build_rust_tests(backend):
+    """The wasm32 test modules of crates/compushady/tests/portable, for one browser API."""
     cmd = ["cargo", "test", "-p", "compushady", "--target", WASM_TARGET, "--no-default-features", "--features", FEATURES,
            "--test", "portable", "--no-run", "--message-format=json-render-diagnostics"]
     print("building: " + " ".join(cmd), flush=True)
-    proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, universal_newlines=True)
+    env = dict(os.environ, COMPUSHADY_TEST_WEB_BACKEND=backend)
+    proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, universal_newlines=True, env=env)
     if proc.returncode != 0:
         sys.exit("the wasm32 tests did not build")
     wasm = []
@@ -153,16 +157,16 @@ def build_rust_tests():
     return wasm
 
 
-def run_rust(chrome, driver, adapter, timeout, extra):
+def run_rust(chrome, driver, adapter, timeout, extra, backend):
     runner = check_runner()
     failed = False
-    for wasm in build_rust_tests():
+    for wasm in build_rust_tests(backend):
         # The runner reads webdriver.json from its working directory.
         with tempfile.TemporaryDirectory(prefix="cs-webdriver-") as work:
             with open(os.path.join(work, "webdriver.json"), "w", encoding="utf-8") as f:
                 json.dump(capabilities(chrome, adapter, headless=True), f)
             env = dict(os.environ, CHROMEDRIVER=driver, WASM_BINDGEN_TEST_TIMEOUT=str(timeout))
-            print("running {} on {}".format(os.path.basename(wasm), adapter), flush=True)
+            print("running {} on {}, {}".format(os.path.basename(wasm), adapter, backend), flush=True)
             if subprocess.call([runner, wasm] + extra, cwd=work, env=env) != 0:
                 failed = True
     return not failed
@@ -174,6 +178,13 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_POST(self):
+        """The result of a page opened with ?report=/report."""
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.server.report = json.loads(body.decode("utf-8"))
+        self.send_response(204)
+        self.end_headers()
+
 
 def free_port():
     with socket.socket() as s:
@@ -182,7 +193,8 @@ def free_port():
 
 
 class WebDriver:
-    """The few WebDriver commands the page test needs, over chromedriver's HTTP API."""
+    """The few WebDriver commands the page test needs, over the HTTP API of chromedriver or
+    geckodriver."""
 
     def __init__(self, driver, caps):
         self.port = free_port()
@@ -222,16 +234,44 @@ class WebDriver:
             self.proc.kill()
 
 
-def run_js(chrome, driver, adapter, timeout, release, headless, backend):
-    build = ["node", "build.mjs"] + ([] if release else ["--debug"])
-    print("building: " + " ".join(build), flush=True)
-    if subprocess.call(build, cwd=os.path.join(ROOT, "js")) != 0:
-        sys.exit("the npm package did not build")
+def run_safari(port, server, backend, timeout):
+    """The page in a Safari tab. Safari's WebDriver needs a setting the user has to change, so
+    the page posts its result to the server instead."""
+    if sys.platform != "darwin":
+        sys.exit("Safari runs on macOS only")
+    server.report = None
+    subprocess.check_call(["open", "-g", "-a", "Safari", "http://127.0.0.1:{}/test/index.html?backend={}&report=/report".format(port, backend)])
+    deadline = time.time() + timeout
+    while server.report is None and time.time() < deadline:
+        time.sleep(0.2)
+    if server.report is None:
+        print("FAIL the test page did not finish in {}s".format(timeout))
+        return False
+    print(server.report["browser"])
+    print(server.report["log"], end="")
+    return server.report["title"].startswith("PASS")
+
+
+def firefox_capabilities(headless):
+    return {"moz:firefoxOptions": {"args": ["-headless"] if headless else [], "prefs": {"webgl.force-enabled": True}}}
+
+
+def run_js(browser, chrome, driver, adapter, timeout, release, headless, backend, build):
+    if build:
+        cmd = ["node", "build.mjs"] + ([] if release else ["--debug"])
+        print("building: " + " ".join(cmd), flush=True)
+        if subprocess.call(cmd, cwd=os.path.join(ROOT, "js")) != 0:
+            sys.exit("the npm package did not build")
     port = free_port()
     handler = functools.partial(QuietHandler, directory=os.path.join(ROOT, "js"))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    web = WebDriver(driver, capabilities(chrome, adapter, headless))
+    if browser == "safari":
+        try:
+            return run_safari(port, server, backend, timeout)
+        finally:
+            server.shutdown()
+    web = WebDriver(driver, firefox_capabilities(headless) if browser == "firefox" else capabilities(chrome, adapter, headless))
     try:
         web.command("POST", "/url", {"url": "http://127.0.0.1:{}/test/index.html?backend={}".format(port, backend)})
         # What the browser's WebGPU runs on, from its adapter's own info.
@@ -267,16 +307,25 @@ def main():
     parser.add_argument("--timeout", type=int, default=300, help="seconds per test module or page")
     parser.add_argument("--release", action="store_true", help="js layer: test the optimized package build")
     parser.add_argument("--headed", action="store_true", help="js layer: show the browser window")
-    parser.add_argument("--backend", choices=("webgpu", "webgl2"), default="webgpu", help="js layer: the browser API to test")
+    parser.add_argument("--backend", choices=("webgpu", "webgl2"), default="webgpu", help="the browser API to test")
+    parser.add_argument("--browser", choices=("chrome", "firefox", "safari"), default="chrome", help="js layer: the browser")
+    parser.add_argument("--no-build", action="store_true", help="js layer: test the js/dist there is")
     parser.add_argument("extra", nargs="*", help="after --: arguments for wasm-bindgen-test-runner")
     args = parser.parse_args()
 
-    chrome, driver = fetch_chrome(args.chrome_version)
+    if args.browser == "chrome":
+        chrome, driver = fetch_chrome(args.chrome_version)
+    else:
+        if args.layer != "js":
+            parser.error("--browser {} runs the js layer only (--layer js)".format(args.browser))
+        chrome, driver = None, shutil.which("geckodriver")
+        if args.browser == "firefox" and driver is None:
+            sys.exit("geckodriver not found on the PATH")
     results = []
     if args.layer in ("all", "rust"):
-        results.append(("rust", run_rust(chrome, driver, args.adapter, args.timeout, args.extra)))
+        results.append(("rust", run_rust(chrome, driver, args.adapter, args.timeout, args.extra, args.backend)))
     if args.layer in ("all", "js"):
-        results.append(("js", run_js(chrome, driver, args.adapter, args.timeout, args.release, not args.headed, args.backend)))
+        results.append(("js", run_js(args.browser, chrome, driver, args.adapter, args.timeout, args.release, not args.headed, args.backend, not args.no_build)))
     for name, ok in results:
         print("{:5} {}".format(name, "ok" if ok else "FAILED"))
     sys.exit(0 if all(ok for _, ok in results) else 1)

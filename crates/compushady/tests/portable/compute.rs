@@ -17,6 +17,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 portable_test!(
     /// A uniform buffer, a read-only and a read-write storage buffer (one per binding class).
     async fn wgsl_dispatch_reads_and_writes(device) {
+        if !device.capabilities().compute {
+            return;
+        }
         const N: usize = 256;
         let values: Vec<u32> = (0..N as u32).collect();
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -44,6 +47,9 @@ portable_test!(
 portable_test!(
     /// Dispatches see the writes of the ones before them, with no wait in between.
     async fn dispatches_run_in_order(device) {
+        if !device.capabilities().compute {
+            return;
+        }
         const ADD: &str = r#"
 @group(0) @binding(0) var<storage, read_write> data: array<u32>;
 @compute @workgroup_size(1)
@@ -64,6 +70,9 @@ fn main() { data[0] = data[0] * 3u + 1u; }
 
 portable_test!(
     async fn invalid_wgsl_is_a_shader_error(device) {
+        if !device.capabilities().compute {
+            return;
+        }
         let shader = shaders::wgsl("@compute @workgroup_size(1) fn main() { let x: u32 = 1.5; }", "main");
         match device.create_compute(&shader, ComputeDesc::default()) {
             Err(Error::Shader { .. }) => {}

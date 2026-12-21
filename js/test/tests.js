@@ -600,6 +600,116 @@ test('vertex buffers: refusals', async () => {
     { rtvFormats: [cs.R8G8B8A8_UNORM], vertexBuffers: [{ stride: 8, attributes: [{ location: 0, format: 'float33' }] }] }), /attribute format/);
 });
 
+test('plain draws: a multisampled target, resolved', async () => {
+  assert(Array.from(cs.getSampleCounts(cs.R8G8B8A8_UNORM)).includes(4), 'four samples');
+  // The long edges of PLAIN_WGSL's triangles are slanted.
+  const edge = async (samples) => {
+    const t = new cs.Texture2D(16, 16, cs.R8G8B8A8_UNORM, { samples });
+    const r = new cs.Rasterizer(cs.wgsl.compile(PLAIN_WGSL, 'vs'), cs.wgsl.compile(PLAIN_WGSL, 'color'),
+      { rtvFormats: [cs.R8G8B8A8_UNORM], samples, cbv: [plainParams([1, 1, 1, 1])] });
+    const list = new cs.CommandList();
+    list.beginRender({ color: [{ view: t, load: BLACK }] });
+    list.draw(r, 6);
+    list.endRender();
+    if (samples === 1) {
+      await list.submit();
+      return reds(t);
+    }
+    const [resolved, again] = [target(), target()];
+    list.resolve(t, resolved);
+    await list.submit();
+    await t.resolveToAsync(again);
+    assertEqual(await reds(again), await reds(resolved), 'resolveTo and CommandList.resolve agree');
+    return reds(resolved);
+  };
+  assert((await edge(1)).every((v) => v === 0 || v === 255), 'one sample per pixel is all or nothing');
+  const resolved = await edge(4);
+  const partial = resolved.filter((v) => v > 0 && v < 255);
+  assert(partial.length > 0, 'the resolved edge has partly covered pixels');
+  assert(partial.every((v) => [64, 128, 191].some((q) => Math.abs(v - q) <= 2)), `coverage in quarters: ${partial}`);
+  assert(resolved.includes(0) && resolved.includes(255), 'inside and outside are untouched');
+  // Row 8 crosses the left triangle from its base to its tip: covered on the left, not right.
+  const at = (x, y) => resolved[y * 16 + x];
+  assertEqual([at(1, 8), at(8, 1)], [255, 0], 'where the triangles are');
+});
+
+test('plain draws: push constants', async () => {
+  const code = `
+struct Push { color: vec4<f32>, shift: vec2<f32>, on: u32, pad: u32 }
+var<immediate> push: Push;
+@vertex
+fn vs(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(-1.0, 1.0), vec2<f32>(-0.1, 0.0));
+    return vec4<f32>(p[id] + push.shift, 0.0, 1.0);
+}
+@fragment
+fn ps() -> @location(0) vec4<f32> { return push.color * f32(push.on); }`;
+  const make = () => new cs.Rasterizer(cs.wgsl.compile(code, 'vs'), cs.wgsl.compile(code, 'ps'), { rtvFormats: [cs.R8G8B8A8_UNORM], push_size: 32 });
+  if (cs.getCurrentDevice().backend !== 'webgl2') {
+    await assertRejects(make, /push|immediate/i);
+    return;
+  }
+  const push = (color, x, on) => {
+    const data = new ArrayBuffer(32);
+    new Float32Array(data, 0, 6).set([...color, x, 0]);
+    new Uint32Array(data, 24, 1).set([on]);
+    return new Uint8Array(data);
+  };
+  const r = make();
+  const t = target();
+  const list = new cs.CommandList();
+  list.beginRender({ color: [{ view: t, load: BLACK }] });
+  list.draw(r, 3, 1, 0, 0, push(RED, 0, 1));
+  list.draw(r, 3, 1, 0, 0, push([0, 1, 0, 1], RIGHT, 1));
+  list.endRender();
+  await list.submit();
+  assertEqual([...(await pixel(t, 2, 8)), ...(await pixel(t, 13, 8))], [...ON_RED, 0, 255, 0, 255], 'each draw has its own');
+});
+
+test('plain draws: indirect', async () => {
+  const r = new cs.Rasterizer(cs.wgsl.compile(PLAIN_WGSL, 'vs'), cs.wgsl.compile(PLAIN_WGSL, 'color'),
+    { rtvFormats: [cs.R8G8B8A8_UNORM], cbv: [plainParams(RED)] });
+  // Two draws 20 bytes apart after 4 bytes: the left triangle, the right one.
+  const args = u32s([99, 3, 1, 0, 0, 99, 3, 1, 3, 0]);
+  const indexed = u32s([3, 1, 3, 0, 0]);
+  const ib = u32s([0, 1, 2, 3, 4, 5]);
+  const targets = Array.from({ length: 3 }, () => target());
+  const list = new cs.CommandList();
+  list.beginRender({ color: [{ view: targets[0], load: BLACK }] });
+  list.drawIndirect(r, args, 24);
+  list.endRender();
+  list.beginRender({ color: [{ view: targets[1], load: BLACK }] });
+  list.drawIndirect(r, args, 4, 2, 20);
+  list.endRender();
+  list.beginRender({ color: [{ view: targets[2], load: BLACK }] });
+  list.setIndexBuffer(ib);
+  list.drawIndexedIndirect(r, indexed);
+  list.endRender();
+  await list.submit();
+  const lr = async (t) => [...(await pixel(t, 2, 8)), ...(await pixel(t, 13, 8))];
+  assertEqual(await lr(targets[0]), [...OFF, ...ON_RED], 'at an offset');
+  assertEqual(await lr(targets[1]), [...ON_RED, ...ON_RED], 'two draws');
+  assertEqual(await lr(targets[2]), [...OFF, ...ON_RED], 'indexed');
+});
+
+test('plain draws: a reusable list, replayed', async () => {
+  const params = plainParams(RED);
+  const r = new cs.Rasterizer(cs.wgsl.compile(PLAIN_WGSL, 'vs'), cs.wgsl.compile(PLAIN_WGSL, 'color'),
+    { rtvFormats: [cs.R8G8B8A8_UNORM], cbv: [params] });
+  const [t, copy] = [target(), target()];
+  const list = new cs.CommandList({ reusable: true });
+  list.beginRender({ color: [{ view: t, load: BLACK }] });
+  list.draw(r, 3);
+  list.endRender();
+  list.copy(t, copy);
+  const recorded = list.finish();
+  for (const [color, expected] of [[RED, ON_RED], [BLUE, [0, 0, 255, 255]], [RED, ON_RED]]) {
+    params.upload(new Float32Array(color));
+    await recorded.submit();
+    assertEqual([...(await pixel(copy, 2, 8)), ...(await pixel(copy, 13, 8))], [...expected, ...OFF], `submit with ${color}`);
+  }
+});
+
 // Draw `(rasterizer, uniform)` pairs into a target cleared to black and a depth target cleared to `clear`.
 async function depthPass(clear, draws) {
   const t = target();
