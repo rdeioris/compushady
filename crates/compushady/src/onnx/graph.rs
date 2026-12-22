@@ -158,6 +158,16 @@ pub(crate) enum Op {
         uneven: bool,
     },
     Expand,
+    /// To an ONNX element type.
+    Cast {
+        to: i32,
+    },
+    /// The numbers from input 0 to before input 1, in steps of input 2.
+    Range,
+    /// A tensor of the shape in input 0 filled with `value`, one element.
+    ConstantOfShape {
+        value: Data,
+    },
     /// The axes are an attribute, or input 1 when `None`.
     Squeeze {
         axes: Option<Vec<i64>>,
@@ -239,6 +249,9 @@ const SUPPORTED: &[&str] = &[
     "Split",
     "Expand",
     "Squeeze",
+    "Cast",
+    "Range",
+    "ConstantOfShape",
     "Constant",
 ];
 
@@ -349,6 +362,27 @@ fn pool(node: &NodeProto, attrs: &Attrs) -> Result<Pool> {
     })
 }
 
+/// The elements of a tensor of the file, of the types constants are kept in.
+fn data_of(tensor: &proto::TensorProto, name: &str) -> Result<Data> {
+    if tensor.external {
+        return Err(Error::Unsupported(format!(
+            "ONNX tensor {name:?}: weights in external data files"
+        )));
+    }
+    // Reading the data checks the dimensions against the number of elements.
+    Ok(match tensor.data_type {
+        proto::FLOAT => Data::F32(tensor.f32s()?),
+        proto::BOOL => Data::Bool(tensor.bools()?),
+        proto::INT32 | proto::INT64 => Data::I64(tensor.i64s()?),
+        other => {
+            return Err(Error::Unsupported(format!(
+                "ONNX tensor {name:?}: element type {} (float, int32, int64 and bool are supported)",
+                ElementType::from_onnx(other)
+            )));
+        }
+    })
+}
+
 /// The values of a graph under construction, by name.
 struct Values {
     values: Vec<Value>,
@@ -371,23 +405,8 @@ impl Values {
     }
 
     fn constant(&mut self, tensor: &proto::TensorProto, name: &str) -> Result<()> {
-        if tensor.external {
-            return Err(Error::Unsupported(format!(
-                "ONNX tensor {name:?}: weights in external data files"
-            )));
-        }
-        // Reading the data checks the dimensions, so they are known to fit when converted below.
-        let data = match tensor.data_type {
-            proto::FLOAT => Data::F32(tensor.f32s()?),
-            proto::BOOL => Data::Bool(tensor.bools()?),
-            proto::INT32 | proto::INT64 => Data::I64(tensor.i64s()?),
-            other => {
-                return Err(Error::Unsupported(format!(
-                    "ONNX tensor {name:?}: element type {} (float, int32, int64 and bool are supported)",
-                    ElementType::from_onnx(other)
-                )));
-            }
-        };
+        // Known to fit when converted below: reading the data checks the dimensions.
+        let data = data_of(tensor, name)?;
         let id = self.id_of(name);
         let dims = tensor.dims.iter().map(|d| usize::try_from(*d));
         self.values[id].shape =
@@ -896,6 +915,33 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             }
             "Slice" => (Op::Slice { given: None }, all.clone()),
             "Expand" => (Op::Expand, all.clone()),
+            "Cast" => {
+                let to = attrs
+                    .find("to", AttributeType::Int)?
+                    .ok_or_else(|| invalid(node, "no to"))?
+                    .i;
+                let to = i32::try_from(to).map_err(|_| invalid(node, format!("to is {to}")))?;
+                (Op::Cast { to }, first()?)
+            }
+            "Range" => (Op::Range, all.clone()),
+            "ConstantOfShape" => {
+                let value = match attrs.find("value", AttributeType::Tensor)? {
+                    Some(attribute) => {
+                        let tensor = attribute.t.as_ref();
+                        let tensor = tensor.ok_or_else(|| invalid(node, "no value"))?;
+                        let value = data_of(tensor, "value")?;
+                        if tensor.dims.iter().any(|d| *d != 1) {
+                            return Err(invalid(
+                                node,
+                                format!("value of {:?}, not one element", tensor.dims),
+                            ));
+                        }
+                        value
+                    }
+                    None => Data::F32(vec![0.0]),
+                };
+                (Op::ConstantOfShape { value }, all.clone())
+            }
             "Split" => {
                 let axis = attrs.int("axis", 0)?;
                 let sizes = attrs.ints("split")?.map(<[i64]>::to_vec);

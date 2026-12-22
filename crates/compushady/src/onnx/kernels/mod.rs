@@ -223,6 +223,9 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         | Op::Slice { .. }
         | Op::Split { .. }
         | Op::Expand
+        | Op::Cast { .. }
+        | Op::Range
+        | Op::ConstantOfShape { .. }
         | Op::Squeeze { .. }
         | Op::Unsqueeze { .. } => {
             return Err(Error::Unsupported(format!(

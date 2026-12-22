@@ -1,11 +1,13 @@
 //! Fixes the input shapes, then walks the nodes in file order (ONNX files are sorted) giving
-//! each output its shape. Integer shape arithmetic is evaluated here and its nodes dropped.
+//! each output its shape. A node whose inputs are all constants is computed here and dropped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::onnx::Dim;
 use crate::onnx::graph::{Arithmetic, Data, Graph, Node, Op, Pool, Unary, Value, ValueId};
+use crate::onnx::passes::fold;
 use crate::onnx::view::View;
+use crate::onnx::{ElementType, proto};
 use crate::{Error, Result};
 
 /// `pad` is the padding of both sides together. The kernel must fit in the padded input.
@@ -368,13 +370,9 @@ fn viewing(node: &Node, input: &[usize], (view, shape): (View, Vec<usize>)) -> O
     Outcome::Becomes(op, vec![node.inputs[0]], shape)
 }
 
-/// A node that only gives its input another shape. Integers stay on the CPU, where shape
-/// arithmetic reads them.
-fn reshaped(graph: &Graph, node: &Node, shape: Vec<usize>) -> Outcome {
-    match &graph.values[node.inputs[0]].data {
-        Some(Data::I64(data)) => Outcome::Constant(shape, Data::I64(data.clone())),
-        _ => Outcome::Becomes(Op::Identity, vec![node.inputs[0]], shape),
-    }
+/// A node that only gives its input another shape.
+fn reshaped(node: &Node, shape: Vec<usize>) -> Outcome {
+    Outcome::Becomes(Op::Identity, vec![node.inputs[0]], shape)
 }
 
 /// A Binary with a constant of one element, as a step on the other operand.
@@ -415,28 +413,37 @@ fn with_scalar(graph: &Graph, node: &Node, op: Arithmetic, shape: &[usize]) -> O
 /// Since opset 12 the exponent of a Pow may be an integer. The kernels read floats, so a
 /// constant one is given to the node again as floats; the old value is left for its other
 /// readers. `converted` has the new value of each old one, so that it is uploaded once.
-fn float_exponent(graph: &mut Graph, node: &mut Node, converted: &mut HashMap<ValueId, ValueId>) {
+/// Returns the number of values it made, at most `left`.
+fn float_exponent(
+    graph: &mut Graph,
+    node: &mut Node,
+    converted: &mut HashMap<ValueId, ValueId>,
+    left: usize,
+) -> Result<usize> {
     let &[base, exponent] = &node.inputs[..] else {
-        return;
+        return Ok(0);
     };
+    // Integers to integer powers are computed as integers.
+    let integers = matches!(graph.values[base].data, Some(Data::I64(_) | Data::Bool(_)));
     if !matches!(
         node.op,
         Op::Binary {
             op: Arithmetic::Pow,
             ..
         }
-    ) || graph.values[base].data.is_some()
+    ) || integers
     {
-        return;
+        return Ok(0);
     }
     if let Some(&value) = converted.get(&exponent) {
         node.inputs[1] = value;
-        return;
+        return Ok(0);
     }
     let old = &graph.values[exponent];
     let Some(Data::I64(data)) = &old.data else {
-        return;
+        return Ok(0);
     };
+    let made = bounded(node, data.len(), left)?;
     let value = Value {
         name: old.name.clone(),
         declared: None,
@@ -446,6 +453,7 @@ fn float_exponent(graph: &mut Graph, node: &mut Node, converted: &mut HashMap<Va
     converted.insert(exponent, graph.values.len());
     node.inputs[1] = graph.values.len();
     graph.values.push(value);
+    Ok(made)
 }
 
 fn set_inputs(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<()> {
@@ -523,30 +531,28 @@ enum Outcome {
     Becomes(Op, Vec<ValueId>, Vec<usize>),
 }
 
-/// The most values a folded list may have. Shapes need a few; without a limit, every node that
-/// joins a list to itself doubles it, and a small file fills the memory.
-const LONGEST_LIST: usize = 1024;
+/// The most values folding may produce for one model. Detectors need some hundred thousand;
+/// without a limit, a node that joins a list to itself doubles it, and a small file fills the
+/// memory.
+const MOST_FOLDED: usize = 1 << 22;
 
-/// Checks the length of a list before it is built; `None` is one that does not fit a usize.
-fn short(node: &Node, length: Option<usize>) -> Result<()> {
-    match length {
-        Some(length) if length <= LONGEST_LIST => Ok(()),
-        _ => Err(unsupported(
-            node,
-            format!("shape arithmetic on more than {LONGEST_LIST} values"),
-        )),
+/// `count` values may still be made on the CPU when `left` of the model's are. Asked before
+/// anything of that size is allocated.
+fn bounded(node: &Node, count: usize, left: usize) -> Result<usize> {
+    if count <= left {
+        return Ok(count);
     }
+    Err(unsupported(
+        node,
+        format!("more than {MOST_FOLDED} values computed on the CPU"),
+    ))
 }
 
-/// A 1D tensor of integers: what shape arithmetic produces.
-fn list(data: Vec<i64>) -> Outcome {
-    Outcome::Constant(vec![data.len()], Data::I64(data))
-}
-
-fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
+/// `left` is how many values may still be made on the CPU.
+fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
     let needed = match node.op {
         Op::Binary { .. } | Op::Gather { .. } | Op::Reshape { .. } | Op::Expand => 2,
-        Op::Slice { given: None } => 3,
+        Op::Slice { given: None } | Op::Range => 3,
         _ => 1,
     };
     // The kernel reads every input of a Binary, broadcast to the output: a third one would have
@@ -657,23 +663,6 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
         }
         Op::Concat { axis: a } => {
             let a = axis(node, *a, input.len())?;
-            if let Some(parts) = node
-                .inputs
-                .iter()
-                .map(|id| integers(*id))
-                .collect::<Option<Vec<_>>>()
-            {
-                for id in &node.inputs {
-                    if shape_of(*id)?.len() != 1 {
-                        return Err(unsupported(node, "Concat of integers that are not 1D"));
-                    }
-                }
-                let length = parts
-                    .iter()
-                    .try_fold(0usize, |n, part| n.checked_add(part.len()));
-                short(node, length)?;
-                return Ok(list(parts.into_iter().flatten().copied().collect()));
-            }
             let mut shape = input.to_vec();
             for id in &node.inputs[1..] {
                 let other = shape_of(*id)?;
@@ -738,35 +727,86 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
                 |value: i64| from_end(value, rank).unwrap_or(if value < 0 { 0 } else { rank });
             let start = clamp(*start);
             let end = end.map_or(rank, clamp).max(start);
+            bounded(node, end - start, left)?;
             let data = input[start..end]
                 .iter()
                 .map(|d| i64::try_from(*d).map_err(|_| invalid(node, "a dimension is too large")))
                 .collect::<Result<_>>()?;
-            return Ok(list(data));
+            return Ok(Outcome::Constant(vec![end - start], Data::I64(data)));
         }
         Op::Gather { axis: a } => {
-            let (Some(data), Some(indices)) = (integers(node.inputs[0]), integers(node.inputs[1]))
-            else {
-                return Err(unsupported(node, "Gather outside of shape arithmetic"));
+            let Some(data) = &graph.values[node.inputs[0]].data else {
+                return Err(unsupported(node, "Gather of a tensor the model computes"));
             };
-            let rank = shape_of(node.inputs[1])?.len();
-            if *a != 0 || input.len() != 1 || rank > 1 {
-                return Err(unsupported(node, "Gather on anything but a 1D shape"));
+            let indices = integers(node.inputs[1])
+                .ok_or_else(|| unsupported(node, "indices that are not constant integers"))?;
+            let a = axis(node, *a, input.len())?;
+            let mut shape = input[..a].to_vec();
+            shape.extend_from_slice(shape_of(node.inputs[1])?);
+            shape.extend_from_slice(&input[a + 1..]);
+            bounded(node, product(node, &shape)?, left)?;
+            let at = indices
+                .iter()
+                .map(|index| {
+                    from_end(*index, input[a]).ok_or_else(|| {
+                        invalid(node, format!("index {index} of {} values", input[a]))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let picked = fold::gather(input, data, a, &at)
+                .ok_or_else(|| invalid(node, "constants that do not fit their shapes"))?;
+            return Ok(Outcome::Constant(shape, picked));
+        }
+        Op::Cast { to } => {
+            // A constant is converted with the others; what the model computes is floats.
+            if graph.values[node.inputs[0]].data.is_none() {
+                if *to != proto::FLOAT {
+                    return Err(unsupported(
+                        node,
+                        format!(
+                            "Cast to {} of a tensor the model computes",
+                            ElementType::from_onnx(*to)
+                        ),
+                    ));
+                }
+                return Ok(reshaped(node, input.to_vec()));
             }
-            short(node, Some(indices.len()))?;
-            let mut picked = Vec::new();
-            for index in indices {
-                let value = from_end(*index, data.len()).ok_or_else(|| {
-                    invalid(node, format!("index {index} of {} values", data.len()))
-                })?;
-                picked.push(data[value]);
-            }
-            let shape = if rank == 0 {
-                vec![]
-            } else {
-                vec![picked.len()]
+            input.to_vec()
+        }
+        Op::Range => {
+            let number = |index: usize| {
+                let id = node.inputs[index];
+                let Some(data) = &graph.values[id].data else {
+                    return Err(unsupported(node, "Range of values the model computes"));
+                };
+                match shape_of(id)? {
+                    [] | [1] => Ok(data),
+                    other => Err(invalid(node, format!("a Range bound of {other:?}"))),
+                }
             };
-            return Ok(Outcome::Constant(shape, Data::I64(picked)));
+            let (start, limit, delta) = (number(0)?, number(1)?, number(2)?);
+            let bad = || {
+                invalid(
+                    node,
+                    "a Range of a delta of 0, or of numbers that are not finite or of one type",
+                )
+            };
+            let length = fold::range_length(start, limit, delta).ok_or_else(bad)?;
+            bounded(node, length, left)?;
+            let data = fold::range(start, delta, length).ok_or_else(bad)?;
+            return Ok(Outcome::Constant(vec![length], data));
+        }
+        Op::ConstantOfShape { value } => {
+            let dims =
+                numbers(graph, node, 0, "shapes")?.ok_or_else(|| invalid(node, "no shape"))?;
+            let shape = dims
+                .iter()
+                .map(|d| usize::try_from(*d).ok())
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| invalid(node, format!("a tensor of {dims:?}")))?;
+            let length = bounded(node, product(node, &shape)?, left)?;
+            let data = fold::filled(value, length).ok_or_else(|| invalid(node, "no value"))?;
+            return Ok(Outcome::Constant(shape, data));
         }
         Op::Transpose { perm } => {
             return Ok(viewing(
@@ -831,14 +871,14 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
                 Some(axes) => Some(&axes[..]),
                 None => numbers(graph, node, 1, "axes")?,
             };
-            return Ok(reshaped(graph, node, squeezed(node, input, axes)?));
+            return Ok(reshaped(node, squeezed(node, input, axes)?));
         }
         Op::Unsqueeze { axes } => {
             let axes = match axes {
                 Some(axes) => &axes[..],
                 None => numbers(graph, node, 1, "axes")?.ok_or_else(|| invalid(node, "no axes"))?,
             };
-            return Ok(reshaped(graph, node, unsqueezed(node, input, axes)?));
+            return Ok(reshaped(node, unsqueezed(node, input, axes)?));
         }
         Op::View(_) => unreachable!("only this pass makes views"),
     };
@@ -849,10 +889,7 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
 /// Only graph inputs and the outputs of nodes get their buffers filled.
 fn reads_floats(graph: &Graph, node: &Node) -> Result<()> {
     // The session uploads a float constant for the kernels that read their operands as they are.
-    let takes_constants = matches!(
-        node.op,
-        Op::Binary { .. } | Op::Concat { .. } | Op::View(_) | Op::Identity
-    );
+    let takes_constants = matches!(node.op, Op::Binary { .. } | Op::Concat { .. });
     for id in &node.inputs {
         let value = &graph.values[*id];
         let what = match value.data {
@@ -869,10 +906,13 @@ fn reads_floats(graph: &Graph, node: &Node) -> Result<()> {
     Ok(())
 }
 
-fn check_outputs(graph: &Graph) -> Result<()> {
+/// `computed` are the outputs that folding wrote: the session uploads those of floats.
+fn check_outputs(graph: &Graph, computed: &HashSet<ValueId>) -> Result<()> {
     for id in &graph.outputs {
         let value = &graph.values[*id];
-        if value.data.is_some() {
+        let uploaded = computed.contains(id)
+            && matches!(&value.data, Some(Data::F32(data)) if !data.is_empty());
+        if value.data.is_some() && !uploaded {
             return Err(Error::Unsupported(format!(
                 "ONNX output {:?} is a constant",
                 value.name
@@ -891,23 +931,32 @@ fn check_outputs(graph: &Graph) -> Result<()> {
 pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<()> {
     set_inputs(graph, given)?;
     let mut exponents = HashMap::new();
+    let mut computed = HashSet::new();
+    let mut folded = 0;
     let mut kept = Vec::with_capacity(graph.nodes.len());
     for mut node in std::mem::take(&mut graph.nodes) {
-        float_exponent(graph, &mut node, &mut exponents);
+        folded += float_exponent(graph, &mut node, &mut exponents, MOST_FOLDED - folded)?;
         let output = node.outputs[0];
-        let shape = match node_outcome(graph, &node)? {
-            Outcome::Constant(shape, data) => {
-                graph.values[output].shape = Some(shape);
-                graph.values[output].data = Some(data);
-                continue;
-            }
+        let (shape, constant) = match node_outcome(graph, &node, MOST_FOLDED - folded)? {
+            Outcome::Constant(shape, data) => (shape, Some(data)),
             Outcome::Becomes(op, inputs, shape) => {
                 (node.op, node.inputs) = (op, inputs);
-                shape
+                (shape, None)
             }
-            Outcome::Shape(shape) => shape,
+            Outcome::Shape(shape) => (shape, None),
         };
-        product(&node, &shape)?;
+        let count = product(&node, &shape)?;
+        let constant = match constant {
+            Some(data) => Some(data),
+            None => fold_node(graph, &node, &shape, MOST_FOLDED - folded)?,
+        };
+        if let Some(data) = constant {
+            folded += count;
+            graph.values[output].shape = Some(shape);
+            graph.values[output].data = Some(data);
+            computed.insert(output);
+            continue;
+        }
         reads_floats(graph, &node)?;
         if shape.contains(&0) {
             return Err(unsupported(&node, "an output with no elements"));
@@ -916,7 +965,25 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
         kept.push(node);
     }
     graph.nodes = kept;
-    check_outputs(graph)
+    check_outputs(graph, &computed)
+}
+
+/// The output of a node whose inputs are all constants; `None` if it is not such a node, or of
+/// an operator that is not computed on the CPU.
+fn fold_node(graph: &Graph, node: &Node, shape: &[usize], left: usize) -> Result<Option<Data>> {
+    let inputs: Option<Vec<(&[usize], &Data)>> = node
+        .inputs
+        .iter()
+        .map(|id| {
+            let value = &graph.values[*id];
+            Some((value.shape.as_deref()?, value.data.as_ref()?))
+        })
+        .collect();
+    let Some(inputs) = inputs else {
+        return Ok(None);
+    };
+    bounded(node, product(node, shape)?, left)?;
+    fold::evaluate(node, shape, &inputs).transpose()
 }
 
 #[cfg(test)]
@@ -947,6 +1014,11 @@ mod tests {
             .shape
             .clone()
             .unwrap()
+    }
+
+    fn constant<'g>(graph: &'g Graph, name: &str) -> &'g Data {
+        let value = graph.values.iter().find(|v| v.name == name).unwrap();
+        value.data.as_ref().expect("a constant")
     }
 
     fn value_error(result: crate::Result<Graph>, part: &str) {
@@ -1208,37 +1280,6 @@ mod tests {
         }
     }
 
-    /// Relu(x) -> y beside a list `l0` of one value doubled `times` by `Concat(l, l)`.
-    fn doubled(times: usize) -> crate::Result<Graph> {
-        let mut b = ModelBuilder::new(12);
-        b.input("x", &[1, 4]).output("y", &[1, 4]);
-        b.ints("l0", &[1], &[1]);
-        for i in 0..times {
-            let (from, to) = (format!("l{i}"), format!("l{}", i + 1));
-            b.node("Concat", &[&from, &from], &[&to], &[Attr::Int("axis", 0)]);
-        }
-        b.node("Relu", &["x"], &["y"], &[]);
-        graph(&b, &[])
-    }
-
-    #[test]
-    fn folded_lists_are_bounded() {
-        assert!(doubled(10).is_ok());
-        // 2048 values. Few enough doublings that a missing check fails the test, not the machine.
-        unsupported_error(doubled(11), "Concat_l11");
-        let picked = |count: usize| {
-            let mut b = ModelBuilder::new(12);
-            b.input("x", &[1, 4]).output("y", &[1, 4]);
-            b.ints("i", &[count as i64], &vec![0; count]);
-            b.node("Shape", &["x"], &["s"], &[]);
-            b.node("Gather", &["s", "i"], &["g"], &[]);
-            b.node("Relu", &["x"], &["y"], &[]);
-            graph(&b, &[])
-        };
-        assert!(picked(1024).is_ok());
-        unsupported_error(picked(1025), "Gather_g");
-    }
-
     #[test]
     fn arithmetic_broadcasts_its_shapes() {
         let added = |x: &[i64], z: &[i64]| {
@@ -1308,15 +1349,14 @@ mod tests {
                 "{op} {dims:?} {data:?} {reversed}"
             );
         }
-        // Two constants leave nothing to apply a step to.
+        // Two constants leave nothing to apply a step to: the sum is computed.
         let mut b = ModelBuilder::new(13);
-        b.input("x", &[1]).output("y", &[1]);
+        b.input("x", &[1]).output("y", &[]);
         b.floats("one", &[], &[1.0]).floats("two", &[], &[2.0]);
         b.node("Add", &["one", "two"], &["y"], &[]);
-        assert!(matches!(
-            graph(&b, &[]).unwrap().nodes[0].op,
-            Op::Binary { .. }
-        ));
+        let g = graph(&b, &[]).unwrap();
+        assert!(g.nodes.is_empty());
+        assert_eq!(constant(&g, "y"), &Data::F32(vec![3.0]));
     }
 
     #[test]
@@ -1355,8 +1395,11 @@ mod tests {
             b.node(op, inputs, &["y"], &[]);
             graph(&b, &[])
         };
-        unsupported_error(read("Relu", &["c"]), "Relu_y");
-        unsupported_error(read("Relu", &["c"]), "the constant \"c\" as data");
+        unsupported_error(read("GlobalAveragePool", &["c"]), "GlobalAveragePool_y");
+        unsupported_error(
+            read("GlobalAveragePool", &["c"]),
+            "the constant \"c\" as data",
+        );
         for name in ["i", "t"] {
             unsupported_error(read("Add", &["x", name]), "Add_y");
             unsupported_error(read("Add", &["x", name]), "the integer constant");
@@ -1373,6 +1416,22 @@ mod tests {
         b.input("x", &[1, 4]).output("c", &[1]);
         b.floats("c", &[1], &[1.0]);
         unsupported_error(graph(&b, &[]), "output \"c\"");
+    }
+
+    #[test]
+    fn a_computed_output_of_floats_is_uploaded() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1]).output("y", &[2]);
+        b.floats("c", &[1, 2], &[1.0, 2.0]);
+        b.node("Squeeze", &["c"], &["y"], &[]);
+        let g = graph(&b, &[]).unwrap();
+        assert_eq!(constant(&g, "y"), &Data::F32(vec![1.0, 2.0]));
+        // One with no elements has no buffer to be read from.
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1]).output("y", &[0]);
+        b.floats("c", &[0], &[]);
+        b.node("Identity", &["c"], &["y"], &[]);
+        unsupported_error(graph(&b, &[]), "output \"y\"");
     }
 
     #[test]
@@ -1851,12 +1910,10 @@ mod tests {
             b.node(op, &["c"], &["y"], &[]);
             graph(&b, &[])
         };
-        // Floats are uploaded and read; integers stay on the CPU where that only takes a shape.
+        // Computed here: floats are then uploaded, integers cannot be an output.
         for op in ["Transpose", "Squeeze", "Identity"] {
-            assert_eq!(build(op, false).unwrap().nodes.len(), 1, "{op}");
-        }
-        for op in ["Transpose", "Identity"] {
-            unsupported_error(build(op, true), "the integer constant");
+            assert!(build(op, false).unwrap().nodes.is_empty(), "{op}");
+            unsupported_error(build(op, true), "output \"y\" is a constant");
         }
         let mut b = ModelBuilder::new(13);
         b.input("x", &[1, 2]).output("y", &[1, 2]);

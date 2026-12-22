@@ -1,0 +1,645 @@
+//! Nodes whose inputs are all constants, computed on the CPU: shape arithmetic, and the grids
+//! detectors add to their outputs.
+//!
+//! Every number here comes from the file, so nothing indexes or divides without a check.
+
+use crate::onnx::ElementType;
+use crate::onnx::graph::{Activation, Arithmetic, Data, Node, Op, Unary};
+use crate::onnx::proto;
+use crate::onnx::view::View;
+use crate::{Error, Result};
+
+fn invalid(node: &Node, what: impl std::fmt::Display) -> Error {
+    Error::Value(format!("ONNX node {:?}: {what}", node.name))
+}
+
+fn unsupported(node: &Node, what: impl std::fmt::Display) -> Error {
+    Error::Unsupported(format!("ONNX node {:?}: {what}", node.name))
+}
+
+/// The number of elements, `None` when it does not fit.
+fn count(shape: &[usize]) -> Option<usize> {
+    shape.iter().try_fold(1usize, |n, d| n.checked_mul(*d))
+}
+
+fn length(data: &Data) -> usize {
+    match data {
+        Data::F32(d) => d.len(),
+        Data::I64(d) => d.len(),
+        Data::Bool(d) => d.len(),
+    }
+}
+
+/// The indices `view` gives, over the coordinates of `shape` in order; `total` is its number of
+/// elements. An index before the start becomes one past any end, which `pick` refuses.
+fn indices(shape: &[usize], total: usize, view: &View) -> Vec<usize> {
+    let mut out = Vec::with_capacity(total);
+    let mut at = vec![0usize; shape.len()];
+    let mut index = view.offset;
+    for _ in 0..total {
+        out.push(usize::try_from(index).unwrap_or(usize::MAX));
+        for axis in (0..shape.len()).rev() {
+            let stride = view.strides[axis];
+            at[axis] += 1;
+            index = index.wrapping_add(stride);
+            if at[axis] < shape[axis] {
+                break;
+            }
+            index = index.wrapping_sub(stride.wrapping_mul(shape[axis] as i64));
+            at[axis] = 0;
+        }
+    }
+    out
+}
+
+/// The elements at `at`; `None` when one is not there.
+fn pick(data: &Data, at: &[usize]) -> Option<Data> {
+    fn picked<T: Copy>(data: &[T], at: &[usize]) -> Option<Vec<T>> {
+        at.iter().map(|i| data.get(*i).copied()).collect()
+    }
+    Some(match data {
+        Data::F32(d) => Data::F32(picked(d, at)?),
+        Data::I64(d) => Data::I64(picked(d, at)?),
+        Data::Bool(d) => Data::Bool(picked(d, at)?),
+    })
+}
+
+/// What the kernels do to one value (`kernels::activation`), on the CPU.
+fn step(v: f32, step: &Unary) -> f32 {
+    let hard = |alpha: f32, beta: f32| (alpha * v + beta).clamp(0.0, 1.0);
+    let sigmoid = 1.0 / (1.0 + (-v).exp());
+    match *step {
+        // Not f32::clamp, which panics when the file's min is above its max.
+        Unary::Clamp(Activation { min, max }) => {
+            let v = min.map_or(v, |min| v.max(min));
+            max.map_or(v, |max| v.min(max))
+        }
+        Unary::Sigmoid => sigmoid,
+        Unary::TimesSigmoid => v * sigmoid,
+        Unary::HardSigmoid { alpha, beta } => hard(alpha, beta),
+        Unary::TimesHardSigmoid { alpha, beta } => v * hard(alpha, beta),
+        Unary::LeakyRelu { alpha } => {
+            if v < 0.0 {
+                alpha * v
+            } else {
+                v
+            }
+        }
+        Unary::Tanh => v.tanh(),
+        Unary::Sqrt => v.sqrt(),
+        Unary::Square => v * v,
+        Unary::Exp => v.exp(),
+        Unary::Scalar {
+            op,
+            value,
+            reversed: false,
+        } => float(op, v, value),
+        Unary::Scalar {
+            op,
+            value,
+            reversed: true,
+        } => float(op, value, v),
+    }
+}
+
+fn float(op: Arithmetic, a: f32, b: f32) -> f32 {
+    match op {
+        Arithmetic::Add => a + b,
+        Arithmetic::Sub => a - b,
+        Arithmetic::Mul => a * b,
+        Arithmetic::Div => a / b,
+        Arithmetic::Pow => a.powf(b),
+    }
+}
+
+fn integer(node: &Node, op: Arithmetic, a: i64, b: i64) -> Result<i64> {
+    let result = match op {
+        Arithmetic::Add => a.checked_add(b),
+        Arithmetic::Sub => a.checked_sub(b),
+        Arithmetic::Mul => a.checked_mul(b),
+        Arithmetic::Div => a.checked_div(b),
+        Arithmetic::Pow => u32::try_from(b).ok().and_then(|b| a.checked_pow(b)),
+    };
+    result.ok_or_else(|| invalid(node, format!("{op:?} of the integers {a} and {b}")))
+}
+
+/// The data of a node after the shape pass resolved it. `shape` is its output's, whose size the
+/// caller has bounded. `None` for an operator that is not computed here.
+pub(crate) fn evaluate(
+    node: &Node,
+    shape: &[usize],
+    inputs: &[(&[usize], &Data)],
+) -> Option<Result<Data>> {
+    let taken = match node.op {
+        Op::Identity | Op::View(_) | Op::Unary(_) | Op::Cast { .. } => 1,
+        Op::Binary { .. } => 2,
+        Op::Concat { .. } => inputs.len().max(1),
+        _ => return None,
+    };
+    let inconsistent = || invalid(node, "constants that do not fit their shapes");
+    let whole = |(shape, data): &(&[usize], &Data)| count(shape) == Some(length(data));
+    Some(match count(shape) {
+        Some(total) if inputs.len() == taken && inputs.iter().all(whole) => {
+            computed(node, shape, total, inputs).and_then(|data| match length(&data) == total {
+                true => Ok(data),
+                false => Err(inconsistent()),
+            })
+        }
+        _ => Err(inconsistent()),
+    })
+}
+
+/// `evaluate` with the number of inputs and their lengths checked; `total` is that of `shape`.
+fn computed(
+    node: &Node,
+    shape: &[usize],
+    total: usize,
+    inputs: &[(&[usize], &Data)],
+) -> Result<Data> {
+    let mixed = || unsupported(node, "constants of these types");
+    let inconsistent = || invalid(node, "constants that do not fit their shapes");
+    let first = inputs[0].1;
+    match &node.op {
+        Op::Identity => Ok(first.clone()),
+        Op::View(view) => {
+            if view.strides.len() != shape.len() {
+                return Err(inconsistent());
+            }
+            pick(first, &indices(shape, total, view)).ok_or_else(inconsistent)
+        }
+        Op::Unary(steps) => match first {
+            Data::F32(data) => Ok(Data::F32(
+                data.iter().map(|v| steps.iter().fold(*v, step)).collect(),
+            )),
+            _ => Err(mixed()),
+        },
+        Op::Binary { op, act } => {
+            let spread = |(from, data): (&[usize], &Data)| {
+                let missing = shape.len().checked_sub(from.len())?;
+                let mut pairs = from.iter().zip(&shape[missing..]);
+                if !pairs.all(|(from, to)| *from == 1 || from == to) {
+                    return None;
+                }
+                pick(data, &indices(shape, total, &View::broadcast(from, shape)))
+            };
+            let a = spread(inputs[0]).ok_or_else(inconsistent)?;
+            let b = spread(inputs[1]).ok_or_else(inconsistent)?;
+            match (a, b) {
+                (Data::F32(a), Data::F32(b)) => Ok(Data::F32(
+                    a.iter()
+                        .zip(&b)
+                        .map(|(a, b)| act.iter().fold(float(*op, *a, *b), step))
+                        .collect(),
+                )),
+                (Data::I64(a), Data::I64(b)) => a
+                    .iter()
+                    .zip(&b)
+                    .map(|(a, b)| integer(node, *op, *a, *b))
+                    .collect::<Result<_>>()
+                    .map(Data::I64),
+                _ => Err(mixed()),
+            }
+        }
+        Op::Concat { axis } => {
+            let rank = shape.len();
+            let axis = if *axis < 0 {
+                axis.checked_add(rank as i64)
+            } else {
+                Some(*axis)
+            };
+            let axis = axis
+                .and_then(|a| usize::try_from(a).ok())
+                .filter(|a| *a < rank)
+                .ok_or_else(inconsistent)?;
+            if total == 0 {
+                // The sizes around the axis can then be anything, too large to count.
+                return pick(first, &[]).ok_or_else(inconsistent);
+            }
+            joined(shape, axis, total, inputs).ok_or_else(mixed)
+        }
+        Op::Cast { to } => cast(first, *to)
+            .ok_or_else(|| unsupported(node, format!("Cast to {}", ElementType::from_onnx(*to)))),
+        _ => unreachable!("evaluate computes no other operator"),
+    }
+}
+
+/// `None` when the parts are of different types, or too short. `total` is not 0.
+fn joined(
+    shape: &[usize],
+    axis: usize,
+    total: usize,
+    inputs: &[(&[usize], &Data)],
+) -> Option<Data> {
+    // Every part gives a run of values for each position before the axis.
+    let runs: usize = shape[..axis].iter().product();
+    macro_rules! join {
+        ($kind:ident) => {{
+            let mut parts = Vec::new();
+            for (_, data) in inputs {
+                let Data::$kind(data) = data else { return None };
+                parts.push((data.len() / runs, data));
+            }
+            let mut out = Vec::with_capacity(total);
+            for run in 0..runs {
+                for (length, data) in &parts {
+                    out.extend_from_slice(data.get(run * length..(run + 1) * length)?);
+                }
+            }
+            Some(Data::$kind(out))
+        }};
+    }
+    match inputs[0].1 {
+        Data::F32(_) => join!(F32),
+        Data::I64(_) => join!(I64),
+        Data::Bool(_) => join!(Bool),
+    }
+}
+
+/// `at` are indices of `axis`, in the order of their own tensor. `None` when one is outside it.
+pub(crate) fn gather(shape: &[usize], data: &Data, axis: usize, at: &[usize]) -> Option<Data> {
+    let size = *shape.get(axis)?;
+    if at.iter().any(|index| *index >= size) {
+        return None;
+    }
+    if at.is_empty() || shape[..axis].contains(&0) || shape[axis + 1..].contains(&0) {
+        return pick(data, &[]);
+    }
+    // No dimension is 0, so these are at most the number of elements.
+    let outer = count(&shape[..axis])?;
+    let inner = count(&shape[axis + 1..])?;
+    let mut picked = Vec::with_capacity(outer * at.len() * inner);
+    for before in 0..outer {
+        for index in at {
+            let first = (before * size + index) * inner;
+            picked.extend(first..first + inner);
+        }
+    }
+    pick(data, &picked)
+}
+
+/// How many values a Range has; `None` for a delta of 0, numbers that are not finite or not of
+/// one type.
+pub(crate) fn range_length(start: &Data, limit: &Data, delta: &Data) -> Option<usize> {
+    match (start, limit, delta) {
+        (Data::I64(s), Data::I64(l), Data::I64(d)) => {
+            let [s, l, d] = [s, l, d].map(|v| v.first().copied().map(i128::from));
+            let (s, l, d) = (s?, l?, d?);
+            if d == 0 {
+                return None;
+            }
+            // Rounded up, for either sign.
+            let span = (l - s) * d.signum();
+            usize::try_from((span.max(0) + d.abs() - 1) / d.abs()).ok()
+        }
+        (Data::F32(s), Data::F32(l), Data::F32(d)) => {
+            let [s, l, d] = [s, l, d].map(|v| v.first().copied().map(f64::from));
+            let length = ((l? - s?) / d?).ceil();
+            // A delta of 0 gives an infinity or NaN.
+            length.is_finite().then(|| length.max(0.0) as usize)
+        }
+        _ => None,
+    }
+}
+
+/// The values of a Range of the `length` that `range_length` gave.
+pub(crate) fn range(start: &Data, delta: &Data, length: usize) -> Option<Data> {
+    match (start, delta) {
+        (Data::I64(s), Data::I64(d)) => {
+            let (s, d) = (*s.first()?, *d.first()?);
+            // Every value is before the limit, though `i * d` alone may not fit: wrapping is
+            // then exact.
+            let value = |i: usize| s.wrapping_add((i as i64).wrapping_mul(d));
+            Some(Data::I64((0..length).map(value).collect()))
+        }
+        (Data::F32(s), Data::F32(d)) => {
+            let (s, d) = (*s.first()?, *d.first()?);
+            Some(Data::F32((0..length).map(|i| s + i as f32 * d).collect()))
+        }
+        _ => None,
+    }
+}
+
+/// `length` copies of the first element of `value`.
+pub(crate) fn filled(value: &Data, length: usize) -> Option<Data> {
+    Some(match value {
+        Data::F32(d) => Data::F32(vec![*d.first()?; length]),
+        Data::I64(d) => Data::I64(vec![*d.first()?; length]),
+        Data::Bool(d) => Data::Bool(vec![*d.first()?; length]),
+    })
+}
+
+/// `None` for a type constants are not kept in.
+pub(crate) fn cast(data: &Data, to: i32) -> Option<Data> {
+    let numbers: Data = match data {
+        Data::Bool(d) => Data::I64(d.iter().map(|v| i64::from(*v)).collect()),
+        other => other.clone(),
+    };
+    // An int32 keeps the low bits of an integer, and the nearest end of its range of a float.
+    let narrow = |v: i64| i64::from(v as i32);
+    Some(match (numbers, to) {
+        (Data::I64(d), proto::FLOAT) => Data::F32(d.iter().map(|v| *v as f32).collect()),
+        (data @ Data::F32(_), proto::FLOAT) => data,
+        (Data::F32(d), proto::INT64) => Data::I64(d.iter().map(|v| *v as i64).collect()),
+        (Data::F32(d), proto::INT32) => Data::I64(d.iter().map(|v| i64::from(*v as i32)).collect()),
+        (data @ Data::I64(_), proto::INT64) => data,
+        (Data::I64(d), proto::INT32) => Data::I64(d.into_iter().map(narrow).collect()),
+        (Data::F32(d), proto::BOOL) => Data::Bool(d.iter().map(|v| *v != 0.0).collect()),
+        (Data::I64(d), proto::BOOL) => Data::Bool(d.iter().map(|v| *v != 0).collect()),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Error;
+    use crate::onnx::graph::{Data, Graph, Op, lower};
+    use crate::onnx::passes::shapes::infer;
+    use crate::onnx::proto::{self, parse_model};
+    use crate::onnx::testing::{Attr, ModelBuilder};
+
+    fn graph(b: &ModelBuilder) -> crate::Result<Graph> {
+        let mut graph = lower(&parse_model(&b.build())?)?;
+        infer(&mut graph, &[])?;
+        Ok(graph)
+    }
+
+    /// A model of `x: [1, 4, 3, 5]` with a Relu of it, beside which `build` folds constants.
+    fn model(build: impl FnOnce(&mut ModelBuilder)) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4, 3, 5]).output("y", &[1, 4, 3, 5]);
+        build(&mut b);
+        b.node("Relu", &["x"], &["y"], &[]);
+        graph(&b)
+    }
+
+    fn folded<'g>(graph: &'g Graph, name: &str) -> (&'g [usize], &'g Data) {
+        let value = graph.values.iter().find(|v| v.name == name).unwrap();
+        (
+            value.shape.as_deref().unwrap(),
+            value.data.as_ref().expect("a constant"),
+        )
+    }
+
+    fn value_error(result: crate::Result<Graph>, part: &str) {
+        match result {
+            Err(Error::Value(message)) => assert!(message.contains(part), "{message}"),
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("accepted, expected an error about {part}"),
+        }
+    }
+
+    fn unsupported_error(result: crate::Result<Graph>, part: &str) {
+        match result {
+            Err(Error::Unsupported(message)) => assert!(message.contains(part), "{message}"),
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("accepted, expected {part} to be unsupported"),
+        }
+    }
+
+    fn scalar_float(b: &mut ModelBuilder, name: &str, value: f32) {
+        b.floats(name, &[], &[value]);
+    }
+
+    #[test]
+    fn an_anchor_grid() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4, 3, 5])
+            .input("z", &[1, 2, 15])
+            .output("y", &[1, 2, 15]);
+        b.ints("two", &[], &[2]).ints("three", &[], &[3]);
+        b.ints("first", &[1], &[0]).ints("second", &[1], &[1]);
+        b.ints("flat", &[1], &[-1]);
+        b.ints("row", &[2], &[1, -1]).ints("column", &[2], &[-1, 1]);
+        scalar_float(&mut b, "zero", 0.0);
+        scalar_float(&mut b, "one", 1.0);
+        scalar_float(&mut b, "half", 0.5);
+        let axis = |a| [Attr::Int("axis", a)];
+        let to_float = [Attr::Int("to", i64::from(proto::FLOAT))];
+        b.node("Shape", &["x"], &["s"], &[]);
+        b.node("Gather", &["s", "two"], &["h"], &axis(0));
+        b.node("Gather", &["s", "three"], &["w"], &axis(0));
+        for (size, line) in [("w", "sx"), ("h", "sy")] {
+            let float = format!("{size}f");
+            let range = format!("{line}0");
+            b.node("Cast", &[size], &[&float], &to_float);
+            b.node("Range", &["zero", &float, "one"], &[&range], &[]);
+            b.node("Add", &[&range, "half"], &[line], &[]);
+        }
+        b.node("Unsqueeze", &["h", "first"], &["h1"], &[]);
+        b.node("Unsqueeze", &["w", "first"], &["w1"], &[]);
+        b.node("Concat", &["h1", "w1"], &["image"], &axis(0));
+        b.node("Reshape", &["sx", "row"], &["across"], &[]);
+        b.node("Reshape", &["sy", "column"], &["down"], &[]);
+        for (from, to) in [("across", "xs"), ("down", "ys")] {
+            let grid = format!("{to}g");
+            let flat = format!("{to}f");
+            b.node("Expand", &[from, "image"], &[&grid], &[]);
+            b.node("Reshape", &[&grid, "flat"], &[&flat], &[]);
+            b.node("Unsqueeze", &[&flat, "second"], &[to], &[]);
+        }
+        b.node("Concat", &["xs", "ys"], &["pairs"], &axis(1));
+        b.node(
+            "Transpose",
+            &["pairs"],
+            &["anchors"],
+            &[Attr::Ints("perm", &[1, 0])],
+        );
+        b.node("Add", &["z", "anchors"], &["y"], &[]);
+        let g = graph(&b).unwrap();
+        #[rustfmt::skip]
+        let expected = vec![
+            0.5, 1.5, 2.5, 3.5, 4.5, 0.5, 1.5, 2.5, 3.5, 4.5, 0.5, 1.5, 2.5, 3.5, 4.5,
+            0.5, 0.5, 0.5, 0.5, 0.5, 1.5, 1.5, 1.5, 1.5, 1.5, 2.5, 2.5, 2.5, 2.5, 2.5,
+        ];
+        assert_eq!(folded(&g, "anchors"), (&[2, 15][..], &Data::F32(expected)));
+        assert_eq!(g.nodes.len(), 1);
+    }
+
+    /// `a op b` for lists of integers.
+    fn integers(op: &str, a: &[i64], b: &[i64]) -> crate::Result<Graph> {
+        model(|m| {
+            m.ints("a", &[a.len() as i64], a)
+                .ints("b", &[b.len() as i64], b);
+            m.node(op, &["a", "b"], &["c"], &[]);
+        })
+    }
+
+    #[test]
+    fn integers_divide_towards_zero() {
+        let g = integers("Div", &[-7, 7], &[2, -2]).unwrap();
+        assert_eq!(folded(&g, "c").1, &Data::I64(vec![-3, -3]));
+        value_error(integers("Div", &[1], &[0]), "Div_c");
+        value_error(integers("Add", &[i64::MAX], &[1]), "Add_c");
+        value_error(integers("Pow", &[2], &[-1]), "Pow_c");
+    }
+
+    fn ranged(inputs: &[f32], kind: i64) -> crate::Result<Graph> {
+        model(|b| {
+            for (name, value) in ["s", "l", "d"].iter().zip(inputs) {
+                if kind == i64::from(proto::INT64) {
+                    b.ints(name, &[], &[*value as i64]);
+                } else {
+                    b.floats(name, &[], &[*value]);
+                }
+            }
+            b.node("Range", &["s", "l", "d"], &["r"], &[]);
+        })
+    }
+
+    #[test]
+    fn ranges() {
+        let int = i64::from(proto::INT64);
+        for (inputs, values) in [
+            ([0.0, 5.0, 2.0], &[0, 2, 4][..]),
+            ([5.0, 0.0, -2.0], &[5, 3, 1]),
+            ([0.0, 5.0, -1.0], &[]),
+        ] {
+            let g = ranged(&inputs, int).unwrap();
+            let shape = [values.len()];
+            assert_eq!(
+                folded(&g, "r"),
+                (&shape[..], &Data::I64(values.to_vec())),
+                "{inputs:?}"
+            );
+        }
+        let g = ranged(&[0.0, 1.0, 0.25], i64::from(proto::FLOAT)).unwrap();
+        assert_eq!(folded(&g, "r").1, &Data::F32(vec![0.0, 0.25, 0.5, 0.75]));
+        value_error(ranged(&[0.0, 5.0, 0.0], int), "Range_r");
+        value_error(ranged(&[0.0, 5.0, 0.0], i64::from(proto::FLOAT)), "Range_r");
+    }
+
+    /// Cast of the constant `c`, of one value, to this element type.
+    fn cast(float: Option<f32>, integer: i64, to: i32) -> crate::Result<Graph> {
+        model(|b| {
+            match float {
+                Some(value) => b.floats("c", &[1], &[value]),
+                None => b.ints("c", &[1], &[integer]),
+            };
+            b.node("Cast", &["c"], &["d"], &[Attr::Int("to", i64::from(to))]);
+        })
+    }
+
+    #[test]
+    fn casts() {
+        for (value, integer) in [(1.9, 1), (-1.9, -1)] {
+            let g = cast(Some(value), 0, proto::INT64).unwrap();
+            assert_eq!(folded(&g, "d").1, &Data::I64(vec![integer]));
+        }
+        let g = cast(None, 3, proto::FLOAT).unwrap();
+        assert_eq!(folded(&g, "d").1, &Data::F32(vec![3.0]));
+        // 10 is float16.
+        unsupported_error(cast(None, 3, 10), "Cast_d");
+        unsupported_error(cast(None, 3, 10), "float16");
+
+        let computed = |to: i32| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 4]).output("y", &[1, 4]);
+            b.node("Cast", &["x"], &["y"], &[Attr::Int("to", i64::from(to))]);
+            graph(&b)
+        };
+        let g = computed(proto::FLOAT).unwrap();
+        assert!(matches!(g.nodes[0].op, Op::Identity));
+        unsupported_error(computed(proto::INT64), "Cast_y");
+    }
+
+    #[test]
+    fn gather_on_an_inner_axis() {
+        let gathered = |dims: &[i64], indices: &[i64]| {
+            model(|b| {
+                b.ints("d", &[2, 3], &[1, 2, 3, 4, 5, 6])
+                    .ints("i", dims, indices);
+                b.node("Gather", &["d", "i"], &["g"], &[Attr::Int("axis", 1)]);
+            })
+        };
+        let g = gathered(&[1, 2], &[2, 0]).unwrap();
+        assert_eq!(
+            folded(&g, "g"),
+            (&[2, 1, 2][..], &Data::I64(vec![3, 1, 6, 4]))
+        );
+        let g = gathered(&[], &[-1]).unwrap();
+        assert_eq!(folded(&g, "g"), (&[2][..], &Data::I64(vec![3, 6])));
+        value_error(gathered(&[1], &[3]), "Gather_g");
+        let computed = model(|b| {
+            b.ints("i", &[], &[0]);
+            b.node("Gather", &["x", "i"], &["g"], &[]);
+        });
+        unsupported_error(computed, "Gather of a tensor the model computes");
+    }
+
+    #[test]
+    fn constants_of_each_shape() {
+        let of = |dims: &[i64], value: Option<(i64, &[u8])>| {
+            model(|b| {
+                b.ints("s", &[dims.len() as i64], dims);
+                let attrs: Vec<Attr> = value
+                    .into_iter()
+                    .map(|(kind, raw)| Attr::Tensor("value", &[1], kind, raw))
+                    .collect();
+                b.node("ConstantOfShape", &["s"], &["c"], &attrs);
+            })
+        };
+        let g = of(&[2, 2], None).unwrap();
+        assert_eq!(folded(&g, "c"), (&[2, 2][..], &Data::F32(vec![0.0; 4])));
+        let seven = 7i64.to_le_bytes();
+        let g = of(&[3], Some((i64::from(proto::INT64), &seven))).unwrap();
+        assert_eq!(folded(&g, "c").1, &Data::I64(vec![7; 3]));
+        value_error(of(&[-1], None), "ConstantOfShape_c");
+        value_error(of(&[1], Some((i64::from(proto::INT64), &[0; 16]))), "value");
+    }
+
+    #[test]
+    fn a_constant_convolution_is_unsupported() {
+        for (op, dims) in [
+            ("Conv", &[1i64, 1, 3, 3][..]),
+            ("MaxPool", &[1, 1, 3, 3]),
+            ("GlobalAveragePool", &[1, 1, 3, 3]),
+            ("Softmax", &[1, 9]),
+            ("Gemm", &[1, 9]),
+        ] {
+            let result = model(|b| {
+                b.floats("c", dims, &[0.0; 9]);
+                match op {
+                    "Conv" => {
+                        b.floats("w", &[1, 1, 3, 3], &[0.0; 9]);
+                        b.node(op, &["c", "w"], &["d"], &[])
+                    }
+                    "Gemm" => {
+                        b.floats("w", &[9, 1], &[0.0; 9]);
+                        b.node(op, &["c", "w"], &["d"], &[])
+                    }
+                    "MaxPool" => b.node(op, &["c"], &["d"], &[Attr::Ints("kernel_shape", &[3, 3])]),
+                    _ => b.node(op, &["c"], &["d"], &[]),
+                };
+            });
+            match result {
+                Err(Error::Unsupported(message)) => assert!(
+                    message.contains(&format!("{op}_d")) && message.contains("constant \"c\""),
+                    "{message}"
+                ),
+                Err(other) => panic!("{op}: {other}"),
+                Ok(_) => panic!("{op} of a constant was accepted"),
+            }
+        }
+    }
+
+    #[test]
+    fn folded_values_are_bounded() {
+        // A list of one value doubled `times`: 2^(times + 1) - 2 values in all.
+        let doubled = |times: usize| {
+            model(|b| {
+                b.ints("l0", &[1], &[1]);
+                for i in 0..times {
+                    let (from, to) = (format!("l{i}"), format!("l{}", i + 1));
+                    b.node("Concat", &[&from, &from], &[&to], &[Attr::Int("axis", 0)]);
+                }
+            })
+        };
+        assert!(doubled(21).is_ok());
+        unsupported_error(doubled(22), "Concat_l22");
+        let huge = model(|b| {
+            b.ints("s", &[1], &[1 << 40]);
+            b.node("ConstantOfShape", &["s"], &["c"], &[]);
+        });
+        unsupported_error(huge, "ConstantOfShape_c");
+    }
+}
