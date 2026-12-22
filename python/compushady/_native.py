@@ -844,6 +844,8 @@ _sig("compushady_resource_export_shared", [_vp, ctypes.POINTER(_SharedMemory)])
 _sig("compushady_shared_memory_close", [ctypes.POINTER(_SharedMemory)])
 _sig("compushady_device_import_buffer", [_vp, ctypes.POINTER(_SharedMemory), _u64, _u32, _u32, _out])
 _sig("compushady_device_import_texture", [_vp, ctypes.POINTER(_SharedMemory), ctypes.POINTER(_TextureDesc), _out])
+_sig("compushady_device_has_cross_device_buffers", [_vp], _u32)
+_sig("compushady_create_cross_device_buffer", [ctypes.POINTER(_vp), _usize, _u64, _u32, _u32, ctypes.POINTER(_vp)])
 if hasattr(_lib, "compushady_device_has_shared_fences"):
     _sig("compushady_device_has_shared_fences", [_vp], _u32)
     _sig("compushady_device_create_shared_fence", [_vp, _u64, _out])
@@ -1659,6 +1661,15 @@ def _create(fn, *args):
     return out.value
 
 
+def create_cross_device_buffer(devices, size, stride=0, format=0):
+    """One ``Resource`` per device over the same system memory."""
+    count = len(devices)
+    handles = (_vp * max(count, 1))(*[d._as_parameter_ for d in devices])
+    out = (_vp * max(count, 1))()
+    _check(_lib.compushady_create_cross_device_buffer(handles, count, size, stride, format, out))
+    return [Resource(out[i], None) for i in range(count)]
+
+
 def create_metal_layer(window_or_view):
     """A CAMetalLayer attached to an NSWindow's content view or an NSView (macOS)."""
     if not hasattr(_lib, "compushady_metal_create_layer"):
@@ -2295,6 +2306,12 @@ class Device(_Handle):
         """Buffers and textures can be created ``shared`` and shared memory imported
         (``Capabilities::shared_memory``): D3D12, and Vulkan with external memory."""
         return bool(_lib.compushady_device_has_shared_memory(self))
+
+    @property
+    def has_cross_device_buffers(self):
+        """The device takes part in ``create_cross_device_buffer``
+        (``Capabilities::cross_device_buffers``): Vulkan with VK_EXT_external_memory_host."""
+        return bool(_lib.compushady_device_has_cross_device_buffers(self))
 
     @property
     def has_shared_fences(self):
@@ -3185,9 +3202,12 @@ class Queue(_Labelled):
         return Fence(_create(_lib.compushady_queue_submit_recorded, self, _native_handle(recorded)))
 
     def wait(self, fence):
-        """Make later submissions on this queue wait on the GPU for ``fence``, which may come
-        from another queue of the device. Never needed for what command lists use; it orders
-        work compushady cannot see, such as data written through a mapped buffer."""
+        """Make later work on this queue wait on the GPU for ``fence``; the CPU does not wait.
+        A fence of another queue of the device: later list submissions wait; never needed for
+        what command lists use, it orders work compushady cannot see, such as data written
+        through a mapped buffer. A fence of another device (Vulkan on both sides, else
+        NotImplementedError): later lists and blocking calls wait; always needed before using
+        what that device wrote to a ``create_cross_device_buffer``."""
         _check(_lib.compushady_queue_wait(self, fence))
 
     def wait_shared(self, timeline, value):

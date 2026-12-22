@@ -681,6 +681,34 @@ def import_shared_texture(shared, device=None):
     return self
 
 
+def create_cross_device_buffer(size, devices, stride=0, format=0):
+    """One block of system RAM as a ``Buffer`` of each of ``devices`` (two or more, of any
+    vendor, each with ``has_cross_device_buffers``), in their order: what one GPU writes, the
+    others and the CPU (``map``, ``upload``, ``readback``) read with no copy.
+
+    compushady cannot see that the buffers are the same memory. Before a device uses what
+    another wrote, make its queue wait for that work, or it may read old data::
+
+        fence = on_first.dispatch_submit(64, 64, 1)
+        second.queue(QueueKind.MAIN).wait(fence)
+        on_second.dispatch_submit(64, 64, 1)
+
+    Every GPU access crosses the PCIe bus: copy the data to a ``Buffer`` of the device's own for
+    shaders that read it many times. Acceleration structures are not built from these buffers."""
+    from compushady._native import create_cross_device_buffer as create
+
+    devices = list(devices)
+    buffers = []
+    for device, handle in zip(devices, create(devices, size, stride, format)):
+        buffer = Buffer.__new__(Buffer)
+        buffer.device = device
+        buffer.heap = None
+        buffer.shared = False
+        buffer.handle = handle
+        buffers.append(buffer)
+    return buffers
+
+
 class Buffer(Resource):
     def __init__(
         self,

@@ -1132,6 +1132,38 @@ pub unsafe extern "C" fn compushady_device_import_texture(
     })
 }
 
+/// 1 when the device takes part in buffers several GPUs share
+/// (`Capabilities::cross_device_buffers`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_cross_device_buffers(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().cross_device_buffers) as u32
+}
+
+/// One block of system RAM of `size` bytes as a buffer of each of the `count` devices: `buffers`
+/// receives `count` resources in their order, or nothing on failure. Before a device uses what
+/// another wrote, its queue must wait for that work's fence (`compushady_queue_wait`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_create_cross_device_buffer(
+    devices: *const *const CompushadyDevice,
+    count: usize,
+    size: u64,
+    stride: u32,
+    format: u32,
+    buffers: *mut *mut CompushadyResource,
+) -> i32 {
+    guard(|| {
+        if devices.is_null() || buffers.is_null() {
+            return Err(value_error("NULL devices or buffers".into()));
+        }
+        let list = unsafe { slice::from_raw_parts(devices, count) }.iter().map(|d| unsafe { obj(*d) }.map(|d| &d.0)).collect::<Result<Vec<_>, _>>()?;
+        let desc = cs::BufferDesc { size, stride, format: (format > 0).then_some(cs::Format(format)), ..Default::default() };
+        for (i, r) in cs::Device::create_cross_device_buffer(&list, &desc).check()?.into_iter().enumerate() {
+            unsafe { out(buffers.add(i), CompushadyResource(r))? };
+        }
+        Ok(())
+    })
+}
+
 /// Create a texture from a description; `heap` may be NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_create_texture2(
@@ -6284,10 +6316,12 @@ pub unsafe extern "C" fn compushady_queue_submit_recorded(queue: *const Compusha
     })
 }
 
-/// Make later list submissions on this queue wait on the GPU for `fence`, which may come from
-/// another queue of the same device. Never needed for what command lists use; it orders work
-/// compushady can't see, such as data written through a mapped buffer. `COMPUSHADY_ERROR_VALUE`
-/// for a fence of another device.
+/// Make later work on this queue wait on the GPU for `fence`; the CPU does not wait. A fence of
+/// another queue of the same device: later list submissions wait; never needed for what command
+/// lists use, it orders work compushady can't see, such as data written through a mapped buffer. A
+/// fence of another device (Vulkan on both sides, else `COMPUSHADY_ERROR_UNSUPPORTED`): later lists
+/// and blocking calls wait; always needed before using what that device wrote to a
+/// `compushady_create_cross_device_buffer`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_queue_wait(queue: *const CompushadyQueue, fence: *const CompushadyFence) -> i32 {
     guard(|| {
@@ -6737,6 +6771,30 @@ mod tests {
         assert_eq!(unsafe { compushady_device_has_int64_atomics_shared(ptr::null()) }, 0);
         assert_eq!(unsafe { compushady_device_has_int64_atomics_min_max(device) }, caps.int64_atomics_min_max as u32);
         assert_eq!(unsafe { compushady_device_has_int64_atomics_min_max(ptr::null()) }, 0);
+        unsafe { compushady_device_free(device) };
+    }
+
+    #[test]
+    fn cross_device_buffer_refuses_null() {
+        let mut buffers = [ptr::null_mut(); 2];
+        let devices: [*const CompushadyDevice; 2] = [ptr::null(); 2];
+        let create = |devices, buffers| unsafe { compushady_create_cross_device_buffer(devices, 2, 256, 0, 0, buffers) };
+        assert_eq!(create(ptr::null(), buffers.as_mut_ptr()), COMPUSHADY_ERROR_VALUE);
+        assert_eq!(create(devices.as_ptr(), ptr::null_mut()), COMPUSHADY_ERROR_VALUE);
+        assert_eq!(create(devices.as_ptr(), buffers.as_mut_ptr()), COMPUSHADY_ERROR_VALUE);
+        assert!(buffers.iter().all(|b| b.is_null()));
+        assert_eq!(unsafe { compushady_device_has_cross_device_buffers(ptr::null()) }, 0);
+    }
+
+    #[test]
+    fn cross_device_buffer_needs_two_devices() {
+        let device = first_device();
+        let has = unsafe { compushady_device_has_cross_device_buffers(device) };
+        assert_eq!(has, unsafe { &*device }.0.capabilities().cross_device_buffers as u32);
+        let devices = [device.cast_const()];
+        let mut buffer = ptr::null_mut();
+        assert_eq!(unsafe { compushady_create_cross_device_buffer(devices.as_ptr(), 1, 256, 0, 0, &mut buffer) }, COMPUSHADY_ERROR_VALUE);
+        assert!(buffer.is_null());
         unsafe { compushady_device_free(device) };
     }
 
