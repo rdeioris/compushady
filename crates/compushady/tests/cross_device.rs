@@ -1,67 +1,14 @@
 //! Buffers and waits across devices (spec 2026-12-22-cross-device-design). Two GPUs where the
 //! machine has them, else two devices of one GPU. COMPUSHADY_CROSS_DEVICE_RELAY=1 runs the same
 //! tests through the relay, COMPUSHADY_TEST_DEBUG=1 under the validation layer.
+#[path = "cross_device_common/mod.rs"]
+mod cross_device_common;
 #[path = "debug_common/mod.rs"]
 mod debug_common;
 
 use compushady::*;
+use cross_device_common::*;
 use debug_common::*;
-
-const WORDS: u32 = 1 << 16;
-const A: &str = "RWStructuredBuffer<uint> o : register(u0); [numthreads(64, 1, 1)] void main(uint3 d : SV_DispatchThreadID) { o[d.x] = o[d.x] * 3 + d.x; }";
-const B: &str = "RWStructuredBuffer<uint> o : register(u0); [numthreads(64, 1, 1)] void main(uint3 d : SV_DispatchThreadID) { uint v = o[d.x]; o[d.x] = (v ^ (v << 7)) + 12345; }";
-
-fn after(v: u32, i: u32) -> u32 {
-    let v = v.wrapping_mul(3).wrapping_add(i);
-    (v ^ (v << 7)).wrapping_add(12345)
-}
-
-fn discover() -> Vec<Device> {
-    if std::env::var("COMPUSHADY_TEST_BACKEND").is_ok_and(|b| b != "vulkan") {
-        return Vec::new();
-    }
-    let debug = std::env::var("COMPUSHADY_TEST_DEBUG").is_ok_and(|v| v == "1");
-    let all = Device::discover_with(BackendKind::Vulkan, BackendOptions { debug, ..Default::default() }).unwrap_or_default();
-    all.into_iter().filter(|d| d.capabilities().cross_device_buffers).collect()
-}
-
-/// (source, consumer): both orders of two hardware GPUs, else two devices of the first.
-fn pairs() -> Vec<(Device, Device)> {
-    let devices = discover();
-    let gpus: Vec<_> = devices.iter().filter(|d| d.info().is_hardware).cloned().collect();
-    let pairs = match (&gpus[..], &devices[..]) {
-        ([a, b, ..], _) => vec![(a.clone(), b.clone()), (b.clone(), a.clone())],
-        (_, [a, ..]) => {
-            vec![(a.clone(), discover().swap_remove(0))]
-        }
-        _ => Vec::new(),
-    };
-    if pairs.is_empty() {
-        println!("skipped: no device with cross-device buffers");
-    }
-    for (a, b) in &pairs {
-        println!("{} -> {}", a.info().name, b.info().name);
-    }
-    pairs
-}
-
-fn shared(a: &Device, b: &Device, words: u32) -> (Buffer, Buffer) {
-    let mut v = Device::create_cross_device_buffer(&[a, b], &BufferDesc { size: words as u64 * 4, stride: 4, ..Default::default() }).unwrap();
-    let second = v.pop().unwrap();
-    (v.pop().unwrap(), second)
-}
-
-fn compute(device: &Device, src: &str, uav: &Resource) -> Compute {
-    device.create_compute(&shaders::hlsl(src, "main", "cs_6_0"), ComputeDesc { uav: &[uav], ..Default::default() }).unwrap()
-}
-
-fn words(b: &Buffer) -> Vec<u32> {
-    b.readback(0, 0).unwrap().as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
-}
-
-fn own(device: &Device, heap_type: HeapType, size: u64) -> Buffer {
-    device.create_buffer(BufferDesc { size, heap_type, stride: 4, ..Default::default() }).unwrap()
-}
 
 #[test]
 fn shaders_copies_views_and_the_cpu() {
@@ -92,8 +39,11 @@ fn shaders_copies_views_and_the_cpu() {
         out.copy_to(&rb, &CopyRegion::default()).unwrap();
         assert_eq!(words(&rb), [3, 64]);
         // The memory outlives the first device's buffer.
+        let mut now = want;
+        now.copy_within(256..320, 0); // the copy at an offset
         drop(x);
-        assert_eq!(y.map().unwrap().len(), WORDS as usize * 4);
+        let map = y.map().unwrap();
+        assert!(unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) } == bytes(&now));
         clean(&a);
         clean(&b);
     }
@@ -108,25 +58,6 @@ fn not_a_ray_tracing_input() {
             assert!(matches!(a.create_blas(&geometry), Err(Error::Unsupported(_))));
         }
     }
-}
-
-/// `rounds` of A on `a` then B on `b`, each queue waiting for the other's last fence.
-fn ping_pong(a: &Device, b: &Device, x: &Buffer, y: &Buffer, rounds: u32) -> Fence {
-    let (ca, cb) = (compute(a, A, x), compute(b, B, y));
-    let (qa, qb) = (a.queue(QueueKind::Main), b.queue(QueueKind::Main));
-    let mut last: Option<Fence> = None;
-    for _ in 0..rounds {
-        if let Some(f) = &last {
-            qa.wait(f).unwrap();
-        }
-        qb.wait(&ca.dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap()).unwrap();
-        last = Some(cb.dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap());
-    }
-    last.unwrap()
-}
-
-fn expected(rounds: u32) -> Vec<u32> {
-    (0..WORDS).map(|i| (0..rounds).fold(0, |v, _| after(v, i))).collect()
 }
 
 #[test]
@@ -147,21 +78,32 @@ fn blocking_calls_lists_and_recorded_lists_wait() {
     for (a, b) in pairs() {
         let (x, y) = shared(&a, &b, WORDS);
         let (ca, cb) = (compute(&a, A, &x), compute(&b, B, &y));
-        let q = b.queue(QueueKind::Main);
+        let copied = own(&b, HeapType::Readback, WORDS as u64 * 4);
         let mut list = b.create_reusable_command_list().unwrap();
         list.dispatch(&cb, WORDS / 64, 1, 1, &[]).unwrap();
         let recorded = list.finish().unwrap();
-        for round in 0..3 {
+        for round in 0..5 {
+            let kind = [QueueKind::Main, QueueKind::Main, QueueKind::Compute, QueueKind::Copy, QueueKind::Main][round as usize];
+            let q = b.queue(kind);
             let f = ca.dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
             q.wait(&f).unwrap();
             match round {
                 0 => cb.dispatch(WORDS / 64, 1, 1, &[]).unwrap(),
-                1 => {
-                    let mut list = b.create_command_list().unwrap();
-                    list.dispatch(&cb, WORDS / 64, 1, 1, &[]).unwrap();
-                    b.submit(list).unwrap().wait().unwrap();
+                4 => b.submit_recorded(&recorded).unwrap().wait().unwrap(),
+                _ => {
+                    let mut list = b.create_command_list_for(kind).unwrap();
+                    if kind == QueueKind::Copy {
+                        list.copy(&y, &copied, &CopyRegion::default()).unwrap();
+                    } else {
+                        list.dispatch(&cb, WORDS / 64, 1, 1, &[]).unwrap();
+                    }
+                    q.submit(list).unwrap().wait().unwrap();
                 }
-                _ => b.submit_recorded(&recorded).unwrap().wait().unwrap(),
+            }
+            if kind == QueueKind::Copy {
+                let want: Vec<u32> = expected(round).iter().zip(0..).map(|(v, i)| v.wrapping_mul(3).wrapping_add(i)).collect();
+                assert!(words(&copied) == want, "the copy queue");
+                cb.dispatch(WORDS / 64, 1, 1, &[]).unwrap(); // B of this round
             }
             assert!(words(&y) == expected(round + 1), "round {round}");
             // A finished fence of another device adds nothing and is accepted.
@@ -184,7 +126,7 @@ impl Gate {
 impl Drop for Gate {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            let _ = self.0.signal(1);
+            let _ = self.0.signal(2); // the highest value waited for
         }
     }
 }
@@ -282,30 +224,33 @@ fn opposite_directions_at_once() {
     }
 }
 
-/// Fences waited for out of order: the relay has a fence that needs the CPU, then gets an
-/// earlier one that does not, and whose waiter must run before the CPU signals.
+/// Fences waited for out of order: the relay has a fence that needs the CPU's second signal,
+/// then gets an earlier one that needs only the first, whose waiter must run before the second.
 #[test]
 fn an_earlier_fence_after_a_later_one() {
-    let _busy = busy_gpu();
     for (a, b) in pairs().into_iter().filter(|(a, _)| a.capabilities().shared_fences) {
         // Another device on `b`'s GPU: on one device a queue may wait for both.
         let c = discover().into_iter().find(|d| d.info().name == b.info().name).unwrap();
-        let Some((long, _data)) = long_compute(&a, LONG_50_MS) else { return };
+        let x = own(&a, HeapType::Default, WORDS as u64 * 4);
+        let ca = compute(&a, A, &x);
         let gate = Gate::new(&a);
-        let early = long.dispatch_submit(64, 1, 1, &[]).unwrap();
         a.queue(QueueKind::Main).wait_shared(&gate.0, 1).unwrap();
-        let late = long.dispatch_submit(1, 1, 1, &[]).unwrap();
+        let early = ca.dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
+        a.queue(QueueKind::Main).wait_shared(&gate.0, 2).unwrap();
+        let late = ca.dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
         c.queue(QueueKind::Main).wait(&late).unwrap();
+        assert!(!early.is_done(), "nothing to wait for");
         b.queue(QueueKind::Main).wait(&early).unwrap();
         let (y, z) = (own(&b, HeapType::Default, WORDS as u64 * 4), own(&c, HeapType::Default, WORDS as u64 * 4));
         let first = compute(&b, B, &y).dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
         let second = compute(&c, B, &z).dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
+        gate.0.signal(1).unwrap();
         let start = std::time::Instant::now();
         while !first.is_done() && start.elapsed().as_secs() < 10 {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let (first_done, others) = (first.is_done(), late.is_done() || second.is_done());
-        gate.0.signal(1).unwrap(); // before the assertions: their unwinding waits for the GPUs
+        gate.0.signal(2).unwrap(); // before the assertions: their unwinding waits for the GPUs
         second.wait().unwrap();
         assert!(first_done, "the earlier fence waited for the later one");
         assert!(!others);
@@ -366,6 +311,38 @@ fn a_busy_waiting_queue_holds_up_no_other_device() {
         });
         in_time.expect("the other device's wait was held up").unwrap();
         for d in [&a, &b, &c] {
+            d.wait_idle().unwrap();
+            clean(d);
+        }
+    }
+}
+
+/// The same with the roles swapped: a thread that waits for a busy queue of the source must not
+/// hold up another device's wait for that queue's fence.
+#[test]
+fn a_busy_source_queue_holds_up_no_other_device() {
+    for (a, b) in pairs().into_iter().filter(|(a, _)| a.capabilities().shared_fences && a.capabilities().async_compute) {
+        let x = own(&a, HeapType::Default, WORDS as u64 * 4);
+        let dropped = own(&a, HeapType::Default, 64);
+        let ca = compute(&a, A, &x);
+        let gate = Gate::new(&a);
+        a.queue(QueueKind::Main).wait_shared(&gate.0, 1).unwrap();
+        ca.dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
+        // The compute queue waits for the main one, which waits for the gate.
+        let mut list = a.create_command_list_for(QueueKind::Compute).unwrap();
+        list.dispatch(&ca, WORDS / 64, 1, 1, &[]).unwrap();
+        let f = a.submit(list).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let in_time = std::thread::scope(|s| {
+            s.spawn(move || drop(dropped)); // holds the compute queue until it is idle
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            s.spawn(|| done.send(b.queue(QueueKind::Main).wait(&f)).unwrap());
+            let in_time = finished.recv_timeout(std::time::Duration::from_secs(10));
+            gate.0.signal(1).unwrap();
+            in_time
+        });
+        in_time.expect("the other device's wait was held up").unwrap();
+        for d in [&a, &b] {
             d.wait_idle().unwrap();
             clean(d);
         }

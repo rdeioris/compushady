@@ -497,6 +497,9 @@ impl ResourceImpl for FakeHostBuffer {
     fn host_memory(&self) -> bool {
         true
     }
+    fn export_native(&self) -> Result<NativeResource> {
+        unreachable!("the core refuses it")
+    }
     fn map(&self) -> Result<*mut u8> {
         Ok(self.block.ptr())
     }

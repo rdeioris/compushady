@@ -67,8 +67,9 @@ impl Device {
     /// work on it as on a Readback buffer: wait for the GPU's work first.
     ///
     /// compushady tracks each device alone and cannot see that the buffers are the same memory.
-    /// Before a device uses what another wrote, its queue must wait for that work's fence
-    /// ([`Queue::wait`](crate::Queue::wait)); without it, it may read old data.
+    /// Before a device reads what another wrote, or writes what another still reads or writes, its
+    /// queue must wait for that work's fence ([`Queue::wait`](crate::Queue::wait)). Without it the
+    /// data may be old or wrong.
     ///
     /// Every GPU access crosses the PCIe bus. Copy the data to a buffer of the device's own for
     /// shaders that read it many times.
@@ -147,6 +148,17 @@ mod tests {
         assert_eq!(la.lock().unwrap().host_buffers, 0, "the first device's buffer is released");
         lb.lock().unwrap().host_layout = None;
         assert!(matches!(make(&[&a, &b], desc(256)), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn not_exported_to_another_copy() {
+        let ((a, la), (b, lb)) = (fake(None), fake(None));
+        for log in [&la, &lb] {
+            log.lock().unwrap().host_layout = Some((256, 4096));
+        }
+        let buffers = Device::create_cross_device_buffer(&[&a, &b], &desc(256)).unwrap();
+        assert!(matches!(buffers[0].export_native(), Err(Error::Unsupported(_))));
+        assert!(a.create_buffer(desc(256)).unwrap().export_native().is_ok());
     }
 
     #[test]

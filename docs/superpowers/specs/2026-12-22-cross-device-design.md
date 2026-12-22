@@ -120,8 +120,12 @@ It needs `VK_EXT_external_memory_host` and timeline semaphores.
   unchanged.
 - The CPU does not wait. A finished fence adds nothing to the queue.
 - compushady tracks each device alone, so it cannot see that two buffers are the same memory:
-  the program calls `wait`. Without it the other GPU may read old data. The documentation says so
-  next to `create_cross_device_buffer`.
+  the program calls `wait` before a device reads what another wrote, or writes what another still
+  reads or writes. Without it the data may be old or wrong. The documentation says so next to
+  `create_cross_device_buffer`.
+- A present needs rendering that is not waiting for a CPU signal still to come, and a relayed wait
+  is one: after a wait for another device, the program waits for the rendering's fence before it
+  presents.
 - `Error::Unsupported` when the devices are of different backends, when the backend is not
   Vulkan, or when the waiting device has no timeline semaphores.
 
@@ -179,6 +183,11 @@ Exporting a `SYNC_FD` requires that everything the signal depends on has been su
 direct route is therefore used only when no queue of the source device has a pending wait on a
 shared fence (`wait_shared`) or on a relay: the source queue's work may depend on another queue's.
 
+Nor is it used when another thread holds a lock of the source's queues at that moment. Such a lock
+may be held until a queue is idle, which may take a CPU signal that comes only after this wait: the
+direct route only tries the locks and never waits for one. So waits may take the relay when
+several threads use the source device, and those that follow while a relayed one is pending do too.
+
 A source device that was adopted, or whose native handles were exported, always uses the relay:
 another copy's pending waits are invisible to us, and a `SYNC_FD` export would hang behind them.
 
@@ -192,7 +201,8 @@ a job could sit behind one that waits for a CPU signal that comes only after it:
 
 Locks: the source queue's lock and the waiting queue's are never held together, so two threads
 that wait in opposite directions cannot deadlock. No lock of the source is held while the waiting
-queue's are taken: the job is sent to the thread first, then the wait is submitted. Work cannot
+queue's are taken: the job is sent to the thread first, then the wait is submitted. The wait never
+blocks on a lock of the source that may be held across a GPU wait (see the direct route). Work cannot
 wait in a circle either: a fence exists only once its work is submitted.
 
 ## Errors and lifetimes
@@ -205,8 +215,8 @@ wait in a circle either: a fence exists only once its work is submitted.
   keeps a device compushady made (its Vulkan device and queues) until its waits are over, and the
   drop does not wait. Destructors do not wait for work behind a relayed wait, as for a shared
   fence's.
-- **Dropping an adopted device:** the relay does not keep it, since its owner may destroy it next.
-  The drop blocks until the relayed waits that use it are over, so give any CPU signal they depend
+- **Dropping an adopted device** and everything made from it: the relay does not keep it, since its
+  owner may destroy it next. The last object's drop blocks until the relayed waits that use it are over, so give any CPU signal they depend
   on first.
 - **Dropping a `SharedTimeline`** waits, as before, until every queue of its device is idle, waits
   for another device included.
@@ -225,7 +235,10 @@ wait in a circle either: a fence exists only once its work is submitted.
    - copies, uniform reads and typed views of the buffer; CPU `map` before and after;
    - command lists, recorded lists and blocking calls after a wait;
    - buffers and fences dropped while in use; each device dropped first;
-   - two threads waiting in opposite directions.
+   - two threads waiting in opposite directions;
+   - a wait while another thread holds the source's or the waiting device's queue until it is idle;
+   - that a single thread's waits take the direct route and leave no file open (Linux, a test
+     binary of its own).
    All of them also run with the validation layer, with no messages. The relay runs under it
    with `COMPUSHADY_SYNC_VALIDATION=0`: layer 1.4.341 crashes when one thread calls
    `vkSignalSemaphore` while another submits (reproduced with the older shared-fence API alone).

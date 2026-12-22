@@ -8,7 +8,8 @@
 //!
 //! The source queue's locks, `relay` included, and the waiting queue's are never held together: a
 //! queue's mutex may be held until the queue is idle (`wait_idle_all`), and that may take a CPU
-//! signal which comes only after another wait for the same source.
+//! signal which comes only after another wait for the same source. For the same reason the direct
+//! route never waits for a lock of the source: when one is taken, the relay does the wait.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -161,6 +162,7 @@ impl Logical {
                 None => {}
             }
         }
+        log::debug!("compushady: a wait for another device goes through a thread of the CPU");
         self.wait_relayed(q, fence)
     }
 
@@ -278,7 +280,7 @@ pub(crate) use sync_fd::sync_fd_features;
 #[cfg(unix)]
 mod sync_fd {
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-    use std::sync::OnceLock;
+    use std::sync::{MutexGuard, OnceLock, TryLockError};
 
     use super::*;
 
@@ -298,11 +300,21 @@ mod sync_fd {
         props.external_semaphore_features
     }
 
+    /// `mutex`, unless it is taken. Panics on a poisoned one, as the other users of these locks.
+    fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+        match mutex.try_lock() {
+            Err(TryLockError::WouldBlock) => None,
+            guard => Some(guard.unwrap()),
+        }
+    }
+
     impl Logical {
         /// A SYNC_FD of the completion of everything submitted to queue `q` so far (which may be
         /// a little more than the fence waited for). `Some(None)`: done already. `None`: not
         /// possible now, use the relay: SYNC_FD export needs every signal the work depends on to
-        /// be submitted, which a pending wait for a shared fence or a relay is not.
+        /// be submitted, which a pending wait for a shared fence or a relay is not. Nor when
+        /// another thread is using a queue: it may hold the lock until the GPU's work is done,
+        /// which may need a CPU signal that comes only after this wait.
         pub(super) fn export_sync_fd(&self, q: QueueIndex) -> Option<Option<OwnedFd>> {
             if !self.sync_fd.contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE) {
                 return None;
@@ -314,16 +326,20 @@ mod sync_fd {
             let queue = self.queue(q);
             let own = queue.timeline?;
             // Held throughout: no work that waits for something newer joins the queue meanwhile.
-            let _queue = queue.lock_cmd();
-            // Every queue's, as this one's work may wait for another's. One `inflight` at a time.
-            let pending = self.queues.iter().any(|other| {
-                let mut inflight = other.inflight.lock().unwrap();
+            let _queue = try_lock(&queue.cmd)?;
+            // Every queue's, as this one's work may wait for another's. One `inflight` at a time;
+            // a present, or a new swapchain image's first use, holds the main queue's for long.
+            for other in &self.queues {
+                let mut inflight = try_lock(&other.inflight)?;
                 inflight.external.retain(|&(_, s, v)| unsafe { self.device.get_semaphore_counter_value(s) }.is_ok_and(|now| now < v));
-                !inflight.external.is_empty()
-            });
-            if pending || (self.validation && self.driver_lost()) {
+                if !inflight.external.is_empty() {
+                    return None;
+                }
+            }
+            if self.validation && self.driver_lost() {
                 return None;
             }
+            // Only held for long under the queue's mutex, which is ours.
             let mut inflight = queue.inflight.lock().unwrap();
             self.reap(queue, &mut inflight);
             let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(SYNC_FD);

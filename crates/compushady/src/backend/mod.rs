@@ -1305,8 +1305,8 @@ pub fn read_vec<R: ResourceImpl + ?Sized>(resource: &R, offset: u64, len: usize)
 pub trait ResourceImpl: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
     fn info(&self) -> &ResourceInfo;
-    /// This resource's native handles (spec §3.2). The core refuses views, sparse resources and
-    /// acceleration structures before calling it.
+    /// This resource's native handles (spec §3.2). The core refuses views, sparse resources,
+    /// acceleration structures and cross-device buffers before calling it.
     fn export_native(&self) -> Result<crate::NativeResource> {
         Err(crate::Error::Unsupported("native resource export on this backend".into()))
     }
@@ -1319,7 +1319,8 @@ pub trait ResourceImpl: Any + Send + Sync {
     }
     fn write(&self, offset: u64, data: &[u8]) -> Result<()>;
     /// The CPU address of this host-visible buffer's memory, valid until the resource is
-    /// dropped (`Resource::map`). The core refuses views, textures and Default-heap buffers.
+    /// dropped (`Resource::map`). The core refuses views, textures and Default-heap
+    /// buffers, except cross-device ones (`host_memory`).
     fn map(&self) -> Result<*mut u8> {
         Err(crate::Error::Unsupported("mapped buffers on this backend".into()))
     }

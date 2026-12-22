@@ -791,8 +791,9 @@ impl Device {
     /// result uses what the device was declared with and nothing else, and destroys neither the
     /// device nor the instance: drop it, and everything made from it, before they go.
     ///
-    /// Dropping the adopted device blocks until the waits between it and other devices
-    /// ([`Queue::wait`]) are over, so give any CPU signal they depend on first.
+    /// Dropping it and everything made from it blocks, at the last object's drop, until the waits
+    /// between it and other devices ([`Queue::wait`]) are over, so give any CPU signal they depend
+    /// on first.
     ///
     /// # Safety
     /// `native` comes from [`Device::export_native`] (any copy) and its device is alive. Or it
@@ -1656,13 +1657,18 @@ impl Resource {
 
     /// This resource for the other copy sharing its device ([`Device::adopt_buffer`],
     /// [`Device::adopt_texture`]). From now on every submission that uses it leaves it in COMMON.
-    /// Not for views, sparse resources or acceleration structures.
+    /// Not for views, sparse resources, acceleration structures or cross-device buffers
+    /// ([`Device::create_cross_device_buffer`]), which are `Error::Unsupported`.
     pub fn export_native(&self) -> Result<NativeResource> {
         self.device.alive()?;
         let info = self.info();
         let sparse = info.buffer.is_some_and(|b| b.sparse) || info.texture.is_some_and(|t| t.sparse);
         if self.inner.is_view() || self.inner.is_acceleration_structure() || sparse {
             return Err(Error::Unsupported("exporting a view, sparse resource or acceleration structure".into()));
+        }
+        // The other copy could not tell it from a buffer of the device's own (`not_a_build_input`).
+        if self.inner.host_memory() {
+            return Err(Error::Unsupported("exporting a cross-device buffer to another copy".into()));
         }
         if self.samples() > 1 || info.texture.is_some_and(|t| t.subsampled) {
             return Err(Error::Unsupported("exporting a multisampled or subsampled texture".into()));
