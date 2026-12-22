@@ -256,6 +256,116 @@ pub struct Capabilities {
     pub frame_pacing: bool,
 }
 
+impl Capabilities {
+    /// Every yes-or-no feature by its field name. A new field does not compile until it is here.
+    pub fn features(&self) -> impl Iterator<Item = (&'static str, bool)> + use<> {
+        let Capabilities {
+            compute,
+            heaps,
+            sparse,
+            bindless,
+            push_constants,
+            typed_buffers,
+            texture1d,
+            swapchain,
+            raytracing,
+            raytracing_pipeline,
+            opacity_micromap,
+            cluster_acceleration,
+            shader_execution_reordering,
+            hit_objects,
+            rasterizer,
+            mesh_shader,
+            dual_source_blending,
+            shader_16bit,
+            timestamps,
+            reusable_lists,
+            int64_atomics,
+            int64_atomics_shared,
+            int64_atomics_min_max,
+            async_compute,
+            copy_queue,
+            copy_timestamps,
+            dynamic_constant_buffers,
+            heap_acceleration_structures,
+            shared_memory,
+            shared_fences,
+            draw_indirect_count,
+            vertex_buffers,
+            shading_rate,
+            shading_rate_image,
+            depth_clamp,
+            conservative_rasterization,
+            depth_bounds,
+            occlusion_queries,
+            pipeline_statistics,
+            tessellation,
+            density_map,
+            frame_pacing,
+            max_views: _,
+        } = *self;
+        [
+            ("compute", compute),
+            ("heaps", heaps),
+            ("sparse", sparse),
+            ("bindless", bindless),
+            ("push_constants", push_constants),
+            ("typed_buffers", typed_buffers),
+            ("texture1d", texture1d),
+            ("swapchain", swapchain),
+            ("raytracing", raytracing),
+            ("raytracing_pipeline", raytracing_pipeline),
+            ("opacity_micromap", opacity_micromap),
+            ("cluster_acceleration", cluster_acceleration),
+            ("shader_execution_reordering", shader_execution_reordering),
+            ("hit_objects", hit_objects),
+            ("rasterizer", rasterizer),
+            ("mesh_shader", mesh_shader),
+            ("dual_source_blending", dual_source_blending),
+            ("shader_16bit", shader_16bit),
+            ("timestamps", timestamps),
+            ("reusable_lists", reusable_lists),
+            ("int64_atomics", int64_atomics),
+            ("int64_atomics_shared", int64_atomics_shared),
+            ("int64_atomics_min_max", int64_atomics_min_max),
+            ("async_compute", async_compute),
+            ("copy_queue", copy_queue),
+            ("copy_timestamps", copy_timestamps),
+            ("dynamic_constant_buffers", dynamic_constant_buffers),
+            ("heap_acceleration_structures", heap_acceleration_structures),
+            ("shared_memory", shared_memory),
+            ("shared_fences", shared_fences),
+            ("draw_indirect_count", draw_indirect_count),
+            ("vertex_buffers", vertex_buffers),
+            ("shading_rate", shading_rate),
+            ("shading_rate_image", shading_rate_image),
+            ("depth_clamp", depth_clamp),
+            ("conservative_rasterization", conservative_rasterization),
+            ("depth_bounds", depth_bounds),
+            ("occlusion_queries", occlusion_queries),
+            ("pipeline_statistics", pipeline_statistics),
+            ("tessellation", tessellation),
+            ("density_map", density_map),
+            ("frame_pacing", frame_pacing),
+        ]
+        .into_iter()
+    }
+
+    /// The feature of a name (a field's, as `"raytracing"`); `None` for an unknown name.
+    pub fn feature(&self, name: &str) -> Option<bool> {
+        self.features().find(|(n, _)| *n == name).map(|(_, has)| has)
+    }
+
+    /// What `required` asks for and these lack: field names, `"max_views"` when fewer.
+    pub fn missing(&self, required: &Capabilities) -> Vec<&'static str> {
+        let mut missing: Vec<_> = self.features().zip(required.features()).filter(|((_, has), (_, wanted))| *wanted && !has).map(|((n, _), _)| n).collect();
+        if self.max_views < required.max_views {
+            missing.push("max_views");
+        }
+        missing
+    }
+}
+
 /// Most dynamic constant buffers a pipeline can have (`dynamic_cbv` of the pipeline
 /// descriptions): what fits D3D12's root signature and Vulkan's guaranteed
 /// `maxDescriptorSetUniformBuffersDynamic`.

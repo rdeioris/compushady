@@ -1051,6 +1051,7 @@ _sig("compushady_blas_free", [_vp], None)
 _sig("compushady_blas_size", [_vp], _u64)
 _sig("compushady_device_create_tlas", [_vp, _u32, _out])
 _sig("compushady_device_create_blas_with", [_vp, ctypes.POINTER(_BlasDesc), _out])
+_sig("compushady_device_has_feature", [_vp, _cstr, ctypes.POINTER(_u32)])
 _sig("compushady_device_has_opacity_micromap", [_vp], _u32)
 _sig("compushady_device_cluster_limits", [_vp, ctypes.POINTER(_ClusterLimits)])
 _sig("compushady_device_create_clusters", [_vp, ctypes.POINTER(_ClustersDesc), _out])
@@ -2190,6 +2191,14 @@ class Device(_Handle):
     @property
     def timestamp_period_ns(self):
         return _lib.compushady_device_timestamp_period_ns(self)
+
+    def has_feature(self, name):
+        """Whether the device has the feature ``name``: a ``has_*`` property without its prefix
+        (``"opacity_micromap"``), or any other yes-or-no field of Rust's ``Capabilities``
+        (``"raytracing"``, ``"mesh_shader"``). ValueError for an unknown name."""
+        has = _u32()
+        _check(_lib.compushady_device_has_feature(self, name.encode("utf8"), ctypes.byref(has)))
+        return bool(has.value)
 
     @property
     def has_timestamps(self):

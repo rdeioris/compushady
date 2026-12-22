@@ -409,25 +409,58 @@ impl Device {
     }
 
     /// The device compushady picks by default: hardware first, then discrete, then most video memory
-    /// (see [`Device::pick_best`]).
+    /// in whole GiB, then the first listed (see [`Device::pick_best`]).
     pub fn best(kind: BackendKind) -> Result<Device> {
         Self::pick_best(Self::discover(kind)?)
     }
 
+    /// The best device that has every feature set in `required`, in the order of
+    /// [`Device::best`]; `Error::Unsupported` naming what is missing when none has them all.
+    ///
+    /// ```no_run
+    /// # use compushady::*;
+    /// let required = Capabilities { raytracing: true, opacity_micromap: true, ..Default::default() };
+    /// let device = Device::best_with(BackendKind::platform_default(), &required)?;
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn best_with(kind: BackendKind, required: &Capabilities) -> Result<Device> {
+        Self::pick_best_with(Self::discover(kind)?, required)
+    }
+
+    /// The best of `devices`, as [`Device::best`] orders them.
     pub fn pick_best(devices: Vec<Device>) -> Result<Device> {
+        Self::ranked(devices).into_iter().next().ok_or_else(|| Error::Backend("no GPU device found".into()))
+    }
+
+    /// The best of `devices` with the features of `required` (see [`Device::best_with`]).
+    pub fn pick_best_with(devices: Vec<Device>, required: &Capabilities) -> Result<Device> {
+        let mut lacking = Vec::new();
+        // Asking for the capabilities may open the device: best first, and no further than needed.
+        for d in Self::ranked(devices) {
+            let missing = d.capabilities().missing(required);
+            if missing.is_empty() {
+                return Ok(d);
+            }
+            lacking.push(format!("{} lacks {}", d.info().name, missing.join(", ")));
+        }
+        if lacking.is_empty() {
+            return Err(Error::Backend("no GPU device found".into()));
+        }
+        Err(Error::Unsupported(format!("no device has the required features: {}", lacking.join("; "))))
+    }
+
+    /// `devices`, the best first.
+    fn ranked(mut devices: Vec<Device>) -> Vec<Device> {
+        // Whole GiB: drivers count the memory of equal cards a little differently (NVIDIA's
+        // Vulkan heaps include the CPU-visible window twice).
         // Of equals, the first listed: DXGI lists the adapter driving the displays first, and
         // can list the same GPU again with no display (a virtual display driver's), where every
         // present to a window costs a copy to the other adapter.
-        let count = devices.len();
+        devices.sort_by_key(|d| {
+            let i = d.info();
+            std::cmp::Reverse((i.is_hardware, i.is_discrete, i.dedicated_video_memory.saturating_add(1 << 29) >> 30))
+        });
         devices
-            .into_iter()
-            .enumerate()
-            .max_by_key(|(n, d)| {
-                let i = d.info();
-                (i.is_hardware, i.is_discrete, i.dedicated_video_memory, count - n)
-            })
-            .map(|(_, d)| d)
-            .ok_or_else(|| Error::Backend("no GPU device found".into()))
     }
 
     pub fn backend(&self) -> BackendKind {

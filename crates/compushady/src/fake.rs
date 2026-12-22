@@ -808,6 +808,12 @@ pub(crate) fn fake(fail_record: Option<usize>) -> (Device, Arc<Mutex<Log>>) {
     (Device::wrap(Arc::new(FakeDevice::new(log.clone())), false), log)
 }
 
+/// A fake device that reports `info`.
+pub(crate) fn fake_info(info: DeviceInfo) -> (Device, Arc<Mutex<Log>>) {
+    let log = Arc::new(Mutex::new(Log::default()));
+    (Device::wrap(Arc::new(FakeDevice { info, ..FakeDevice::new(log.clone()) }), false), log)
+}
+
 /// A fake device with `queues` physical queues (1 to 3) whose fences stay pending until waited
 /// for.
 pub(crate) fn fake_queues(queues: usize) -> (Device, Arc<Mutex<Log>>) {
@@ -824,6 +830,54 @@ mod tests {
 
     fn desc(size: u64) -> BufferDesc {
         BufferDesc { size, heap_type: HeapType::Default, stride: 0, format: None, sparse: false, shared: false }
+    }
+
+    /// (name, bytes, hardware, discrete, ray tracing) of each device, in the order listed.
+    fn devices(list: &[(&str, u64, bool, bool, bool)]) -> Vec<Device> {
+        let device = |&(name, memory, is_hardware, is_discrete, raytracing): &(&str, u64, bool, bool, bool)| {
+            let (d, log) = fake_info(DeviceInfo { name: name.into(), dedicated_video_memory: memory, is_hardware, is_discrete, ..Default::default() });
+            log.lock().unwrap().no_raytracing = !raytracing;
+            d
+        };
+        list.iter().map(device).collect()
+    }
+
+    // An 8 GB pair as the drivers report them.
+    const RADEON: (&str, u64, bool, bool, bool) = ("radeon", 8589934592, true, true, true);
+    const GEFORCE: (&str, u64, bool, bool, bool) = ("geforce", 8847884288, true, true, false);
+    const SOFTWARE: (&str, u64, bool, bool, bool) = ("software", 0, false, false, true);
+
+    #[test]
+    fn best_device_compares_memory_in_whole_gib() {
+        let best = |list: &[_]| Device::pick_best(devices(list)).unwrap().info().name.clone();
+        assert_eq!(best(&[RADEON, GEFORCE, SOFTWARE]), "radeon");
+        assert_eq!(best(&[GEFORCE, RADEON]), "geforce"); // a tie: the first listed
+        assert_eq!(best(&[RADEON, ("12", 12 << 30, true, true, false)]), "12");
+        assert_eq!(best(&[("integrated", 0, true, false, true), GEFORCE]), "geforce");
+        assert_eq!(best(&[SOFTWARE, ("integrated", 0, true, false, true)]), "integrated");
+        assert!(matches!(Device::pick_best(Vec::new()), Err(Error::Backend(_))));
+    }
+
+    #[test]
+    fn best_device_with_features() {
+        let raytracing = Capabilities { raytracing: true, ..Default::default() };
+        let best = |list: &[_], required: &Capabilities| Device::pick_best_with(devices(list), required).map(|d| d.info().name.clone());
+        let bigger = ("12", 12 << 30, true, true, false);
+        assert_eq!(best(&[bigger, GEFORCE, SOFTWARE, RADEON], &raytracing).unwrap(), "radeon");
+        assert_eq!(best(&[bigger, RADEON], &Capabilities::default()).unwrap(), "12");
+        assert_eq!(best(&[GEFORCE, SOFTWARE], &raytracing).unwrap(), "software");
+        let Err(Error::Unsupported(message)) = best(&[GEFORCE, RADEON], &Capabilities { opacity_micromap: true, max_views: 2, ..raytracing }) else { panic!() };
+        assert_eq!(message, "no device has the required features: geforce lacks raytracing, opacity_micromap, max_views; radeon lacks opacity_micromap, max_views");
+        assert!(matches!(best(&[], &raytracing), Err(Error::Backend(_))));
+    }
+
+    #[test]
+    fn capabilities_by_name() {
+        let caps = Capabilities { mesh_shader: true, ..Default::default() };
+        assert_eq!(caps.feature("mesh_shader"), Some(true));
+        assert_eq!(caps.feature("raytracing"), Some(false));
+        assert_eq!(caps.feature("mesh_shaders"), None);
+        assert_eq!(caps.features().filter(|(_, has)| *has).count(), 1);
     }
 
     #[test]

@@ -354,17 +354,36 @@ def from_dlpack(obj, heap_type=HEAP_DEFAULT, stride=0, format=0, device=None, sh
     return buffer
 
 
-def get_best_device():
+def get_best_device(features=()):
+    """The device compushady picks by default (``COMPUSHADY_DEVICE`` in the environment chooses
+    another). ``features``: names it must have, as ``Device.has_feature`` takes them
+    (``["raytracing", "opacity_micromap"]``); NotImplementedError when no device, or not the one
+    of ``COMPUSHADY_DEVICE``, has them all. Make it current with ``use_device``."""
+    devices = get_discovered_devices()
     if "COMPUSHADY_DEVICE" in os.environ:
-        return get_discovered_devices()[int(os.environ["COMPUSHADY_DEVICE"])]
-    return _best_of(get_discovered_devices())
+        devices = [devices[int(os.environ["COMPUSHADY_DEVICE"])]]
+    return _best_of(devices, features)
 
 
-def _best_of(devices):
-    """The most capable of ``devices``: hardware before software, discrete before integrated,
-    then the most video memory; of equals the first listed (DXGI lists a GPU again with no
-    display, where presenting to a window costs a copy to the other adapter)."""
-    return max(devices, key=lambda x: (x.is_hardware, x.is_discrete, x.dedicated_video_memory))
+def _best_of(devices, features=()):
+    """The most capable of ``devices`` with all ``features``, as Rust's ``Device::pick_best_with``:
+    hardware before software, discrete before integrated, then the most video memory in whole GiB
+    (drivers count the memory of equal cards a little differently); of equals the first listed
+    (DXGI lists a GPU again with no display, where presenting to a window costs a copy to the
+    other adapter)."""
+    if isinstance(features, str):
+        raise TypeError("features must be a list of names, not a string")
+    features = list(features)
+    lacking = []
+    # Asking for a feature may open the device: best first, and no further than needed.
+    for device in sorted(devices, key=lambda x: (x.is_hardware, x.is_discrete, (x.dedicated_video_memory + (1 << 29)) >> 30), reverse=True):
+        missing = [name for name in features if not device.has_feature(name)]
+        if not missing:
+            return device
+        lacking.append("{0} lacks {1}".format(device.name, ", ".join(missing)))
+    if not lacking:
+        raise ValueError("no GPU device found")
+    raise NotImplementedError("no device has the required features: " + "; ".join(lacking))
 
 
 class _Labelled:

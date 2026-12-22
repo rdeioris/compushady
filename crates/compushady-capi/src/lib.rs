@@ -3212,6 +3212,23 @@ pub struct CompushadyBlasMicromap {
     pub base_triangle: u32,
 }
 
+/// Whether the device has the feature named `name`, a yes-or-no field of `Capabilities`
+/// ("raytracing", "mesh_shader"): `*has` is 1 or 0. `COMPUSHADY_ERROR_VALUE` for an unknown name.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_feature(device: *const CompushadyDevice, name: *const c_char, has: *mut u32) -> i32 {
+    guard(|| {
+        let caps = unsafe { obj(device)? }.0.capabilities();
+        let name = unsafe { str_arg(name)? };
+        let has = unsafe { has.as_mut() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "NULL has".into()))?;
+        let value = caps.feature(name).ok_or_else(|| {
+            let known: Vec<_> = caps.features().map(|(n, _)| n).collect();
+            set_error(COMPUSHADY_ERROR_VALUE, format!("unknown feature '{name}', expected one of {}", known.join(", ")))
+        })?;
+        *has = value as u32;
+        Ok(())
+    })
+}
+
 /// 1 when the device has opacity micromaps (`Capabilities::opacity_micromap`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_has_opacity_micromap(device: *const CompushadyDevice) -> u32 {

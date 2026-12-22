@@ -256,11 +256,24 @@ COMPUSHADY_BACKEND=vulkan python3 your_gpu_app.py
 This class represents a compute device (generally a GPU) on your system.
 
 A system can have multiple devices. By default compushady picks a hardware device, preferring
-discrete GPUs and then the one with the most dedicated memory. You are free to pass a specific
-`device=` whenever you create a resource or a pipeline.
+discrete GPUs, then the one with the most dedicated memory (in whole GiB), then the first listed.
+You are free to pass a specific `device=` whenever you create a resource or a pipeline.
 
 You can get the list of devices with `compushady.get_discovered_devices()`, or retrieve the
-current "best" one with `compushady.get_best_device()`.
+current "best" one with `compushady.get_best_device()`. It can be the best one with some features:
+
+```python
+device = compushady.get_best_device(features=["raytracing", "opacity_micromap"])
+compushady.use_device(device)   # optional: make it the default of everything created from now on
+```
+
+It raises `NotImplementedError`, naming what each device lacks, when none has them all. A software
+device is picked only when no GPU has them. `COMPUSHADY_DEVICE` still chooses the device, which must
+then have the features. `device.has_feature(name)` tests one: the names are the `has_*` properties
+without the prefix, and the other yes-or-no fields of Rust's `Capabilities` (`raytracing`,
+`raytracing_pipeline`, `mesh_shader`, ...); an unknown name is a `ValueError`. In Rust,
+`Device::best_with(kind, &Capabilities { raytracing: true, ..Default::default() })`; in C,
+`compushady_device_has_feature`.
 
 A compushady.Device object has the following fields:
 
