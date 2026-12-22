@@ -52,8 +52,6 @@ pub(crate) enum Unary {
         beta: f32,
     },
     /// `v * sigmoid(v)`, called SiLU or Swish.
-    // Built by the fusion of that product, which is still to come.
-    #[cfg_attr(not(test), allow(dead_code))]
     TimesSigmoid,
     /// `v * hard_sigmoid(v)`: HardSwish with 1/6 and 0.5.
     TimesHardSigmoid {

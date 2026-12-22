@@ -1,127 +1,167 @@
-//! BatchNormalization into the convolution before it, steps on one value into the Conv, Binary
-//! or Unary that computes it.
+//! BatchNormalization into the convolution before it, `x * Sigmoid(x)` into one step on x,
+//! and steps on one value into the Conv, Binary or Unary that computes it.
 
-use crate::onnx::graph::{Graph, Op, ValueId};
+use crate::onnx::graph::{Arithmetic, Graph, Node, Op, Unary};
 use crate::{Error, Result};
 
-fn uses(graph: &Graph, value: ValueId) -> usize {
-    graph
+/// What the walk below knows of every value: how many read it (graph outputs count), and the
+/// node writing it.
+struct Links {
+    uses: Vec<usize>,
+    writer: Vec<Option<usize>>,
+}
+
+/// `x * Sigmoid(x)` as one step on x. `before` holds the nodes before this one; the Sigmoid
+/// leaves it when nothing else reads it.
+fn gate(node: &mut Node, before: &mut [Option<Node>], links: &mut Links) {
+    let Op::Binary {
+        op: Arithmetic::Mul,
+        act,
+    } = &node.op
+    else {
+        return;
+    };
+    let [a, b] = node.inputs[..] else { return };
+    for (x, gate) in [(a, b), (b, a)] {
+        let Some(writer) = links.writer[gate].filter(|_| links.uses[gate] == 1) else {
+            continue;
+        };
+        let Some(Node {
+            op: Op::Unary(steps),
+            inputs,
+            ..
+        }) = &before[writer]
+        else {
+            continue;
+        };
+        let step = match steps[..] {
+            [Unary::Sigmoid] => Unary::TimesSigmoid,
+            [Unary::HardSigmoid { alpha, beta }] => Unary::TimesHardSigmoid { alpha, beta },
+            _ => continue,
+        };
+        if inputs[0] != x {
+            continue;
+        }
+        let steps = std::iter::once(step).chain(act.iter().copied()).collect();
+        (node.op, node.inputs) = (Op::Unary(steps), vec![x]);
+        before[writer] = None;
+        links.uses[x] -= 1;
+        return;
+    }
+}
+
+pub(crate) fn fuse(graph: &mut Graph) -> Result<()> {
+    let mut links = Links {
+        uses: vec![0; graph.values.len()],
+        writer: vec![None; graph.values.len()],
+    };
+    for id in graph
         .nodes
         .iter()
         .flat_map(|n| &n.inputs)
         .chain(&graph.outputs)
-        .filter(|id| **id == value)
-        .count()
+    {
+        links.uses[*id] += 1;
+    }
+    // A node that joins another leaves its slot empty, so that the indices stay.
+    let mut nodes: Vec<Option<Node>> = std::mem::take(&mut graph.nodes)
+        .into_iter()
+        .map(Some)
+        .collect();
+    let walked = walk(&mut nodes, &mut links);
+    graph.nodes = nodes.into_iter().flatten().collect();
+    walked
 }
 
-/// The index of the node writing `value`.
-fn producer(graph: &Graph, value: ValueId) -> Option<usize> {
-    graph.nodes.iter().position(|n| n.outputs[0] == value)
-}
-
-pub(crate) fn fuse(graph: &mut Graph) -> Result<()> {
-    let mut index = 0;
-    while index < graph.nodes.len() {
-        let input = graph.nodes[index].inputs[0];
-        // Fusing removes the value between the two nodes: nothing else may read it.
-        let source = producer(graph, input).filter(|_| uses(graph, input) == 1);
-        // Checked here, before any weight of the convolution is touched.
-        if let (
-            Op::BatchNormalization {
-                scale,
-                bias,
-                mean,
-                variance,
-                ..
-            },
-            Some(source),
-        ) = (&graph.nodes[index].op, source)
-            && let Op::Conv { out_channels, .. } = &graph.nodes[source].op
-            && [scale, bias, mean, variance]
-                .iter()
-                .any(|v| v.len() != *out_channels)
+fn walk(nodes: &mut [Option<Node>], links: &mut Links) -> Result<()> {
+    for index in 0..nodes.len() {
+        let (before, rest) = nodes.split_at_mut(index);
+        let Some(node) = &mut rest[0] else { continue };
+        gate(node, before, links);
+        let (input, output) = (node.inputs[0], node.outputs[0]);
+        // Joining removes the value between the two nodes: nothing else may read it.
+        if let Some(writer) = links.writer[input].filter(|_| links.uses[input] == 1)
+            && let Some(source) = &mut before[writer]
+            && join(source, node)?
         {
-            return Err(Error::Value(format!(
-                "ONNX node {:?}: BatchNormalization of {}, {}, {} and {} values (scale, bias, mean, variance) after a Conv of {out_channels} channels",
-                graph.nodes[index].name,
-                scale.len(),
-                bias.len(),
-                mean.len(),
-                variance.len()
+            source.outputs[0] = output;
+            links.writer[output] = Some(writer);
+            rest[0] = None;
+            continue;
+        }
+        if matches!(node.op, Op::BatchNormalization { .. }) {
+            return Err(Error::Unsupported(format!(
+                "ONNX node {:?}: BatchNormalization that does not follow a Conv",
+                node.name
             )));
         }
-        let fused = match (&graph.nodes[index].op, source) {
-            (
-                Op::BatchNormalization {
-                    scale,
-                    bias: beta,
-                    mean,
-                    variance,
-                    epsilon,
-                },
-                Some(source),
-            ) => {
-                let factors: Vec<f32> = scale
-                    .iter()
-                    .zip(variance)
-                    .map(|(s, v)| s / (v + epsilon).sqrt())
-                    .collect();
-                let (beta, mean) = (beta.clone(), mean.clone());
-                match &mut graph.nodes[source].op {
-                    Op::Conv {
-                        weights,
-                        bias,
-                        out_channels,
-                        act,
-                        ..
-                    } if act.is_empty() => {
-                        let per_output = weights.len() / *out_channels;
-                        for (output, factor) in factors.iter().enumerate() {
-                            weights[output * per_output..(output + 1) * per_output]
-                                .iter_mut()
-                                .for_each(|w| *w *= factor);
-                            bias[output] = (bias[output] - mean[output]) * factor + beta[output];
-                        }
-                        Some(source)
-                    }
-                    _ => None,
-                }
-            }
-            (Op::Unary(steps), Some(source)) => {
-                let steps = steps.clone();
-                match &mut graph.nodes[source].op {
-                    Op::Conv { act, .. } | Op::Binary { act, .. } | Op::Unary(act) => {
-                        act.extend(steps);
-                        Some(source)
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        match fused {
-            Some(source) => {
-                graph.nodes[source].outputs[0] = graph.nodes[index].outputs[0];
-                graph.nodes.remove(index);
-            }
-            None => index += 1,
-        }
-    }
-    if let Some(node) = graph
-        .nodes
-        .iter()
-        .find(|n| matches!(n.op, Op::BatchNormalization { .. }))
-    {
-        return Err(Error::Unsupported(format!(
-            "ONNX node {:?}: BatchNormalization that does not follow a Conv",
-            node.name
-        )));
+        links.writer[output] = Some(index);
     }
     Ok(())
 }
 
+/// Makes `source` compute what `node` does with its output, if it can.
+fn join(source: &mut Node, node: &Node) -> Result<bool> {
+    match (&node.op, &mut source.op) {
+        (Op::Unary(steps), Op::Conv { act, .. } | Op::Binary { act, .. } | Op::Unary(act)) => {
+            act.extend(steps);
+            Ok(true)
+        }
+        (Op::BatchNormalization { .. }, Op::Conv { act, .. }) if act.is_empty() => {
+            normalize(source, node)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Folds the BatchNormalization `node` into the weights and bias of the convolution `source`.
+fn normalize(source: &mut Node, node: &Node) -> Result<bool> {
+    let (
+        Op::BatchNormalization {
+            scale,
+            bias: beta,
+            mean,
+            variance,
+            epsilon,
+        },
+        Op::Conv {
+            weights,
+            bias,
+            out_channels,
+            ..
+        },
+    ) = (&node.op, &mut source.op)
+    else {
+        return Ok(false);
+    };
+    // Checked here, before any weight of the convolution is touched.
+    if [scale, beta, mean, variance]
+        .iter()
+        .any(|v| v.len() != *out_channels)
+    {
+        return Err(Error::Value(format!(
+            "ONNX node {:?}: BatchNormalization of {}, {}, {} and {} values (scale, bias, mean, variance) after a Conv of {out_channels} channels",
+            node.name,
+            scale.len(),
+            beta.len(),
+            mean.len(),
+            variance.len()
+        )));
+    }
+    let per_output = weights.len() / *out_channels;
+    for output in 0..*out_channels {
+        let factor = scale[output] / (variance[output] + epsilon).sqrt();
+        weights[output * per_output..(output + 1) * per_output]
+            .iter_mut()
+            .for_each(|w| *w *= factor);
+        bias[output] = (bias[output] - mean[output]) * factor + beta[output];
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::fuse;
     use crate::Error;
     use crate::onnx::graph::{Activation, Arithmetic, Graph, Op, Unary, lower};
     use crate::onnx::passes::prepare;
@@ -354,5 +394,127 @@ mod tests {
         assert!(matches!(&exp.op, Op::Unary(act) if act[..] == [Unary::Exp, Unary::Tanh]));
         assert_eq!(graph.values[sum.outputs[0]].name, "y");
         assert_eq!(graph.values[exp.outputs[0]].name, "z");
+    }
+
+    #[test]
+    fn a_silu_joins_its_conv() {
+        for inputs in [["c", "s"], ["s", "c"]] {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 1, 2, 2]).output("y", &[1, 1, 2, 2]);
+            b.floats("w", &[1, 1, 1, 1], &[1.0]);
+            b.node("Conv", &["x", "w"], &["c"], &[]);
+            b.node("Sigmoid", &["c"], &["s"], &[]);
+            b.node("Mul", &inputs, &["y"], &[]);
+            let (graph, _) = prepared(&b).unwrap();
+            let [node] = &graph.nodes[..] else { panic!() };
+            let Op::Conv { act, .. } = &node.op else {
+                panic!()
+            };
+            assert_eq!(act[..], [Unary::TimesSigmoid]);
+            assert_eq!(graph.values[node.outputs[0]].name, "y");
+        }
+    }
+
+    #[test]
+    fn a_sigmoid_read_elsewhere_is_kept() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4])
+            .output("y", &[1, 4])
+            .output("s", &[1, 4]);
+        b.node("Sigmoid", &["x"], &["s"], &[]);
+        b.node("Mul", &["x", "s"], &["y"], &[]);
+        let (graph, _) = prepared(&b).unwrap();
+        let [sigmoid, product] = &graph.nodes[..] else {
+            panic!()
+        };
+        assert!(matches!(&sigmoid.op, Op::Unary(steps) if steps[..] == [Unary::Sigmoid]));
+        assert!(matches!(&product.op, Op::Binary { act, .. } if act.is_empty()));
+        assert_eq!(graph.values[sigmoid.outputs[0]].name, "s");
+        // The sigmoid of something else is no SiLU.
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4])
+            .input("z", &[1, 4])
+            .output("y", &[1, 4]);
+        b.node("Sigmoid", &["z"], &["s"], &[]);
+        b.node("Mul", &["x", "s"], &["y"], &[]);
+        assert_eq!(prepared(&b).unwrap().0.nodes.len(), 2);
+    }
+
+    #[test]
+    fn a_sigmoid_times_itself_is_no_silu() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        b.node("Sigmoid", &["x"], &["s"], &[]);
+        b.node("Mul", &["s", "s"], &["y"], &[]);
+        assert_eq!(prepared(&b).unwrap().0.nodes.len(), 2);
+    }
+
+    #[test]
+    fn a_conv_output_that_is_a_graph_output_keeps_its_value() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 1, 2, 2])
+            .output("c", &[1, 1, 2, 2])
+            .output("y", &[1, 1, 2, 2]);
+        b.floats("w", &[1, 1, 1, 1], &[1.0]);
+        b.node("Conv", &["x", "w"], &["c"], &[]);
+        b.node("Sigmoid", &["c"], &["s"], &[]);
+        b.node("Mul", &["c", "s"], &["y"], &[]);
+        let (graph, _) = prepared(&b).unwrap();
+        let [conv, silu] = &graph.nodes[..] else {
+            panic!()
+        };
+        assert!(matches!(&conv.op, Op::Conv { act, .. } if act.is_empty()));
+        assert_eq!(graph.values[conv.outputs[0]].name, "c");
+        assert!(matches!(&silu.op, Op::Unary(steps) if steps[..] == [Unary::TimesSigmoid]));
+        assert_eq!(silu.inputs, conv.outputs);
+    }
+
+    #[test]
+    fn steps_after_a_silu_follow_it() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        b.node("Sigmoid", &["x"], &["s"], &[]);
+        b.node("Mul", &["x", "s"], &["m"], &[]);
+        b.node("Sqrt", &["m"], &["y"], &[]);
+        let (graph, _) = prepared(&b).unwrap();
+        let [node] = &graph.nodes[..] else { panic!() };
+        let steps = [Unary::TimesSigmoid, Unary::Sqrt];
+        assert!(matches!(&node.op, Op::Unary(found) if found[..] == steps));
+        assert_eq!(graph.values[node.outputs[0]].name, "y");
+    }
+
+    #[test]
+    fn the_steps_of_a_product_come_after_its_gate() {
+        // No file gives a Mul steps of its own before this pass, so they are put there by hand.
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        b.node("Sigmoid", &["x"], &["s"], &[]);
+        b.node("Mul", &["x", "s"], &["y"], &[]);
+        let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+        crate::onnx::passes::shapes::infer(&mut graph, &[]).unwrap();
+        let Op::Binary { act, .. } = &mut graph.nodes[1].op else {
+            panic!()
+        };
+        act.push(Unary::Sqrt);
+        fuse(&mut graph).unwrap();
+        let [node] = &graph.nodes[..] else { panic!() };
+        let steps = [Unary::TimesSigmoid, Unary::Sqrt];
+        assert!(matches!(&node.op, Op::Unary(found) if found[..] == steps));
+    }
+
+    #[test]
+    fn a_hard_swish_written_out() {
+        // As exporters before opset 14 write it.
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        b.node("HardSigmoid", &["x"], &["s"], &[Attr::Float("alpha", 0.25)]);
+        b.node("Mul", &["x", "s"], &["y"], &[]);
+        let (graph, _) = prepared(&b).unwrap();
+        let [node] = &graph.nodes[..] else { panic!() };
+        let step = Unary::TimesHardSigmoid {
+            alpha: 0.25,
+            beta: 0.5,
+        };
+        assert!(matches!(&node.op, Op::Unary(steps) if steps[..] == [step]));
     }
 }

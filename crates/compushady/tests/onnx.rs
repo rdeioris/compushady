@@ -881,3 +881,110 @@ fn views_and_identities_of_constants() {
         close(actual, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     });
 }
+
+fn silu(v: f32) -> f32 {
+    v / (1.0 + (-v).exp())
+}
+
+#[test]
+fn silu_after_a_conv() {
+    let (x, w, c) = (
+        ramp(3 * 7 * 7, 0.02),
+        ramp(6 * 3 * 3 * 3, 0.01),
+        ramp(6, 0.1),
+    );
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 3, 7, 7]).output("y", &[1, 6, 7, 7]);
+    b.floats("w", &[6, 3, 3, 3], &w).floats("c", &[6], &c);
+    b.node(
+        "Conv",
+        &["x", "w", "c"],
+        &["r"],
+        &[Attr::Ints("pads", &[1, 1, 1, 1])],
+    );
+    b.node("Sigmoid", &["r"], &["s"], &[]);
+    b.node("Mul", &["r", "s"], &["y"], &[]);
+    let (expected, _) = reference_conv(&x, [3, 7, 7], &w, &c, square(3, 1, 1), 1);
+    let expected: Vec<f32> = expected.into_iter().map(silu).collect();
+    run(&b, Options::default, &x, "y", |actual, _| {
+        close(actual, &expected)
+    });
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        assert_eq!(session.kernel_labels().len(), 1);
+    }
+}
+
+#[test]
+fn products_with_sigmoids_that_are_and_are_not_silu() {
+    let x = [-6.0, -0.5, 0.75, 3.0];
+    let k = [2.0, -1.0, 0.25, -3.0];
+    let two_rows = [1.0, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0];
+    let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 4])
+        .floats("k", &[1, 4], &k)
+        .floats("z", &[2, 4], &two_rows);
+    for (name, rows) in [
+        ("plain", 1),
+        ("s", 1),
+        ("shared", 1),
+        ("squared", 1),
+        ("constant", 1),
+        ("other", 2),
+    ] {
+        b.output(name, &[rows, 4]);
+    }
+    b.node("Sigmoid", &["x"], &["p"], &[]);
+    b.node("Mul", &["p", "x"], &["plain"], &[]);
+    b.node("Sigmoid", &["x"], &["s"], &[]);
+    b.node("Mul", &["x", "s"], &["shared"], &[]);
+    b.node("Sigmoid", &["x"], &["q"], &[]);
+    b.node("Mul", &["q", "q"], &["squared"], &[]);
+    // x * sigmoid(x) of a constant, then added to the input so that it is read on the device.
+    b.node("Sigmoid", &["k"], &["ks"], &[]);
+    b.node("Mul", &["k", "ks"], &["kk"], &[]);
+    b.node("Add", &["kk", "x"], &["constant"], &[]);
+    // The other operand is not what the sigmoid read, and broadcasts it.
+    b.node("Sigmoid", &["x"], &["o"], &[]);
+    b.node("Mul", &["z", "o"], &["other"], &[]);
+    let of_x = |f: &dyn Fn(usize) -> f32| (0..4).map(f).collect::<Vec<f32>>();
+    let cases = [
+        ("plain", of_x(&|i| silu(x[i]))),
+        ("s", of_x(&|i| sigmoid(x[i]))),
+        ("shared", of_x(&|i| silu(x[i]))),
+        ("squared", of_x(&|i| sigmoid(x[i]) * sigmoid(x[i]))),
+        ("constant", of_x(&|i| silu(k[i]) + x[i])),
+        (
+            "other",
+            (0..8).map(|i| two_rows[i] * sigmoid(x[i % 4])).collect(),
+        ),
+    ];
+    for (output, expected) in cases {
+        run(&b, Options::default, &x, output, |actual, _| {
+            close(actual, &expected)
+        });
+    }
+}
+
+#[test]
+fn a_conv_output_read_by_a_silu_and_by_the_caller() {
+    let x = ramp(16, 0.1);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 1, 4, 4])
+        .output("c", &[1, 1, 4, 4])
+        .output("y", &[1, 1, 4, 4]);
+    b.floats("w", &[1, 1, 1, 1], &[2.0]);
+    b.node("Conv", &["x", "w"], &["c"], &[]);
+    b.node("Sigmoid", &["c"], &["s"], &[]);
+    b.node("Mul", &["c", "s"], &["y"], &[]);
+    let conv: Vec<f32> = x.iter().map(|v| 2.0 * v).collect();
+    run(&b, Options::default, &x, "c", |actual, _| {
+        close(actual, &conv)
+    });
+    let expected: Vec<f32> = conv.iter().map(|v| silu(*v)).collect();
+    run(&b, Options::default, &x, "y", |actual, _| {
+        close(actual, &expected)
+    });
+}
