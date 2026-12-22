@@ -252,3 +252,11 @@ required-features = ["html", "utils-window"]
 [[test]]
 name = "onnx"
 required-features = ["onnx"]
+
+[[test]]
+name = "onnx_models"
+required-features = ["onnx"]
+
+[[example]]
+name = "onnx_bench"
+required-features = ["onnx"]

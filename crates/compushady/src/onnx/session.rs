@@ -35,10 +35,12 @@ pub struct Tensor {
 }
 
 impl Tensor {
+    /// The elements as 32-bit floats in ONNX order.
     pub fn buffer(&self) -> &Buffer {
         &self.buffer
     }
 
+    /// The dimensions in ONNX order, all fixed.
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
@@ -50,6 +52,7 @@ struct Step {
     groups: [u32; 3],
 }
 
+/// A model compiled for a device: its buffers, its pipelines and the dispatches in order.
 pub struct Session {
     device: Device,
     steps: Vec<Step>,
@@ -96,7 +99,8 @@ fn constant(device: &Device, data: &[f32], size: u64, stride: u32) -> Result<Buf
 
 impl Session {
     /// Compiles `model` for `device`. Fails with the list of the operators that are not
-    /// supported, or naming the input whose free dimensions `options` does not give.
+    /// supported, or naming the input whose free dimensions `options` does not give. It also
+    /// fails when a tensor or a dispatch is over the device's limits.
     pub fn new(device: &Device, model: &Model, options: Options) -> Result<Session> {
         let mut graph = graph::lower(&proto::parse_model(&model.bytes)?)?;
         let storage = passes::prepare(&mut graph, &options.shapes)?;
@@ -212,20 +216,24 @@ impl Session {
             .ok_or_else(|| Error::Value(format!("ONNX model has no {what} {name:?}")))
     }
 
+    /// The input of this name, to fill before [`run`](Self::run).
     pub fn input(&self, name: &str) -> Result<&Tensor> {
         Self::find(&self.inputs, name, "input")
     }
 
+    /// The output of this name.
     pub fn output(&self, name: &str) -> Result<&Tensor> {
         Self::find(&self.outputs, name, "output")
     }
 
+    /// The inputs and their names, in the model's order.
     pub fn inputs(&self) -> impl Iterator<Item = (&str, &Tensor)> {
         self.inputs
             .iter()
             .map(|(name, tensor)| (name.as_str(), tensor))
     }
 
+    /// The outputs and their names, in the model's order.
     pub fn outputs(&self) -> impl Iterator<Item = (&str, &Tensor)> {
         self.outputs
             .iter()

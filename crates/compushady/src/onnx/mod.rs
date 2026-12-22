@@ -1,6 +1,26 @@
 //! ONNX vision models on compute shaders (spec docs/superpowers/specs/2026-12-22-onnx-design.md).
 //!
 //! A model is compiled for fixed shapes: one generated WGSL kernel per node, recorded once.
+//! Inputs and outputs are ordinary buffers of 32-bit floats in ONNX order, so a model runs
+//! between an application's own passes with no copy through the CPU.
+//!
+//! ```no_run
+//! use compushady::*;
+//! use compushady::onnx::{Model, Options, Session};
+//! let device = Device::best(BackendKind::platform_default())?;
+//! let model = Model::load(&std::fs::read("resnet50.onnx").unwrap())?;
+//! let session = Session::new(&device, &model, Options::default().shape("data", [1, 3, 224, 224]))?;
+//! // fill session.input("data")?.buffer(), then:
+//! session.run()?.wait()?;
+//! // read session.outputs().next().unwrap().1.buffer()
+//! # Ok::<(), compushady::Error>(())
+//! ```
+//!
+//! Supported so far: static shapes, batch size 1, and the operators of classification
+//! networks (Conv, MaxPool, AveragePool, GlobalAveragePool, Gemm, Add, Relu, Clip, Concat,
+//! BatchNormalization after a Conv, Reshape, Flatten, Dropout, Identity, Softmax).
+//! Shape, Gather, Unsqueeze and Constant work only as shape arithmetic or constants.
+//! `Session::new` lists every operator of a model that is not.
 
 mod graph;
 mod kernels;

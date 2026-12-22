@@ -13,3 +13,4 @@ __pycache__/
 
 # local hosts for scripts/release.py
 scripts/release.local.json
+third_party/onnx-models/

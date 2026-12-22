@@ -2340,6 +2340,38 @@ The same features are in the C API (`compushady_utils_*`; utils is always on the
 window part on Android) and in Python as `compushady.utils`. File and device errors are
 `COMPUSHADY_ERROR_IO` (14) in C and `OSError` in Python, with the path and the OS message.
 
+## ONNX models (compushady::onnx)
+
+The `onnx` feature runs ONNX vision models on compute shaders. A model is compiled for fixed
+shapes: one generated WGSL kernel per node, recorded once. Inputs and outputs are ordinary buffers
+of 32-bit floats in ONNX order, so a model runs between your own passes with no copy through the
+CPU.
+
+```rust,no_run
+# #[cfg(feature = "onnx")]
+# fn run() -> compushady::Result<()> {
+use compushady::onnx::{Model, Options, Session};
+use compushady::*;
+
+let device = Device::best(BackendKind::platform_default())?;
+let model = Model::load(&std::fs::read("resnet50.onnx").unwrap())?;
+let session = Session::new(&device, &model, Options::default().shape("data", [1, 3, 224, 224]))?;
+// fill session.input("data")?.buffer(), then:
+session.run()?.wait()?;
+// read session.outputs().next().unwrap().1.buffer()
+# Ok(())
+# }
+# fn main() {}
+```
+
+Supported so far: static shapes, batch size 1, and the operators of classification networks (Conv,
+MaxPool, AveragePool, GlobalAveragePool, Gemm, Add, Relu, Clip, Concat, BatchNormalization after a
+Conv, Reshape, Flatten, Dropout, Identity, Softmax). Shape, Gather, Unsqueeze and Constant work
+only as shape arithmetic or constants. `Session::new` lists every operator of a model that is not.
+
+`examples/onnx_bench.rs` times a model:
+`cargo run --release -p compushady --features onnx --example onnx_bench -- model.onnx 1 3 224 224`.
+
 ## Cargo features
 
 | Feature | Default | What it does |
@@ -2358,6 +2390,7 @@ window part on Android) and in Python as `compushady.utils`. File and device err
 | `utils-hid` | | `compushady::utils::hid`: raw HID on Windows, macOS and Linux (hidapi) |
 | `html` | | `compushady::html`: HTML and CSS pages drawn into textures (Blitz; needs Rust 1.96; turns on `naga`, `dxc` and `spirv-cross`) |
 | `html-reference` | | `html` plus the CPU reference renderer its tests compare against (vello_cpu); not for run time |
+| `onnx` | | `compushady::onnx`: ONNX vision models on compute shaders (turns on `naga`) |
 
 To keep only what you need, turn off the defaults:
 

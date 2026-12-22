@@ -8,7 +8,8 @@ fn malformed(what: &str) -> Error {
 
 pub(crate) enum Field<'a> {
     Varint(u64),
-    Fixed64(u64),
+    // No message we read has such a field: only the wire format's test looks at the value.
+    Fixed64(#[allow(dead_code)] u64),
     Bytes(&'a [u8]),
     Fixed32(u32),
 }
@@ -99,10 +100,9 @@ fn push_ints(into: &mut Vec<i64>, field: Field) -> Result<()> {
 fn push_floats(into: &mut Vec<f32>, field: Field) -> Result<()> {
     match field {
         Field::Fixed32(bits) => into.push(f32::from_bits(bits)),
-        Field::Bytes(b) if b.len() % 4 == 0 => into.extend(
-            b.chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap())),
-        ),
+        Field::Bytes(b) if b.len() % 4 == 0 => {
+            into.extend(b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)))
+        }
         _ => return Err(malformed("a float field has the wrong wire type")),
     }
     Ok(())
@@ -149,8 +149,10 @@ impl TensorProto<'_> {
             self.floats.clone()
         } else {
             self.raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect()
         };
         if values.len() != self.count()? {
@@ -193,14 +195,18 @@ impl TensorProto<'_> {
             (INT64, true) => self.int64s.clone(),
             (INT64, false) => self
                 .raw
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
                 .collect(),
             (INT32, true) => self.int32s.clone(),
             (INT32, false) => self
                 .raw
-                .chunks_exact(4)
-                .map(|c| i64::from(i32::from_le_bytes(c.try_into().unwrap())))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i64::from(i32::from_le_bytes(*c)))
                 .collect(),
             _ => {
                 return Err(Error::Value(format!(
