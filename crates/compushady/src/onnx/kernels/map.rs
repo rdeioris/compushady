@@ -192,13 +192,16 @@ pub(crate) fn view(graph: &Graph, node: &Node) -> Kernel {
     })
 }
 
-/// One copy per input, each into its own part of the output.
+/// One copy per input that has elements, each into its own part of the output.
 pub(crate) fn concat(graph: &Graph, node: &Node, axis: usize) -> Vec<Kernel> {
     let output = node.outputs[0];
     let mut target = View::of(graph.shape(output));
     let mut kernels = Vec::new();
     for (part, input) in node.inputs.iter().enumerate() {
         let shape = graph.shape(*input);
+        if shape.contains(&0) {
+            continue;
+        }
         kernels.push(map(Map {
             label: format!("Concat part {part} ({})", node.name),
             dims: shape,

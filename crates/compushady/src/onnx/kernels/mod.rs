@@ -615,12 +615,8 @@ pub(crate) mod tests {
             .output("y", &[1, 4, 300, 300]);
         b.node("Add", &["x", "z"], &["s"], &[]);
         b.node("Relu", &["s"], &["r"], &[]);
-        b.node(
-            "Clip",
-            &["z"],
-            &["c"],
-            &[Attr::Float("min", -1.0), Attr::Float("max", 1.0)],
-        );
+        b.floats("lo", &[], &[-1.0]).floats("hi", &[], &[1.0]);
+        b.node("Clip", &["z", "lo", "hi"], &["c"], &[]);
         b.node("Concat", &["r", "c"], &["y"], &[Attr::Int("axis", 1)]);
         let (graph, kernels) = kernels_of(&b);
         // Add with its Relu fused, Clip, and one copy per Concat input.
@@ -934,17 +930,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_tensor_of_no_elements_gives_no_groups() {
-        // The session refuses the dispatch; emitting it must not divide by the size.
+    fn a_part_of_no_elements_is_not_copied() {
         let mut b = ModelBuilder::new(13);
         b.input("x", &[2, 1])
             .output("y", &[2, 1])
             .floats("none", &[2, 0], &[]);
-        b.node("Concat", &["x", "none"], &["y"], &[Attr::Int("axis", 1)]);
+        let inputs = ["none", "x", "none"];
+        b.node("Concat", &inputs, &["y"], &[Attr::Int("axis", 1)]);
         let (_, kernels) = kernels_of(&b);
-        // Not validated: its source takes a remainder by the size 0, which naga refuses. No
-        // shader is made of it, as the session refuses the groups first.
-        assert_eq!(kernels[1].groups[0], 0);
+        let [kernel] = &kernels[..] else { panic!() };
+        validate(kernel);
+        assert_eq!(kernel.label, "Concat part 1 (Concat_y)");
     }
 
     #[test]

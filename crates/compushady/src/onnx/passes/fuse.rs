@@ -95,6 +95,11 @@ fn walk(nodes: &mut [Option<Node>], links: &mut Links) -> Result<()> {
                 node.name
             )));
         }
+        // A Pow by 1 that nothing took: it has no step, and moves no data. Not before here, where
+        // it would keep a convolution and what follows it apart.
+        if matches!(&node.op, Op::Unary(steps) if steps.is_empty()) {
+            node.op = Op::Identity;
+        }
         links.writer[output] = Some(index);
     }
     Ok(())
@@ -225,7 +230,8 @@ mod tests {
         b.node("Conv", &["x", "w"], &["c"], &[]);
         b.node("Relu", &["c"], &["r"], &[]);
         b.node("Add", &["c", "r"], &["s"], &[]);
-        b.node("Clip", &["s"], &["y"], &[Attr::Float("max", 6.0)]);
+        b.floats("six", &[], &[6.0]);
+        b.node("Clip", &["s", "", "six"], &["y"], &[]);
         let (graph, _) = prepared(&b).unwrap();
         assert_eq!(graph.nodes.len(), 3);
         assert!(matches!(&graph.nodes[0].op, Op::Conv { act, .. } if act.is_empty()));
@@ -516,5 +522,31 @@ mod tests {
             beta: 0.5,
         };
         assert!(matches!(&node.op, Op::Unary(steps) if steps[..] == [step]));
+    }
+
+    #[test]
+    fn a_power_of_one_is_no_step() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        b.floats("one", &[], &[1.0]);
+        b.node("Pow", &["x", "one"], &["y"], &[]);
+        let (graph, storage) = prepared(&b).unwrap();
+        let [node] = &graph.nodes[..] else { panic!() };
+        assert!(matches!(node.op, Op::Identity));
+        assert_eq!(storage[node.outputs[0]], node.inputs[0]);
+        // Between a convolution and what joins it, it is not in the way.
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 1, 2, 2]).output("y", &[1, 2, 2, 2]);
+        b.floats("w", &[2, 1, 1, 1], &[1.0; 2])
+            .floats("ones", &[2], &[1.0; 2])
+            .floats("one", &[], &[1.0]);
+        b.node("Conv", &["x", "w"], &["c"], &[]);
+        b.node("Pow", &["c", "one"], &["p"], &[]);
+        let inputs = ["p", "ones", "ones", "ones", "ones"];
+        b.node("BatchNormalization", &inputs, &["n"], &[]);
+        b.node("Relu", &["n"], &["y"], &[]);
+        let (graph, _) = prepared(&b).unwrap();
+        let [node] = &graph.nodes[..] else { panic!() };
+        assert!(matches!(&node.op, Op::Conv { act, .. } if act.len() == 1));
     }
 }

@@ -864,6 +864,22 @@ fn concat_on_the_last_axis() {
 }
 
 #[test]
+fn concat_with_parts_of_no_elements() {
+    let x = ramp(6, 0.1);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[2, 3]).output("y", &[2, 4]);
+    b.floats("none", &[2, 0], &[])
+        .floats("c", &[2, 1], &[7.0, 8.0]);
+    let inputs = ["none", "x", "none", "c"];
+    b.node("Concat", &inputs, &["y"], &[Attr::Int("axis", 1)]);
+    let expected = [x[0], x[1], x[2], 7.0, x[3], x[4], x[5], 8.0];
+    run(&b, Options::default, &x, "y", |actual, shape| {
+        assert_eq!(shape, [2, 4]);
+        close(actual, &expected);
+    });
+}
+
+#[test]
 fn views_and_identities_of_constants() {
     // The input only makes the model one: `y` and `s` are computed from the constant when the
     // model is built, each into a buffer of its own.
