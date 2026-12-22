@@ -1,6 +1,6 @@
 //! ONNX vision models on compute shaders (spec docs/superpowers/specs/2026-12-22-onnx-design.md).
 //!
-//! A model is compiled for fixed shapes: one generated WGSL kernel per node, recorded once.
+//! A model is compiled for fixed shapes into generated WGSL kernels, recorded once.
 //! Inputs and outputs are ordinary buffers of 32-bit floats in ONNX order, so a model runs
 //! between an application's own passes with no copy through the CPU.
 //!

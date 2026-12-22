@@ -2343,9 +2343,8 @@ window part on Android) and in Python as `compushady.utils`. File and device err
 ## ONNX models (compushady::onnx)
 
 The `onnx` feature runs ONNX vision models on compute shaders. A model is compiled for fixed
-shapes: one generated WGSL kernel per node, recorded once. Inputs and outputs are ordinary buffers
-of 32-bit floats in ONNX order, so a model runs between your own passes with no copy through the
-CPU.
+shapes into generated WGSL kernels, recorded once. Inputs and outputs are ordinary buffers of 32-bit
+floats in ONNX order, so a model runs between your own passes with no copy through the CPU.
 
 ```rust,no_run
 # #[cfg(feature = "onnx")]
