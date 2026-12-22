@@ -110,8 +110,15 @@ fn axis(node: &Node, axis: i64, rank: usize) -> Result<usize> {
 fn pooled(node: &Node, pool: &Pool, shape: &[usize]) -> Result<Vec<usize>> {
     let [n, c, h, w] = image(node, shape)?;
     let [top, left, bottom, right] = pool.pads;
-    let size = |input, dimension: usize, pads| -> Result<usize> {
+    let size = |input, dimension: usize, pads: [usize; 2]| -> Result<usize> {
         let (kernel, stride) = (pool.kernel[dimension], pool.strides[dimension]);
+        // As onnxruntime: a window made only of padding would have no value to give.
+        if pads.iter().any(|pad| *pad >= kernel) {
+            return Err(invalid(
+                node,
+                format!("pads {pads:?} are not smaller than the kernel of {kernel}"),
+            ));
+        }
         window(node, input, kernel, 1, pads)?;
         Ok(pool_output(input, kernel, stride, pads, pool.ceil))
     };
@@ -617,6 +624,30 @@ mod tests {
             &[Attr::Ints("kernel_shape", &[3, 3])],
         );
         value_error(graph(&b, &[]), "MaxPool_y");
+    }
+
+    #[test]
+    fn pool_pads_must_be_smaller_than_the_kernel() {
+        let pooled = |op: &str, pads: &[i64]| {
+            let mut b = ModelBuilder::new(12);
+            b.input("x", &[1, 1, 8, 8]).output("y", &[1, 1, 8, 8]);
+            b.node(
+                op,
+                &["x"],
+                &["y"],
+                &[
+                    Attr::Ints("kernel_shape", &[2, 3]),
+                    Attr::Ints("pads", pads),
+                ],
+            );
+            graph(&b, &[])
+        };
+        assert!(pooled("MaxPool", &[1, 2, 1, 2]).is_ok());
+        // Each side against the kernel of its axis: 2 rows, 3 columns.
+        for pads in [[2, 0, 0, 0], [0, 3, 0, 0], [0, 0, 2, 0], [0, 0, 0, 3]] {
+            value_error(pooled("MaxPool", &pads), "MaxPool_y");
+            value_error(pooled("AveragePool", &pads), "AveragePool_y");
+        }
     }
 
     #[test]
