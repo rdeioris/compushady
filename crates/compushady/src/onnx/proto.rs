@@ -82,6 +82,328 @@ pub(crate) fn varints(data: &[u8]) -> Result<Vec<u64>> {
     Ok(values)
 }
 
+fn text(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes).map_err(|_| malformed("a name is not UTF-8"))
+}
+
+/// A repeated integer field arrives packed (one `Bytes`) or as one varint per element.
+fn push_ints(into: &mut Vec<i64>, field: Field) -> Result<()> {
+    match field {
+        Field::Varint(v) => into.push(v as i64),
+        Field::Bytes(b) => into.extend(varints(b)?.into_iter().map(|v| v as i64)),
+        _ => return Err(malformed("an integer field has the wrong wire type")),
+    }
+    Ok(())
+}
+
+fn push_floats(into: &mut Vec<f32>, field: Field) -> Result<()> {
+    match field {
+        Field::Fixed32(bits) => into.push(f32::from_bits(bits)),
+        Field::Bytes(b) if b.len() % 4 == 0 => into.extend(
+            b.chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap())),
+        ),
+        _ => return Err(malformed("a float field has the wrong wire type")),
+    }
+    Ok(())
+}
+
+pub(crate) const FLOAT: i32 = 1;
+pub(crate) const INT32: i32 = 6;
+pub(crate) const INT64: i32 = 7;
+
+#[derive(Default)]
+pub(crate) struct TensorProto<'a> {
+    pub name: &'a str,
+    pub dims: Vec<i64>,
+    pub data_type: i32,
+    raw: &'a [u8],
+    floats: Vec<f32>,
+    int32s: Vec<i64>,
+    int64s: Vec<i64>,
+    pub external: bool,
+}
+
+impl TensorProto<'_> {
+    /// The number of elements; a negative or overflowing dimension is an error, not a wrapped size.
+    fn count(&self) -> Result<usize> {
+        let mut count = 1usize;
+        for d in &self.dims {
+            let d = usize::try_from(*d).map_err(|_| malformed("a tensor dimension is negative"))?;
+            count = count
+                .checked_mul(d)
+                .ok_or_else(|| malformed("a tensor is too large"))?;
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn f32s(&self) -> Result<Vec<f32>> {
+        if self.data_type != FLOAT {
+            return Err(Error::Value(format!(
+                "ONNX tensor {:?} is not 32-bit float (data type {})",
+                self.name, self.data_type
+            )));
+        }
+        let values = if self.raw.is_empty() {
+            self.floats.clone()
+        } else {
+            self.raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        if values.len() != self.count()? {
+            return Err(malformed(&format!(
+                "tensor {:?} holds {} values for shape {:?}",
+                self.name,
+                values.len(),
+                self.dims
+            )));
+        }
+        Ok(values)
+    }
+
+    pub(crate) fn i64s(&self) -> Result<Vec<i64>> {
+        let values: Vec<i64> = match (self.data_type, self.raw.is_empty()) {
+            (INT64, true) => self.int64s.clone(),
+            (INT64, false) => self
+                .raw
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+            (INT32, true) => self.int32s.clone(),
+            (INT32, false) => self
+                .raw
+                .chunks_exact(4)
+                .map(|c| i64::from(i32::from_le_bytes(c.try_into().unwrap())))
+                .collect(),
+            _ => {
+                return Err(Error::Value(format!(
+                    "ONNX tensor {:?} is not an integer tensor (data type {})",
+                    self.name, self.data_type
+                )));
+            }
+        };
+        if values.len() != self.count()? {
+            return Err(malformed(&format!(
+                "tensor {:?} holds {} values for shape {:?}",
+                self.name,
+                values.len(),
+                self.dims
+            )));
+        }
+        Ok(values)
+    }
+}
+
+pub(crate) fn parse_tensor(data: &[u8]) -> Result<TensorProto<'_>> {
+    let mut t = TensorProto::default();
+    let mut reader = Reader::new(data);
+    while let Some((number, field)) = reader.next()? {
+        match (number, field) {
+            (1, f) => push_ints(&mut t.dims, f)?,
+            (2, Field::Varint(v)) => t.data_type = v as i32,
+            (4, f) => push_floats(&mut t.floats, f)?,
+            (5, f) => push_ints(&mut t.int32s, f)?,
+            (7, f) => push_ints(&mut t.int64s, f)?,
+            (8, Field::Bytes(b)) => t.name = text(b)?,
+            (9, Field::Bytes(b)) => t.raw = b,
+            (13, _) => t.external = true,
+            (14, Field::Varint(1)) => t.external = true,
+            _ => {}
+        }
+    }
+    Ok(t)
+}
+
+#[derive(Default)]
+pub(crate) struct AttributeProto<'a> {
+    pub name: &'a str,
+    pub f: f32,
+    pub i: i64,
+    pub t: Option<TensorProto<'a>>,
+    pub floats: Vec<f32>,
+    pub ints: Vec<i64>,
+    pub s: &'a [u8],
+}
+
+fn parse_attribute(data: &[u8]) -> Result<AttributeProto<'_>> {
+    let mut a = AttributeProto::default();
+    let mut reader = Reader::new(data);
+    while let Some((number, field)) = reader.next()? {
+        match (number, field) {
+            (1, Field::Bytes(b)) => a.name = text(b)?,
+            (2, Field::Fixed32(bits)) => a.f = f32::from_bits(bits),
+            (3, Field::Varint(v)) => a.i = v as i64,
+            (4, Field::Bytes(b)) => a.s = b,
+            (5, Field::Bytes(b)) => a.t = Some(parse_tensor(b)?),
+            (7, f) => push_floats(&mut a.floats, f)?,
+            (8, f) => push_ints(&mut a.ints, f)?,
+            _ => {}
+        }
+    }
+    Ok(a)
+}
+
+#[derive(Default)]
+pub(crate) struct NodeProto<'a> {
+    pub inputs: Vec<&'a str>,
+    pub outputs: Vec<&'a str>,
+    pub name: &'a str,
+    pub op_type: &'a str,
+    pub domain: &'a str,
+    pub attributes: Vec<AttributeProto<'a>>,
+}
+
+fn parse_node(data: &[u8]) -> Result<NodeProto<'_>> {
+    let mut n = NodeProto::default();
+    let mut reader = Reader::new(data);
+    while let Some((number, field)) = reader.next()? {
+        match (number, field) {
+            (1, Field::Bytes(b)) => n.inputs.push(text(b)?),
+            (2, Field::Bytes(b)) => n.outputs.push(text(b)?),
+            (3, Field::Bytes(b)) => n.name = text(b)?,
+            (4, Field::Bytes(b)) => n.op_type = text(b)?,
+            (5, Field::Bytes(b)) => n.attributes.push(parse_attribute(b)?),
+            (7, Field::Bytes(b)) => n.domain = text(b)?,
+            _ => {}
+        }
+    }
+    Ok(n)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum DimProto<'a> {
+    Value(i64),
+    Param(&'a str),
+    Unknown,
+}
+
+#[derive(Default)]
+pub(crate) struct ValueInfoProto<'a> {
+    pub name: &'a str,
+    pub elem_type: i32,
+    pub dims: Vec<DimProto<'a>>,
+}
+
+/// The message at `path` (nested field numbers) inside `data`, if present.
+fn nested<'a>(mut data: &'a [u8], path: &[u32]) -> Result<Option<&'a [u8]>> {
+    'path: for wanted in path {
+        let mut reader = Reader::new(data);
+        while let Some((number, field)) = reader.next()? {
+            if let (true, Field::Bytes(b)) = (number == *wanted, field) {
+                data = b;
+                continue 'path;
+            }
+        }
+        return Ok(None);
+    }
+    Ok(Some(data))
+}
+
+fn parse_value_info(data: &[u8]) -> Result<ValueInfoProto<'_>> {
+    let mut v = ValueInfoProto::default();
+    let mut reader = Reader::new(data);
+    while let Some((number, field)) = reader.next()? {
+        match (number, field) {
+            (1, Field::Bytes(b)) => v.name = text(b)?,
+            // TypeProto.tensor_type = 1
+            (2, Field::Bytes(ty)) => {
+                let Some(tensor) = nested(ty, &[1])? else {
+                    continue;
+                };
+                let mut tensor_reader = Reader::new(tensor);
+                while let Some((number, field)) = tensor_reader.next()? {
+                    match (number, field) {
+                        (1, Field::Varint(e)) => v.elem_type = e as i32,
+                        // TensorShapeProto.dim = 1
+                        (2, Field::Bytes(shape)) => {
+                            let mut shape_reader = Reader::new(shape);
+                            while let Some((1, Field::Bytes(dim))) = shape_reader.next()? {
+                                let mut d = DimProto::Unknown;
+                                let mut dim_reader = Reader::new(dim);
+                                while let Some((number, field)) = dim_reader.next()? {
+                                    match (number, field) {
+                                        (1, Field::Varint(value)) => {
+                                            d = DimProto::Value(value as i64)
+                                        }
+                                        (2, Field::Bytes(param)) => {
+                                            d = DimProto::Param(text(param)?)
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                v.dims.push(d);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(v)
+}
+
+#[derive(Default)]
+pub(crate) struct GraphProto<'a> {
+    pub nodes: Vec<NodeProto<'a>>,
+    pub initializers: Vec<TensorProto<'a>>,
+    pub inputs: Vec<ValueInfoProto<'a>>,
+    pub outputs: Vec<ValueInfoProto<'a>>,
+}
+
+pub(crate) struct ModelProto<'a> {
+    /// The version of the default (`""` or `ai.onnx`) operator set.
+    pub opset: i64,
+    pub graph: GraphProto<'a>,
+}
+
+pub(crate) fn parse_model(data: &[u8]) -> Result<ModelProto<'_>> {
+    let mut opset = 0;
+    let mut graph = None;
+    let mut reader = Reader::new(data);
+    while let Some((number, field)) = reader.next()? {
+        match (number, field) {
+            (7, Field::Bytes(b)) => {
+                let mut g = GraphProto::default();
+                let mut graph_reader = Reader::new(b);
+                while let Some((number, field)) = graph_reader.next()? {
+                    match (number, field) {
+                        (1, Field::Bytes(b)) => g.nodes.push(parse_node(b)?),
+                        (5, Field::Bytes(b)) => g.initializers.push(parse_tensor(b)?),
+                        (11, Field::Bytes(b)) => g.inputs.push(parse_value_info(b)?),
+                        (12, Field::Bytes(b)) => g.outputs.push(parse_value_info(b)?),
+                        _ => {}
+                    }
+                }
+                graph = Some(g);
+            }
+            (8, Field::Bytes(b)) => {
+                let (mut domain, mut version) = ("", 0);
+                let mut opset_reader = Reader::new(b);
+                while let Some((number, field)) = opset_reader.next()? {
+                    match (number, field) {
+                        (1, Field::Bytes(d)) => domain = text(d)?,
+                        (2, Field::Varint(v)) => version = v as i64,
+                        _ => {}
+                    }
+                }
+                if domain.is_empty() || domain == "ai.onnx" {
+                    opset = version;
+                }
+            }
+            _ => {}
+        }
+    }
+    let graph = graph.ok_or_else(|| malformed("no graph"))?;
+    if opset == 0 {
+        return Err(malformed("no version of the default operator set"));
+    }
+    Ok(ModelProto { opset, graph })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +452,75 @@ mod tests {
     #[test]
     fn packed_varints() {
         assert_eq!(varints(&[0x01, 0xAC, 0x02, 0x00]).unwrap(), vec![1, 300, 0]);
+    }
+
+    use crate::onnx::testing::{Attr, ModelBuilder};
+
+    #[test]
+    fn parses_a_model() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[-1, 3, 4, 4]).output("y", &[-1, 2, 4, 4]);
+        b.floats("w", &[2, 3, 1, 1], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        b.ints("shape", &[2], &[1, -1]);
+        b.node(
+            "Conv",
+            &["x", "w"],
+            &["y"],
+            &[
+                Attr::Ints("pads", &[0, 0, 0, 0]),
+                Attr::Int("group", 1),
+                Attr::Float("alpha", 0.5),
+                Attr::Str("auto_pad", "NOTSET"),
+            ],
+        );
+        let bytes = b.build();
+        let model = parse_model(&bytes).unwrap();
+        assert_eq!(model.opset, 12);
+        let graph = &model.graph;
+        assert_eq!(graph.inputs[0].name, "x");
+        assert!(matches!(
+            graph.inputs[0].dims[..],
+            [
+                DimProto::Param("N"),
+                DimProto::Value(3),
+                DimProto::Value(4),
+                DimProto::Value(4)
+            ]
+        ));
+        assert_eq!(graph.outputs[0].name, "y");
+        let w = &graph.initializers[0];
+        assert_eq!(
+            (w.name, &w.dims[..], w.data_type),
+            ("w", &[2i64, 3, 1, 1][..], 1)
+        );
+        assert_eq!(w.f32s().unwrap(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(graph.initializers[1].i64s().unwrap(), vec![1, -1]);
+        let node = &graph.nodes[0];
+        assert_eq!(
+            (node.op_type, node.name, &node.inputs[..], &node.outputs[..]),
+            ("Conv", "Conv_y", &["x", "w"][..], &["y"][..])
+        );
+        assert_eq!(node.attributes[0].ints, vec![0, 0, 0, 0]);
+        assert_eq!(node.attributes[1].i, 1);
+        assert_eq!(node.attributes[2].f, 0.5);
+        assert_eq!(node.attributes[3].s, b"NOTSET");
+    }
+
+    #[test]
+    fn typed_tensor_fields() {
+        // TensorProto with float_data (field 4, packed) instead of raw_data.
+        let mut t = vec![0x08, 0x02, 0x10, 0x01, 0x22, 0x08];
+        t.extend_from_slice(&1.0f32.to_le_bytes());
+        t.extend_from_slice(&2.0f32.to_le_bytes());
+        assert_eq!(parse_tensor(&t).unwrap().f32s().unwrap(), vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn a_negative_dimension_is_an_error() {
+        let mut b = ModelBuilder::new(12);
+        b.floats("w", &[-1], &[]);
+        let bytes = b.build();
+        let model = parse_model(&bytes).unwrap();
+        assert!(model.graph.initializers[0].f32s().is_err());
     }
 }

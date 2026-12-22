@@ -3,3 +3,6 @@
 //! A model is compiled for fixed shapes: one generated WGSL kernel per node, recorded once.
 
 mod proto;
+
+#[doc(hidden)]
+pub mod testing;
