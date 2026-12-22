@@ -2,6 +2,7 @@
 
 pub(crate) mod fold;
 pub(crate) mod fuse;
+pub(crate) mod resize;
 pub(crate) mod shapes;
 
 use crate::Result;

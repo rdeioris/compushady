@@ -4,8 +4,11 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::onnx::Dim;
-use crate::onnx::graph::{Arithmetic, Data, Graph, Node, Op, Pool, Unary, Value, ValueId};
-use crate::onnx::passes::fold;
+use crate::onnx::graph::{
+    Arithmetic, Coordinates, Data, Graph, Interpolation, Node, Op, Pool, Taps, Unary, Value,
+    ValueId,
+};
+use crate::onnx::passes::{fold, resize};
 use crate::onnx::view::View;
 use crate::onnx::{ElementType, proto};
 use crate::{Error, Result};
@@ -439,6 +442,141 @@ fn mean(node: &Node, input: &[usize], axes: &[i64], keep: bool, noop: bool) -> R
         .collect();
     let op = Op::Mean { axes: chosen };
     Ok(Outcome::Becomes(op, vec![node.inputs[0]], shape))
+}
+
+/// Sizes are below this, so that an f32 holds every position of a table.
+const MOST_RESIZED: usize = 1 << 24;
+
+/// The scales or sizes of a Resize: input `index`, unless it is omitted or an empty tensor,
+/// which is how operator sets 11 and 12 leave one out.
+fn resize_input(graph: &Graph, node: &Node, index: usize) -> Option<ValueId> {
+    given(graph, node, index).filter(|id| {
+        let value = &graph.values[*id];
+        !(value.data.is_some() && value.shape.as_deref().is_some_and(|s| s.contains(&0)))
+    })
+}
+
+/// A Resize as a `Sample` of H and W, or an `Identity` when it reads every position where it is.
+fn resized(
+    graph: &Graph,
+    node: &Node,
+    input: &[usize],
+    (interpolation, coordinates): (Interpolation, Coordinates),
+    axes: Option<&[i64]>,
+    left: usize,
+) -> Result<Outcome> {
+    let data = &graph.values[node.inputs[0]];
+    if data.data.is_some() {
+        return Err(unsupported(
+            node,
+            format!("Resize of the constant {:?}", data.name),
+        ));
+    }
+    let [_, _, height, width] = input[..] else {
+        return Err(unsupported(
+            node,
+            format!("Resize of {input:?} (only 4D, N C H W)"),
+        ));
+    };
+    let axes: Vec<usize> = match axes {
+        None => (0..input.len()).collect(),
+        Some(axes) => axes
+            .iter()
+            .map(|a| axis(node, *a, input.len()))
+            .collect::<Result<_>>()?,
+    };
+    if let Some(twice) = (1..axes.len()).find(|i| axes[..*i].contains(&axes[*i])) {
+        return Err(invalid(node, format!("axis {} twice", axes[twice])));
+    }
+    let count = |given: usize, what: &str| match given == axes.len() {
+        true => Ok(()),
+        false => Err(invalid(
+            node,
+            format!("{given} {what} for {} axes", axes.len()),
+        )),
+    };
+    // The size and the scale of each axis; those not listed keep theirs.
+    let mut sizes = input.to_vec();
+    let mut scales = [1.0f32; 4];
+    match (resize_input(graph, node, 2), resize_input(graph, node, 3)) {
+        (Some(_), Some(_)) => return Err(invalid(node, "both scales and sizes")),
+        (None, None) => return Err(invalid(node, "neither scales nor sizes")),
+        (Some(id), None) => {
+            let given = match &graph.values[id].data {
+                Some(Data::F32(data)) if graph.shape(id).len() == 1 => data,
+                Some(Data::F32(_)) => {
+                    return Err(invalid(
+                        node,
+                        format!("scales of {:?}, not one dimension", graph.shape(id)),
+                    ));
+                }
+                Some(_) => return Err(invalid(node, "scales that are not floats")),
+                None => return Err(unsupported(node, "scales that are not constant")),
+            };
+            count(given.len(), "scales")?;
+            for (a, scale) in axes.iter().zip(given) {
+                if !(scale.is_finite() && *scale > 0.0) {
+                    return Err(invalid(node, format!("a scale of {scale}")));
+                }
+                // Cut as onnxruntime does, in f32.
+                let size = (input[*a] as f32 * scale).floor();
+                if !(1.0..MOST_RESIZED as f32).contains(&size) {
+                    return Err(invalid(
+                        node,
+                        format!(
+                            "a scale of {scale} gives a size of {size} from {}",
+                            input[*a]
+                        ),
+                    ));
+                }
+                (sizes[*a], scales[*a]) = (size as usize, *scale);
+            }
+        }
+        (None, Some(_)) => {
+            // `numbers` refuses what is not a list of constant integers.
+            let given = numbers(graph, node, 3, "sizes")?.unwrap_or_default();
+            count(given.len(), "sizes")?;
+            for (a, size) in axes.iter().zip(given) {
+                sizes[*a] = usize::try_from(*size)
+                    .ok()
+                    .filter(|size| (1..MOST_RESIZED).contains(size))
+                    .ok_or_else(|| invalid(node, format!("a size of {size}")))?;
+                scales[*a] = sizes[*a] as f32 / input[*a] as f32;
+            }
+        }
+    }
+    for a in 0..2 {
+        // By the scale too: one of 1.4 leaves 2 channels 2, and is still not 1.
+        if scales[a] != 1.0 || sizes[a] != input[a] {
+            return Err(unsupported(
+                node,
+                format!("Resize of axis {a} (only H and W)"),
+            ));
+        }
+    }
+    if height >= MOST_RESIZED || width >= MOST_RESIZED {
+        return Err(unsupported(
+            node,
+            format!("Resize of {input:?}: a side of {MOST_RESIZED} or more"),
+        ));
+    }
+    // The tables are made here, on the CPU.
+    bounded(node, sizes[2] + sizes[3], left)?;
+    let taps = |a: usize| resize::taps(input[a], sizes[a], scales[a], interpolation, coordinates);
+    let (rows, columns) = (taps(2), taps(3));
+    let stays = |taps: &Taps| {
+        taps.low.iter().enumerate().all(|(i, low)| *low == i)
+            && taps.weight.iter().all(|w| *w == 0.0)
+    };
+    if sizes == input && stays(&rows) && stays(&columns) {
+        return Ok(reshaped(node, sizes));
+    }
+    let op = Op::Sample {
+        rows,
+        columns,
+        linear: interpolation == Interpolation::Linear,
+    };
+    Ok(Outcome::Becomes(op, vec![node.inputs[0]], sizes))
 }
 
 /// The node reads its first input through `view`, or is that input when this changes nothing.
@@ -985,6 +1123,15 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             };
             return Ok(reshaped(node, unsqueezed(node, input, axes)?));
         }
+        Op::Resize {
+            interpolation,
+            coordinates,
+            axes,
+        } => {
+            let rules = (*interpolation, *coordinates);
+            return resized(graph, node, input, rules, axes.as_deref(), left);
+        }
+        Op::Sample { .. } => unreachable!("only this pass makes samples"),
         Op::Mean { .. } => unreachable!("only this pass makes means"),
         Op::View(_) => unreachable!("only this pass makes views"),
     };
@@ -1060,6 +1207,9 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
             Outcome::Shape(shape) => (shape, None),
         };
         let count = product(&node, &shape)?;
+        if let Op::Sample { rows, columns, .. } = &node.op {
+            folded += rows.low.len() + columns.low.len();
+        }
         let constant = match constant {
             Some(data) => Some(data),
             None => fold_node(graph, &node, &shape, MOST_FOLDED - folded)?,
@@ -2339,5 +2489,206 @@ mod tests {
         // The default is axis 1 before opset 13, which a vector does not have.
         value_error(softmax(11, &[5], &[]), "Softmax_y");
         softmax(13, &[5], &[]).unwrap();
+    }
+
+    /// A Resize of x [1, 2, 3, 5] with these inputs after it: "" is an omitted one, "s" the
+    /// scales, "z" the sizes, "r" an empty roi.
+    fn resized(
+        inputs: &[&str],
+        scales: &[f32],
+        sizes: &[i64],
+        attrs: &[Attr],
+    ) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(19);
+        b.input("x", &[1, 2, 3, 5]).output_of("y", 1, None);
+        b.floats("r", &[0], &[]);
+        b.floats("s", &[scales.len() as i64], scales);
+        b.ints("z", &[sizes.len() as i64], sizes);
+        let mut all = vec!["x"];
+        all.extend(inputs);
+        b.node("Resize", &all, &["y"], attrs);
+        graph(&b, &[])
+    }
+
+    #[test]
+    fn a_resize_takes_its_size_from_scales_or_sizes() {
+        let check = |graph: Graph, shape: [usize; 4]| {
+            assert_eq!(shape_of(&graph, "y"), shape);
+            let [node] = &graph.nodes[..] else { panic!() };
+            assert_eq!(node.inputs.len(), 1);
+            let Op::Sample { rows, columns, .. } = &node.op else {
+                panic!()
+            };
+            assert_eq!((rows.low.len(), columns.low.len()), (shape[2], shape[3]));
+        };
+        let twice = [1.0, 1.0, 2.0, 2.0];
+        for inputs in [&["r", "s"][..], &["", "s"], &["r", "s", ""]] {
+            check(resized(inputs, &twice, &[], &[]).unwrap(), [1, 2, 6, 10]);
+        }
+        // Cut, not rounded.
+        check(
+            resized(&["", "s"], &[1.0, 1.0, 1.5, 1.5], &[], &[]).unwrap(),
+            [1, 2, 4, 7],
+        );
+        let sizes = [1, 2, 7, 2];
+        for inputs in [&["", "", "z"][..], &["r", "r", "z"]] {
+            check(resized(inputs, &[], &sizes, &[]).unwrap(), [1, 2, 7, 2]);
+        }
+        // An empty tensor of scales or sizes is one not given.
+        check(
+            resized(&["r", "s", "z"], &twice, &[], &[]).unwrap(),
+            [1, 2, 6, 10],
+        );
+        // With axes, the numbers are for those axes and the others keep their size.
+        let axes = [Attr::Ints("axes", &[3, 2])];
+        check(
+            resized(&["", "s"], &[2.0, 3.0], &[], &axes).unwrap(),
+            [1, 2, 9, 10],
+        );
+        let axes = [Attr::Ints("axes", &[-1])];
+        check(
+            resized(&["", "", "z"], &[], &[4], &axes).unwrap(),
+            [1, 2, 3, 4],
+        );
+    }
+
+    #[test]
+    fn a_resize_that_changes_nothing_is_an_identity() {
+        for attr in [
+            Attr::Str("mode", "linear"),
+            Attr::Str("mode", "nearest"),
+            Attr::Str("coordinate_transformation_mode", "align_corners"),
+        ] {
+            let graph = resized(&["", "s"], &[1.0; 4], &[], &[attr]).unwrap();
+            assert!(matches!(graph.nodes[0].op, Op::Identity));
+            assert_eq!(graph.nodes[0].inputs.len(), 1);
+            assert_eq!(shape_of(&graph, "y"), [1, 2, 3, 5]);
+        }
+        // The same size, by a scale that is not 1: 3 x 1.1 is cut to 3 and reads elsewhere.
+        let attr = Attr::Str("mode", "linear");
+        let graph = resized(&["", "s"], &[1.0, 1.0, 1.1, 1.0], &[], &[attr]).unwrap();
+        assert_eq!(shape_of(&graph, "y"), [1, 2, 3, 5]);
+        assert!(matches!(graph.nodes[0].op, Op::Sample { linear: true, .. }));
+    }
+
+    #[test]
+    fn a_resize_without_one_clear_size_is_an_error() {
+        let twice = [1.0, 1.0, 2.0, 2.0];
+        let sizes = [1, 2, 6, 10];
+        let bad = |result, what: &str| value_error(result, what);
+        bad(
+            resized(&["", "s", "z"], &twice, &sizes, &[]),
+            "both scales and sizes",
+        );
+        for inputs in [&[][..], &["r"], &["", "s", "z"]] {
+            bad(resized(inputs, &[], &[], &[]), "neither scales nor sizes");
+        }
+        for scale in [0.0, -1.0, f32::NAN, f32::INFINITY, 1e-30, 1e30] {
+            let scales = [1.0, 1.0, scale, 1.0];
+            bad(resized(&["", "s"], &scales, &[], &[]), "Resize_y");
+        }
+        for size in [0, -1, 1 << 24, i64::MAX] {
+            bad(resized(&["", "", "z"], &[], &[1, 2, size, 5], &[]), "size");
+        }
+        bad(
+            resized(&["", "s"], &[2.0, 2.0], &[], &[]),
+            "2 scales for 4 axes",
+        );
+        bad(
+            resized(&["", "", "z"], &[], &[2], &[]),
+            "1 sizes for 4 axes",
+        );
+        for axes in [&[2, 2][..], &[4, 2], &[-5, 2]] {
+            let axes = [Attr::Ints("axes", axes)];
+            bad(resized(&["", "s"], &[2.0, 2.0], &[], &axes), "axis");
+        }
+        // Scales that are integers, sizes that are floats.
+        bad(resized(&["", "z"], &[], &sizes, &[]), "not floats");
+        unsupported_error(
+            resized(&["", "", "s"], &twice, &[], &[]),
+            "not constant integers",
+        );
+    }
+
+    #[test]
+    fn what_a_resize_cannot_change_is_unsupported() {
+        for (scales, axis) in [([2.0, 1.0, 1.0, 1.0], 0), ([1.0, 0.5, 1.0, 1.0], 1)] {
+            unsupported_error(
+                resized(&["", "s"], &scales, &[], &[]),
+                &format!("axis {axis}"),
+            );
+        }
+        for sizes in [[2, 2, 3, 5], [1, 4, 3, 5]] {
+            unsupported_error(resized(&["", "", "z"], &[], &sizes, &[]), "Resize_y");
+        }
+        // A scale of 1.4 leaves the 2 channels 2: it is still not 1.
+        unsupported_error(
+            resized(&["", "s"], &[1.0, 1.4, 1.0, 1.0], &[], &[]),
+            "axis 1",
+        );
+        let of = |dims: &[i64]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", dims).output_of("y", 1, None);
+            b.floats("s", &[dims.len() as i64], &vec![1.0; dims.len()]);
+            b.node("Resize", &["x", "", "s"], &["y"], &[]);
+            graph(&b, &[])
+        };
+        unsupported_error(of(&[1, 3, 4]), "4D");
+        unsupported_error(of(&[1, 1, 3, 4, 4]), "4D");
+    }
+
+    #[test]
+    fn the_scales_of_a_resize_must_be_constants() {
+        let of = |x_is_constant: bool| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 1, 2, 2])
+                .input("s", &[4])
+                .output_of("y", 1, None);
+            if x_is_constant {
+                b.floats("c", &[1, 1, 2, 2], &[0.0; 4]);
+                b.floats("t", &[4], &[1.0, 1.0, 2.0, 2.0]);
+                b.node("Resize", &["c", "", "t"], &["y"], &[]);
+            } else {
+                b.node("Resize", &["x", "", "s"], &["y"], &[]);
+            }
+            graph(&b, &[])
+        };
+        unsupported_error(of(false), "scales that are not constant");
+        unsupported_error(of(true), "Resize of the constant \"c\"");
+    }
+
+    #[test]
+    fn a_resize_reads_scales_and_sizes_the_model_computes_beforehand() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 2, 3, 5])
+            .output_of("y", 1, None)
+            .output_of("z", 1, None);
+        b.floats("one", &[2], &[1.0, 1.0])
+            .floats("two", &[2], &[2.0, 2.0]);
+        b.node("Concat", &["one", "two"], &["s"], &[Attr::Int("axis", 0)]);
+        b.node("Resize", &["x", "", "s"], &["y"], &[]);
+        b.node("Shape", &["y"], &["n"], &[]);
+        b.node("Resize", &["x", "", "", "n"], &["z"], &[]);
+        let graph = graph(&b, &[]).unwrap();
+        assert_eq!(shape_of(&graph, "y"), [1, 2, 6, 10]);
+        assert_eq!(shape_of(&graph, "z"), [1, 2, 6, 10]);
+    }
+
+    #[test]
+    fn the_tables_of_resizes_count_as_values_made_on_the_cpu() {
+        // Each node's tables hold 2^18 + 1 positions: the sixteenth passes 2^22.
+        let of = |nodes: usize| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 1, 1, 1]);
+            b.ints("z", &[4], &[1, 1, 1, 1 << 18]);
+            for index in 0..nodes {
+                let name = format!("y{index}");
+                b.output_of(&name, 1, None);
+                b.node("Resize", &["x", "", "", "z"], &[&name], &[]);
+            }
+            graph(&b, &[])
+        };
+        assert!(of(15).is_ok());
+        unsupported_error(of(16), "computed on the CPU");
     }
 }

@@ -24,6 +24,8 @@ pub enum Attr<'a> {
     Ints(&'a str, &'a [i64]),
     Float(&'a str, f32),
     Str(&'a str, &'a str),
+    /// A string attribute that need not be UTF-8.
+    Bytes(&'a str, &'a [u8]),
     /// A tensor, as `dims`, element type and bytes.
     Tensor(&'a str, &'a [i64], i64, &'a [u8]),
     /// Another one, with the attribute's type (AttributeProto.type) in the file: exporters write
@@ -47,6 +49,10 @@ fn attribute(attr: &Attr) -> Vec<u8> {
         Attr::Str(name, value) => {
             bytes_field(&mut a, 1, name.as_bytes());
             bytes_field(&mut a, 4, value.as_bytes());
+        }
+        Attr::Bytes(name, value) => {
+            bytes_field(&mut a, 1, name.as_bytes());
+            bytes_field(&mut a, 4, value);
         }
         Attr::Tensor(name, dims, data_type, raw) => {
             bytes_field(&mut a, 1, name.as_bytes());

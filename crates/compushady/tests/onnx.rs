@@ -1478,3 +1478,65 @@ fn a_softmax_of_a_long_line_keeps_its_precision() {
         close(&scaled, &expected);
     });
 }
+
+#[test]
+fn resize_nearest_doubles() {
+    let x = ramp(3 * 5 * 7, 0.02);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 3, 5, 7]).output("y", &[1, 3, 10, 14]);
+    b.floats("r", &[0], &[])
+        .floats("s", &[4], &[1.0, 1.0, 2.0, 2.0]);
+    b.node(
+        "Resize",
+        &["x", "r", "s"],
+        &["y"],
+        &[
+            Attr::Str("coordinate_transformation_mode", "asymmetric"),
+            Attr::Str("nearest_mode", "floor"),
+        ],
+    );
+    let expected: Vec<f32> = (0..3 * 10 * 14)
+        .map(|at| {
+            let (c, row, column) = (at / 140, at / 14 % 10, at % 14);
+            x[(c * 5 + row / 2) * 7 + column / 2]
+        })
+        .collect();
+    run(&b, Options::default, &x, "y", |actual, shape| {
+        assert_eq!(shape, [1, 3, 10, 14]);
+        close(actual, &expected);
+    });
+}
+
+#[test]
+fn resize_linear() {
+    let x = ramp(2 * 4 * 5, 0.05);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 2, 4, 5]).output("y", &[1, 2, 7, 9]);
+    b.ints("z", &[4], &[1, 2, 7, 9]);
+    b.node(
+        "Resize",
+        &["x", "", "", "z"],
+        &["y"],
+        &[Attr::Str("mode", "linear")],
+    );
+    // Where a position of the output is in the input: the one before it and how far it is to
+    // the next, with half pixels and the edges repeated.
+    let at = |position: usize, input: usize, output: usize| {
+        let scale = output as f32 / input as f32;
+        let at = ((position as f32 + 0.5) / scale - 0.5).clamp(0.0, (input - 1) as f32);
+        (at as usize, (at as usize + 1).min(input - 1), at.fract())
+    };
+    let expected: Vec<f32> = (0..2 * 7 * 9)
+        .map(|index| {
+            let (c, row, column) = (index / 63, index / 9 % 7, index % 9);
+            let ((y0, y1, ky), (x0, x1, kx)) = (at(row, 4, 7), at(column, 5, 9));
+            let value = |y: usize, x_: usize| x[(c * 4 + y) * 5 + x_];
+            let line = |y| value(y, x0) * (1.0 - kx) + value(y, x1) * kx;
+            line(y0) * (1.0 - ky) + line(y1) * ky
+        })
+        .collect();
+    run(&b, Options::default, &x, "y", |actual, shape| {
+        assert_eq!(shape, [1, 2, 7, 9]);
+        close(actual, &expected);
+    });
+}

@@ -6,6 +6,7 @@ pub(crate) mod map;
 mod matrix;
 mod pool;
 mod reduce;
+mod resize;
 
 use crate::onnx::graph::{Activation, Arithmetic, Graph, Node, Op, Pool, Unary, ValueId};
 use crate::{Error, Result};
@@ -202,6 +203,21 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
             }
             return Ok(());
         }
+        // A dispatch has a layer of groups for each plane.
+        Op::Sample { .. } => {
+            let [n, c, _, _] = first[..] else {
+                unreachable!("the shape pass checked the rank")
+            };
+            let output = graph.shape(node.outputs[0]);
+            let groups = [output[3].div_ceil(8), output[2].div_ceil(8), n * c];
+            if groups.iter().any(|count| *count > MOST_GROUPS) {
+                return Err(Error::Unsupported(format!(
+                    "ONNX node {:?}: Resize to {output:?}, a dispatch has at most {MOST_GROUPS} groups a dimension",
+                    node.name
+                )));
+            }
+            return Ok(());
+        }
         Op::Conv {
             kernel,
             strides,
@@ -276,7 +292,9 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         Op::MatMul => vec![matrix::matmul(graph, node)],
         Op::Softmax { .. } => vec![reduce::softmax(graph, node)],
         Op::Mean { .. } => vec![reduce::mean(graph, node)],
-        Op::ReduceMean { .. }
+        Op::Sample { .. } => vec![resize::sample(graph, node)],
+        Op::Resize { .. }
+        | Op::ReduceMean { .. }
         | Op::Reshape { .. }
         | Op::Flatten { .. }
         | Op::Identity
@@ -1136,6 +1154,68 @@ pub(crate) mod tests {
                 ),
                 Err(other) => panic!("{op}: {other}"),
                 Ok(()) => panic!("{op} was accepted"),
+            }
+        }
+    }
+
+    fn resize_kernels(dims: &[i64], sizes: &[i64], mode: &str) -> Result<Vec<Kernel>> {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", dims).output_of("y", 1, None);
+        b.ints("z", &[4], sizes);
+        b.node(
+            "Resize",
+            &["x", "", "", "z"],
+            &["y"],
+            &[Attr::Str("mode", mode)],
+        );
+        let mut graph = lower(&parse_model(&b.build())?)?;
+        prepare(&mut graph, &[])?;
+        emit(&graph, &graph.nodes[0])
+    }
+
+    #[test]
+    fn resize_reads_its_positions_from_a_table() {
+        for mode in ["nearest", "linear"] {
+            let kernels = resize_kernels(&[2, 3, 2, 4], &[2, 3, 4, 9], mode).unwrap();
+            let [kernel] = &kernels[..] else { panic!() };
+            validate(kernel);
+            assert_eq!(kernel.groups, [2, 1, 6]);
+            assert_eq!(kernel.source.contains("mix("), mode == "linear");
+            let [Operand::Value(_), Operand::Constant { data, stride: 4 }] = &kernel.reads[..]
+            else {
+                panic!()
+            };
+            // Low, high and weight of the 4 rows, then of the 9 columns.
+            assert_eq!(data.len(), 3 * (4 + 9));
+        }
+        let kernels = resize_kernels(&[1, 1, 2, 2], &[1, 1, 4, 4], "linear").unwrap();
+        let Operand::Constant { data, .. } = &kernels[0].reads[1] else {
+            panic!()
+        };
+        let axis = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.25, 0.75, 0.0];
+        assert_eq!(data[..], [axis, axis].concat());
+    }
+
+    #[test]
+    fn a_resize_of_more_than_a_dispatch_holds_is_unsupported() {
+        const PLANES: i64 = 65535;
+        let of = |n: i64, c: i64, w: i64| {
+            resize_kernels(&[n, c, 1, 1], &[n, c, 1, w], "nearest").map(|k| k.len())
+        };
+        assert_eq!(of(1, PLANES, 2).unwrap(), 1);
+        assert_eq!(of(1, 1, PLANES * 8).unwrap(), 1);
+        for (n, c, w) in [
+            (1, PLANES + 1, 2),
+            (2, PLANES / 2 + 1, 2),
+            (1, 1, PLANES * 8 + 1),
+        ] {
+            match of(n, c, w) {
+                Err(Error::Unsupported(message)) => assert!(
+                    message.contains("Resize_y") && message.contains("groups"),
+                    "{message}"
+                ),
+                Err(other) => panic!("{other}"),
+                Ok(_) => panic!("{n} {c} {w} was accepted"),
             }
         }
     }

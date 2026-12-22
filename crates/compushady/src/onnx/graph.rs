@@ -82,6 +82,35 @@ pub(crate) struct Pool {
     pub ceil: bool,
 }
 
+/// Where in the input a position of a Resize's output is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Coordinates {
+    HalfPixel,
+    HalfPixelSymmetric,
+    PytorchHalfPixel,
+    AlignCorners,
+    Asymmetric,
+}
+
+/// The mode of a Resize, with the nearest one's rounding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Interpolation {
+    Linear,
+    Floor,
+    Ceil,
+    RoundPreferFloor,
+    RoundPreferCeil,
+}
+
+/// For every position of the output on one axis: the two input positions it lies between and
+/// how far it is towards the second. Nearest has the same one twice.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Taps {
+    pub low: Vec<usize>,
+    pub high: Vec<usize>,
+    pub weight: Vec<f32>,
+}
+
 pub(crate) enum Op {
     /// Conv and ConvTranspose. `weights` are `[out_channels][in / group][kh][kw]` for both.
     Conv {
@@ -197,6 +226,21 @@ pub(crate) enum Op {
     },
     /// The output's coordinates read the input through this.
     View(View),
+    /// As the file gives it, until the shape pass makes it a `Sample` or an `Identity`. The
+    /// scales or sizes are inputs 2 and 3.
+    Resize {
+        interpolation: Interpolation,
+        coordinates: Coordinates,
+        /// What the scales or sizes are for, instead of every axis.
+        axes: Option<Vec<i64>>,
+    },
+    /// A Resize of H and W through the tables of the positions it reads.
+    Sample {
+        rows: Taps,
+        columns: Taps,
+        /// Between two positions of each axis, instead of one.
+        linear: bool,
+    },
 }
 
 pub(crate) struct SliceAttrs {
@@ -275,6 +319,7 @@ const SUPPORTED: &[&str] = &[
     "Cast",
     "Range",
     "ConstantOfShape",
+    "Resize",
     "Constant",
 ];
 
@@ -311,6 +356,13 @@ impl<'n, 'a> Attrs<'n, 'a> {
             .find(name, AttributeType::Ints)?
             .map(|a| a.ints.as_slice()))
     }
+    fn text(&self, name: &str, default: &'a str) -> Result<&'a str> {
+        match self.find(name, AttributeType::String)? {
+            Some(a) => std::str::from_utf8(a.s)
+                .map_err(|_| invalid(self.0, format!("attribute {name} is not UTF-8"))),
+            None => Ok(default),
+        }
+    }
 }
 
 fn invalid(node: &NodeProto, what: impl std::fmt::Display) -> Error {
@@ -331,6 +383,7 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Conv" | "ConvTranspose" | "Range" => 3,
         "MatMul" => 2,
         "ReduceMean" if opset >= 18 => 2,
+        "Resize" => 4,
         "Transpose" | "Cast" | "ConstantOfShape" | "Softmax" | "ReduceMean" => 1,
         _ => usize::MAX,
     };
@@ -354,6 +407,7 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Reshape" if opset < 14 => &["allowzero"],
         "Cast" if opset < 19 => &["saturate", "round_mode"],
         "Cast" if opset < 24 => &["round_mode"],
+        "Resize" if opset < 18 => &["axes", "antialias", "keep_aspect_ratio_policy"],
         _ => &[],
     };
     if let Some(a) = node.attributes.iter().find(|a| absent.contains(&a.name)) {
@@ -378,6 +432,73 @@ fn pair(node: &NodeProto, values: Option<&[i64]>, default: usize) -> Result<[usi
             format!("only 2D kernels, strides and dilations are supported, got {other:?}"),
         )),
     }
+}
+
+/// The mode and the coordinate rule of a Resize, refusing what we do not implement.
+fn resize(node: &NodeProto, attrs: &Attrs, opset: i64) -> Result<Op> {
+    let unsupported =
+        |what: String| Error::Unsupported(format!("ONNX node {:?}: Resize {what}", node.name));
+    // Operator set 10 has other inputs, and before it there is no Resize.
+    if opset == 10 {
+        return Err(unsupported("of operator set 10".to_string()));
+    }
+    if opset < 10 {
+        return Err(invalid(node, format!("operator set {opset} has no Resize")));
+    }
+    // Until operator set 13 roi and scales cannot be left out, only given as empty.
+    if opset < 13 && node.inputs.len() < 3 {
+        return Err(invalid(
+            node,
+            format!("{} inputs, needs at least 3", node.inputs.len()),
+        ));
+    }
+    let unknown = |name: &str, value: &str| invalid(node, format!("unknown {name} {value:?}"));
+    let nearest = match attrs.text("nearest_mode", "round_prefer_floor")? {
+        "round_prefer_floor" => Interpolation::RoundPreferFloor,
+        "round_prefer_ceil" => Interpolation::RoundPreferCeil,
+        "floor" => Interpolation::Floor,
+        "ceil" => Interpolation::Ceil,
+        other => return Err(unknown("nearest_mode", other)),
+    };
+    let interpolation = match attrs.text("mode", "nearest")? {
+        "nearest" => nearest,
+        "linear" => Interpolation::Linear,
+        "cubic" => return Err(unsupported("with mode cubic".to_string())),
+        other => return Err(unknown("mode", other)),
+    };
+    let coordinates = match attrs.text("coordinate_transformation_mode", "half_pixel")? {
+        "half_pixel" => Coordinates::HalfPixel,
+        "half_pixel_symmetric" if opset >= 19 => Coordinates::HalfPixelSymmetric,
+        "pytorch_half_pixel" => Coordinates::PytorchHalfPixel,
+        "align_corners" => Coordinates::AlignCorners,
+        "asymmetric" => Coordinates::Asymmetric,
+        other @ ("tf_crop_and_resize" | "tf_half_pixel_for_nn") => {
+            return Err(unsupported(format!(
+                "with coordinate_transformation_mode {other}"
+            )));
+        }
+        other => return Err(unknown("coordinate_transformation_mode", other)),
+    };
+    for name in ["antialias", "exclude_outside"] {
+        let value = attrs.int(name, 0)?;
+        if value != 0 {
+            return Err(unsupported(format!("with {name} {value}")));
+        }
+    }
+    match attrs.text("keep_aspect_ratio_policy", "stretch")? {
+        "stretch" => {}
+        other @ ("not_larger" | "not_smaller") => {
+            return Err(unsupported(format!(
+                "with keep_aspect_ratio_policy {other}"
+            )));
+        }
+        other => return Err(unknown("keep_aspect_ratio_policy", other)),
+    }
+    Ok(Op::Resize {
+        interpolation,
+        coordinates,
+        axes: attrs.ints("axes")?.map(<[i64]>::to_vec),
+    })
 }
 
 /// `auto_pad` is written by exporters as `NOTSET` (use `pads`); the others compute padding from the shapes.
@@ -1088,6 +1209,10 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 (Op::Cast { to }, first()?)
             }
             "Range" => (Op::Range, all.clone()),
+            "Resize" => {
+                first()?;
+                (resize(node, &attrs, opset)?, all.clone())
+            }
             "ConstantOfShape" => {
                 let value = match attrs.find("value", AttributeType::Tensor)? {
                     Some(attribute) => {
@@ -2319,5 +2444,158 @@ mod tests {
             };
             assert!(message.contains("Gemm_y"), "{message}");
         }
+    }
+
+    /// A Resize of x by scales of 2 on H and W.
+    fn resize(opset: i64, attrs: &[Attr]) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(opset);
+        b.input("x", &[1, 1, 2, 2]).output("y", &[1, 1, 4, 4]);
+        b.floats("s", &[4], &[1.0, 1.0, 2.0, 2.0]);
+        b.floats("r", &[0], &[]);
+        b.node("Resize", &["x", "r", "s"], &["y"], attrs);
+        lowered(&b)
+    }
+
+    fn resize_of(graph: &Graph) -> (Interpolation, Coordinates, Option<Vec<i64>>) {
+        let Op::Resize {
+            interpolation,
+            coordinates,
+            axes,
+        } = &graph.nodes[0].op
+        else {
+            panic!()
+        };
+        (*interpolation, *coordinates, axes.clone())
+    }
+
+    #[test]
+    fn resize_modes_and_their_defaults() {
+        use Coordinates as C;
+        use Interpolation as I;
+        let of = |opset, attrs: &[Attr]| resize_of(&resize(opset, attrs).unwrap());
+        assert_eq!(of(11, &[]), (I::RoundPreferFloor, C::HalfPixel, None));
+        let text = |name, value| Attr::Str(name, value);
+        for (mode, interpolation) in [
+            ("round_prefer_floor", I::RoundPreferFloor),
+            ("round_prefer_ceil", I::RoundPreferCeil),
+            ("floor", I::Floor),
+            ("ceil", I::Ceil),
+        ] {
+            let attrs = [text("mode", "nearest"), text("nearest_mode", mode)];
+            assert_eq!(of(13, &attrs).0, interpolation);
+        }
+        // The nearest mode says nothing about linear.
+        let attrs = [text("mode", "linear"), text("nearest_mode", "floor")];
+        assert_eq!(of(13, &attrs).0, I::Linear);
+        for (name, coordinates) in [
+            ("half_pixel", C::HalfPixel),
+            ("half_pixel_symmetric", C::HalfPixelSymmetric),
+            ("pytorch_half_pixel", C::PytorchHalfPixel),
+            ("align_corners", C::AlignCorners),
+            ("asymmetric", C::Asymmetric),
+        ] {
+            let attr = text("coordinate_transformation_mode", name);
+            assert_eq!(of(19, &[attr]).1, coordinates);
+        }
+        let attrs = [
+            Attr::Ints("axes", &[3, 2]),
+            Attr::Int("antialias", 0),
+            text("keep_aspect_ratio_policy", "stretch"),
+            Attr::Int("exclude_outside", 0),
+            Attr::Float("extrapolation_value", 3.0),
+            Attr::Float("cubic_coeff_a", -0.5),
+        ];
+        assert_eq!(of(18, &attrs).2, Some(vec![3, 2]));
+        // All the inputs are kept for the shape pass.
+        let graph = resize(11, &[]).unwrap();
+        assert_eq!(graph.nodes[0].inputs.len(), 3);
+    }
+
+    #[test]
+    fn what_resize_cannot_do_is_unsupported_by_name() {
+        let text = |name, value| Attr::Str(name, value);
+        let mode = "coordinate_transformation_mode";
+        for (opset, attr, what) in [
+            (13, text("mode", "cubic"), "cubic"),
+            (18, Attr::Int("antialias", 1), "antialias"),
+            (13, text(mode, "tf_crop_and_resize"), "tf_crop_and_resize"),
+            (
+                11,
+                text(mode, "tf_half_pixel_for_nn"),
+                "tf_half_pixel_for_nn",
+            ),
+            (13, Attr::Int("exclude_outside", 1), "exclude_outside"),
+            (
+                18,
+                text("keep_aspect_ratio_policy", "not_larger"),
+                "not_larger",
+            ),
+            (
+                18,
+                text("keep_aspect_ratio_policy", "not_smaller"),
+                "not_smaller",
+            ),
+        ] {
+            unsupported_error(resize(opset, &[attr]), &["Resize_y", what]);
+        }
+        unsupported_error(resize(10, &[]), &["Resize_y", "operator set 10"]);
+    }
+
+    #[test]
+    fn a_malformed_resize_is_an_error() {
+        let text = |name, value| Attr::Str(name, value);
+        for name in [
+            "mode",
+            "coordinate_transformation_mode",
+            "nearest_mode",
+            "keep_aspect_ratio_policy",
+        ] {
+            value_error(
+                resize(19, &[text(name, "sideways")]),
+                &["Resize_y", "sideways"],
+            );
+            value_error(
+                resize(19, &[Attr::Bytes(name, &[0xff, 0xfe])]),
+                &["Resize_y", name, "UTF-8"],
+            );
+            value_error(
+                resize(19, &[Attr::Typed(2, &Attr::Int(name, 1))]),
+                &["Resize_y", name, "type"],
+            );
+        }
+        value_error(resize(9, &[]), &["Resize_y", "operator set 9"]);
+        // Attributes and values that came later.
+        for (opset, attr, what) in [
+            (13, Attr::Ints("axes", &[2, 3]), "axes"),
+            (17, Attr::Int("antialias", 0), "antialias"),
+            (
+                17,
+                text("keep_aspect_ratio_policy", "stretch"),
+                "keep_aspect_ratio_policy",
+            ),
+            (
+                18,
+                text("coordinate_transformation_mode", "half_pixel_symmetric"),
+                "half_pixel_symmetric",
+            ),
+        ] {
+            value_error(resize(opset, &[attr]), &["Resize_y", what]);
+        }
+        // Operator sets 11 and 12 have roi and scales, if only as empty names.
+        let with = |opset, inputs: &[&str]| {
+            let mut b = ModelBuilder::new(opset);
+            b.input("x", &[1, 1, 2, 2]).output("y", &[1, 1, 4, 4]);
+            b.ints("z", &[4], &[1, 1, 4, 4]);
+            b.node("Resize", inputs, &["y"], &[]);
+            lowered(&b)
+        };
+        for opset in [11, 12] {
+            value_error(with(opset, &["x"]), &["Resize_y", "inputs"]);
+            value_error(with(opset, &["x", ""]), &["Resize_y", "inputs"]);
+            assert!(with(opset, &["x", "", "", "z"]).is_ok());
+        }
+        assert!(with(13, &["x"]).is_ok());
+        value_error(with(13, &["x", "", "", "z", "z"]), &["Resize_y", "inputs"]);
+        value_error(with(13, &[]), &["Resize_y", "input"]);
     }
 }
