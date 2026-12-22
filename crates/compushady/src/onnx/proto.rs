@@ -62,7 +62,7 @@ impl<'a> Reader<'a> {
             0 => Field::Varint(self.varint()?),
             1 => Field::Fixed64(u64::from_le_bytes(self.take(8)?.try_into().unwrap())),
             2 => {
-                let len = self.varint()? as usize;
+                let len = usize::try_from(self.varint()?).map_err(|_| malformed("field length"))?;
                 Field::Bytes(self.take(len)?)
             }
             5 => Field::Fixed32(u32::from_le_bytes(self.take(4)?.try_into().unwrap())),
@@ -116,6 +116,15 @@ mod tests {
     fn truncated_input_is_an_error() {
         assert!(Reader::new(&[0x12, 0x05, b'h']).next().is_err());
         assert!(Reader::new(&[0x08, 0x80]).next().is_err());
+    }
+
+    #[test]
+    fn a_length_beyond_the_input_is_an_error() {
+        assert!(
+            Reader::new(&[0x12, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F])
+                .next()
+                .is_err()
+        );
     }
 
     #[test]
