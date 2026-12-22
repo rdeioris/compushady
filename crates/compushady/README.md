@@ -2363,10 +2363,23 @@ session.run()?.wait()?;
 # fn main() {}
 ```
 
-Supported so far: static shapes, batch size 1, and the operators of classification networks (Conv,
-MaxPool, AveragePool, GlobalAveragePool, Gemm, Add, Relu, Clip, Concat, BatchNormalization after a
-Conv, Reshape, Flatten, Dropout, Identity, Softmax). Shape, Gather, Unsqueeze and Constant work
-only as shape arithmetic or constants. `Session::new` lists every operator of a model that is not.
+Supported so far: opsets 7 to 29, static shapes, batch size 1, 32-bit floats, and the operators of
+classification networks: Conv, MaxPool, AveragePool, GlobalAveragePool, Gemm, Add, Relu, Clip,
+Concat, BatchNormalization after a Conv, Reshape, Flatten, Dropout, Identity and Softmax. Of these:
+
+- Add needs two inputs of the same shape (no broadcasting);
+- Concat joins only along an axis with nothing but 1s before it, so the channels of a batch of one
+  image;
+- Softmax takes `[1, C]`, on the last axis.
+
+Shape, Gather, Unsqueeze and Constant work only as shape arithmetic or constants. `Session::new`
+lists every operator of a model that is not supported, except for a model with NonMaxSuppression:
+that error only says to export the model without it. `Model::operators`, `inputs` and `outputs`
+describe any model, supported or not.
+
+The feature turns on `naga`, which reads the kernels' WGSL. On D3D12 they then go through DXC and on
+Metal through SPIRV-Cross: with `default-features = false`, enable `dxc` (and `dxc-download`, unless
+you provide the DXC library) or `spirv-cross` beside the backend. Vulkan needs neither.
 
 `examples/onnx_bench.rs` times a model:
 `cargo run --release -p compushady --features onnx --example onnx_bench -- model.onnx 1 3 224 224`.
@@ -2389,7 +2402,7 @@ only as shape arithmetic or constants. `Session::new` lists every operator of a 
 | `utils-hid` | | `compushady::utils::hid`: raw HID on Windows, macOS and Linux (hidapi) |
 | `html` | | `compushady::html`: HTML and CSS pages drawn into textures (Blitz; needs Rust 1.96; turns on `naga`, `dxc` and `spirv-cross`) |
 | `html-reference` | | `html` plus the CPU reference renderer its tests compare against (vello_cpu); not for run time |
-| `onnx` | | `compushady::onnx`: ONNX vision models on compute shaders (turns on `naga`) |
+| `onnx` | | `compushady::onnx`: ONNX vision models on compute shaders (turns on `naga`; D3D12 also needs `dxc`, Metal `spirv-cross`) |
 
 To keep only what you need, turn off the defaults:
 

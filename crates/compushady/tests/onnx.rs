@@ -1,5 +1,9 @@
 //! compushady::onnx on a device, with models built here and results computed by hand
 //! (spec docs/superpowers/specs/2026-12-22-onnx-design.md, "Tests").
+//!
+//! On D3D12 WARP run them with `--test-threads=1`: in parallel about half the runs crashed
+//! inside WARP's own shader compiler (d3d10warp.dll) while two threads compiled at once. That
+//! the fault is WARP's is likely, not proven.
 mod debug_common;
 
 use compushady::onnx::testing::{Attr, ModelBuilder};
@@ -127,7 +131,7 @@ fn reference_conv(
     (y, [out_channels, oh, ow])
 }
 
-/// Values that differ everywhere, of both signs.
+/// Values of both signs, each different from those around it; they repeat after 101.
 fn ramp(count: usize, scale: f32) -> Vec<f32> {
     (0..count)
         .map(|i| ((i * 37 % 101) as f32 - 50.0) * scale)
@@ -319,7 +323,9 @@ fn add_concat_over_many_rows() {
 fn flatten_gemm_softmax_with_a_free_batch() {
     let (x, w, c) = (ramp(12, 0.05), ramp(3 * 12, 0.02), ramp(3, 0.1));
     let mut b = ModelBuilder::new(13);
-    b.input("x", &[-1, 3, 2, 2]).output("y", &[-1, 3]);
+    b.input("x", &[-1, 3, 2, 2])
+        .output("y", &[-1, 3])
+        .output("g", &[-1, 3]);
     b.floats("w", &[3, 12], &w).floats("c", &[3], &c);
     b.node("Flatten", &["x"], &["f"], &[]);
     b.node("Gemm", &["f", "w", "c"], &["g"], &[Attr::Int("transB", 1)]);
@@ -337,6 +343,17 @@ fn flatten_gemm_softmax_with_a_free_batch() {
         |actual, shape| {
             assert_eq!(shape, [1, 3]);
             close(actual, &expected);
+        },
+    );
+    // The Gemm's own result: a softmax hides an error common to all of its inputs.
+    run(
+        &b,
+        || Options::default().shape("x", [1, 3, 2, 2]),
+        &x,
+        "g",
+        |actual, shape| {
+            assert_eq!(shape, [1, 3]);
+            close(actual, &logits);
         },
     );
 

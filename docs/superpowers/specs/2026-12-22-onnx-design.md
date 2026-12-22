@@ -1,6 +1,7 @@
 # compushady::onnx — design
 
-Date: 2026-12-22. Status: approved design, not implemented.
+Date: 2026-12-22. Status: approved design; step 1 of the build order is implemented on the branch
+`onnx`, the other steps are not.
 
 ## Goal
 
@@ -59,8 +60,9 @@ Out:
   reusable command list. A new input size means a new `Session`. Rejected: a fixed library of
   generic shaders (slower loops, fusion becomes a set of variants) and an execution provider inside
   Microsoft's onnxruntime (C++ plugin interface, no browser, no Rust module).
-- **WGSL through naga**, as the html painter does: one generator for every backend, no DXC needed
-  to run a model.
+- **WGSL through naga**, as the html painter does: one generator for every backend. Vulkan needs
+  nothing else; on D3D12 naga's HLSL still goes through DXC, and on Metal its SPIR-V through
+  SPIRV-Cross, so a build without the default features needs `dxc` or `spirv-cross` there.
 - **A seam for shadewire.** Shader emission sits behind one internal boundary (`kernels`).
   Shadewire's material IR does not fit (per-pixel expressions, no arrays, loops or buffers) and its
   shader syntax tree has no storage buffers, arrays or compute entry points today. When it gains
@@ -157,6 +159,7 @@ or opset we do not handle is an error, not a guess.
   sources are validated by naga in these tests.
 - Per operator: the ONNX project's conformance cases for the supported operators, fetched by a
   script into a git-ignored directory, run on each backend through `BackendKind::for_tests()`.
+  They come with step 2; in step 1 the operators are compared with results computed in the tests.
 - Whole models: outputs compared with references produced once by onnxruntime (a script writes
   them); models are downloaded by the script, not committed, and the tests skip when absent.
 - Machines: GPU runs on the Linux AMD box and the Mac; D3D12 locally on WARP only.

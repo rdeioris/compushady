@@ -16,11 +16,23 @@
 //! # Ok::<(), compushady::Error>(())
 //! ```
 //!
-//! Supported so far: static shapes, batch size 1, and the operators of classification
-//! networks (Conv, MaxPool, AveragePool, GlobalAveragePool, Gemm, Add, Relu, Clip, Concat,
-//! BatchNormalization after a Conv, Reshape, Flatten, Dropout, Identity, Softmax).
+//! Supported so far: opsets 7 to 29, static shapes, batch size 1, 32-bit floats, and the
+//! operators of classification networks: Conv, MaxPool, AveragePool, GlobalAveragePool, Gemm,
+//! Add, Relu, Clip, Concat, BatchNormalization after a Conv, Reshape, Flatten, Dropout, Identity
+//! and Softmax. Of these:
+//!
+//! - Add needs two inputs of the same shape (no broadcasting);
+//! - Concat joins only along an axis with nothing but 1s before it, so the channels of a batch
+//!   of one image;
+//! - Softmax takes `[1, C]`, on the last axis.
+//!
 //! Shape, Gather, Unsqueeze and Constant work only as shape arithmetic or constants.
-//! `Session::new` lists every operator of a model that is not.
+//! [`Session::new`] lists every operator of a model that is not supported, except for a model
+//! with NonMaxSuppression: that error only says to export the model without it.
+//!
+//! The `onnx` feature turns on `naga`, which reads the kernels' WGSL. On D3D12 they then go
+//! through DXC and on Metal through SPIRV-Cross: with `default-features = false`, enable `dxc`
+//! or `spirv-cross` beside the backend. Vulkan needs neither.
 
 mod graph;
 mod kernels;

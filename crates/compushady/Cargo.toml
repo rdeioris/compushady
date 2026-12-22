@@ -51,7 +51,8 @@ utils-hid = ["dep:hidapi"]
 html = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:blitz-paint", "dep:anyrender", "dep:peniko", "dep:kurbo", "dep:skrifa", "dep:bytemuck", "dep:parley", "dep:keyboard-types", "dep:cursor-icon", "dep:url", "dep:bytes", "dep:data-url", "dep:fontique", "naga", "dxc", "spirv-cross"]
 # The CPU renderer (vello_cpu) that the html tests compare the GPU painter against. Not for run time.
 html-reference = ["html", "dep:anyrender_vello_cpu"]
-# compushady::onnx: ONNX vision models on compute shaders. The generated WGSL goes through naga.
+# compushady::onnx: ONNX vision models on compute shaders. The generated WGSL goes through naga on
+# every backend; D3D12 then needs `dxc` and Metal `spirv-cross`, both default features.
 onnx = ["naga"]
 
 [dependencies]
