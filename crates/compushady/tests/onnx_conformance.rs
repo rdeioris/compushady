@@ -335,8 +335,11 @@ fn conformance() {
                     passed += 1;
                     skipped += values;
                 }
-                (Ran::Matched(_) | Ran::Wrong(_), Some(_)) => {
+                (Ran::Matched(_), Some(_)) => {
                     wrong.push(format!("{name}: listed as refused, but it runs"));
+                }
+                (Ran::Wrong(what), Some(_)) => {
+                    wrong.push(format!("{name}: listed as refused, but it runs: {what}"));
                 }
                 (Ran::Refused(Error::Unsupported(message)), Some((part, _)))
                     if message.contains(part) =>
