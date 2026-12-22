@@ -16,7 +16,16 @@ fn floats_of(path: &std::path::Path) -> Vec<f32> {
         .collect()
 }
 
-fn check(name: &str) {
+fn top(values: &[f32]) -> usize {
+    values
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0
+}
+
+fn check(name: &str, classifier: bool) {
     let Ok(directory) = std::env::var("COMPUSHADY_ONNX_MODELS") else {
         println!("skipped: COMPUSHADY_ONNX_MODELS is not set");
         return;
@@ -24,7 +33,6 @@ fn check(name: &str) {
     let file = |suffix: &str| std::path::Path::new(&directory).join(format!("{name}{suffix}"));
     let model = Model::load(&std::fs::read(file(".onnx")).unwrap()).unwrap();
     let input = floats_of(&file(".input.f32"));
-    let expected = floats_of(&file(".output.f32"));
     let shape: Vec<usize> = std::fs::read_to_string(file(".shape"))
         .unwrap()
         .split_whitespace()
@@ -54,74 +62,100 @@ fn check(name: &str) {
             )
             .unwrap();
         session.run().unwrap().wait().unwrap();
-        let (_, output) = session.outputs().next().unwrap();
-        // A short output would pass the comparison below, which stops at the shorter side.
-        assert_eq!(
-            output.shape().iter().product::<usize>(),
-            expected.len(),
-            "{name}: output of {:?}",
-            output.shape()
-        );
-        let actual: Vec<f32> = words_of(&device, output.buffer())
-            .into_iter()
-            .map(f32::from_le_bytes)
-            .take(expected.len())
-            .collect();
-        assert_eq!(
-            actual.len(),
-            expected.len(),
-            "{name}: the output buffer is too small"
-        );
-        // f32::max ignores NaN.
+        let labels = session.kernel_labels();
+        let on = format!("{name} on {} ({:?})", device.info().name, device.backend());
+        println!("{on}: {} dispatches", labels.len());
+        let unary = labels.iter().filter(|l| l.starts_with("Unary")).count();
+        // 77 Convs of yolo11n have a SiLU: left alone, they are kernels of their own.
         assert!(
-            actual.iter().all(|v| v.is_finite()),
-            "{name} on {:?}: a value that is not finite",
-            device.backend()
+            name != "yolo11n" || unary <= 10,
+            "{on}: {unary} Unary kernels, a fusion is missing: {labels:#?}"
         );
-        let worst = actual
-            .iter()
-            .zip(&expected)
-            .map(|(a, e)| (a - e).abs())
-            .fold(0.0, f32::max);
-        println!(
-            "{name} on {:?}: largest difference {worst:e}",
-            device.backend()
-        );
-        // The spike measured 1e-5 against onnxruntime; a wrong kernel is off by far more.
-        assert!(
-            worst < 1e-3,
-            "{name} on {:?}: largest difference {worst}",
-            device.backend()
-        );
-        let top = |values: &[f32]| {
-            values
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0
-        };
-        assert_eq!(
-            top(&actual),
-            top(&expected),
-            "{name} on {:?}",
-            device.backend()
-        );
+        for (index, (output_name, output)) in session.outputs().enumerate() {
+            let expected = floats_of(&file(&format!(".output{index}.f32")));
+            let on = format!("{on}, output {output_name}");
+            // A short output would pass the comparison below, which stops at the shorter side.
+            assert_eq!(
+                output.shape().iter().product::<usize>(),
+                expected.len(),
+                "{on} of {:?}",
+                output.shape()
+            );
+            let actual: Vec<f32> = words_of(&device, output.buffer())
+                .into_iter()
+                .map(f32::from_le_bytes)
+                .take(expected.len())
+                .collect();
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "{on}: the output buffer is too small"
+            );
+            // f32::max ignores NaN.
+            assert!(
+                actual.iter().all(|v| v.is_finite()),
+                "{on}: a value that is not finite"
+            );
+            let worst = |range: std::ops::Range<usize>, scale: fn(f32) -> f32| {
+                actual[range.clone()]
+                    .iter()
+                    .zip(&expected[range])
+                    .map(|(a, e)| (a - e).abs() / scale(*e))
+                    .fold(0.0, f32::max)
+            };
+            let absolute = worst(0..expected.len(), |_| 1.0);
+            // Box coordinates reach the size of the image, scores stay below 1.
+            let relative = worst(0..expected.len(), |e| e.abs().max(1.0));
+            println!("{on}: largest difference {absolute:e}, relative {relative:e}");
+            // Rounding gives about 1e-5; a wrong kernel is off by far more.
+            assert!(
+                relative <= 1e-3,
+                "{on}: largest relative difference {relative}"
+            );
+            // YOLO11 gives 4 coordinates and 80 scores for each of 8400 boxes. On noise nearly
+            // all the scores are below 1e-3, where the check above takes any value for right.
+            if name.starts_with("yolo11") && index == 0 {
+                let relative = worst(4 * 8400..84 * 8400, |e| e.abs().max(1e-2));
+                println!("{on}: scores, largest difference relative to 0.01 {relative:e}");
+                assert!(
+                    relative <= 1e-3,
+                    "{on}: largest relative difference of a score {relative}"
+                );
+            }
+            if classifier {
+                assert_eq!(top(&actual), top(&expected), "{on}");
+            }
+        }
         clean(&device);
     }
 }
 
 #[test]
 fn squeezenet() {
-    check("squeezenet1.1-7");
+    check("squeezenet1.1-7", true);
 }
 
 #[test]
 fn mobilenet_v2() {
-    check("mobilenetv2-12");
+    check("mobilenetv2-12", true);
 }
 
 #[test]
 fn resnet50() {
-    check("resnet50-v1-12");
+    check("resnet50-v1-12", true);
+}
+
+#[test]
+fn yolo11n() {
+    check("yolo11n", false);
+}
+
+#[test]
+fn yolo11n_seg() {
+    check("yolo11n-seg", false);
+}
+
+#[test]
+fn yolox_nano() {
+    check("yolox_nano", false);
 }

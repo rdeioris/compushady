@@ -22,7 +22,8 @@ fn main() -> Result<()> {
     let session = Session::new(&device, &model, options)?;
     session.run()?.wait()?;
     println!(
-        "{path} on {:?}: {} dispatches, built and first run in {:.2} s",
+        "{path} on {} ({:?}): {} dispatches, built and first run in {:.2} s",
+        device.info().name,
         device.backend(),
         session.kernel_labels().len(),
         start.elapsed().as_secs_f64()
