@@ -16,22 +16,60 @@
 //! # Ok::<(), compushady::Error>(())
 //! ```
 //!
-//! Supported so far: opsets 7 to 29, static shapes, 32-bit floats, and the
-//! operators of classification networks: Conv, ConvTranspose, MaxPool, AveragePool,
-//! GlobalAveragePool, Gemm, Add, Sub, Mul, Div, Pow, Relu, Clip, Sigmoid, HardSigmoid, HardSwish,
-//! LeakyRelu, Tanh, Sqrt, Exp, Concat, Transpose, Slice, Split, Expand, Squeeze, Unsqueeze,
-//! BatchNormalization after a Conv or ConvTranspose, Reshape, Flatten, Dropout, Identity,
-//! MatMul, ReduceMean and Softmax. Of these:
+//! Supported: opsets 7 to 29, static shapes, 32-bit floats, and the operators of
+//! classification, detection and segmentation networks:
 //!
-//! - Conv, ConvTranspose and the pools take a batch size of 1 only;
-//! - ConvTranspose takes no `output_shape`;
-//! - what one thread of the GPU walks is at most 1048576 values: a Softmax line, a ReduceMean
-//!   block, a GlobalAveragePool plane, the inner size of a MatMul, the columns of a Gemm.
+//! - convolution and pooling: Conv, ConvTranspose, MaxPool, AveragePool, GlobalAveragePool;
+//! - elementwise, with broadcasting: Add, Sub, Mul, Div, Pow, Relu, Clip, Sigmoid,
+//!   HardSigmoid, HardSwish, LeakyRelu, Tanh, Sqrt, Exp;
+//! - matrices and reductions: Gemm, MatMul, Softmax, ReduceMean;
+//! - resampling: Resize, nearest and linear;
+//! - moving data: Concat, Split, Slice, Transpose, Expand, Reshape, Flatten, Squeeze,
+//!   Unsqueeze, Identity;
+//! - BatchNormalization and Dropout, as a trained model has them;
+//! - computed when the session is built: Constant, ConstantOfShape, Shape, Gather, Cast, Range.
 //!
-//! Shape, Gather and Constant work only as shape arithmetic or constants, and the shapes, axes
-//! and sizes the other operators take as inputs must be constants.
 //! [`Session::new`] lists every operator of a model that is not supported, except for a model
-//! with NonMaxSuppression: that error only says to export the model without it.
+//! with NonMaxSuppression (that error only says to export the model without it) or an operator
+//! set out of range.
+//!
+//! # Computed when the session is built
+//!
+//! What depends on constants and shapes alone never reaches the GPU: Shape (of any tensor),
+//! Gather, Range, ConstantOfShape, and the elementwise and data-moving operators (Cast, Concat,
+//! Reshape, Transpose, Slice and the like) whose inputs are all constants. A Gather of a tensor
+//! the model computes is unsupported, and so is a Cast of one to another type than float.
+//!
+//! The shapes, axes, sizes, scales and indices that operators take as inputs must be constants,
+//! which may be computed this way. The weights and biases of Conv, ConvTranspose and Gemm, the
+//! statistics of BatchNormalization and the bounds of Clip must be initializers or Constant
+//! nodes themselves. The other operators do not take a constant as data (a Conv of a constant
+//! image is unsupported); the elementwise ones, Concat and MatMul read a float constant beside a
+//! computed tensor.
+//!
+//! At most 4194304 values are computed on the CPU for one model. Every value made counts, so
+//! the copy of an initializer through a Reshape or a Transpose counts too.
+//!
+//! # Limits
+//!
+//! - Conv, ConvTranspose and the pools are 2D and take a batch size of 1 only.
+//! - `auto_pad` other than NOTSET, dilations of a pool and `output_shape` of a ConvTranspose are
+//!   unsupported.
+//! - BatchNormalization must come right after a Conv or ConvTranspose whose output nothing else
+//!   reads.
+//! - Gemm takes an `[N, K]` input, no `transA`, and a bias of one value or one for each row.
+//! - Resize changes H and W of a 4D tensor. Cubic, `antialias`, `exclude_outside`, the
+//!   aspect-keeping policies, the `tf_` coordinate modes and Resize of opset 10 are unsupported.
+//!   Where it keeps a size with a scale other than 1, the input is resampled by the scale, as the
+//!   ONNX definition says; onnxruntime returns the input there.
+//! - A tensor with no elements cannot be computed on the GPU.
+//! - What one thread of the GPU walks is at most 1048576 values: a Softmax line, a ReduceMean
+//!   block, a GlobalAveragePool plane, a MaxPool or AveragePool kernel, the taps of a Conv or
+//!   ConvTranspose, the inner size of a MatMul, the columns of a Gemm. Nothing bounds the total
+//!   work of one dispatch: a large enough model can still make the driver reset the device.
+//!
+//! The device's own limits, on the size of a buffer and of a dispatch, are checked when the
+//! session is built.
 //!
 //! The `onnx` feature turns on `naga`, which reads the kernels' WGSL. On D3D12 they then go
 //! through DXC and on Metal through SPIRV-Cross: with `default-features = false`, enable `dxc`

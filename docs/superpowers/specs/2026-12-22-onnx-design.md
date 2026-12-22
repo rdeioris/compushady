@@ -1,7 +1,7 @@
 # compushady::onnx — design
 
-Date: 2026-12-22. Status: approved design; step 1 of the build order is implemented on the branch
-`onnx`, the other steps are not.
+Date: 2026-12-22. Status: approved design; steps 1 and 2 of the build order are implemented, the
+other steps are not.
 
 ## Goal
 
@@ -136,10 +136,12 @@ BatchNormalization, Reshape, Flatten, Dropout, Identity, Softmax.
 
 Detection and segmentation: ConvTranspose, Resize (nearest, linear), Sigmoid, HardSigmoid,
 HardSwish, LeakyRelu, Tanh, Mul, Sub, Div, Pow, Sqrt, Exp, MatMul, Split, Slice, Transpose,
-Squeeze, Unsqueeze, ReduceMean.
+Expand, Squeeze, Unsqueeze, ReduceMean.
 
 Folded at build time, never run on the GPU: Constant, ConstantOfShape, Shape, Gather, Cast, Range,
-and any operator above whose inputs are all constants.
+and the elementwise and data-moving operators whose inputs are all constants. Shape, Gather, Cast
+and Range are not computed on the GPU at all (a Cast to float of a computed tensor changes
+nothing).
 
 Opsets 7 to the current one are accepted where the operator's meaning is the same; an attribute
 or opset we do not handle is an error, not a guess.
@@ -157,9 +159,9 @@ or opset we do not handle is an error, not a guess.
 
 - `proto`, `graph`, `passes`, `kernels`: unit tests with small hand-built models, no GPU. Kernel
   sources are validated by naga in these tests.
-- Per operator: the ONNX project's conformance cases for the supported operators, fetched by a
-  script into a git-ignored directory, run on each backend through `BackendKind::for_tests()`.
-  They come with step 2; in step 1 the operators are compared with results computed in the tests.
+- Per operator: the ONNX project's conformance cases for the supported operators, written from
+  the `onnx` package by a script into a git-ignored directory and run on each backend. They came
+  with step 2, beside the tests that compare operators with results computed in the tests.
 - Whole models: outputs compared with references produced once by onnxruntime (a script writes
   them); models are downloaded by the script, not committed, and the tests skip when absent.
 - Machines: GPU runs on the Linux AMD box and the Mac; D3D12 locally on WARP only.

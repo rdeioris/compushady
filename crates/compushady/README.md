@@ -2392,9 +2392,10 @@ window part on Android) and in Python as `compushady.utils`. File and device err
 
 ## ONNX models (compushady::onnx)
 
-The `onnx` feature runs ONNX vision models on compute shaders. A model is compiled for fixed
-shapes into generated WGSL kernels, recorded once. Inputs and outputs are ordinary buffers of 32-bit
-floats in ONNX order, so a model runs between your own passes with no copy through the CPU.
+The `onnx` feature runs ONNX vision models (classification, detection, segmentation) on compute
+shaders. A model is compiled for fixed shapes into generated WGSL kernels, recorded once. Inputs and
+outputs are ordinary buffers of 32-bit floats in ONNX order, so a model runs between your own passes
+with no copy through the CPU.
 
 ```rust,no_run
 # #[cfg(feature = "onnx")]
@@ -2413,26 +2414,69 @@ session.run()?.wait()?;
 # fn main() {}
 ```
 
-Supported so far: opsets 7 to 29, static shapes, batch size 1, 32-bit floats, and the operators of
-classification networks: Conv, MaxPool, AveragePool, GlobalAveragePool, Gemm, Add, Relu, Clip,
-Concat, BatchNormalization after a Conv, Reshape, Flatten, Dropout, Identity and Softmax. Of these:
+A YOLO-class detector runs the same way: export it without NonMaxSuppression, give the input's
+shape if the file leaves it free, and do the suppression on the CPU from the outputs.
 
-- Add needs two inputs of the same shape (no broadcasting);
-- Concat joins only along an axis with nothing but 1s before it, so the channels of a batch of one
-  image;
-- Softmax takes `[1, C]`, on the last axis.
+Supported: opsets 7 to 29, static shapes, 32-bit floats, and these operators: Conv, ConvTranspose,
+MaxPool, AveragePool, GlobalAveragePool, Gemm, MatMul, Softmax, ReduceMean, Add, Sub, Mul, Div, Pow,
+Relu, Clip, Sigmoid, HardSigmoid, HardSwish, LeakyRelu, Tanh, Sqrt, Exp, Resize (nearest, linear),
+Concat, Split, Slice, Transpose, Expand, Reshape, Flatten, Squeeze, Unsqueeze, BatchNormalization
+after a Conv or ConvTranspose, Dropout and Identity. Constant, ConstantOfShape, Shape, Gather, Cast
+and Range are computed when the session is built: a Gather of a tensor the model computes is
+unsupported, and so is a Cast of one to another type than float. Weights must be initializers or
+Constant nodes. The main limits:
 
-Shape, Gather, Unsqueeze and Constant work only as shape arithmetic or constants. `Session::new`
-lists every operator of a model that is not supported, except for a model with NonMaxSuppression:
-that error only says to export the model without it. `Model::operators`, `inputs` and `outputs`
-describe any model, supported or not.
+- Conv, ConvTranspose and the pools are 2D, with a batch size of 1 and explicit pads;
+- what depends on constants and shapes alone is computed on the CPU when the session is built,
+  at most 4194304 values for one model (copies of initializers through a Reshape or a Transpose
+  count);
+- one thread of the GPU walks at most 1048576 values (a Softmax line, the taps of a convolution and
+  the like), but nothing bounds the total work of one dispatch;
+- where a Resize keeps a size with a scale other than 1, we resample as the ONNX definition says,
+  and onnxruntime returns the input.
+
+The documentation of the module has them all. `Session::new` lists every operator of a model that is not supported, except for a model with
+NonMaxSuppression (that error only says to export the model without it) or an operator set out of
+range. `Model::operators`, `inputs` and `outputs` describe any model, supported or not.
 
 The feature turns on `naga`, which reads the kernels' WGSL. On D3D12 they then go through DXC and on
 Metal through SPIRV-Cross: with `default-features = false`, enable `dxc` (and `dxc-download`, unless
 you provide the DXC library) or `spirv-cross` beside the backend. Vulkan needs neither.
 
+### Timings
+
 `examples/onnx_bench.rs` times a model:
 `cargo run --release -p compushady --features onnx --example onnx_bench -- model.onnx 1 3 224 224`.
+
+Milliseconds for one run, Vulkan, 2026-12-22 (median of 50 runs, then of three launches). The GPU
+times are of `run` and the wait for it: upload and readback are not included, and the input buffer
+is not filled. onnxruntime 1.32.0 ran on the CPU, an Intel Core i7-8700.
+
+| Model | Input | Radeon RX 6650 XT | GeForce GTX 1070 Ti | onnxruntime, i7-8700 |
+|---|---|---|---|---|
+| SqueezeNet 1.1 | 1x3x224x224 | 1.33 | 1.73 | |
+| MobileNetV2 | 1x3x224x224 | 3.28 | 1.79 | |
+| ResNet-50 | 1x3x224x224 | 10.66 | 14.52 | |
+| YOLO11n | 1x3x640x640 | 6.84 | 11.36 | 24.95 |
+| YOLO11n-seg | 1x3x640x640 | 9.21 | 16.62 | 33.19 |
+| YOLOX-Nano | 1x3x416x416 | 2.81 | 2.41 | 4.63 |
+
+### Tests
+
+`scripts/onnx_models.py <directory>` downloads these models and writes the outputs onnxruntime
+computes for them (it needs numpy and onnxruntime); `COMPUSHADY_ONNX_MODELS=<directory>` makes
+`--test onnx_models` compare with them. The YOLO11 files are AGPL-3.0 and YOLOX is Apache-2.0: they
+are downloaded for the tests, and none of the models is shipped with compushady.
+
+`scripts/onnx_conformance.py <directory>` writes the ONNX project's conformance cases for these
+operators from the `onnx` package (1.24.0 was used). Then, with an absolute path:
+
+```sh
+COMPUSHADY_ONNX_CASES=<directory> cargo test -p compushady --features onnx --test onnx_conformance -- --test-threads=1 --nocapture
+```
+
+It runs them on the best device of each backend (`COMPUSHADY_TEST_BACKEND` picks one). Cases outside
+the supported forms are listed in the test with the reason for their refusal.
 
 ## Cargo features
 
