@@ -805,4 +805,20 @@ pub(crate) mod tests {
         };
         assert!(message.contains("Expand_y"), "{message}");
     }
+
+    #[test]
+    fn a_view_of_one_element_reads_at_its_offset() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[5]).output("y", &[1]);
+        b.ints("s", &[1], &[3]).ints("e", &[1], &[4]);
+        b.node("Slice", &["x", "s", "e"], &["y"], &[]);
+        let (_, kernels) = kernels_of(&b);
+        let [kernel] = &kernels[..] else { panic!() };
+        validate(kernel);
+        assert!(
+            kernel.source.contains("let a = r0[3u];"),
+            "{}",
+            kernel.source
+        );
+    }
 }

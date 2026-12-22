@@ -297,6 +297,42 @@ fn invalid(node: &NodeProto, what: impl std::fmt::Display) -> Error {
     ))
 }
 
+/// The inputs and attributes of the operators that move and compute constants, where the
+/// operator set has no more: one it lacks would be honoured, or dropped, without a word.
+fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
+    let most = match node.op_type {
+        "Slice" if opset < 10 => 1,
+        "Slice" => 5,
+        "Split" | "Squeeze" | "Unsqueeze" if opset < 13 => 1,
+        "Split" | "Squeeze" | "Unsqueeze" | "Expand" | "Gather" => 2,
+        "Range" => 3,
+        "Transpose" | "Cast" | "ConstantOfShape" => 1,
+        _ => usize::MAX,
+    };
+    if node.inputs.len() > most {
+        return Err(invalid(
+            node,
+            format!("{} inputs, takes at most {most}", node.inputs.len()),
+        ));
+    }
+    // Lists that became inputs, and an attribute that came later.
+    let absent: &[&str] = match node.op_type {
+        "Slice" if opset >= 10 => &["starts", "ends", "axes"],
+        "Split" if opset >= 18 => &["split"],
+        "Split" if opset >= 13 => &["split", "num_outputs"],
+        "Split" => &["num_outputs"],
+        "Squeeze" | "Unsqueeze" if opset >= 13 => &["axes"],
+        _ => &[],
+    };
+    if let Some(a) = node.attributes.iter().find(|a| absent.contains(&a.name)) {
+        return Err(invalid(
+            node,
+            format!("operator set {opset} has no attribute {}", a.name),
+        ));
+    }
+    Ok(())
+}
+
 /// A kernel, stride or dilation pair: zero would divide by zero or never advance.
 fn pair(node: &NodeProto, values: Option<&[i64]>, default: usize) -> Result<[usize; 2]> {
     match values {
@@ -592,6 +628,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
 
     let mut nodes = Vec::new();
     for node in model.graph.nodes.iter().filter(|n| n.op_type != "Constant") {
+        check_form(node, opset)?;
         let attrs = Attrs(node);
         let all: Vec<ValueId> = node.inputs.iter().map(|name| table.id_of(name)).collect();
         let outputs: Vec<ValueId> = node.outputs.iter().map(|name| table.id_of(name)).collect();
@@ -944,8 +981,21 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             }
             "Split" => {
                 let axis = attrs.int("axis", 0)?;
-                let sizes = attrs.ints("split")?.map(<[i64]>::to_vec);
+                let sizes = attrs.ints("split")?;
                 let parts = outputs.len();
+                // Every output's node keeps the list: a long one would be copied many times.
+                if let Some(sizes) = sizes.filter(|sizes| sizes.len() != parts) {
+                    return Err(invalid(
+                        node,
+                        format!("split has {} sizes for {parts} outputs", sizes.len()),
+                    ));
+                }
+                let sizes = sizes.map(<[i64]>::to_vec);
+                if attrs.find("num_outputs", AttributeType::Int)?.is_some()
+                    && node.inputs.get(1).is_some_and(|name| !name.is_empty())
+                {
+                    return Err(invalid(node, "both num_outputs and the sizes of the parts"));
+                }
                 let count = attrs.int("num_outputs", parts as i64)?;
                 if usize::try_from(count).ok() != Some(parts) {
                     return Err(invalid(
@@ -1811,5 +1861,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `op` on `count` inputs that are all x.
+    fn with_inputs(opset: i64, op: &str, count: usize, attrs: &[Attr]) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(opset);
+        b.input("x", &[1]).output("y", &[1]);
+        b.node(op, &vec!["x"; count], &["y"], attrs);
+        lowered(&b)
+    }
+
+    #[test]
+    fn too_many_inputs_are_an_error() {
+        let to = [Attr::Int("to", 1)];
+        for (opset, op, most) in [
+            (9, "Slice", 1),
+            (13, "Slice", 5),
+            (13, "Expand", 2),
+            (12, "Split", 1),
+            (13, "Split", 2),
+            (12, "Squeeze", 1),
+            (13, "Squeeze", 2),
+            (12, "Unsqueeze", 1),
+            (13, "Unsqueeze", 2),
+            (13, "Transpose", 1),
+            (13, "Range", 3),
+            (13, "Gather", 2),
+            (13, "Cast", 1),
+            (13, "ConstantOfShape", 1),
+        ] {
+            let attrs: &[Attr] = match op {
+                "Cast" => &to,
+                "Slice" if opset < 10 => &[Attr::Ints("starts", &[0]), Attr::Ints("ends", &[1])],
+                "Squeeze" | "Unsqueeze" if opset < 13 => &[Attr::Ints("axes", &[0])],
+                _ => &[],
+            };
+            assert!(with_inputs(opset, op, most, attrs).is_ok(), "{op} {opset}");
+            value_error(
+                with_inputs(opset, op, most + 1, attrs),
+                &[&format!("{op}_y"), "inputs"],
+            );
+        }
+    }
+
+    #[test]
+    fn an_attribute_the_opset_does_not_have_is_an_error() {
+        let list = [1i64];
+        for (opset, op, name) in [
+            (13, "Split", "split"),
+            (17, "Split", "num_outputs"),
+            (13, "Squeeze", "axes"),
+            (13, "Unsqueeze", "axes"),
+            (10, "Slice", "starts"),
+            (10, "Slice", "ends"),
+            (10, "Slice", "axes"),
+        ] {
+            let attr = match name {
+                "num_outputs" => Attr::Int(name, 1),
+                _ => Attr::Ints(name, &list),
+            };
+            value_error(
+                with_inputs(opset, op, 1, &[attr]),
+                &[&format!("{op}_y"), name, "operator set"],
+            );
+        }
+        // Sizes and a number of parts would be two answers to one question.
+        value_error(
+            with_inputs(18, "Split", 2, &[Attr::Int("num_outputs", 1)]),
+            &["Split_y", "num_outputs"],
+        );
+    }
+
+    #[test]
+    fn a_split_list_has_one_size_for_each_output() {
+        value_error(
+            with_inputs(11, "Split", 1, &[Attr::Ints("split", &[1, 1])]),
+            &["Split_y", "split"],
+        );
     }
 }

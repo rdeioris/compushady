@@ -351,11 +351,13 @@ pub(crate) fn cast(data: &Data, to: i32) -> Option<Data> {
 
 #[cfg(test)]
 mod tests {
+    use super::{evaluate, filled, gather, range, range_length};
     use crate::Error;
-    use crate::onnx::graph::{Data, Graph, Op, lower};
+    use crate::onnx::graph::{Arithmetic, Data, Graph, Node, Op, lower};
     use crate::onnx::passes::shapes::infer;
     use crate::onnx::proto::{self, parse_model};
     use crate::onnx::testing::{Attr, ModelBuilder};
+    use crate::onnx::view::View;
 
     fn graph(b: &ModelBuilder) -> crate::Result<Graph> {
         let mut graph = lower(&parse_model(&b.build())?)?;
@@ -641,5 +643,112 @@ mod tests {
             b.node("ConstantOfShape", &["s"], &["c"], &[]);
         });
         unsupported_error(huge, "ConstantOfShape_c");
+    }
+
+    /// A list of `count` integers in `name`, made without that much in the file.
+    fn list_of(b: &mut ModelBuilder, name: &str, count: i64) {
+        let shape = format!("{name}_shape");
+        b.ints(&shape, &[1], &[count]);
+        let two = 2i64.to_le_bytes();
+        let value = [Attr::Tensor("value", &[1], i64::from(proto::INT64), &two)];
+        b.node("ConstantOfShape", &[&shape], &[name], &value);
+    }
+
+    #[test]
+    fn a_node_that_copies_a_constant_counts_it() {
+        for (op, attrs) in [
+            ("Identity", &[][..]),
+            ("Squeeze", &[]),
+            ("Flatten", &[Attr::Int("axis", 0)]),
+        ] {
+            let result = model(|b| {
+                list_of(b, "a", 1 << 21);
+                b.node(op, &["a"], &["b"], attrs);
+                b.node(op, &["b"], &["c"], attrs);
+            });
+            unsupported_error(result, &format!("{op}_c"));
+        }
+    }
+
+    #[test]
+    fn a_converted_exponent_counts() {
+        let result = model(|b| {
+            list_of(b, "e", 3 << 20);
+            b.floats("base", &[1], &[1.0]);
+            b.node("Pow", &["base", "e"], &["p"], &[]);
+        });
+        unsupported_error(result, "Pow_p");
+    }
+
+    #[test]
+    fn a_clip_of_a_min_above_the_max_gives_the_max() {
+        let g = model(|b| {
+            b.floats("c", &[2], &[0.0, 5.0]);
+            scalar_float(b, "low", 3.0);
+            scalar_float(b, "high", 2.0);
+            b.node("Clip", &["c", "low", "high"], &["d"], &[]);
+        })
+        .unwrap();
+        assert_eq!(folded(&g, "d").1, &Data::F32(vec![2.0, 2.0]));
+    }
+
+    #[test]
+    fn constants_that_do_not_fit_are_refused_without_a_panic() {
+        let node = |op| Node {
+            name: "n".into(),
+            op,
+            inputs: vec![],
+            outputs: vec![],
+        };
+        let two = Data::F32(vec![1.0, 2.0]);
+        let ints = Data::I64(vec![1, 2]);
+        let binary = || Op::Binary {
+            op: Arithmetic::Add,
+            act: vec![],
+        };
+        let outside = View {
+            offset: -1,
+            strides: vec![5],
+        };
+        let shape = &[2usize][..];
+        for (op, inputs) in [
+            (Op::Identity, &[][..]),
+            (Op::Identity, &[(&[3usize][..], &two)]),
+            (Op::View(outside), &[(shape, &two)]),
+            (Op::View(View::of(&[2, 2])), &[(shape, &two)]),
+            (binary(), &[(shape, &two)]),
+            (binary(), &[(shape, &two), (shape, &ints)]),
+            (binary(), &[(shape, &two), (&[1, 2], &two)]),
+            (Op::Concat { axis: 7 }, &[(shape, &two)]),
+            (Op::Concat { axis: 0 }, &[(shape, &two)]),
+            (Op::Concat { axis: 0 }, &[(&[1], &two), (&[1], &ints)]),
+            (Op::Unary(vec![]), &[(shape, &ints)]),
+            (Op::Cast { to: 99 }, &[(shape, &ints)]),
+        ] {
+            // Concat of one part into twice its size is short.
+            let out: &[usize] = match op {
+                Op::Concat { .. } => &[4],
+                _ => &[2],
+            };
+            assert!(matches!(evaluate(&node(op), out, inputs), Some(Err(_))));
+        }
+        assert_eq!(gather(&[2], &two, 0, &[2]), None);
+        assert_eq!(gather(&[2], &two, 1, &[0]), None);
+        assert_eq!(gather(&[4], &two, 0, &[3]), None);
+        let empty = Data::I64(vec![]);
+        assert_eq!(range_length(&empty, &ints, &ints), None);
+        assert_eq!(range_length(&two, &ints, &two), None);
+        assert_eq!(range(&two, &ints, 2), None);
+        assert_eq!(filled(&empty, 2), None);
+    }
+
+    #[test]
+    fn a_range_across_all_integers() {
+        let [low, high, step] = [i64::MIN, i64::MAX, i64::MAX].map(|v| Data::I64(vec![v]));
+        assert_eq!(range_length(&low, &high, &step), Some(3));
+        assert_eq!(
+            range(&low, &step, 3),
+            Some(Data::I64(vec![i64::MIN, -1, i64::MAX - 1]))
+        );
     }
 }

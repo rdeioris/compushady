@@ -160,7 +160,7 @@ fn given(graph: &Graph, node: &Node, index: usize) -> Option<ValueId> {
         .filter(|id| !graph.values[*id].name.is_empty())
 }
 
-/// The integers of an input that must be known now; `None` when the node omits it.
+/// The list of integers of an input that must be known now; `None` when the node omits it.
 fn numbers<'g>(
     graph: &'g Graph,
     node: &Node,
@@ -171,7 +171,11 @@ fn numbers<'g>(
         return Ok(None);
     };
     match &graph.values[id].data {
-        Some(Data::I64(data)) => Ok(Some(data)),
+        Some(Data::I64(data)) if graph.shape(id).len() == 1 => Ok(Some(data)),
+        Some(Data::I64(_)) => Err(invalid(
+            node,
+            format!("{what} of {:?}, not one dimension", graph.shape(id)),
+        )),
         _ => Err(unsupported(
             node,
             format!("{what} that are not constant integers"),
@@ -283,6 +287,12 @@ fn part(
     uneven: bool,
 ) -> Result<(View, Vec<usize>)> {
     let size = input[a];
+    if let Some(sizes) = sizes.filter(|sizes| sizes.len() != parts) {
+        return Err(invalid(
+            node,
+            format!("{} sizes for {parts} outputs", sizes.len()),
+        ));
+    }
     let sizes: Vec<usize> = match sizes {
         Some(sizes) => sizes
             .iter()
@@ -297,7 +307,7 @@ fn part(
         }
         None => return Err(invalid(node, format!("{size} in {parts} equal parts"))),
     };
-    if sizes.len() != parts || count_sum(&sizes) != Some(size) {
+    if count_sum(&sizes) != Some(size) {
         return Err(invalid(
             node,
             format!("parts of {sizes:?} for {parts} outputs of {size}"),
@@ -692,8 +702,8 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             return Ok(Outcome::Becomes(Op::Identity, vec![node.inputs[0]], shape));
         }
         Op::Reshape { allowzero } => {
-            let target = integers(node.inputs[1])
-                .ok_or_else(|| unsupported(node, "a target shape that is not a constant"))?;
+            let target = numbers(graph, node, 1, "target shapes")?
+                .ok_or_else(|| invalid(node, "no target shape"))?;
             if *allowzero && target.contains(&0) {
                 return Err(unsupported(node, "allowzero with a 0 in the target shape"));
             }
@@ -858,9 +868,12 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
                 .ok_or_else(|| invalid(node, "no target shape"))?;
             let target = target
                 .iter()
-                .map(|d| usize::try_from(*d).ok().filter(|d| *d > 0))
+                .map(|d| usize::try_from(*d).ok())
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| invalid(node, format!("cannot expand to {target:?}")))?;
+            if target.contains(&0) {
+                return Err(unsupported(node, "Expand to a tensor with no elements"));
+            }
             let shape = broadcast(node, input, &target)?;
             product(node, &shape)?;
             let view = View::broadcast(input, &shape);
@@ -1782,7 +1795,6 @@ mod tests {
         assert_eq!(expanded(&[3]).unwrap(), (view(0, &[1, 0]), vec![3, 3]));
         for target in [
             &[2, 2][..],
-            &[0, 3, 1],
             &[-1, 3, 1],
             &[1 << 62, 3, 4],
             &[i64::MAX, 3, i64::MAX],
@@ -1933,5 +1945,51 @@ mod tests {
             .floats("none", &[0], &[]);
         b.node("Add", &["x", "none"], &["y"], &[]);
         unsupported_error(graph(&b, &[]), "Add_y");
+    }
+
+    #[test]
+    fn an_expand_to_nothing_is_unsupported() {
+        let expanded = |target: &[i64]| viewed(&[3, 1], "Expand", &[("t", target)], &[]);
+        for target in [&[0, 3, 1][..], &[0]] {
+            let Err(Error::Unsupported(message)) = expanded(target) else {
+                panic!("{target:?}")
+            };
+            assert!(
+                message.contains("Expand_y") && message.contains("no elements"),
+                "{message}"
+            );
+        }
+        let Err(Error::Value(message)) = expanded(&[0, -1, 1]) else {
+            panic!("a negative dimension")
+        };
+        assert!(message.contains("Expand_y"), "{message}");
+    }
+
+    #[test]
+    fn lists_of_numbers_are_one_dimensional() {
+        let refused = |op: &str, inputs: &[&str], wrong: &str, dims: &[i64]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 4]).output("y", &[-1]);
+            let count = dims.iter().product::<i64>() as usize;
+            for name in ["s", "e", "a", "p"] {
+                if inputs.contains(&name) {
+                    let dims = if name == wrong { dims } else { &[1] };
+                    let count = if name == wrong { count } else { 1 };
+                    b.ints(name, dims, &vec![1; count]);
+                }
+            }
+            b.node(op, inputs, &["y"], &[]);
+            value_error(graph(&b, &[]), &format!("{op}_y"));
+        };
+        let slice = ["x", "s", "e", "a", "p"];
+        for dims in [&[][..], &[1, 1]] {
+            for wrong in ["s", "e", "a", "p"] {
+                refused("Slice", &slice, wrong, dims);
+            }
+            for op in ["Expand", "Reshape", "Squeeze", "Unsqueeze", "Split"] {
+                refused(op, &["x", "s"], "s", dims);
+            }
+            refused("ConstantOfShape", &["s"], "s", dims);
+        }
     }
 }
