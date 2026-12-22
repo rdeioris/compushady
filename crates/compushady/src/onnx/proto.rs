@@ -1,5 +1,7 @@
 //! The protobuf wire format, and the ONNX messages we read (onnx.proto3 field numbers).
 
+use std::borrow::Cow;
+
 use crate::{Error, Result};
 
 fn malformed(what: &str) -> Error {
@@ -335,7 +337,9 @@ fn parse_attribute(data: &[u8]) -> Result<AttributeProto<'_>> {
 pub(crate) struct NodeProto<'a> {
     pub inputs: Vec<&'a str>,
     pub outputs: Vec<&'a str>,
-    pub name: &'a str,
+    /// ONNX lets a node have none: it is then `<operator>:<first output>`, so that errors and
+    /// labels name something.
+    pub name: Cow<'a, str>,
     pub op_type: &'a str,
     pub domain: &'a str,
     pub attributes: Vec<AttributeProto<'a>>,
@@ -348,12 +352,16 @@ fn parse_node(data: &[u8]) -> Result<NodeProto<'_>> {
         match (number, field) {
             (1, Field::Bytes(b)) => n.inputs.push(text(b)?),
             (2, Field::Bytes(b)) => n.outputs.push(text(b)?),
-            (3, Field::Bytes(b)) => n.name = text(b)?,
+            (3, Field::Bytes(b)) => n.name = text(b)?.into(),
             (4, Field::Bytes(b)) => n.op_type = text(b)?,
             (5, Field::Bytes(b)) => n.attributes.push(parse_attribute(b)?),
             (7, Field::Bytes(b)) => n.domain = text(b)?,
             _ => {}
         }
+    }
+    if n.name.is_empty() {
+        let output = n.outputs.iter().find(|name| !name.is_empty());
+        n.name = format!("{}:{}", n.op_type, output.unwrap_or(&"")).into();
     }
     Ok(n)
 }
@@ -614,7 +622,12 @@ mod tests {
         assert_eq!(graph.initializers[1].i64s().unwrap(), vec![1, -1]);
         let node = &graph.nodes[0];
         assert_eq!(
-            (node.op_type, node.name, &node.inputs[..], &node.outputs[..]),
+            (
+                node.op_type,
+                &*node.name,
+                &node.inputs[..],
+                &node.outputs[..]
+            ),
             ("Conv", "Conv_y", &["x", "w"][..], &["y"][..])
         );
         assert_eq!(node.attributes[0].ints, vec![0, 0, 0, 0]);

@@ -1,7 +1,8 @@
 //! Our own form of a model: values and nodes with typed attributes.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::proto::{self, AttributeProto, AttributeType, ModelProto, NodeProto};
 use super::view::View;
@@ -208,6 +209,9 @@ pub(crate) enum Op {
         /// Of every part, shared by the nodes of one Split: there can be very many.
         sizes: Option<Arc<[i64]>>,
         uneven: bool,
+        /// Where each part begins, and the end of the last: computed by the shape pass at the
+        /// first of the nodes of one Split, which share it.
+        offsets: Arc<OnceLock<Vec<usize>>>,
     },
     Expand,
     /// To an ONNX element type.
@@ -637,10 +641,20 @@ fn data_of(tensor: &proto::TensorProto, name: &str) -> Result<Data> {
     })
 }
 
+/// The weights that the nodes of a model may take: this many times the floats of its constants,
+/// and `MORE_TAKEN` more. Every node has a copy of its own, so without a limit a small file of
+/// many nodes on one constant fills the memory. A detector's head shared by its five levels
+/// stays below it.
+const MOST_TAKEN: usize = 4;
+const MORE_TAKEN: usize = 1 << 22;
+
 /// The values of a graph under construction, by name.
 struct Values {
     values: Vec<Value>,
     ids: HashMap<String, ValueId>,
+    /// The floats that `floats` has given so far, and the most it may.
+    taken: Cell<usize>,
+    most_taken: usize,
 }
 
 impl Values {
@@ -684,13 +698,21 @@ impl Values {
     }
 
     fn floats(&self, id: ValueId, node: &NodeProto, what: &str) -> Result<Vec<f32>> {
-        match &self.values[id].data {
-            Some(Data::F32(data)) => Ok(data.clone()),
-            _ => Err(Error::Unsupported(format!(
+        let Some(Data::F32(data)) = &self.values[id].data else {
+            return Err(Error::Unsupported(format!(
                 "ONNX node {:?} ({}): {what} that is not a constant",
                 node.name, node.op_type
-            ))),
+            )));
+        };
+        let taken = self.taken.get().saturating_add(data.len());
+        if taken > self.most_taken {
+            return Err(Error::Unsupported(format!(
+                "ONNX node {:?} ({}): the weights of the nodes up to it are {taken} values, at most {} are taken from these constants",
+                node.name, node.op_type, self.most_taken
+            )));
         }
+        self.taken.set(taken);
+        Ok(data.clone())
     }
 }
 
@@ -741,6 +763,15 @@ fn only_floats(value: &proto::ValueInfoProto, what: &str) -> Error {
     ))
 }
 
+/// The name of one part of a Split. A long name is cut: repeated for each of very many outputs
+/// it would fill the memory.
+fn part_name(name: &str, part: usize) -> String {
+    const LONGEST: usize = 200;
+    let short: String = name.chars().take(LONGEST).collect();
+    let cut = if short.len() < name.len() { "..." } else { "" };
+    format!("{short}{cut} part {part}")
+}
+
 /// A file integer that must be a positive count.
 fn positive(node: &NodeProto, value: i64, what: &str) -> Result<usize> {
     usize::try_from(value)
@@ -765,7 +796,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
     for node in &model.graph.nodes {
         if !SUPPORTED.contains(&node.op_type) || !proto::is_default(node.domain) {
             let nodes = unsupported.entry(model.operator(node)).or_default();
-            nodes.push(node.name);
+            nodes.push(&node.name);
         }
     }
     if unsupported.contains_key(&("NonMaxSuppression".to_string(), opset)) {
@@ -787,6 +818,8 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
     let mut table = Values {
         values: Vec::new(),
         ids: HashMap::new(),
+        taken: Cell::new(0),
+        most_taken: 0,
     };
     // A constant of a type we do not read only matters if something reads it.
     let read: HashSet<&str> = (model.graph.nodes.iter())
@@ -880,6 +913,12 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             table.constant(tensor, node.outputs[0])?;
         }
     }
+    let floats = table.values.iter().map(|value| match &value.data {
+        Some(Data::F32(data)) => data.len(),
+        _ => 0,
+    });
+    let floats: usize = floats.sum();
+    table.most_taken = floats.saturating_mul(MOST_TAKEN).saturating_add(MORE_TAKEN);
 
     let mut nodes = Vec::new();
     for node in model.graph.nodes.iter().filter(|n| n.op_type != "Constant") {
@@ -1296,6 +1335,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                     ));
                 }
                 let sizes: Option<Arc<[i64]>> = sizes.map(Arc::from);
+                let offsets = Arc::new(OnceLock::new());
                 if attrs.find("num_outputs", AttributeType::Int)?.is_some()
                     && node.inputs.get(1).is_some_and(|name| !name.is_empty())
                 {
@@ -1314,13 +1354,14 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                         continue;
                     }
                     nodes.push(Node {
-                        name: node.name.to_string(),
+                        name: part_name(&node.name, part),
                         op: Op::Split {
                             axis,
                             part,
                             parts,
                             sizes: sizes.clone(),
                             uneven: opset >= 18,
+                            offsets: offsets.clone(),
                         },
                         inputs: all.clone(),
                         outputs: vec![*output],
@@ -2746,5 +2787,82 @@ mod tests {
         assert!(with(13, &["x"]).is_ok());
         value_error(with(13, &["x", "", "", "z", "z"]), &["Resize_y", "inputs"]);
         value_error(with(13, &[]), &["Resize_y", "input"]);
+    }
+
+    /// `count` nodes on x that all take the one constant "w", of 2^18 floats.
+    fn sharing(op: &str, count: usize, as_node: bool) -> crate::Result<Graph> {
+        const SIZE: usize = 1 << 18;
+        let dims: &[i64] = match op {
+            "Conv" => &[64, 4096, 1, 1],
+            "ConvTranspose" => &[4096, 64, 1, 1],
+            "Gemm" => &[512, 512],
+            _ => &[SIZE as i64],
+        };
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1]).output("y0", &[1]);
+        if as_node {
+            b.constant("w", dims, 1, &vec![0; SIZE * 4]);
+        } else {
+            b.floats("w", dims, &vec![0.0; SIZE]);
+        }
+        for index in 0..count {
+            let inputs: &[&str] = match op {
+                "BatchNormalization" => &["x", "w", "w", "w", "w"],
+                _ => &["x", "w"],
+            };
+            b.node(op, inputs, &[&format!("y{index}")], &[]);
+        }
+        lowered(&b)
+    }
+
+    #[test]
+    fn the_weights_nodes_take_from_shared_constants_are_bounded() {
+        // 4 times the 2^18 floats of the file and 2^22 more are 20 times the constant.
+        for (op, each) in [
+            ("Conv", 1),
+            ("ConvTranspose", 1),
+            ("Gemm", 1),
+            ("BatchNormalization", 4),
+        ] {
+            let most = 20 / each;
+            for as_node in [false, true] {
+                assert_eq!(sharing(op, most, as_node).unwrap().nodes.len(), most);
+                unsupported_error(
+                    sharing(op, most + 1, as_node),
+                    &[&format!("{op}_y{most}"), "weights"],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_node_without_a_name_is_called_by_its_operator_and_output() {
+        let of = |op: &str, inputs: &[&str], outputs: &[&str]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[4]).output("y", &[4]);
+            b.unnamed(op, inputs, outputs, &[]);
+            lowered(&b)
+        };
+        assert_eq!(of("Relu", &["x"], &["y"]).unwrap().nodes[0].name, "Relu:y");
+        value_error(of("Constant", &[], &["y"]), &["\"Constant:y\""]);
+        unsupported_error(of("Erf", &["x"], &["y"]), &["nodes Erf:y"]);
+        // The first that is not omitted.
+        let graph = of("Split", &["x"], &["", "y"]).unwrap();
+        assert_eq!(graph.nodes[0].name, "Split:y part 1");
+    }
+
+    #[test]
+    fn the_name_of_a_split_is_not_repeated_at_any_length() {
+        // Repeated whole, a name of 100 KB for 10000 outputs would take 1 GB.
+        let long = "\u{e9}".repeat(1000);
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[3]).output("o1", &[1]);
+        b.node("Split", &["x"], &[&long, "o1", "o2"], &[]);
+        let graph = lowered(&b).unwrap();
+        for (part, node) in graph.nodes.iter().enumerate() {
+            assert!(node.name.len() < 600, "{}", node.name.len());
+            assert!(node.name.starts_with("Split_\u{e9}"));
+            assert!(node.name.ends_with(&format!(" part {part}")));
+        }
     }
 }

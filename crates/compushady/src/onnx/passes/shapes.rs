@@ -300,54 +300,48 @@ fn permuted(node: &Node, input: &[usize], perm: Option<&[i64]>) -> Result<(View,
     Ok((view, order.iter().map(|axis| input[*axis]).collect()))
 }
 
-/// The view and shape of output `index` of `parts` of a Split on axis `a`.
-fn part(
+/// Where each part of a Split of `size` begins, and the end of the last one.
+fn part_offsets(
     node: &Node,
-    input: &[usize],
-    a: usize,
+    size: usize,
     sizes: Option<&[i64]>,
-    (index, parts): (usize, usize),
+    parts: usize,
     uneven: bool,
-) -> Result<(View, Vec<usize>)> {
-    let size = input[a];
-    // The sizes of the parts before this one added up, and its own. Nothing is kept for the
-    // others: this runs for each of them.
-    let (before, own) = match sizes {
-        Some(sizes) => {
-            if sizes.len() != parts {
-                return Err(invalid(
-                    node,
-                    format!("{} sizes for {parts} outputs", sizes.len()),
-                ));
-            }
-            let (mut total, mut before, mut own) = (Some(0usize), 0, 0);
-            for (part, given) in sizes.iter().enumerate() {
-                let given = usize::try_from(*given)
-                    .map_err(|_| invalid(node, format!("a part of {given}")))?;
-                if part == index {
-                    (before, own) = (total.unwrap_or(0), given);
-                }
-                total = total.and_then(|total| total.checked_add(given));
-            }
-            if total != Some(size) {
-                return Err(invalid(
-                    node,
-                    format!("parts for {parts} outputs do not add up to {size}"),
-                ));
-            }
-            (before, own)
+) -> Result<Vec<usize>> {
+    let Some(sizes) = sizes else {
+        if !uneven && !size.is_multiple_of(parts) {
+            return Err(invalid(node, format!("{size} in {parts} equal parts")));
         }
-        None if uneven || size.is_multiple_of(parts) => {
-            let each = size.div_ceil(parts);
-            let before = index.saturating_mul(each).min(size);
-            (before, (size - before).min(each))
-        }
-        None => return Err(invalid(node, format!("{size} in {parts} equal parts"))),
+        let each = size.div_ceil(parts);
+        return Ok((0..=parts)
+            .map(|part| part.saturating_mul(each).min(size))
+            .collect());
     };
-    let (mut view, mut shape) = (View::of(input), input.to_vec());
-    view.offset = (before as i64).saturating_mul(view.strides[a]);
-    shape[a] = own;
-    Ok((view, shape))
+    if sizes.len() != parts {
+        return Err(invalid(
+            node,
+            format!("{} sizes for {parts} outputs", sizes.len()),
+        ));
+    }
+    let wrong = || {
+        invalid(
+            node,
+            format!("parts for {parts} outputs do not add up to {size}"),
+        )
+    };
+    let mut total = 0usize;
+    let mut offsets = Vec::with_capacity(parts + 1);
+    offsets.push(0);
+    for given in sizes {
+        let given =
+            usize::try_from(*given).map_err(|_| invalid(node, format!("a part of {given}")))?;
+        total = total.checked_add(given).ok_or_else(wrong)?;
+        offsets.push(total);
+    }
+    if total != size {
+        return Err(wrong());
+    }
+    Ok(offsets)
 }
 
 /// The shape without the dimensions of 1 that `axes` name, or without all of them.
@@ -1097,17 +1091,26 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             parts,
             sizes,
             uneven,
+            offsets,
         } => {
             let a = axis(node, *a, input.len())?;
-            let sizes = match numbers(graph, node, 1, "sizes")? {
-                Some(sizes) => Some(sizes),
-                None => sizes.as_deref(),
+            // Once for all the parts: there can be very many.
+            let offsets = match offsets.get() {
+                Some(offsets) => offsets,
+                None => {
+                    let sizes = match numbers(graph, node, 1, "sizes")? {
+                        Some(sizes) => Some(sizes),
+                        None => sizes.as_deref(),
+                    };
+                    let made = part_offsets(node, input[a], sizes, *parts, *uneven)?;
+                    offsets.get_or_init(|| made)
+                }
             };
-            return Ok(viewing(
-                node,
-                input,
-                part(node, input, a, sizes, (*index, *parts), *uneven)?,
-            ));
+            let (begin, end) = (offsets[*index], offsets[*index + 1]);
+            let (mut view, mut shape) = (View::of(input), input.to_vec());
+            view.offset = (begin as i64).saturating_mul(view.strides[a]);
+            shape[a] = end - begin;
+            return Ok(viewing(node, input, (view, shape)));
         }
         Op::Expand => {
             let target = numbers(graph, node, 1, "target shapes")?
@@ -2749,5 +2752,44 @@ mod tests {
         };
         assert!(of(15).is_ok());
         unsupported_error(of(16), "computed on the CPU");
+    }
+
+    #[test]
+    fn a_split_of_very_many_parts_is_not_quadratic() {
+        const PARTS: usize = 50000;
+        let outputs: Vec<String> = (0..PARTS).map(|i| format!("o{i}")).collect();
+        let outputs: Vec<&str> = outputs.iter().map(String::as_str).collect();
+        let sizes: Vec<i64> = (0..PARTS as i64).map(|i| 1 + i % 2).collect();
+        let total = sizes.iter().sum();
+        for opset in [11, 13] {
+            let mut b = ModelBuilder::new(opset);
+            b.input("x", &[total]).output("o0", &[-1]);
+            if opset == 11 {
+                b.node("Split", &["x"], &outputs, &[Attr::Ints("split", &sizes)]);
+            } else {
+                b.ints("s", &[PARTS as i64], &sizes);
+                b.node("Split", &["x", "s"], &outputs, &[]);
+            }
+            let start = std::time::Instant::now();
+            let g = graph(&b, &[]).unwrap();
+            // Well under a second; adding the sizes up for each part takes most of a minute.
+            assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
+            let last = g.nodes.last().unwrap();
+            assert!(matches!(&last.op, Op::View(v) if v.offset == total - 2));
+            assert_eq!(g.shape(last.outputs[0]), [2]);
+        }
+    }
+
+    #[test]
+    fn two_splits_do_not_share_their_parts() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[6]).input("z", &[6]).output("a", &[-1]);
+        b.ints("s", &[2], &[1, 5]).ints("t", &[2], &[4, 2]);
+        b.node("Split", &["x", "s"], &["a", "b"], &[]);
+        b.node("Split", &["z", "t"], &["c", "d"], &[]);
+        b.node("Split", &["z"], &["e", "f"], &[]);
+        let g = graph(&b, &[]).unwrap();
+        let sizes = ["a", "b", "c", "d", "e", "f"].map(|name| shape_of(&g, name)[0]);
+        assert_eq!(sizes, [1, 5, 4, 2, 3, 3]);
     }
 }

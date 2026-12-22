@@ -944,6 +944,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_copies_of_a_split_have_labels_of_their_own() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[4]).output("a", &[2]).output("b", &[2]);
+        b.node("Split", &["x"], &["a", "b"], &[]);
+        let (_, kernels) = kernels_of(&b);
+        let labels: Vec<&str> = kernels.iter().map(|k| k.label.as_str()).collect();
+        assert_eq!(labels, ["Copy (Split_a part 0)", "Copy (Split_a part 1)"]);
+    }
+
+    #[test]
     fn a_slice_backwards_is_a_negative_stride() {
         let mut b = ModelBuilder::new(13);
         b.input("x", &[5]).output("y", &[3]);

@@ -209,10 +209,34 @@ impl ModelBuilder {
         self.node_in("", op, inputs, outputs, attrs)
     }
 
+    /// A node without a name, which ONNX allows.
+    pub fn unnamed(
+        &mut self,
+        op: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+        attrs: &[Attr],
+    ) -> &mut Self {
+        self.node_named("", "", op, inputs, outputs, attrs)
+    }
+
     /// A node of another operator domain than ONNX's own (then without `domain_version`, its
     /// version is not in the file).
     pub fn node_in(
         &mut self,
+        domain: &str,
+        op: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+        attrs: &[Attr],
+    ) -> &mut Self {
+        let name = format!("{op}_{}", outputs.first().unwrap_or(&""));
+        self.node_named(&name, domain, op, inputs, outputs, attrs)
+    }
+
+    fn node_named(
+        &mut self,
+        name: &str,
         domain: &str,
         op: &str,
         inputs: &[&str],
@@ -226,11 +250,9 @@ impl ModelBuilder {
         for output in outputs {
             bytes_field(&mut node, 2, output.as_bytes());
         }
-        bytes_field(
-            &mut node,
-            3,
-            format!("{op}_{}", outputs.first().unwrap_or(&"")).as_bytes(),
-        );
+        if !name.is_empty() {
+            bytes_field(&mut node, 3, name.as_bytes());
+        }
         bytes_field(&mut node, 4, op.as_bytes());
         if !domain.is_empty() {
             bytes_field(&mut node, 7, domain.as_bytes());
