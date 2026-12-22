@@ -446,8 +446,11 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
             Unary::LeakyRelu { alpha } => {
                 set(format!("select({v}, {v} * {}, {v} < {})", l(alpha), l(0.0)))
             }
-            // Some drivers compute tanh from exponentials that overflow.
-            Unary::Tanh => set(format!("tanh(clamp({v}, {}, {}))", l(-20.0), l(20.0))),
+            // WARP's tanh passes 1 (1.92 at 20). The other form cancels near 0, where tanh is good.
+            Unary::Tanh => set(format!(
+                "select(sign({v}) * ({} / ({} + exp({} * abs({v}))) - {}), tanh({v}), abs({v}) < {})",
+                l(2.0), l(1.0), l(-2.0), l(1.0), l(0.5)
+            )),
             Unary::Sqrt => set(format!("sqrt({v})")),
             Unary::Square => set(format!("{v} * {v}")),
             Unary::Exp => set(format!("exp({v})")),
@@ -828,7 +831,7 @@ fn powers_of_negative_numbers() {
 
 #[test]
 fn activations_far_from_zero() {
-    let x = [-1000.0, -90.0, -1.0, 0.0, 1.0, 90.0, 1000.0];
+    let x = [-1000.0, -20.0, -5.0, -0.4, 0.0, 0.6, 5.0, 90.0, 1000.0];
     let ops: [(&str, fn(f32) -> f32); 5] = [
         ("Sigmoid", |v| 1.0 / (1.0 + (-v).exp())),
         ("Tanh", f32::tanh),
@@ -838,7 +841,7 @@ fn activations_far_from_zero() {
     ];
     for (op, f) in ops {
         let mut b = ModelBuilder::new(14);
-        b.input("x", &[7]).output("y", &[7]);
+        b.input("x", &[9]).output("y", &[9]);
         b.node(op, &["x"], &["y"], &[]);
         let expected: Vec<f32> = x.iter().map(|v| f(*v)).collect();
         run(&b, Options::default, &x, "y", |actual, _| {
