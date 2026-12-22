@@ -6,8 +6,11 @@ mod graph;
 mod kernels;
 mod passes;
 mod proto;
+mod session;
 #[doc(hidden)]
 pub mod testing;
+
+pub use session::{Options, Session, Tensor};
 
 use crate::Result;
 

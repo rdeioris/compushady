@@ -1,0 +1,544 @@
+//! compushady::onnx on a device, with models built here and results computed by hand
+//! (spec docs/superpowers/specs/2026-12-22-onnx-design.md, "Tests").
+mod debug_common;
+
+use compushady::onnx::testing::{Attr, ModelBuilder};
+use compushady::onnx::{Model, Options, Session};
+use compushady::*;
+use debug_common::*;
+
+fn upload(device: &Device, target: &Buffer, values: &[f32]) {
+    let data = bytes(values);
+    let staging = device
+        .create_buffer(BufferDesc {
+            size: data.len() as u64,
+            heap_type: HeapType::Upload,
+            ..Default::default()
+        })
+        .unwrap();
+    staging.upload(&data, 0).unwrap();
+    staging.copy_to(target, &CopyRegion::default()).unwrap();
+}
+
+fn floats(device: &Device, buffer: &Buffer) -> Vec<f32> {
+    words_of(device, buffer)
+        .into_iter()
+        .map(f32::from_le_bytes)
+        .collect()
+}
+
+/// Runs `model` on every test device with `input` (values of its only input); gives the
+/// values of output `output` to `check`.
+fn run(
+    b: &ModelBuilder,
+    options: fn() -> Options,
+    input: &[f32],
+    output: &str,
+    check: impl Fn(&[f32], &[usize]),
+) {
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, options()).unwrap();
+        let (_, tensor) = session.inputs().next().unwrap();
+        upload(&device, tensor.buffer(), input);
+        session.run().unwrap().wait().unwrap();
+        let out = session.output(output).unwrap();
+        let count: usize = out.shape().iter().product();
+        check(&floats(&device, out.buffer())[..count], out.shape());
+        clean(&device);
+    }
+}
+
+fn close(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            (a - e).abs() <= 1e-4 * e.abs().max(1.0),
+            "value {index}: {a} instead of {e}\n{actual:?}\n{expected:?}"
+        );
+    }
+}
+
+/// What a Conv node's attributes say; `pads` are top, left, bottom, right.
+#[derive(Clone, Copy)]
+struct Window {
+    kernel: [usize; 2],
+    strides: [usize; 2],
+    dilations: [usize; 2],
+    pads: [usize; 4],
+}
+
+/// A kernel of `size` by `size` with a stride of `stride` and `pad` on every side.
+fn square(size: usize, stride: usize, pad: usize) -> Window {
+    Window {
+        kernel: [size; 2],
+        strides: [stride; 2],
+        dilations: [1; 2],
+        pads: [pad; 4],
+    }
+}
+
+/// The convolution as the definition gives it, for the kernels to be compared with.
+fn reference_conv(
+    x: &[f32],
+    [c, h, w]: [usize; 3],
+    weights: &[f32],
+    bias: &[f32],
+    window: Window,
+    group: usize,
+) -> (Vec<f32>, [usize; 3]) {
+    let Window {
+        kernel: [kh, kw],
+        strides: [sh, sw],
+        dilations: [dh, dw],
+        pads: [top, left, bottom, right],
+    } = window;
+    let out_channels = bias.len();
+    let (per_group, out_per_group) = (c / group, out_channels / group);
+    let (oh, ow) = (
+        (h + top + bottom - dh * (kh - 1) - 1) / sh + 1,
+        (w + left + right - dw * (kw - 1) - 1) / sw + 1,
+    );
+    let mut y = vec![0.0; out_channels * oh * ow];
+    for oc in 0..out_channels {
+        for oy in 0..oh {
+            for ox in 0..ow {
+                let mut acc = bias[oc];
+                for ic in 0..per_group {
+                    for ky in 0..kh {
+                        for kx in 0..kw {
+                            let (iy, ix) = (
+                                (oy * sh + ky * dh) as isize - top as isize,
+                                (ox * sw + kx * dw) as isize - left as isize,
+                            );
+                            if iy < 0 || ix < 0 || iy >= h as isize || ix >= w as isize {
+                                continue;
+                            }
+                            let channel = (oc / out_per_group) * per_group + ic;
+                            acc += x[(channel * h + iy as usize) * w + ix as usize]
+                                * weights[((oc * per_group + ic) * kh + ky) * kw + kx];
+                        }
+                    }
+                }
+                y[(oc * oh + oy) * ow + ox] = acc;
+            }
+        }
+    }
+    (y, [out_channels, oh, ow])
+}
+
+/// Values that differ everywhere, of both signs.
+fn ramp(count: usize, scale: f32) -> Vec<f32> {
+    (0..count)
+        .map(|i| ((i * 37 % 101) as f32 - 50.0) * scale)
+        .collect()
+}
+
+#[test]
+fn conv_with_stride_padding_and_relu() {
+    // 6 output channels: the second group of four is half empty.
+    let (x, w, c) = (
+        ramp(3 * 9 * 9, 0.02),
+        ramp(6 * 3 * 3 * 3, 0.01),
+        ramp(6, 0.1),
+    );
+    let mut b = ModelBuilder::new(12);
+    b.input("x", &[1, 3, 9, 9]).output("y", &[1, 6, 5, 5]);
+    b.floats("w", &[6, 3, 3, 3], &w).floats("c", &[6], &c);
+    b.node(
+        "Conv",
+        &["x", "w", "c"],
+        &["r"],
+        &[
+            Attr::Ints("strides", &[2, 2]),
+            Attr::Ints("pads", &[1, 1, 1, 1]),
+        ],
+    );
+    b.node("Relu", &["r"], &["y"], &[]);
+    let (expected, shape) = reference_conv(&x, [3, 9, 9], &w, &c, square(3, 2, 1), 1);
+    let expected: Vec<f32> = expected.into_iter().map(|v| v.max(0.0)).collect();
+    run(&b, Options::default, &x, "y", |actual, out_shape| {
+        assert_eq!(out_shape, [1, shape[0], shape[1], shape[2]]);
+        close(actual, &expected);
+    });
+}
+
+#[test]
+fn depthwise_and_grouped_conv() {
+    for (group, out_channels) in [(4, 4), (2, 6)] {
+        let per_group = 4 / group;
+        let (x, w, c) = (
+            ramp(4 * 6 * 6, 0.02),
+            ramp(out_channels * per_group * 9, 0.01),
+            ramp(out_channels, 0.1),
+        );
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 4, 6, 6])
+            .output("y", &[1, out_channels as i64, 6, 6]);
+        b.floats("w", &[out_channels as i64, per_group as i64, 3, 3], &w)
+            .floats("c", &[out_channels as i64], &c);
+        b.node(
+            "Conv",
+            &["x", "w", "c"],
+            &["y"],
+            &[
+                Attr::Int("group", group as i64),
+                Attr::Ints("pads", &[1, 1, 1, 1]),
+            ],
+        );
+        let (expected, _) = reference_conv(&x, [4, 6, 6], &w, &c, square(3, 1, 1), group);
+        run(&b, Options::default, &x, "y", |actual, _| {
+            close(actual, &expected)
+        });
+    }
+}
+
+#[test]
+fn conv_batch_normalization_clip() {
+    let (x, w) = (ramp(2 * 4 * 4, 0.05), ramp(2 * 2, 0.3));
+    let mut b = ModelBuilder::new(12);
+    b.input("x", &[1, 2, 4, 4]).output("y", &[1, 2, 4, 4]);
+    b.floats("w", &[2, 2, 1, 1], &w);
+    b.floats("scale", &[2], &[2.0, 0.5])
+        .floats("beta", &[2], &[0.1, -0.2])
+        .floats("mean", &[2], &[0.3, -0.4])
+        .floats("var", &[2], &[4.0, 0.25]);
+    b.floats("lo", &[], &[0.0]).floats("hi", &[], &[6.0]);
+    b.node("Conv", &["x", "w"], &["c"], &[]);
+    b.node(
+        "BatchNormalization",
+        &["c", "scale", "beta", "mean", "var"],
+        &["n"],
+        &[Attr::Float("epsilon", 0.0)],
+    );
+    b.node("Clip", &["n", "lo", "hi"], &["y"], &[]);
+    let (conv, _) = reference_conv(&x, [2, 4, 4], &w, &[0.0, 0.0], square(1, 1, 0), 1);
+    let (scale, beta, mean, var) = (
+        [2.0f32, 0.5],
+        [0.1f32, -0.2],
+        [0.3f32, -0.4],
+        [4.0f32, 0.25],
+    );
+    let expected: Vec<f32> = conv
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            ((v - mean[i / 16]) * scale[i / 16] / var[i / 16].sqrt() + beta[i / 16]).clamp(0.0, 6.0)
+        })
+        .collect();
+    run(&b, Options::default, &x, "y", |actual, _| {
+        close(actual, &expected)
+    });
+}
+
+#[test]
+fn pools() {
+    let x = ramp(2 * 5 * 5, 0.1);
+    let at = |c: usize, y: isize, x_: isize| {
+        (y >= 0 && x_ >= 0 && y < 5 && x_ < 5).then(|| x[(c * 5 + y as usize) * 5 + x_ as usize])
+    };
+    let window = |c: usize, oy: usize, ox: usize| -> Vec<f32> {
+        (0..3)
+            .flat_map(|ky| (0..3).map(move |kx| (ky, kx)))
+            .filter_map(|(ky, kx)| at(c, (oy * 2 + ky) as isize - 1, (ox * 2 + kx) as isize - 1))
+            .collect()
+    };
+    let positions: Vec<(usize, usize, usize)> = (0..2)
+        .flat_map(|c| (0..3).flat_map(move |oy| (0..3).map(move |ox| (c, oy, ox))))
+        .collect();
+    let attrs = [
+        Attr::Ints("kernel_shape", &[3, 3]),
+        Attr::Ints("strides", &[2, 2]),
+        Attr::Ints("pads", &[1, 1, 1, 1]),
+    ];
+
+    let mut max = ModelBuilder::new(12);
+    max.input("x", &[1, 2, 5, 5])
+        .output("y", &[1, 2, 3, 3])
+        .node("MaxPool", &["x"], &["y"], &attrs);
+    let expected: Vec<f32> = positions
+        .iter()
+        .map(|(c, oy, ox)| window(*c, *oy, *ox).into_iter().fold(f32::MIN, f32::max))
+        .collect();
+    run(&max, Options::default, &x, "y", |actual, shape| {
+        assert_eq!(shape, [1, 2, 3, 3]);
+        close(actual, &expected);
+    });
+
+    // count_include_pad is 0 by default: the mean of the values inside the image.
+    let mut average = ModelBuilder::new(12);
+    average
+        .input("x", &[1, 2, 5, 5])
+        .output("y", &[1, 2, 3, 3])
+        .node("AveragePool", &["x"], &["y"], &attrs);
+    let expected: Vec<f32> = positions
+        .iter()
+        .map(|(c, oy, ox)| window(*c, *oy, *ox))
+        .map(|v| v.iter().sum::<f32>() / v.len() as f32)
+        .collect();
+    run(&average, Options::default, &x, "y", |actual, _| {
+        close(actual, &expected)
+    });
+
+    let mut global = ModelBuilder::new(12);
+    global
+        .input("x", &[1, 2, 5, 5])
+        .output("y", &[1, 2, 1, 1])
+        .node("GlobalAveragePool", &["x"], &["y"], &[]);
+    let expected: Vec<f32> = x
+        .chunks(25)
+        .map(|plane| plane.iter().sum::<f32>() / 25.0)
+        .collect();
+    run(&global, Options::default, &x, "y", |actual, _| {
+        close(actual, &expected)
+    });
+}
+
+#[test]
+fn add_concat_over_many_rows() {
+    // 2 * 200 * 200 = 80000 values: more than one row of 65536 in the elementwise dispatch.
+    let x = ramp(80000, 0.001);
+    let mut b = ModelBuilder::new(12);
+    b.input("x", &[1, 2, 200, 200])
+        .output("y", &[1, 4, 200, 200]);
+    b.node("Add", &["x", "x"], &["s"], &[]);
+    b.node("Relu", &["s"], &["r"], &[]);
+    b.node("Concat", &["r", "x"], &["y"], &[Attr::Int("axis", 1)]);
+    let expected: Vec<f32> = x
+        .iter()
+        .map(|v| (v * 2.0).max(0.0))
+        .chain(x.iter().copied())
+        .collect();
+    run(&b, Options::default, &x, "y", |actual, shape| {
+        assert_eq!(shape, [1, 4, 200, 200]);
+        close(actual, &expected);
+    });
+}
+
+#[test]
+fn flatten_gemm_softmax_with_a_free_batch() {
+    let (x, w, c) = (ramp(12, 0.05), ramp(3 * 12, 0.02), ramp(3, 0.1));
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[-1, 3, 2, 2]).output("y", &[-1, 3]);
+    b.floats("w", &[3, 12], &w).floats("c", &[3], &c);
+    b.node("Flatten", &["x"], &["f"], &[]);
+    b.node("Gemm", &["f", "w", "c"], &["g"], &[Attr::Int("transB", 1)]);
+    b.node("Softmax", &["g"], &["y"], &[]);
+    let logits: Vec<f32> = (0..3)
+        .map(|row| c[row] + (0..12).map(|i| x[i] * w[row * 12 + i]).sum::<f32>())
+        .collect();
+    let sum: f32 = logits.iter().map(|v| v.exp()).sum();
+    let expected: Vec<f32> = logits.iter().map(|v| v.exp() / sum).collect();
+    run(
+        &b,
+        || Options::default().shape("x", [1, 3, 2, 2]),
+        &x,
+        "y",
+        |actual, shape| {
+            assert_eq!(shape, [1, 3]);
+            close(actual, &expected);
+        },
+    );
+
+    // Without the shape, the error names the input.
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let Err(Error::Value(message)) = Session::new(&device, &model, Options::default()) else {
+            panic!()
+        };
+        assert!(message.contains("\"x\""), "{message}");
+    }
+}
+
+#[test]
+fn records_into_the_callers_list_and_runs_again() {
+    let x = ramp(8, 0.5);
+    let mut b = ModelBuilder::new(12);
+    b.input("x", &[1, 8]).output("y", &[1, 8]);
+    b.node("Relu", &["x"], &["y"], &[]);
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        assert_eq!(session.kernel_labels().len(), 1);
+        let input = session.input("x").unwrap();
+        assert!(session.input("nope").is_err());
+        upload(&device, input.buffer(), &x);
+        let mut list = device.create_command_list().unwrap();
+        session.record(&mut list).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let expected: Vec<f32> = x.iter().map(|v| v.max(0.0)).collect();
+        close(
+            &floats(&device, session.output("y").unwrap().buffer())[..8],
+            &expected,
+        );
+
+        // The same session with new input.
+        let negated: Vec<f32> = x.iter().map(|v| -v).collect();
+        upload(&device, input.buffer(), &negated);
+        session.run().unwrap().wait().unwrap();
+        let expected: Vec<f32> = negated.iter().map(|v| v.max(0.0)).collect();
+        close(
+            &floats(&device, session.output("y").unwrap().buffer())[..8],
+            &expected,
+        );
+        clean(&device);
+    }
+}
+
+#[test]
+fn conv_with_a_different_number_on_every_side_and_axis() {
+    // 7 output channels (the last group of four holds three) of 19x19: several groups each way.
+    let window = Window {
+        kernel: [3, 2],
+        strides: [1, 2],
+        dilations: [2, 1],
+        pads: [2, 0, 1, 3],
+    };
+    let (x, w, c) = (
+        ramp(3 * 20 * 35, 0.02),
+        ramp(7 * 3 * 3 * 2, 0.01),
+        ramp(7, 0.1),
+    );
+    let (expected, shape) = reference_conv(&x, [3, 20, 35], &w, &c, window, 1);
+    assert_eq!(shape, [7, 19, 19]);
+    let mut b = ModelBuilder::new(12);
+    b.input("x", &[1, 3, 20, 35]).output("y", &[1, 7, 19, 19]);
+    b.floats("w", &[7, 3, 3, 2], &w).floats("c", &[7], &c);
+    b.node(
+        "Conv",
+        &["x", "w", "c"],
+        &["y"],
+        &[
+            Attr::Ints("strides", &[1, 2]),
+            Attr::Ints("dilations", &[2, 1]),
+            Attr::Ints("pads", &[2, 0, 1, 3]),
+        ],
+    );
+    run(&b, Options::default, &x, "y", |actual, out_shape| {
+        assert_eq!(out_shape, [1, 7, 19, 19]);
+        close(actual, &expected);
+    });
+}
+
+#[test]
+fn grouped_conv_over_several_dispatch_groups() {
+    // 3 groups of 2 input and 3 output channels, 17 rows and 11 columns.
+    let (x, w, c) = (ramp(6 * 17 * 11, 0.02), ramp(9 * 2 * 9, 0.01), ramp(9, 0.1));
+    let (expected, shape) = reference_conv(&x, [6, 17, 11], &w, &c, square(3, 1, 1), 3);
+    assert_eq!(shape, [9, 17, 11]);
+    let mut b = ModelBuilder::new(12);
+    b.input("x", &[1, 6, 17, 11]).output("y", &[1, 9, 17, 11]);
+    b.floats("w", &[9, 2, 3, 3], &w).floats("c", &[9], &c);
+    b.node(
+        "Conv",
+        &["x", "w", "c"],
+        &["y"],
+        &[Attr::Int("group", 3), Attr::Ints("pads", &[1, 1, 1, 1])],
+    );
+    run(&b, Options::default, &x, "y", |actual, out_shape| {
+        assert_eq!(out_shape, [1, 9, 17, 11]);
+        close(actual, &expected);
+    });
+}
+
+#[test]
+fn average_pool_with_ceil_mode_and_uneven_pads() {
+    // Kernel 3x4, strides 2x3, pads 2 above, 3 left, 1 below and right. On 17x29 the last window
+    // of each axis ends one past the padded input.
+    let (h, w, top, left, bottom, right) = (17, 29, 2, 3, 1, 1);
+    let (oh, ow) = (10, 11);
+    assert_eq!(
+        ((oh - 1) * 2 + 3, (ow - 1) * 3 + 4),
+        (h + top + bottom + 1, w + left + right + 1)
+    );
+    let x = ramp(2 * h * w, 0.1);
+    for include in [0, 1] {
+        let mut expected = Vec::new();
+        for c in 0..2 {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let (mut sum, mut count) = (0.0f32, 0);
+                    // Positions in the padded input.
+                    for py in oy * 2..oy * 2 + 3 {
+                        for px in ox * 3..ox * 3 + 4 {
+                            let inside = py >= top && px >= left && py < top + h && px < left + w;
+                            if inside {
+                                sum += x[(c * h + py - top) * w + px - left];
+                            }
+                            if inside
+                                || (include == 1 && py < top + h + bottom && px < left + w + right)
+                            {
+                                count += 1;
+                            }
+                        }
+                    }
+                    expected.push(sum / count as f32);
+                }
+            }
+        }
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 2, 17, 29]).output("y", &[1, 2, 10, 11]);
+        let attrs = [
+            Attr::Ints("kernel_shape", &[3, 4]),
+            Attr::Ints("strides", &[2, 3]),
+            Attr::Ints("pads", &[2, 3, 1, 1]),
+            Attr::Int("ceil_mode", 1),
+            Attr::Int("count_include_pad", include),
+        ];
+        b.node("AveragePool", &["x"], &["y"], &attrs);
+        run(&b, Options::default, &x, "y", |actual, shape| {
+            assert_eq!(shape, [1, 2, 10, 11]);
+            close(actual, &expected);
+        });
+    }
+}
+
+#[test]
+fn concat_of_different_channel_counts() {
+    let parts = [
+        ("a", 3, ramp(3 * 9 * 13, 0.01)),
+        ("b", 1, ramp(9 * 13, 0.03)),
+        ("c", 5, ramp(5 * 9 * 13, -0.02)),
+    ];
+    let mut b = ModelBuilder::new(12);
+    for (name, channels, _) in &parts {
+        b.input(name, &[1, *channels, 9, 13]);
+    }
+    b.output("y", &[1, 9, 9, 13]);
+    b.node("Concat", &["a", "b", "c"], &["y"], &[Attr::Int("axis", 1)]);
+    let expected: Vec<f32> = parts
+        .iter()
+        .flat_map(|(_, _, values)| values.iter().copied())
+        .collect();
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        for (name, _, values) in &parts {
+            upload(&device, session.input(name).unwrap().buffer(), values);
+        }
+        session.run().unwrap().wait().unwrap();
+        let out = session.output("y").unwrap();
+        assert_eq!(out.shape(), [1, 9, 9, 13]);
+        close(&floats(&device, out.buffer())[..expected.len()], &expected);
+        clean(&device);
+    }
+}
+
+#[test]
+fn a_model_that_only_reshapes_has_no_kernels() {
+    let x = ramp(12, 0.5);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 3, 2, 2]).output("y", &[1, 12]);
+    b.node("Flatten", &["x"], &["y"], &[]);
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        assert!(session.kernel_labels().is_empty());
+        upload(&device, session.input("x").unwrap().buffer(), &x);
+        session.run().unwrap().wait().unwrap();
+        let out = session.output("y").unwrap();
+        assert_eq!(out.shape(), [1, 12]);
+        close(&floats(&device, out.buffer())[..12], &x);
+        clean(&device);
+    }
+}

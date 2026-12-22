@@ -248,3 +248,7 @@ required-features = ["html"]
 [[example]]
 name = "html_hud"
 required-features = ["html", "utils-window"]
+
+[[test]]
+name = "onnx"
+required-features = ["onnx"]
