@@ -41,6 +41,7 @@ mod proto;
 mod session;
 #[doc(hidden)]
 pub mod testing;
+mod view;
 
 pub use session::{Options, Session, Tensor};
 
