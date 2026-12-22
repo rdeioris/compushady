@@ -162,10 +162,14 @@ fn invalid(node: &NodeProto, what: impl std::fmt::Display) -> Error {
     ))
 }
 
+/// A kernel, stride or dilation pair: zero would divide by zero or never advance.
 fn pair(node: &NodeProto, values: Option<&[i64]>, default: usize) -> Result<[usize; 2]> {
     match values {
         None => Ok([default; 2]),
-        Some([a, b]) if *a >= 0 && *b >= 0 => Ok([*a as usize, *b as usize]),
+        Some([a, b]) => Ok([
+            positive(node, *a, "a kernel, stride or dilation")?,
+            positive(node, *b, "a kernel, stride or dilation")?,
+        ]),
         Some(other) => Err(invalid(
             node,
             format!("only 2D kernels, strides and dilations are supported, got {other:?}"),
@@ -184,8 +188,10 @@ fn pads(node: &NodeProto, attrs: &Attrs) -> Result<[usize; 4]> {
     }
     match attrs.ints("pads") {
         None => Ok([0; 4]),
-        Some([t, l, b, r]) if [t, l, b, r].iter().all(|p| **p >= 0) => {
-            Ok([*t as usize, *l as usize, *b as usize, *r as usize])
+        Some(all @ &[t, l, b, r]) => {
+            let pad =
+                |p: i64| usize::try_from(p).map_err(|_| invalid(node, format!("pads {all:?}")));
+            Ok([pad(t)?, pad(l)?, pad(b)?, pad(r)?])
         }
         Some(other) => Err(invalid(node, format!("pads {other:?}"))),
     }
@@ -252,9 +258,25 @@ impl Values {
             Data::I64(tensor.i64s()?)
         };
         let id = self.id_of(name);
-        self.values[id].shape = Some(tensor.dims.iter().map(|d| *d as usize).collect());
+        let dims = tensor.dims.iter().map(|d| usize::try_from(*d));
+        self.values[id].shape =
+            Some(dims.collect::<std::result::Result<_, _>>().map_err(|_| {
+                Error::Value(format!(
+                    "ONNX tensor {name:?}: dimensions {:?}",
+                    tensor.dims
+                ))
+            })?);
         self.values[id].data = Some(data);
         Ok(())
+    }
+
+    /// The shape of weights: a zero dimension holds no data, so the others could be any size.
+    fn weight_shape(&self, id: ValueId, node: &NodeProto) -> Result<Vec<usize>> {
+        let shape = self.values[id].shape.clone().unwrap_or_default();
+        if shape.contains(&0) {
+            return Err(invalid(node, format!("weights are {shape:?}")));
+        }
+        Ok(shape)
     }
 
     fn floats(&self, id: ValueId, node: &NodeProto, what: &str) -> Result<Vec<f32>> {
@@ -362,21 +384,33 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 .map(|id| vec![id])
                 .ok_or_else(|| invalid(node, "no input"))
         };
+        // An omitted optional input is written as an empty name.
+        let optional = |index: usize| {
+            all.get(index)
+                .copied()
+                .filter(|_| !node.inputs[index].is_empty())
+        };
         let (op, inputs) = match node.op_type {
             "Conv" => {
                 let weights_id = *all.get(1).ok_or_else(|| invalid(node, "no weights"))?;
                 let weights = values.floats(weights_id, node, "weights")?;
-                let shape = values.values[weights_id].shape.clone().unwrap();
+                let shape = values.weight_shape(weights_id, node)?;
                 let [out_channels, _, kh, kw] = shape[..] else {
                     return Err(invalid(
                         node,
                         format!("only 2D convolutions, weights are {shape:?}"),
                     ));
                 };
-                let bias = match all.get(2) {
-                    Some(id) => values.floats(*id, node, "a bias")?,
+                let bias = match optional(2) {
+                    Some(id) => values.floats(id, node, "a bias")?,
                     None => vec![0.0; out_channels],
                 };
+                if bias.len() != out_channels {
+                    return Err(invalid(
+                        node,
+                        format!("{} bias values for {out_channels} channels", bias.len()),
+                    ));
+                }
                 let op = Op::Conv {
                     kernel: [kh, kw],
                     strides: pair(node, attrs.ints("strides"), 1)?,
@@ -408,7 +442,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 }
                 let weights_id = *all.get(1).ok_or_else(|| invalid(node, "no weights"))?;
                 let given = values.floats(weights_id, node, "weights")?;
-                let shape = values.values[weights_id].shape.clone().unwrap();
+                let shape = values.weight_shape(weights_id, node)?;
                 let [a, b] = shape[..] else {
                     return Err(invalid(node, format!("weights are {shape:?}")));
                 };
@@ -427,12 +461,21 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                     }
                 }
                 let beta = attrs.float("beta", 1.0);
-                let bias = match all.get(2) {
-                    Some(id) => values
-                        .floats(*id, node, "a bias")?
-                        .iter()
-                        .map(|v| v * beta)
-                        .collect(),
+                let bias = match optional(2) {
+                    Some(id) => {
+                        let given = values.floats(id, node, "a bias")?;
+                        match given[..] {
+                            [single] => vec![single * beta; rows],
+                            _ if given.len() == rows => given.iter().map(|v| v * beta).collect(),
+                            _ => {
+                                return Err(Error::Unsupported(format!(
+                                    "ONNX node {:?}: Gemm with {} bias values for {rows} rows",
+                                    node.name,
+                                    given.len()
+                                )));
+                            }
+                        }
+                    }
                     None => vec![0.0; rows],
                 };
                 (
@@ -455,9 +498,9 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             ),
             "Clip" => {
                 let bound = |index: usize, attribute: &str| -> Result<Option<f32>> {
-                    match all.get(index).filter(|_| !node.inputs[index].is_empty()) {
+                    match optional(index) {
                         Some(id) => values
-                            .floats(*id, node, "a bound")?
+                            .floats(id, node, "a bound")?
                             .first()
                             .copied()
                             .map(Some)
@@ -643,6 +686,122 @@ mod tests {
             panic!()
         };
         assert!(message.contains("Conv_y"), "{message}");
+    }
+
+    fn conv(weight_dims: &[i64], bias: Option<&[f32]>, attrs: &[Attr]) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 1, 4, 4]).output("y", &[1, 2, 2, 2]);
+        let count = weight_dims.iter().product::<i64>() as usize;
+        b.floats("w", weight_dims, &vec![0.5; count]);
+        let third = match bias {
+            Some(data) => {
+                b.floats("c", &[data.len() as i64], data);
+                "c"
+            }
+            None => "",
+        };
+        b.node("Conv", &["x", "w", third], &["y"], attrs);
+        lowered(&b)
+    }
+
+    fn gemm(weight_dims: &[i64], bias: Option<(&[i64], &[f32])>) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 3]).output("y", &[1, 2]);
+        let count = weight_dims.iter().product::<i64>() as usize;
+        b.floats("w", weight_dims, &vec![1.0; count]);
+        let third = match bias {
+            Some((dims, data)) => {
+                b.floats("c", dims, data);
+                "c"
+            }
+            None => "",
+        };
+        b.node(
+            "Gemm",
+            &["x", "w", third],
+            &["y"],
+            &[Attr::Float("beta", 3.0)],
+        );
+        lowered(&b)
+    }
+
+    fn gemm_bias(graph: &Graph) -> &[f32] {
+        let Op::Gemm { bias, .. } = &graph.nodes[0].op else {
+            panic!()
+        };
+        bias
+    }
+
+    #[test]
+    fn an_empty_bias_name_means_no_bias() {
+        let graph = conv(&[2, 1, 3, 3], None, &[]).unwrap();
+        let Op::Conv { bias, .. } = &graph.nodes[0].op else {
+            panic!()
+        };
+        assert_eq!(bias, &[0.0, 0.0]);
+        assert_eq!(gemm_bias(&gemm(&[3, 2], None).unwrap()), &[0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_single_gemm_bias_is_broadcast() {
+        for dims in [&[][..], &[1], &[1, 1]] {
+            let graph = gemm(&[3, 2], Some((dims, &[2.0]))).unwrap();
+            assert_eq!(gemm_bias(&graph), &[6.0, 6.0]);
+        }
+    }
+
+    #[test]
+    fn a_gemm_bias_of_another_length_is_unsupported() {
+        let Err(Error::Unsupported(message)) = gemm(&[3, 2], Some((&[3], &[1.0; 3]))) else {
+            panic!()
+        };
+        assert!(message.contains("Gemm_y"), "{message}");
+    }
+
+    #[test]
+    fn a_conv_bias_of_the_wrong_length_is_an_error() {
+        let Err(Error::Value(message)) = conv(&[2, 1, 3, 3], Some(&[1.0]), &[]) else {
+            panic!()
+        };
+        assert!(message.contains("Conv_y"), "{message}");
+    }
+
+    #[test]
+    fn a_zero_weight_dimension_is_an_error() {
+        for dims in [[1i64 << 62, 0, 3, 3], [0, 1, 3, 3], [1, 1, 0, 3]] {
+            let Err(Error::Value(message)) = conv(&dims, None, &[]) else {
+                panic!("{dims:?}")
+            };
+            assert!(message.contains("Conv_y"), "{message}");
+        }
+        for dims in [[0i64, 1 << 62], [1 << 62, 0]] {
+            let Err(Error::Value(message)) = gemm(&dims, None) else {
+                panic!("{dims:?}")
+            };
+            assert!(message.contains("Gemm_y"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_zero_stride_or_dilation_is_an_error() {
+        for attr in [
+            Attr::Ints("strides", &[0, 1]),
+            Attr::Ints("dilations", &[1, 0]),
+        ] {
+            let Err(Error::Value(message)) = conv(&[2, 1, 3, 3], None, &[attr]) else {
+                panic!()
+            };
+            assert!(message.contains("Conv_y"), "{message}");
+        }
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 1, 4, 4]).output("y", &[1, 1, 2, 2]);
+        b.node(
+            "MaxPool",
+            &["x"],
+            &["y"],
+            &[Attr::Ints("kernel_shape", &[0, 2])],
+        );
+        assert!(matches!(lowered(&b), Err(Error::Value(_))));
     }
 
     #[test]

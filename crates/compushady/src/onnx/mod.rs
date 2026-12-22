@@ -36,7 +36,9 @@ pub(crate) fn info(value: &proto::ValueInfoProto) -> ValueInfo {
         .dims
         .iter()
         .map(|d| match d {
-            proto::DimProto::Value(v) if *v > 0 => Dim::Fixed(*v as usize),
+            proto::DimProto::Value(v) if *v > 0 => {
+                usize::try_from(*v).map_or_else(|_| Dim::Free("?".into()), Dim::Fixed)
+            }
             proto::DimProto::Param(name) => Dim::Free(name.to_string()),
             _ => Dim::Free("?".into()),
         })
