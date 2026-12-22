@@ -760,6 +760,8 @@ pub(crate) mod tests {
             .floats("none", &[0], &[]);
         b.node("Add", &["x", "none"], &["y"], &[]);
         let (_, kernels) = kernels_of(&b);
+        // Not validated: its source takes a remainder by the size 0, which naga refuses. No
+        // shader is made of it, as the session refuses the groups first.
         assert_eq!(kernels[0].groups[0], 0);
     }
 }

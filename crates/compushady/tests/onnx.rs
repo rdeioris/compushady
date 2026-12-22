@@ -611,14 +611,49 @@ fn arithmetic_broadcasts_both_ways() {
 
 #[test]
 fn powers_of_negative_numbers() {
-    let x = [-2.0, -2.0, -2.0, 0.0, 3.0, 0.0];
-    let e = [3.0, 2.0, 0.0, 2.0, -1.0, 0.0];
+    let x = [-2.0, -2.0, -2.0, 0.0, 3.0, 0.0, -2.0];
+    let e = [3.0, 2.0, 0.0, 2.0, -1.0, 0.0, -3.0];
     let mut b = ModelBuilder::new(15);
-    b.input("x", &[6]).input("e", &[6]).output("y", &[6]);
+    b.input("x", &[7]).input("e", &[7]).output("y", &[7]);
     b.node("Pow", &["x", "e"], &["y"], &[]);
     run_with(&b, &[("x", &x), ("e", &e)], "y", |actual, _| {
-        close(actual, &[-8.0, 4.0, 1.0, 0.0, 1.0 / 3.0, 1.0])
+        close(actual, &[-8.0, 4.0, 1.0, 0.0, 1.0 / 3.0, 1.0, -0.125])
     });
+    // An integer exponent in a constant: converted to floats and uploaded.
+    let mut b = ModelBuilder::new(15);
+    b.input("x", &[7])
+        .output("y", &[7])
+        .ints("three", &[], &[3]);
+    b.node("Pow", &["x", "three"], &["y"], &[]);
+    run(&b, Options::default, &x, "y", |actual, _| {
+        close(actual, &[-8.0, -8.0, -8.0, 0.0, 27.0, 0.0, -8.0])
+    });
+}
+
+#[test]
+fn roots_exponentials_and_the_powers_that_are_steps() {
+    let x = [0.01, 0.5, 1.0, 2.0, 9.0];
+    let check = |op: &str, constant: Option<f32>, f: Unary| {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[5]).output("y", &[5]);
+        match constant {
+            Some(value) => {
+                b.floats("c", &[], &[value]);
+                b.node(op, &["x", "c"], &["y"], &[]);
+            }
+            None => {
+                b.node(op, &["x"], &["y"], &[]);
+            }
+        }
+        let expected: Vec<f32> = x.iter().map(|v| f(*v)).collect();
+        run(&b, Options::default, &x, "y", |actual, _| {
+            close(actual, &expected)
+        });
+    };
+    check("Sqrt", None, f32::sqrt);
+    check("Exp", None, f32::exp);
+    check("Pow", Some(0.5), f32::sqrt);
+    check("Pow", Some(1.0), |v| v);
 }
 
 #[test]
@@ -687,17 +722,14 @@ fn a_scalar_constant_on_either_side() {
             close(actual, &expected)
         });
     }
-    // A literal zero as divisor still compiles.
+    // A literal zero as divisor still compiles. What it gives is not checked: WGSL and the
+    // drivers below do not promise an infinity.
     let mut b = ModelBuilder::new(13);
     b.input("x", &[5])
         .output("y", &[5])
         .floats("zero", &[], &[0.0]);
     b.node("Div", &["x", "zero"], &["y"], &[]);
-    run(&b, Options::default, &x, "y", |actual, _| {
-        for (a, v) in actual.iter().zip(x) {
-            assert_eq!(*a, v / 0.0);
-        }
-    });
+    run(&b, Options::default, &x, "y", |_, _| {});
 }
 
 #[test]

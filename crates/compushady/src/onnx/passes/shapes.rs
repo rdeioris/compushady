@@ -1,6 +1,8 @@
 //! Fixes the input shapes, then walks the nodes in file order (ONNX files are sorted) giving
 //! each output its shape. Integer shape arithmetic is evaluated here and its nodes dropped.
 
+use std::collections::HashMap;
+
 use crate::onnx::Dim;
 use crate::onnx::graph::{Arithmetic, Data, Graph, Node, Op, Pool, Unary, Value, ValueId};
 use crate::{Error, Result};
@@ -184,8 +186,8 @@ fn with_scalar(graph: &Graph, node: &Node, op: Arithmetic, shape: &[usize]) -> O
 
 /// Since opset 12 the exponent of a Pow may be an integer. The kernels read floats, so a
 /// constant one is given to the node again as floats; the old value is left for its other
-/// readers.
-fn float_exponent(graph: &mut Graph, index: usize) {
+/// readers. `converted` has the new value of each old one, so that it is uploaded once.
+fn float_exponent(graph: &mut Graph, index: usize, converted: &mut HashMap<ValueId, ValueId>) {
     let node = &graph.nodes[index];
     let &[base, exponent] = &node.inputs[..] else {
         return;
@@ -200,6 +202,10 @@ fn float_exponent(graph: &mut Graph, index: usize) {
     {
         return;
     }
+    if let Some(&value) = converted.get(&exponent) {
+        graph.nodes[index].inputs[1] = value;
+        return;
+    }
     let old = &graph.values[exponent];
     let Some(Data::I64(data)) = &old.data else {
         return;
@@ -210,6 +216,7 @@ fn float_exponent(graph: &mut Graph, index: usize) {
         shape: old.shape.clone(),
         data: Some(Data::F32(data.iter().map(|v| *v as f32).collect())),
     };
+    converted.insert(exponent, graph.values.len());
     graph.nodes[index].inputs[1] = graph.values.len();
     graph.values.push(value);
 }
@@ -314,6 +321,14 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
         Op::Binary { .. } | Op::Gather { .. } | Op::Reshape { .. } => 2,
         _ => 1,
     };
+    // The kernel reads every input of a Binary, broadcast to the output: a third one would have
+    // no shape, or one that does not broadcast.
+    if matches!(node.op, Op::Binary { .. }) && node.inputs.len() != 2 {
+        return Err(invalid(
+            node,
+            format!("{} inputs, takes 2", node.inputs.len()),
+        ));
+    }
     if node.inputs.len() < needed {
         return Err(invalid(
             node,
@@ -581,8 +596,9 @@ fn check_outputs(graph: &Graph) -> Result<()> {
 pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<()> {
     set_inputs(graph, given)?;
     let mut folded = Vec::new();
+    let mut exponents = HashMap::new();
     for index in 0..graph.nodes.len() {
-        float_exponent(graph, index);
+        float_exponent(graph, index, &mut exponents);
         let outcome = node_outcome(graph, &graph.nodes[index])?;
         // The target shape was read; the node only depends on its data input from here on.
         if matches!(graph.nodes[index].op, Op::Reshape { .. }) {
@@ -1090,6 +1106,43 @@ mod tests {
             b.node(op, inputs, &["y"], &[]);
             value_error(graph(&b, &[]), &format!("{op}_y"));
         }
+    }
+
+    #[test]
+    fn arithmetic_takes_exactly_two_inputs() {
+        let refused = |op: &str, inputs: &[&str]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 4])
+                .input("wide", &[1, 1, 4])
+                .output("y", &[1, 4]);
+            b.node(op, inputs, &["y"], &[]);
+            value_error(graph(&b, &[]), &format!("{op}_y"));
+        };
+        for op in ["Add", "Sub", "Mul", "Div", "Pow"] {
+            // A third input, real (of a higher rank than the output) or omitted.
+            refused(op, &["x", "x", "wide"]);
+            refused(op, &["x", "x", ""]);
+            refused(op, &["x", "x", "nothing"]);
+            refused(op, &["", "x"]);
+            refused(op, &["x", ""]);
+        }
+        for op in ["Relu", "Sigmoid", "Tanh"] {
+            refused(op, &[""]);
+            refused(op, &[]);
+        }
+    }
+
+    #[test]
+    fn a_converted_exponent_is_shared() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2]).output("y", &[2]).output("z", &[2]);
+        b.ints("e", &[], &[3]);
+        b.node("Pow", &["x", "e"], &["y"], &[]);
+        b.node("Pow", &["x", "e"], &["z"], &[]);
+        let g = graph(&b, &[]).unwrap();
+        let exponent = g.nodes[0].inputs[1];
+        assert_eq!(g.values[exponent].data, Some(Data::F32(vec![3.0])));
+        assert_eq!(g.nodes[1].inputs[1], exponent);
     }
 
     /// The shape `Reshape` gives x when its target is `Shape(x, attrs)` followed by `tail`.
