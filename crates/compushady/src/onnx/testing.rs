@@ -23,6 +23,7 @@ pub enum Attr<'a> {
     Int(&'a str, i64),
     Ints(&'a str, &'a [i64]),
     Float(&'a str, f32),
+    Floats(&'a str, &'a [f32]),
     Str(&'a str, &'a str),
     /// A string attribute that need not be UTF-8.
     Bytes(&'a str, &'a [u8]),
@@ -62,6 +63,13 @@ fn attribute(attr: &Attr) -> Vec<u8> {
             bytes_field(&mut a, 1, name.as_bytes());
             varint(&mut a, 2 << 3 | 5);
             a.extend_from_slice(&value.to_le_bytes());
+        }
+        Attr::Floats(name, values) => {
+            bytes_field(&mut a, 1, name.as_bytes());
+            for value in *values {
+                varint(&mut a, 7 << 3 | 5);
+                a.extend_from_slice(&value.to_le_bytes());
+            }
         }
         Attr::Typed(kind, attr) => {
             a = attribute(attr);

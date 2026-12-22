@@ -694,6 +694,37 @@ impl Values {
     }
 }
 
+/// A Constant given as numbers, and not as a tensor: since operator set 12.
+fn listed_constant(node: &NodeProto, opset: i64) -> Result<Option<(Vec<usize>, Data)>> {
+    let [attribute] = &node.attributes[..] else {
+        return Ok(None);
+    };
+    let (kind, shape, data) = match attribute.name {
+        "value_float" => (AttributeType::Float, vec![], Data::F32(vec![attribute.f])),
+        "value_floats" => (
+            AttributeType::Floats,
+            vec![attribute.floats.len()],
+            Data::F32(attribute.floats.clone()),
+        ),
+        "value_int" => (AttributeType::Int, vec![], Data::I64(vec![attribute.i])),
+        "value_ints" => (
+            AttributeType::Ints,
+            vec![attribute.ints.len()],
+            Data::I64(attribute.ints.clone()),
+        ),
+        _ => return Ok(None),
+    };
+    if opset < 12 {
+        return Err(invalid(
+            node,
+            format!("operator set {opset} has no attribute {}", attribute.name),
+        ));
+    }
+    // Refuses an attribute that the file gives another type.
+    Attrs(node).find(attribute.name, kind)?;
+    Ok(Some((shape, data)))
+}
+
 /// Whether `constant` can hold a tensor of this type.
 fn is_readable(data_type: i32) -> bool {
     matches!(
@@ -829,10 +860,16 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
     }
     // Before the other nodes, whose attributes some constants are.
     for node in model.graph.nodes.iter().filter(|n| n.op_type == "Constant") {
+        if let Some((shape, data)) = listed_constant(node, opset)? {
+            let id = table.id_of(node.outputs[0]);
+            table.values[id].shape = Some(shape);
+            table.values[id].data = Some(data);
+            continue;
+        }
         let value = Attrs(node).find("value", AttributeType::Tensor)?;
         let value = value.ok_or_else(|| match node.attributes.first() {
             Some(other) => Error::Unsupported(format!(
-                "ONNX node {:?}: a Constant given by {} (only by a tensor, value)",
+                "ONNX node {:?}: a Constant given by {} (only by a tensor or numbers)",
                 node.name, other.name
             )),
             None => invalid(node, "no value"),
@@ -1989,6 +2026,51 @@ mod tests {
     }
 
     #[test]
+    fn a_constant_may_be_given_as_numbers() {
+        let with = |opset: i64, attr: Attr| {
+            let mut b = ModelBuilder::new(opset);
+            b.input("x", &[2]).output("y", &[2]);
+            b.node("Constant", &[], &["c"], &[attr]);
+            b.node("Pow", &["x", "c"], &["y"], &[]);
+            lowered(&b)
+        };
+        let floats = [0.5, 2.0];
+        for (attr, shape, data) in [
+            (
+                Attr::Float("value_float", 0.5),
+                vec![],
+                Data::F32(vec![0.5]),
+            ),
+            (
+                Attr::Floats("value_floats", &floats),
+                vec![2],
+                Data::F32(floats.to_vec()),
+            ),
+            (Attr::Int("value_int", -3), vec![], Data::I64(vec![-3])),
+            (
+                Attr::Ints("value_ints", &[2, 3]),
+                vec![2],
+                Data::I64(vec![2, 3]),
+            ),
+        ] {
+            let graph = with(12, attr).unwrap();
+            let value = &graph.values[graph.nodes[0].inputs[1]];
+            assert_eq!((&value.shape, &value.data), (&Some(shape), &Some(data)));
+        }
+        let refused = |result: crate::Result<Graph>| match result {
+            Err(Error::Value(message)) => assert!(message.contains("Constant_c"), "{message}"),
+            _ => panic!("expected a malformed Constant"),
+        };
+        refused(with(11, Attr::Float("value_float", 0.5)));
+        // The file says it is an int (2).
+        refused(with(12, Attr::Typed(2, &Attr::Float("value_float", 0.5))));
+        unsupported_error(
+            with(12, Attr::Str("value_string", "a")),
+            &["Constant_c", "value_string"],
+        );
+    }
+
+    #[test]
     fn integers_of_both_sizes_are_constants() {
         let mut b = ModelBuilder::new(13);
         b.input("x", &[1, 4]).output("y", &[2, 2]);
@@ -2228,7 +2310,7 @@ mod tests {
     }
 
     #[test]
-    fn a_constant_that_is_no_tensor_is_unsupported() {
+    fn a_constant_of_text_is_unsupported() {
         let constant = |attrs: &[Attr]| {
             let mut b = ModelBuilder::new(13);
             b.input("x", &[1, 4]).output("y", &[1, 4]);
@@ -2237,8 +2319,8 @@ mod tests {
             lowered(&b)
         };
         unsupported_error(
-            constant(&[Attr::Ints("value_ints", &[1, 2])]),
-            &["Constant_c", "value_ints"],
+            constant(&[Attr::Str("value_string", "a")]),
+            &["Constant_c", "value_string"],
         );
         value_error(constant(&[]), &["Constant_c"]);
     }

@@ -295,6 +295,7 @@ pub(crate) enum AttributeType {
     Int = 2,
     String = 3,
     Tensor = 4,
+    Floats = 6,
     Ints = 7,
 }
 
