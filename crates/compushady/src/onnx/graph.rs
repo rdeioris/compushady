@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::proto::{self, AttributeProto, AttributeType, ModelProto, NodeProto};
+use super::view::View;
 use super::{Dim, ElementType};
 use crate::{Error, Result};
 
@@ -141,9 +142,37 @@ pub(crate) enum Op {
     Gather {
         axis: i64,
     },
-    Unsqueeze {
-        axes: Vec<i64>,
+    Transpose {
+        perm: Option<Vec<i64>>,
     },
+    /// Before opset 10 the numbers are attributes; from it on, inputs 1 to 4.
+    Slice {
+        given: Option<SliceAttrs>,
+    },
+    /// One of the `parts` outputs. `uneven` (opset 18): the last part may be smaller.
+    Split {
+        axis: i64,
+        part: usize,
+        parts: usize,
+        sizes: Option<Vec<i64>>,
+        uneven: bool,
+    },
+    Expand,
+    /// The axes are an attribute, or input 1 when `None`.
+    Squeeze {
+        axes: Option<Vec<i64>>,
+    },
+    Unsqueeze {
+        axes: Option<Vec<i64>>,
+    },
+    /// The output's coordinates read the input through this.
+    View(View),
+}
+
+pub(crate) struct SliceAttrs {
+    pub starts: Vec<i64>,
+    pub ends: Vec<i64>,
+    pub axes: Option<Vec<i64>>,
 }
 
 pub(crate) struct Node {
@@ -205,6 +234,11 @@ const SUPPORTED: &[&str] = &[
     "Shape",
     "Gather",
     "Unsqueeze",
+    "Transpose",
+    "Slice",
+    "Split",
+    "Expand",
+    "Squeeze",
     "Constant",
 ];
 
@@ -500,8 +534,13 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
     }
 
     for node in &model.graph.nodes {
-        // The first output is the one every operator here must have; an empty name omits it.
-        if node.outputs.first().is_none_or(|name| name.is_empty()) {
+        // The first output is the one every operator here must have, but for Split, any of
+        // whose outputs may be left out; an empty name omits one.
+        if node.op_type == "Split" {
+            if node.outputs.iter().all(|name| name.is_empty()) {
+                return Err(invalid(node, "no outputs"));
+            }
+        } else if node.outputs.first().is_none_or(|name| name.is_empty()) {
             return Err(invalid(node, "no first output"));
         }
         for name in node.outputs.iter().filter(|name| !name.is_empty()) {
@@ -536,7 +575,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
     for node in model.graph.nodes.iter().filter(|n| n.op_type != "Constant") {
         let attrs = Attrs(node);
         let all: Vec<ValueId> = node.inputs.iter().map(|name| table.id_of(name)).collect();
-        let first_output = table.id_of(node.outputs[0]);
+        let outputs: Vec<ValueId> = node.outputs.iter().map(|name| table.id_of(name)).collect();
         let values = &table;
         let first = || {
             all.first()
@@ -819,26 +858,75 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 },
                 all.clone(),
             ),
-            "Unsqueeze" => match attrs.ints("axes")? {
-                Some(axes) => (
-                    Op::Unsqueeze {
-                        axes: axes.to_vec(),
-                    },
-                    first()?,
-                ),
-                None => {
-                    let axes = match all.get(1).and_then(|id| values.values[*id].data.as_ref()) {
-                        Some(Data::I64(axes)) => axes.clone(),
-                        _ => {
-                            return Err(Error::Unsupported(format!(
-                                "ONNX node {:?}: Unsqueeze axes that are not a constant",
-                                node.name
-                            )));
-                        }
-                    };
-                    (Op::Unsqueeze { axes }, first()?)
+            "Squeeze" | "Unsqueeze" => {
+                let axes = attrs.ints("axes")?.map(<[i64]>::to_vec);
+                // Without the attribute all inputs are kept: axes computed by shape arithmetic
+                // are only known to the shape pass.
+                let inputs = if axes.is_some() {
+                    first()?
+                } else {
+                    all.clone()
+                };
+                let op = if node.op_type == "Squeeze" {
+                    Op::Squeeze { axes }
+                } else {
+                    Op::Unsqueeze { axes }
+                };
+                (op, inputs)
+            }
+            "Transpose" => (
+                Op::Transpose {
+                    perm: attrs.ints("perm")?.map(<[i64]>::to_vec),
+                },
+                first()?,
+            ),
+            "Slice" if opset < 10 => {
+                let needed = |name: &str| {
+                    attrs
+                        .ints(name)?
+                        .map(<[i64]>::to_vec)
+                        .ok_or_else(|| invalid(node, format!("no {name}")))
+                };
+                let given = SliceAttrs {
+                    starts: needed("starts")?,
+                    ends: needed("ends")?,
+                    axes: attrs.ints("axes")?.map(<[i64]>::to_vec),
+                };
+                (Op::Slice { given: Some(given) }, first()?)
+            }
+            "Slice" => (Op::Slice { given: None }, all.clone()),
+            "Expand" => (Op::Expand, all.clone()),
+            "Split" => {
+                let axis = attrs.int("axis", 0)?;
+                let sizes = attrs.ints("split")?.map(<[i64]>::to_vec);
+                let parts = outputs.len();
+                let count = attrs.int("num_outputs", parts as i64)?;
+                if usize::try_from(count).ok() != Some(parts) {
+                    return Err(invalid(
+                        node,
+                        format!("num_outputs is {count} for {parts} outputs"),
+                    ));
                 }
-            },
+                // One node per output.
+                for (part, output) in outputs.iter().enumerate() {
+                    if node.outputs[part].is_empty() {
+                        continue;
+                    }
+                    nodes.push(Node {
+                        name: node.name.to_string(),
+                        op: Op::Split {
+                            axis,
+                            part,
+                            parts,
+                            sizes: sizes.clone(),
+                            uneven: opset >= 18,
+                        },
+                        inputs: all.clone(),
+                        outputs: vec![*output],
+                    });
+                }
+                continue;
+            }
             other => unreachable!("{other} passed the supported check"),
         };
         // The others (Dropout's mask, MaxPool's indices) are not computed: a node that reads one
@@ -847,7 +935,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             name: node.name.to_string(),
             op,
             inputs,
-            outputs: vec![first_output],
+            outputs: vec![outputs[0]],
         });
     }
 

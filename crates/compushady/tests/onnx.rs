@@ -758,3 +758,125 @@ fn steps_after_a_conv_run_in_its_kernel() {
         close(actual, &expected)
     });
 }
+
+/// The values of a [2, 3, 4, 5] input at the coordinates `at` gives for each output's.
+fn picked(x: &[f32], shape: [usize; 4], at: impl Fn([usize; 4]) -> [usize; 4]) -> Vec<f32> {
+    let [n, c, h, w] = shape;
+    (0..n * c * h * w)
+        .map(|i| {
+            let [a, b, c_, d] = at([i / (c * h * w), i / (h * w) % c, i / w % h, i % w]);
+            x[((a * 3 + b) * 4 + c_) * 5 + d]
+        })
+        .collect()
+}
+
+#[test]
+fn transpose_slice_split_expand() {
+    let x = ramp(2 * 3 * 4 * 5, 0.1);
+    let check = |b: &ModelBuilder, shape: [usize; 4], expected: Vec<f32>| {
+        run(b, Options::default, &x, "y", |actual, out_shape| {
+            assert_eq!(out_shape, shape);
+            close(actual, &expected);
+        });
+    };
+    let model = || {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2, 3, 4, 5]).output("y", &[-1, -1, -1, -1]);
+        b
+    };
+
+    let mut b = model();
+    b.node(
+        "Transpose",
+        &["x"],
+        &["y"],
+        &[Attr::Ints("perm", &[2, 0, 3, 1])],
+    );
+    let shape = [4, 2, 5, 3];
+    check(&b, shape, picked(&x, shape, |[a, b, c, d]| [b, d, a, c]));
+
+    let mut b = model();
+    b.ints("s", &[2], &[-1, 0])
+        .ints("e", &[2], &[i64::MIN, i64::MAX])
+        .ints("a", &[2], &[1, 3])
+        .ints("p", &[2], &[-1, 2]);
+    b.node("Slice", &["x", "s", "e", "a", "p"], &["y"], &[]);
+    let shape = [2, 3, 4, 3];
+    check(
+        &b,
+        shape,
+        picked(&x, shape, |[a, b, c, d]| [a, 2 - b, c, 2 * d]),
+    );
+
+    let mut b = model();
+    b.ints("sizes", &[2], &[1, 2]);
+    b.node(
+        "Split",
+        &["x", "sizes"],
+        &["first", "y"],
+        &[Attr::Int("axis", 1)],
+    );
+    let shape = [2, 2, 4, 5];
+    check(
+        &b,
+        shape,
+        picked(&x, shape, |[a, b, c, d]| [a, b + 1, c, d]),
+    );
+
+    let z = ramp(3, 0.3);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[3, 1])
+        .output("y", &[2, 3, 4])
+        .ints("t", &[3], &[2, 3, 4]);
+    b.node("Expand", &["x", "t"], &["y"], &[]);
+    let expected: Vec<f32> = (0..24).map(|i| z[i / 4 % 3]).collect();
+    run(&b, Options::default, &z, "y", |actual, shape| {
+        assert_eq!(shape, [2, 3, 4]);
+        close(actual, &expected);
+    });
+}
+
+#[test]
+fn concat_on_the_last_axis() {
+    let parts = [
+        ("a", 1, ramp(6, 0.1)),
+        ("b", 4, ramp(24, 0.03)),
+        ("c", 2, ramp(12, -0.2)),
+    ];
+    let mut b = ModelBuilder::new(13);
+    for (name, size, _) in &parts {
+        b.input(name, &[2, 3, *size]);
+    }
+    b.output("y", &[2, 3, 7]);
+    b.node("Concat", &["a", "b", "c"], &["y"], &[Attr::Int("axis", -1)]);
+    let mut expected = Vec::new();
+    for row in 0..6 {
+        for (_, size, values) in &parts {
+            let size = *size as usize;
+            expected.extend_from_slice(&values[row * size..(row + 1) * size]);
+        }
+    }
+    let inputs: Vec<(&str, &[f32])> = parts.iter().map(|(n, _, v)| (*n, &v[..])).collect();
+    run_with(&b, &inputs, "y", |actual, shape| {
+        assert_eq!(shape, [2, 3, 7]);
+        close(actual, &expected);
+    });
+}
+
+#[test]
+fn views_and_identities_of_constants() {
+    // The input only makes the model one; `y` reads a transposed constant, `s` shares one.
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1]).output("y", &[3, 2]).output("s", &[2, 3]);
+    b.floats("c", &[1, 2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    b.node("Squeeze", &["c"], &["s"], &[]);
+    b.node("Transpose", &["s"], &["y"], &[]);
+    run(&b, Options::default, &[0.0], "y", |actual, shape| {
+        assert_eq!(shape, [3, 2]);
+        close(actual, &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    });
+    run(&b, Options::default, &[0.0], "s", |actual, shape| {
+        assert_eq!(shape, [2, 3]);
+        close(actual, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    });
+}

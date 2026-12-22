@@ -194,10 +194,7 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
 
 /// The kernels computing `node`'s output, in order; none for a node that moves no data.
 pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
-    if matches!(
-        node.op,
-        Op::Reshape { .. } | Op::Flatten { .. } | Op::Identity
-    ) {
+    if matches!(node.op, Op::Identity) {
         return Ok(Vec::new());
     }
     fits(graph, node)?;
@@ -207,6 +204,7 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         Op::GlobalAveragePool => vec![pool::global_average(graph, node)],
         Op::Binary { .. } => vec![map::binary(graph, node)],
         Op::Unary(_) => vec![map::unary(graph, node)],
+        Op::View(_) => vec![map::view(graph, node)],
         Op::Concat { axis } => {
             let rank = graph.shape(node.outputs[0]).len() as i64;
             let axis = usize::try_from(if *axis < 0 { axis + rank } else { *axis })
@@ -221,6 +219,11 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         | Op::BatchNormalization { .. }
         | Op::Shape { .. }
         | Op::Gather { .. }
+        | Op::Transpose { .. }
+        | Op::Slice { .. }
+        | Op::Split { .. }
+        | Op::Expand
+        | Op::Squeeze { .. }
         | Op::Unsqueeze { .. } => {
             return Err(Error::Unsupported(format!(
                 "ONNX node {:?}: left over after the passes",
@@ -756,12 +759,47 @@ pub(crate) mod tests {
         // The session refuses the dispatch; emitting it must not divide by the size.
         let mut b = ModelBuilder::new(13);
         b.input("x", &[2, 1])
-            .output("y", &[2, 0])
-            .floats("none", &[0], &[]);
-        b.node("Add", &["x", "none"], &["y"], &[]);
+            .output("y", &[2, 1])
+            .floats("none", &[2, 0], &[]);
+        b.node("Concat", &["x", "none"], &["y"], &[Attr::Int("axis", 1)]);
         let (_, kernels) = kernels_of(&b);
         // Not validated: its source takes a remainder by the size 0, which naga refuses. No
         // shader is made of it, as the session refuses the groups first.
-        assert_eq!(kernels[0].groups[0], 0);
+        assert_eq!(kernels[1].groups[0], 0);
+    }
+
+    #[test]
+    fn a_slice_backwards_is_a_negative_stride() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[5]).output("y", &[3]);
+        b.ints("s", &[1], &[-1])
+            .ints("e", &[1], &[i64::MIN])
+            .ints("a", &[1], &[0])
+            .ints("p", &[1], &[-2]);
+        b.node("Slice", &["x", "s", "e", "a", "p"], &["y"], &[]);
+        let (_, kernels) = kernels_of(&b);
+        let [kernel] = &kernels[..] else { panic!() };
+        validate(kernel);
+        assert!(
+            kernel.source.contains("r0[c0 * 4294967294u + 4u]"),
+            "{}",
+            kernel.source
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn an_expand_to_more_than_a_kernel_counts_is_unsupported() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1])
+            .output("y", &[-1])
+            .ints("t", &[1], &[1 << 40]);
+        b.node("Expand", &["x", "t"], &["y"], &[]);
+        let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+        prepare(&mut graph, &[]).unwrap();
+        let Err(Error::Unsupported(message)) = emit(&graph, &graph.nodes[0]) else {
+            panic!("accepted")
+        };
+        assert!(message.contains("Expand_y"), "{message}");
     }
 }

@@ -27,7 +27,8 @@ impl Options {
 
 /// An input or an output: 32-bit floats in ONNX order in a default-heap buffer of stride 4.
 ///
-/// Reshape, Flatten and Identity (which Dropout is) move no data: an output that only they
+/// Reshape, Flatten, Squeeze, Unsqueeze, Identity (which Dropout is), and a Transpose, Slice,
+/// Split or Expand that leaves every element in place move no data: an output that only they
 /// separate from an input, or from another output, has the same buffer as it.
 pub struct Tensor {
     buffer: Buffer,

@@ -18,15 +18,14 @@
 //!
 //! Supported so far: opsets 7 to 29, static shapes, batch size 1, 32-bit floats, and the
 //! operators of classification networks: Conv, MaxPool, AveragePool, GlobalAveragePool, Gemm,
-//! Add, Relu, Clip, Concat, BatchNormalization after a Conv, Reshape, Flatten, Dropout, Identity
-//! and Softmax. Of these:
+//! Add, Sub, Mul, Div, Pow, Relu, Clip, Sigmoid, HardSigmoid, HardSwish, LeakyRelu, Tanh, Sqrt,
+//! Exp, Concat, Transpose, Slice, Split, Expand, Squeeze, Unsqueeze, BatchNormalization after a
+//! Conv, Reshape, Flatten, Dropout, Identity and Softmax. Of these:
 //!
-//! - Add needs two inputs of the same shape (no broadcasting);
-//! - Concat joins only along an axis with nothing but 1s before it, so the channels of a batch
-//!   of one image;
 //! - Softmax takes `[1, C]`, on the last axis.
 //!
-//! Shape, Gather, Unsqueeze and Constant work only as shape arithmetic or constants.
+//! Shape, Gather and Constant work only as shape arithmetic or constants, and the shapes, axes
+//! and sizes the other operators take as inputs must be constants.
 //! [`Session::new`] lists every operator of a model that is not supported, except for a model
 //! with NonMaxSuppression: that error only says to export the model without it.
 //!

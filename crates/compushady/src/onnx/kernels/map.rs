@@ -1,5 +1,5 @@
 //! One value per thread, each buffer read and written through a view: the elementwise operators
-//! with broadcasting, and the copies of Concat.
+//! with broadcasting, the copies of Concat and those of views (Transpose, Slice, Split, Expand).
 
 use super::{Kernel, Operand, activation, constants, storage};
 use crate::onnx::graph::{Arithmetic, Graph, Node, Op, Unary, ValueId};
@@ -172,6 +172,22 @@ pub(crate) fn unary(graph: &Graph, node: &Node) -> Kernel {
         functions: "",
         expression: "a",
         act,
+        write: (node.outputs[0], View::of(shape)),
+    })
+}
+
+pub(crate) fn view(graph: &Graph, node: &Node) -> Kernel {
+    let Op::View(view) = &node.op else {
+        unreachable!()
+    };
+    let shape = graph.shape(node.outputs[0]);
+    map(Map {
+        label: format!("Copy ({})", node.name),
+        dims: shape,
+        reads: vec![(node.inputs[0], view.clone())],
+        functions: "",
+        expression: "a",
+        act: &[],
         write: (node.outputs[0], View::of(shape)),
     })
 }

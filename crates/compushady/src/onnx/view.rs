@@ -10,13 +10,16 @@ pub(crate) struct View {
 }
 
 impl View {
-    /// A whole tensor of this shape, in order. The number of its elements must fit an i64.
+    /// A whole tensor of this shape, in order. The number of its elements must fit an i64,
+    /// unless it is 0.
     pub(crate) fn of(shape: &[usize]) -> View {
         let mut strides = vec![0; shape.len()];
         let mut stride = 1i64;
         for (axis, size) in shape.iter().enumerate().rev() {
             strides[axis] = stride;
-            stride *= *size as i64;
+            // [0, 1 << 33, 1 << 33] has no elements, so its shape is accepted, but the product
+            // of its last dimensions does not fit. No element is read through such a stride.
+            stride = stride.saturating_mul(*size as i64);
         }
         View { offset: 0, strides }
     }
@@ -39,7 +42,8 @@ impl View {
     pub(crate) fn is_whole(&self, shape: &[usize], source: &[usize]) -> bool {
         let mut views = [self.clone()];
         let dims = collapse(shape, &mut views);
-        let count = |s: &[usize]| s.iter().product::<usize>();
+        // Saturating: asked before a shape that is too large is refused.
+        let count = |s: &[usize]| s.iter().fold(1usize, |n, d| n.saturating_mul(*d));
         self.offset == 0
             && count(shape) == count(source)
             && (count(shape) == 1 || (dims.len() == 1 && views[0].strides == [1]))
@@ -56,12 +60,12 @@ pub(crate) fn collapse(dims: &[usize], views: &mut [View]) -> Vec<usize> {
             continue;
         }
         let joins = !out.is_empty()
-            && views
-                .iter()
-                .zip(&kept)
-                .all(|(view, kept)| kept.last() == Some(&(view.strides[axis] * *size as i64)));
+            && views.iter().zip(&kept).all(|(view, kept)| {
+                kept.last() == Some(&view.strides[axis].saturating_mul(*size as i64))
+            });
         if joins {
-            *out.last_mut().unwrap() *= size;
+            let last = out.last_mut().unwrap();
+            *last = last.saturating_mul(*size);
         } else {
             out.push(*size);
         }
@@ -143,5 +147,23 @@ mod tests {
         assert!(!View::of(&[2]).is_whole(&[2], &[4]));
         assert!(!view(2, &[1]).is_whole(&[2], &[2]));
         assert!(!view(0, &[0]).is_whole(&[4], &[1]));
+        assert!(!view(0, &[2]).is_whole(&[2], &[2]));
+    }
+
+    #[test]
+    fn a_negative_stride_with_an_offset_collapses() {
+        // [2, 3] read backwards from its last element.
+        let mut views = [view(5, &[-3, -1])];
+        assert_eq!(collapse(&[2, 3], &mut views), [6]);
+        assert_eq!(views[0], view(5, &[-1]));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_shape_of_no_elements_but_huge_dimensions_does_not_overflow() {
+        let shape = [0, 1 << 33, 1 << 33];
+        let own = View::of(&shape);
+        assert_eq!(own.strides[1..], [1 << 33, 1]);
+        own.is_whole(&shape, &shape);
     }
 }

@@ -206,7 +206,11 @@ impl ModelBuilder {
         for output in outputs {
             bytes_field(&mut node, 2, output.as_bytes());
         }
-        bytes_field(&mut node, 3, format!("{op}_{}", outputs[0]).as_bytes());
+        bytes_field(
+            &mut node,
+            3,
+            format!("{op}_{}", outputs.first().unwrap_or(&"")).as_bytes(),
+        );
         bytes_field(&mut node, 4, op.as_bytes());
         if !domain.is_empty() {
             bytes_field(&mut node, 7, domain.as_bytes());

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use crate::onnx::Dim;
 use crate::onnx::graph::{Arithmetic, Data, Graph, Node, Op, Pool, Unary, Value, ValueId};
+use crate::onnx::view::View;
 use crate::{Error, Result};
 
 /// `pad` is the padding of both sides together. The kernel must fit in the padded input.
@@ -149,6 +150,233 @@ fn broadcast(node: &Node, a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
         .collect()
 }
 
+/// Input `index`, unless the node omits it.
+fn given(graph: &Graph, node: &Node, index: usize) -> Option<ValueId> {
+    node.inputs
+        .get(index)
+        .copied()
+        .filter(|id| !graph.values[*id].name.is_empty())
+}
+
+/// The integers of an input that must be known now; `None` when the node omits it.
+fn numbers<'g>(
+    graph: &'g Graph,
+    node: &Node,
+    index: usize,
+    what: &str,
+) -> Result<Option<&'g [i64]>> {
+    let Some(id) = given(graph, node, index) else {
+        return Ok(None);
+    };
+    match &graph.values[id].data {
+        Some(Data::I64(data)) => Ok(Some(data)),
+        _ => Err(unsupported(
+            node,
+            format!("{what} that are not constant integers"),
+        )),
+    }
+}
+
+/// The view and shape of a Slice. The strides of a tensor with no elements can be saturated
+/// ones, so the arithmetic on them saturates too.
+fn sliced(
+    node: &Node,
+    input: &[usize],
+    starts: &[i64],
+    ends: &[i64],
+    axes: Option<&[i64]>,
+    steps: Option<&[i64]>,
+) -> Result<(View, Vec<usize>)> {
+    let count = starts.len();
+    if ends.len() != count
+        || axes.is_some_and(|a| a.len() != count)
+        || steps.is_some_and(|s| s.len() != count)
+    {
+        return Err(invalid(
+            node,
+            "starts, ends, axes and steps of different lengths",
+        ));
+    }
+    let (mut view, mut shape) = (View::of(input), input.to_vec());
+    let mut seen = vec![false; input.len()];
+    for index in 0..count {
+        // Without axes they are the first ones; `axis` refuses those past the rank.
+        let a = axis(node, axes.map_or(index as i64, |a| a[index]), input.len())?;
+        if std::mem::replace(&mut seen[a], true) {
+            return Err(invalid(node, format!("axis {a} twice")));
+        }
+        let step = steps.map_or(1, |s| s[index]);
+        if step == 0 {
+            return Err(invalid(node, "a step of 0"));
+        }
+        let size =
+            i64::try_from(input[a]).map_err(|_| invalid(node, "a dimension is too large"))?;
+        if size == 0 {
+            continue;
+        }
+        let resolve = |value: i64| {
+            if value < 0 {
+                value.saturating_add(size)
+            } else {
+                value
+            }
+        };
+        let (start, end) = (resolve(starts[index]), resolve(ends[index]));
+        // Backwards, the end is one before the last one taken: -1 takes the first.
+        let (start, span) = if step > 0 {
+            let start = start.clamp(0, size);
+            (start, end.clamp(0, size) - start)
+        } else {
+            let start = start.clamp(0, size - 1);
+            (start, start - end.clamp(-1, size - 1))
+        };
+        let taken = span.max(0).unsigned_abs().div_ceil(step.unsigned_abs());
+        shape[a] = usize::try_from(taken).map_err(|_| invalid(node, "too large"))?;
+        if taken > 0 {
+            view.offset = view
+                .offset
+                .saturating_add(start.saturating_mul(view.strides[a]));
+            // With one element the step is not used, and could overflow.
+            view.strides[a] = if taken > 1 {
+                view.strides[a].saturating_mul(step)
+            } else {
+                0
+            };
+        }
+    }
+    Ok((view, shape))
+}
+
+fn permuted(node: &Node, input: &[usize], perm: Option<&[i64]>) -> Result<(View, Vec<usize>)> {
+    let rank = input.len();
+    let order: Vec<usize> = match perm {
+        None => (0..rank).rev().collect(),
+        Some(perm) => {
+            let mut seen = vec![false; rank];
+            let order = perm
+                .iter()
+                .map(|p| usize::try_from(*p).ok().filter(|p| *p < rank))
+                .map(|p| p.filter(|p| !std::mem::replace(&mut seen[*p], true)))
+                .collect::<Option<Vec<_>>>();
+            order
+                .filter(|order| order.len() == rank)
+                .ok_or_else(|| invalid(node, format!("perm {perm:?} of {input:?}")))?
+        }
+    };
+    let own = View::of(input);
+    let view = View {
+        offset: 0,
+        strides: order.iter().map(|axis| own.strides[*axis]).collect(),
+    };
+    Ok((view, order.iter().map(|axis| input[*axis]).collect()))
+}
+
+/// The view and shape of output `index` of `parts` of a Split on axis `a`.
+fn part(
+    node: &Node,
+    input: &[usize],
+    a: usize,
+    sizes: Option<&[i64]>,
+    (index, parts): (usize, usize),
+    uneven: bool,
+) -> Result<(View, Vec<usize>)> {
+    let size = input[a];
+    let sizes: Vec<usize> = match sizes {
+        Some(sizes) => sizes
+            .iter()
+            .map(|s| usize::try_from(*s).ok())
+            .collect::<Option<_>>()
+            .ok_or_else(|| invalid(node, format!("parts of {sizes:?}")))?,
+        None if uneven || size.is_multiple_of(parts) => {
+            let each = size.div_ceil(parts);
+            (0..parts)
+                .map(|p| size.saturating_sub(p.saturating_mul(each)).min(each))
+                .collect()
+        }
+        None => return Err(invalid(node, format!("{size} in {parts} equal parts"))),
+    };
+    if sizes.len() != parts || count_sum(&sizes) != Some(size) {
+        return Err(invalid(
+            node,
+            format!("parts of {sizes:?} for {parts} outputs of {size}"),
+        ));
+    }
+    let (mut view, mut shape) = (View::of(input), input.to_vec());
+    let before = sizes[..index].iter().sum::<usize>() as i64;
+    view.offset = before.saturating_mul(view.strides[a]);
+    shape[a] = sizes[index];
+    Ok((view, shape))
+}
+
+/// The sum of these, `None` when it does not fit.
+fn count_sum(sizes: &[usize]) -> Option<usize> {
+    sizes.iter().try_fold(0usize, |n, s| n.checked_add(*s))
+}
+
+/// The shape without the dimensions of 1 that `axes` name, or without all of them.
+fn squeezed(node: &Node, input: &[usize], axes: Option<&[i64]>) -> Result<Vec<usize>> {
+    let mut dropped = vec![false; input.len()];
+    match axes {
+        None => dropped = input.iter().map(|size| *size == 1).collect(),
+        Some(axes) => {
+            for given in axes {
+                let a = axis(node, *given, input.len())?;
+                if std::mem::replace(&mut dropped[a], true) {
+                    return Err(invalid(node, format!("axis {a} twice")));
+                }
+                if input[a] != 1 {
+                    return Err(invalid(node, format!("axis {a} of {input:?} is not 1")));
+                }
+            }
+        }
+    }
+    Ok(input
+        .iter()
+        .zip(dropped)
+        .filter(|(_, dropped)| !dropped)
+        .map(|(size, _)| *size)
+        .collect())
+}
+
+/// The shape with a dimension of 1 at each of `axes`, which count in the output.
+fn unsqueezed(node: &Node, input: &[usize], axes: &[i64]) -> Result<Vec<usize>> {
+    let rank = input.len() + axes.len();
+    let mut added = vec![false; rank];
+    for given in axes {
+        let a = axis(node, *given, rank)?;
+        if std::mem::replace(&mut added[a], true) {
+            return Err(invalid(node, format!("axis {a} twice")));
+        }
+    }
+    let mut own = input.iter();
+    Ok(added
+        .into_iter()
+        .map(|added| match added {
+            true => 1,
+            false => *own.next().expect("as many left as the input has"),
+        })
+        .collect())
+}
+
+/// The node reads its first input through `view`, or is that input when this changes nothing.
+fn viewing(node: &Node, input: &[usize], (view, shape): (View, Vec<usize>)) -> Outcome {
+    let op = if view.is_whole(&shape, input) {
+        Op::Identity
+    } else {
+        Op::View(view)
+    };
+    Outcome::Becomes(op, vec![node.inputs[0]], shape)
+}
+
+/// A node that only gives its input another shape. Integers stay on the CPU, where shape
+/// arithmetic reads them.
+fn reshaped(graph: &Graph, node: &Node, shape: Vec<usize>) -> Outcome {
+    match &graph.values[node.inputs[0]].data {
+        Some(Data::I64(data)) => Outcome::Constant(shape, Data::I64(data.clone())),
+        _ => Outcome::Becomes(Op::Identity, vec![node.inputs[0]], shape),
+    }
+}
+
 /// A Binary with a constant of one element, as a step on the other operand.
 fn with_scalar(graph: &Graph, node: &Node, op: Arithmetic, shape: &[usize]) -> Option<Outcome> {
     let single = |id: ValueId| match &graph.values[id].data {
@@ -187,8 +415,7 @@ fn with_scalar(graph: &Graph, node: &Node, op: Arithmetic, shape: &[usize]) -> O
 /// Since opset 12 the exponent of a Pow may be an integer. The kernels read floats, so a
 /// constant one is given to the node again as floats; the old value is left for its other
 /// readers. `converted` has the new value of each old one, so that it is uploaded once.
-fn float_exponent(graph: &mut Graph, index: usize, converted: &mut HashMap<ValueId, ValueId>) {
-    let node = &graph.nodes[index];
+fn float_exponent(graph: &mut Graph, node: &mut Node, converted: &mut HashMap<ValueId, ValueId>) {
     let &[base, exponent] = &node.inputs[..] else {
         return;
     };
@@ -203,7 +430,7 @@ fn float_exponent(graph: &mut Graph, index: usize, converted: &mut HashMap<Value
         return;
     }
     if let Some(&value) = converted.get(&exponent) {
-        graph.nodes[index].inputs[1] = value;
+        node.inputs[1] = value;
         return;
     }
     let old = &graph.values[exponent];
@@ -217,7 +444,7 @@ fn float_exponent(graph: &mut Graph, index: usize, converted: &mut HashMap<Value
         data: Some(Data::F32(data.iter().map(|v| *v as f32).collect())),
     };
     converted.insert(exponent, graph.values.len());
-    graph.nodes[index].inputs[1] = graph.values.len();
+    node.inputs[1] = graph.values.len();
     graph.values.push(value);
 }
 
@@ -318,7 +545,8 @@ fn list(data: Vec<i64>) -> Outcome {
 
 fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
     let needed = match node.op {
-        Op::Binary { .. } | Op::Gather { .. } | Op::Reshape { .. } => 2,
+        Op::Binary { .. } | Op::Gather { .. } | Op::Reshape { .. } | Op::Expand => 2,
+        Op::Slice { given: None } => 3,
         _ => 1,
     };
     // The kernel reads every input of a Binary, broadcast to the output: a third one would have
@@ -468,10 +696,11 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
             let split = from_end(*a, input.len())
                 .or_else(|| (usize::try_from(*a).ok() == Some(input.len())).then_some(input.len()))
                 .ok_or_else(|| invalid(node, format!("axis {a} of {input:?}")))?;
-            vec![
+            let shape = vec![
                 product(node, &input[..split])?,
                 product(node, &input[split..])?,
-            ]
+            ];
+            return Ok(Outcome::Becomes(Op::Identity, vec![node.inputs[0]], shape));
         }
         Op::Reshape { allowzero } => {
             let target = integers(node.inputs[1])
@@ -500,7 +729,8 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
             if count(&shape) != Some(total) {
                 return Err(bad());
             }
-            shape
+            // The target shape was read; the node only depends on its data input from here on.
+            return Ok(Outcome::Becomes(Op::Identity, vec![node.inputs[0]], shape));
         }
         Op::Shape { start, end } => {
             let rank = input.len();
@@ -538,17 +768,79 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
             };
             return Ok(Outcome::Constant(shape, Data::I64(picked)));
         }
-        Op::Unsqueeze { axes } => {
-            // All shape arithmetic needs: a scalar becomes a 1D value of one element.
-            let data = integers(node.inputs[0]);
-            let (Some(data), true, [0 | -1]) = (data, input.is_empty(), axes.as_slice()) else {
-                return Err(unsupported(
-                    node,
-                    format!("Unsqueeze of {input:?} on axes {axes:?} (only a scalar shape value)"),
-                ));
-            };
-            return Ok(list(data.clone()));
+        Op::Transpose { perm } => {
+            return Ok(viewing(
+                node,
+                input,
+                permuted(node, input, perm.as_deref())?,
+            ));
         }
+        Op::Slice { given: attributes } => {
+            let needed = |index, what| {
+                numbers(graph, node, index, what)?
+                    .ok_or_else(|| invalid(node, format!("no {what}")))
+            };
+            let (starts, ends, axes, steps) = match attributes {
+                Some(a) => (&a.starts[..], &a.ends[..], a.axes.as_deref(), None),
+                None => (
+                    needed(1, "starts")?,
+                    needed(2, "ends")?,
+                    numbers(graph, node, 3, "axes")?,
+                    numbers(graph, node, 4, "steps")?,
+                ),
+            };
+            return Ok(viewing(
+                node,
+                input,
+                sliced(node, input, starts, ends, axes, steps)?,
+            ));
+        }
+        Op::Split {
+            axis: a,
+            part: index,
+            parts,
+            sizes,
+            uneven,
+        } => {
+            let a = axis(node, *a, input.len())?;
+            let sizes = match numbers(graph, node, 1, "sizes")? {
+                Some(sizes) => Some(sizes),
+                None => sizes.as_deref(),
+            };
+            return Ok(viewing(
+                node,
+                input,
+                part(node, input, a, sizes, (*index, *parts), *uneven)?,
+            ));
+        }
+        Op::Expand => {
+            let target = numbers(graph, node, 1, "target shapes")?
+                .ok_or_else(|| invalid(node, "no target shape"))?;
+            let target = target
+                .iter()
+                .map(|d| usize::try_from(*d).ok().filter(|d| *d > 0))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| invalid(node, format!("cannot expand to {target:?}")))?;
+            let shape = broadcast(node, input, &target)?;
+            product(node, &shape)?;
+            let view = View::broadcast(input, &shape);
+            return Ok(viewing(node, input, (view, shape)));
+        }
+        Op::Squeeze { axes } => {
+            let axes = match axes {
+                Some(axes) => Some(&axes[..]),
+                None => numbers(graph, node, 1, "axes")?,
+            };
+            return Ok(reshaped(graph, node, squeezed(node, input, axes)?));
+        }
+        Op::Unsqueeze { axes } => {
+            let axes = match axes {
+                Some(axes) => &axes[..],
+                None => numbers(graph, node, 1, "axes")?.ok_or_else(|| invalid(node, "no axes"))?,
+            };
+            return Ok(reshaped(graph, node, unsqueezed(node, input, axes)?));
+        }
+        Op::View(_) => unreachable!("only this pass makes views"),
     };
     product(node, &shape)?;
     Ok(Outcome::Shape(shape))
@@ -557,7 +849,10 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
 /// Only graph inputs and the outputs of nodes get their buffers filled.
 fn reads_floats(graph: &Graph, node: &Node) -> Result<()> {
     // The session uploads a float constant for the kernels that read their operands as they are.
-    let takes_constants = matches!(node.op, Op::Binary { .. } | Op::Concat { .. });
+    let takes_constants = matches!(
+        node.op,
+        Op::Binary { .. } | Op::Concat { .. } | Op::View(_) | Op::Identity
+    );
     for id in &node.inputs {
         let value = &graph.values[*id];
         let what = match value.data {
@@ -595,37 +890,32 @@ fn check_outputs(graph: &Graph) -> Result<()> {
 
 pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<()> {
     set_inputs(graph, given)?;
-    let mut folded = Vec::new();
     let mut exponents = HashMap::new();
-    for index in 0..graph.nodes.len() {
-        float_exponent(graph, index, &mut exponents);
-        let outcome = node_outcome(graph, &graph.nodes[index])?;
-        // The target shape was read; the node only depends on its data input from here on.
-        if matches!(graph.nodes[index].op, Op::Reshape { .. }) {
-            graph.nodes[index].inputs.truncate(1);
-        }
-        let output = graph.nodes[index].outputs[0];
-        match outcome {
-            Outcome::Shape(shape) => {
-                reads_floats(graph, &graph.nodes[index])?;
-                graph.values[output].shape = Some(shape);
-            }
-            Outcome::Becomes(op, inputs, shape) => {
-                graph.nodes[index].op = op;
-                graph.nodes[index].inputs = inputs;
-                reads_floats(graph, &graph.nodes[index])?;
-                graph.values[output].shape = Some(shape);
-            }
+    let mut kept = Vec::with_capacity(graph.nodes.len());
+    for mut node in std::mem::take(&mut graph.nodes) {
+        float_exponent(graph, &mut node, &mut exponents);
+        let output = node.outputs[0];
+        let shape = match node_outcome(graph, &node)? {
             Outcome::Constant(shape, data) => {
                 graph.values[output].shape = Some(shape);
                 graph.values[output].data = Some(data);
-                folded.push(index);
+                continue;
             }
+            Outcome::Becomes(op, inputs, shape) => {
+                (node.op, node.inputs) = (op, inputs);
+                shape
+            }
+            Outcome::Shape(shape) => shape,
+        };
+        product(&node, &shape)?;
+        reads_floats(graph, &node)?;
+        if shape.contains(&0) {
+            return Err(unsupported(&node, "an output with no elements"));
         }
+        graph.values[output].shape = Some(shape);
+        kept.push(node);
     }
-    for index in folded.into_iter().rev() {
-        graph.nodes.remove(index);
-    }
+    graph.nodes = kept;
     check_outputs(graph)
 }
 
@@ -636,6 +926,7 @@ mod tests {
     use crate::onnx::graph::{Arithmetic, Unary, lower};
     use crate::onnx::proto::parse_model;
     use crate::onnx::testing::{Attr, ModelBuilder};
+    use crate::onnx::view::View;
 
     fn graph(b: &ModelBuilder, given: &[(&str, &[usize])]) -> crate::Result<Graph> {
         let mut graph = lower(&parse_model(&b.build())?)?;
@@ -855,7 +1146,7 @@ mod tests {
         let g = graph(&b, &[("x", &[1, 8, 1, 1])]).unwrap();
         assert_eq!(shape_of(&g, "y"), vec![1, 8]);
         assert_eq!(g.nodes.len(), 1);
-        assert!(matches!(g.nodes[0].op, Op::Reshape { .. }));
+        assert!(matches!(g.nodes[0].op, Op::Identity));
         assert_eq!(g.nodes[0].inputs.len(), 1);
     }
 
@@ -1186,7 +1477,7 @@ mod tests {
     }
 
     #[test]
-    fn unsqueeze_only_makes_a_list_of_a_scalar() {
+    fn unsqueeze_takes_any_rank() {
         let unsqueezed = |from_scalar: bool, axes: &[i64]| {
             let mut b = ModelBuilder::new(12);
             b.input("x", &[1, 4]).output("y", &[1, 4]);
@@ -1199,9 +1490,11 @@ mod tests {
         };
         assert!(unsqueezed(true, &[0]).is_ok());
         assert!(unsqueezed(true, &[-1]).is_ok());
-        unsupported_error(unsqueezed(true, &[0, 1]), "Unsqueeze_u");
-        unsupported_error(unsqueezed(true, &[1]), "Unsqueeze_u");
-        unsupported_error(unsqueezed(false, &[0]), "Unsqueeze_u");
+        assert_eq!(shape_of(&unsqueezed(true, &[0, 1]).unwrap(), "u"), [1, 1]);
+        assert_eq!(shape_of(&unsqueezed(false, &[0]).unwrap(), "u"), [1, 1]);
+        value_error(unsqueezed(true, &[1]), "Unsqueeze_u");
+        value_error(unsqueezed(true, &[0, 0]), "Unsqueeze_u");
+        value_error(unsqueezed(false, &[i64::MIN]), "Unsqueeze_u");
     }
 
     #[test]
@@ -1215,5 +1508,373 @@ mod tests {
         };
         unsupported_error(reshape(&[0, 4]), "Reshape_y");
         assert_eq!(shape_of(&reshape(&[4, -1]).unwrap(), "y"), vec![4, 2]);
+    }
+
+    /// The view a node on x of this shape resolves to, and its output's shape.
+    fn viewed(
+        x: &[i64],
+        op: &str,
+        extra: &[(&str, &[i64])],
+        attrs: &[Attr],
+    ) -> crate::Result<(View, Vec<usize>)> {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", x).output("y", &[-1]);
+        let mut inputs = vec!["x"];
+        for (name, data) in extra {
+            b.ints(name, &[data.len() as i64], data);
+            inputs.push(name);
+        }
+        b.node(op, &inputs, &["y"], attrs);
+        let g = graph(&b, &[])?;
+        let shape = shape_of(&g, "y");
+        match &g.nodes[0].op {
+            Op::View(view) => Ok((view.clone(), shape)),
+            Op::Identity => Ok((View::of(&shape), shape)),
+            _ => panic!("{op} was not resolved"),
+        }
+    }
+
+    fn view(offset: i64, strides: &[i64]) -> View {
+        View {
+            offset,
+            strides: strides.to_vec(),
+        }
+    }
+
+    fn slice_error(extra: &[(&str, &[i64])]) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[5]).output("y", &[-1]);
+        let mut inputs = vec!["x"];
+        for (name, data) in extra {
+            b.ints(name, &[data.len() as i64], data);
+            inputs.push(name);
+        }
+        b.node("Slice", &inputs, &["y"], &[]);
+        graph(&b, &[])
+    }
+
+    #[test]
+    fn slices() {
+        // YOLOX: every second row from the second, to an end past the last.
+        let (v, shape) = viewed(
+            &[1, 3, 4, 6],
+            "Slice",
+            &[("s", &[1]), ("e", &[i64::MAX]), ("a", &[2]), ("p", &[2])],
+            &[],
+        )
+        .unwrap();
+        assert_eq!((v, shape), (view(6, &[72, 24, 12, 1]), vec![1, 3, 2, 6]));
+        // Backwards from the last to the first.
+        let (v, shape) = viewed(
+            &[5],
+            "Slice",
+            &[("s", &[-1]), ("e", &[i64::MIN]), ("a", &[0]), ("p", &[-2])],
+            &[],
+        )
+        .unwrap();
+        assert_eq!((v, shape), (view(4, &[-2]), vec![3]));
+        unsupported_error(slice_error(&[("s", &[3]), ("e", &[3])]), "Slice_y");
+        value_error(
+            slice_error(&[("s", &[0]), ("e", &[1]), ("a", &[0]), ("p", &[0])]),
+            "Slice_y",
+        );
+        value_error(
+            slice_error(&[("s", &[0, 0]), ("e", &[1, 1]), ("a", &[0, 0])]),
+            "Slice_y",
+        );
+        value_error(slice_error(&[("s", &[0, 0]), ("e", &[1])]), "Slice_y");
+        for axis in [1, -2, i64::MIN, i64::MAX] {
+            value_error(
+                slice_error(&[("s", &[0]), ("e", &[1]), ("a", &[axis])]),
+                "Slice_y",
+            );
+        }
+    }
+
+    #[test]
+    fn slices_with_extreme_numbers() {
+        let sliced = |start: i64, end: i64, step: i64| {
+            viewed(
+                &[5],
+                "Slice",
+                &[("s", &[start]), ("e", &[end]), ("a", &[0]), ("p", &[step])],
+                &[],
+            )
+        };
+        let (min, max) = (i64::MIN, i64::MAX);
+        assert_eq!(sliced(min, max, 1).unwrap(), (view(0, &[1]), vec![5]));
+        assert_eq!(sliced(max, min, -1).unwrap(), (view(4, &[-1]), vec![5]));
+        // One element: the step is not used.
+        assert_eq!(sliced(0, max, max).unwrap(), (view(0, &[0]), vec![1]));
+        assert_eq!(sliced(max, min, min).unwrap(), (view(4, &[0]), vec![1]));
+        for (start, end, step) in [(max, max, 1), (min, max, -1), (min, max, min)] {
+            let Err(Error::Unsupported(message)) = sliced(start, end, step) else {
+                panic!("{start} {end} {step}")
+            };
+            assert!(message.contains("Slice_y"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_slice_before_opset_10_takes_attributes() {
+        let sliced = |attrs: &[Attr]| {
+            let mut b = ModelBuilder::new(9);
+            b.input("x", &[5]).output("y", &[-1]);
+            b.node("Slice", &["x"], &["y"], attrs);
+            graph(&b, &[])
+        };
+        let g = sliced(&[Attr::Ints("starts", &[1]), Attr::Ints("ends", &[-1])]).unwrap();
+        assert_eq!(shape_of(&g, "y"), [3]);
+        assert!(matches!(&g.nodes[0].op, Op::View(v) if *v == view(1, &[1])));
+        value_error(sliced(&[Attr::Ints("starts", &[1])]), "Slice_y");
+        value_error(sliced(&[Attr::Ints("ends", &[1])]), "Slice_y");
+    }
+
+    #[test]
+    fn transposes() {
+        let transposed = |attrs: &[Attr]| viewed(&[2, 3, 4], "Transpose", &[], attrs);
+        assert_eq!(
+            transposed(&[]).unwrap(),
+            (view(0, &[1, 4, 12]), vec![4, 3, 2])
+        );
+        assert_eq!(
+            transposed(&[Attr::Ints("perm", &[0, 2, 1])]).unwrap(),
+            (view(0, &[12, 1, 4]), vec![2, 4, 3])
+        );
+        for perm in [&[0, 0, 1][..], &[0, 1], &[0, 1, 3], &[0, 1, -1]] {
+            let Err(Error::Value(message)) = transposed(&[Attr::Ints("perm", perm)]) else {
+                panic!("{perm:?}")
+            };
+            assert!(message.contains("Transpose_y"), "{message}");
+        }
+    }
+
+    /// A Split of x, of 7 values, into these outputs.
+    fn split(
+        opset: i64,
+        sizes: Option<&[i64]>,
+        outputs: &[&str],
+        attrs: &[Attr],
+    ) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(opset);
+        b.input("x", &[7]).output("a", &[-1]);
+        let mut inputs = vec!["x"];
+        if let Some(sizes) = sizes {
+            b.ints("s", &[sizes.len() as i64], sizes);
+            inputs.push("s");
+        }
+        b.node("Split", &inputs, outputs, attrs);
+        graph(&b, &[])
+    }
+
+    #[test]
+    fn splits() {
+        let parts = |g: &Graph| -> Vec<(usize, i64)> {
+            g.nodes
+                .iter()
+                .map(|n| {
+                    let size = g.shape(n.outputs[0])[0];
+                    match &n.op {
+                        Op::View(v) => (size, v.offset),
+                        _ => panic!("not a view"),
+                    }
+                })
+                .collect()
+        };
+        let abc = ["a", "b", "c"];
+        let g = split(11, None, &abc, &[Attr::Ints("split", &[2, 4, 1])]).unwrap();
+        assert_eq!(parts(&g), [(2, 0), (4, 2), (1, 6)]);
+        let g = split(13, Some(&[3, 4]), &["a", "b"], &[]).unwrap();
+        assert_eq!(parts(&g), [(3, 0), (4, 3)]);
+        let four = ["a", "b", "c", "d"];
+        let g = split(18, None, &four, &[Attr::Int("num_outputs", 4)]).unwrap();
+        assert_eq!(parts(&g), [(2, 0), (2, 2), (2, 4), (1, 6)]);
+        // An omitted output leaves the numbers of the others as they are.
+        let g = split(13, Some(&[3, 4]), &["", "a"], &[]).unwrap();
+        assert_eq!(parts(&g), [(4, 3)]);
+        value_error(split(13, None, &abc, &[]), "Split_a");
+        value_error(split(13, Some(&[3, 3]), &["a", "b"], &[]), "Split_a");
+        value_error(split(13, Some(&[8, -1]), &["a", "b"], &[]), "Split_a");
+        value_error(split(13, Some(&[7]), &["a", "b"], &[]), "Split_a");
+        value_error(
+            split(13, Some(&[i64::MAX, i64::MAX, 9]), &abc, &[]),
+            "Split_a",
+        );
+        value_error(
+            split(18, None, &abc, &[Attr::Int("num_outputs", 2)]),
+            "Split_a",
+        );
+        value_error(split(13, None, &["a"], &[Attr::Int("axis", 1)]), "Split_a");
+        value_error(split(13, None, &[], &[]), "Split");
+        value_error(split(13, None, &["", ""], &[]), "Split_");
+        unsupported_error(split(13, Some(&[0, 7]), &["a", "b"], &[]), "Split_a");
+        // 7 in 8 parts of 1 leaves the last with nothing.
+        let eight = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        unsupported_error(split(18, None, &eight, &[]), "Split_a");
+    }
+
+    #[test]
+    fn expands() {
+        let expanded = |target: &[i64]| viewed(&[3, 1], "Expand", &[("t", target)], &[]);
+        assert_eq!(
+            expanded(&[2, 1, 6]).unwrap(),
+            (view(0, &[0, 1, 0]), vec![2, 3, 6])
+        );
+        assert_eq!(expanded(&[3]).unwrap(), (view(0, &[1, 0]), vec![3, 3]));
+        for target in [
+            &[2, 2][..],
+            &[0, 3, 1],
+            &[-1, 3, 1],
+            &[1 << 62, 3, 4],
+            &[i64::MAX, 3, i64::MAX],
+        ] {
+            let Err(Error::Value(message)) = expanded(target) else {
+                panic!("{target:?}")
+            };
+            assert!(message.contains("Expand_y"), "{message}");
+        }
+    }
+
+    #[test]
+    fn squeezes_and_unsqueezes() {
+        let squeezed = |x: &[i64], axes: Option<&[i64]>| {
+            let extra: Vec<(&str, &[i64])> = axes.map(|a| ("a", a)).into_iter().collect();
+            viewed(x, "Squeeze", &extra, &[]).map(|(_, shape)| shape)
+        };
+        assert_eq!(squeezed(&[1, 3, 1, 4], None).unwrap(), [3, 4]);
+        assert_eq!(squeezed(&[1, 3, 1, 4], Some(&[-2])).unwrap(), [1, 3, 4]);
+        for axes in [&[1][..], &[4], &[0, -4], &[i64::MIN]] {
+            let Err(Error::Value(message)) = squeezed(&[1, 3, 1, 4], Some(axes)) else {
+                panic!("{axes:?}")
+            };
+            assert!(message.contains("Squeeze_y"), "{message}");
+        }
+        let unsqueezed = |axes: &[i64]| {
+            viewed(&[3, 4, 5], "Unsqueeze", &[("a", axes)], &[]).map(|(_, shape)| shape)
+        };
+        assert_eq!(unsqueezed(&[2, 4, 5]).unwrap(), [3, 4, 1, 5, 1, 1]);
+        assert_eq!(unsqueezed(&[-1, 0]).unwrap(), [1, 3, 4, 5, 1]);
+        for axes in [&[0, 0][..], &[0, -5], &[4], &[i64::MAX]] {
+            let Err(Error::Value(message)) = unsqueezed(axes) else {
+                panic!("{axes:?}")
+            };
+            assert!(message.contains("Unsqueeze_y"), "{message}");
+        }
+    }
+
+    #[test]
+    fn whole_views_are_identities() {
+        let identity = |x: &[i64], op: &str, extra: &[(&str, &[i64])], attrs: &[Attr]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", x).output("y", &[-1]);
+            let mut inputs = vec!["x"];
+            for (name, data) in extra {
+                b.ints(name, &[data.len() as i64], data);
+                inputs.push(name);
+            }
+            b.node(op, &inputs, &["y"], attrs);
+            let g = graph(&b, &[]).unwrap();
+            assert!(matches!(g.nodes[0].op, Op::Identity), "{op}");
+            assert_eq!(g.nodes[0].inputs.len(), 1);
+        };
+        identity(
+            &[2, 3],
+            "Slice",
+            &[("s", &[0, 0]), ("e", &[2, i64::MAX])],
+            &[],
+        );
+        identity(
+            &[2, 1, 3],
+            "Transpose",
+            &[],
+            &[Attr::Ints("perm", &[1, 0, 2])],
+        );
+        identity(&[2, 3], "Expand", &[("t", &[2, 3])], &[]);
+    }
+
+    #[test]
+    fn missing_inputs_of_the_view_operators_are_errors() {
+        for (op, inputs) in [
+            ("Transpose", &[][..]),
+            ("Transpose", &[""]),
+            ("Slice", &["x"]),
+            ("Slice", &["x", "i"]),
+            ("Slice", &["x", "", "i"]),
+            ("Slice", &["x", "i", ""]),
+            ("Slice", &["", "i", "i"]),
+            ("Split", &[]),
+            ("Split", &[""]),
+            ("Expand", &["x"]),
+            ("Expand", &["x", ""]),
+            ("Expand", &["", "i"]),
+            ("Squeeze", &[]),
+            ("Squeeze", &[""]),
+            ("Unsqueeze", &["x"]),
+            ("Unsqueeze", &["x", ""]),
+            ("Unsqueeze", &["", "i"]),
+        ] {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 4])
+                .output("y", &[-1])
+                .ints("i", &[1], &[1]);
+            b.node(op, inputs, &["y"], &[]);
+            value_error(graph(&b, &[]), &format!("{op}_y"));
+        }
+    }
+
+    #[test]
+    fn numbers_that_are_not_constants_are_unsupported() {
+        for (op, inputs) in [
+            ("Slice", &["x", "z", "z"][..]),
+            ("Expand", &["x", "z"]),
+            ("Squeeze", &["x", "z"]),
+            ("Unsqueeze", &["x", "z"]),
+            ("Split", &["x", "z"]),
+        ] {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 4]).input("z", &[1]).output("y", &[-1]);
+            b.node(op, inputs, &["y"], &[]);
+            unsupported_error(graph(&b, &[]), &format!("{op}_y"));
+        }
+    }
+
+    #[test]
+    fn views_of_constants() {
+        let build = |op: &str, integers: bool| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1]).output("y", &[-1]);
+            if integers {
+                b.ints("c", &[1, 3], &[1, 2, 3]);
+            } else {
+                b.floats("c", &[1, 3], &[1.0, 2.0, 3.0]);
+            }
+            b.node(op, &["c"], &["y"], &[]);
+            graph(&b, &[])
+        };
+        // Floats are uploaded and read; integers stay on the CPU where that only takes a shape.
+        for op in ["Transpose", "Squeeze", "Identity"] {
+            assert_eq!(build(op, false).unwrap().nodes.len(), 1, "{op}");
+        }
+        for op in ["Transpose", "Identity"] {
+            unsupported_error(build(op, true), "the integer constant");
+        }
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 2]).output("y", &[1, 2]);
+        b.ints("c", &[1, 3], &[1, 2, 3]);
+        b.node("Squeeze", &["c"], &["s"], &[]);
+        b.node("Relu", &["x"], &["y"], &[]);
+        let g = graph(&b, &[]).unwrap();
+        assert_eq!(g.nodes.len(), 1);
+        assert_eq!(shape_of(&g, "s"), [3]);
+    }
+
+    #[test]
+    fn a_node_cannot_give_no_elements() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2, 1])
+            .output("y", &[2, 0])
+            .floats("none", &[0], &[]);
+        b.node("Add", &["x", "none"], &["y"], &[]);
+        unsupported_error(graph(&b, &[]), "Add_y");
     }
 }
