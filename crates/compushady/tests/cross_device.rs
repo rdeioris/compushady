@@ -109,3 +109,227 @@ fn not_a_ray_tracing_input() {
         }
     }
 }
+
+/// `rounds` of A on `a` then B on `b`, each queue waiting for the other's last fence.
+fn ping_pong(a: &Device, b: &Device, x: &Buffer, y: &Buffer, rounds: u32) -> Fence {
+    let (ca, cb) = (compute(a, A, x), compute(b, B, y));
+    let (qa, qb) = (a.queue(QueueKind::Main), b.queue(QueueKind::Main));
+    let mut last: Option<Fence> = None;
+    for _ in 0..rounds {
+        if let Some(f) = &last {
+            qa.wait(f).unwrap();
+        }
+        qb.wait(&ca.dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap()).unwrap();
+        last = Some(cb.dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap());
+    }
+    last.unwrap()
+}
+
+fn expected(rounds: u32) -> Vec<u32> {
+    (0..WORDS).map(|i| (0..rounds).fold(0, |v, _| after(v, i))).collect()
+}
+
+#[test]
+fn a_thousand_round_trips() {
+    for (a, b) in pairs() {
+        let (x, y) = shared(&a, &b, WORDS);
+        // Under validation the sheer count only costs time.
+        let rounds = if std::env::var("COMPUSHADY_TEST_DEBUG").is_ok_and(|v| v == "1") { 100 } else { 1000 };
+        ping_pong(&a, &b, &x, &y, rounds).wait().unwrap();
+        assert!(words(&x) == expected(rounds));
+        clean(&a);
+        clean(&b);
+    }
+}
+
+#[test]
+fn blocking_calls_lists_and_recorded_lists_wait() {
+    for (a, b) in pairs() {
+        let (x, y) = shared(&a, &b, WORDS);
+        let (ca, cb) = (compute(&a, A, &x), compute(&b, B, &y));
+        let q = b.queue(QueueKind::Main);
+        let mut list = b.create_reusable_command_list().unwrap();
+        list.dispatch(&cb, WORDS / 64, 1, 1, &[]).unwrap();
+        let recorded = list.finish().unwrap();
+        for round in 0..3 {
+            let f = ca.dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
+            q.wait(&f).unwrap();
+            match round {
+                0 => cb.dispatch(WORDS / 64, 1, 1, &[]).unwrap(),
+                1 => {
+                    let mut list = b.create_command_list().unwrap();
+                    list.dispatch(&cb, WORDS / 64, 1, 1, &[]).unwrap();
+                    b.submit(list).unwrap().wait().unwrap();
+                }
+                _ => b.submit_recorded(&recorded).unwrap().wait().unwrap(),
+            }
+            assert!(words(&y) == expected(round + 1), "round {round}");
+            // A finished fence of another device adds nothing and is accepted.
+            q.wait(&f).unwrap();
+        }
+        clean(&a);
+        clean(&b);
+    }
+}
+
+/// A shared fence at 0, signaled on a panic: the unwinding waits for the GPUs' work.
+struct Gate(SharedTimeline);
+
+impl Gate {
+    fn new(device: &Device) -> Self {
+        Self(device.create_shared_fence(0).unwrap())
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.signal(1);
+        }
+    }
+}
+
+/// The source queue itself waits for a CPU signal: a SYNC_FD cannot be exported, so this takes
+/// the relay; the caller and the destructors must not block meanwhile.
+#[test]
+fn a_source_that_waits_for_the_cpu() {
+    for (a, b) in pairs().into_iter().filter(|(a, _)| a.capabilities().shared_fences) {
+        for kind in [QueueKind::Main, QueueKind::Compute] {
+            let (x, y) = shared(&a, &b, WORDS);
+            let (ca, cb) = (compute(&a, A, &x), compute(&b, B, &y));
+            let gate = Gate::new(&a);
+            a.queue(kind).wait_shared(&gate.0, 1).unwrap();
+            // With `Compute`, the main queue's work waits through the compute queue's.
+            let mut list = a.create_command_list_for(kind).unwrap();
+            list.dispatch(&ca, WORDS / 64, 1, 1, &[]).unwrap();
+            let first = a.queue(kind).submit(list).unwrap();
+            a.queue(QueueKind::Main).wait(&first).unwrap();
+            let f = ca.dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
+            b.queue(QueueKind::Main).wait(&f).unwrap();
+            let done = cb.dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
+            drop(own(&b, HeapType::Default, 64)); // a destructor waits only for earlier work
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!f.is_done() && !done.is_done());
+            gate.0.signal(1).unwrap();
+            done.wait().unwrap();
+            let want: Vec<u32> = (0..WORDS).map(|i| after(i, i)).collect(); // A gives i, then A and B
+            assert!(words(&y) == want, "{kind:?}");
+            clean(&a);
+            clean(&b);
+        }
+    }
+}
+
+#[test]
+fn dropped_while_in_use() {
+    for (a, b) in pairs() {
+        let (x, y) = shared(&a, &b, WORDS);
+        // The buffers' last handles, the fences and the pipelines go while the GPUs work.
+        ping_pong(&a, &b, &x, &y, 50);
+        drop((x, y));
+        clean(&a);
+        clean(&b);
+        for first in [0, 1] {
+            let (x, y) = shared(&a, &b, WORDS);
+            let _ = ping_pong(&a, &b, &x, &y, 50);
+            let map = if first == 0 { y.map().unwrap() } else { x.map().unwrap() };
+            drop((x, y));
+            drop(map);
+        }
+        // Whole devices: opened here, so that these are the last handles.
+        let mut fresh = discover();
+        let find = |list: &mut Vec<Device>, name: &str| list.iter().position(|d| d.info().name == name).map(|i| list.swap_remove(i));
+        for source_first in [true, false] {
+            if fresh.len() < 2 {
+                fresh = discover();
+                fresh.extend(discover());
+            }
+            let (Some(a), Some(b)) = (find(&mut fresh, &a.info().name), find(&mut fresh, &b.info().name)) else { panic!("the devices are gone") };
+            let (x, y) = shared(&a, &b, WORDS);
+            let last = ping_pong(&a, &b, &x, &y, 50);
+            if source_first {
+                drop((x, a));
+                last.wait().unwrap();
+                assert!(words(&y) == expected(50));
+            } else {
+                drop((last, y, b));
+                a.wait_idle().unwrap();
+            }
+            fresh.clear();
+        }
+    }
+}
+
+/// Threads that wait in opposite directions: no deadlock (10 s), right results.
+#[test]
+fn opposite_directions_at_once() {
+    for (a, b) in pairs().into_iter().take(1) {
+        let (done, finished) = std::sync::mpsc::channel();
+        let mut threads = Vec::new();
+        for (a, b) in [(a.clone(), b.clone()), (b, a)] {
+            let done = done.clone();
+            threads.push(std::thread::spawn(move || {
+                let (x, y) = shared(&a, &b, WORDS);
+                ping_pong(&a, &b, &x, &y, 200).wait().unwrap();
+                done.send(words(&y) == expected(200)).unwrap();
+            }));
+        }
+        for _ in 0..2 {
+            assert!(finished.recv_timeout(std::time::Duration::from_secs(10)).expect("deadlock or a panic"));
+        }
+        // They drop the devices: the process must not exit meanwhile.
+        threads.into_iter().for_each(|t| t.join().unwrap());
+    }
+}
+
+/// Fences waited for out of order: the relay has a fence that needs the CPU, then gets an
+/// earlier one that does not, and whose waiter must run before the CPU signals.
+#[test]
+fn an_earlier_fence_after_a_later_one() {
+    let _busy = busy_gpu();
+    for (a, b) in pairs().into_iter().filter(|(a, _)| a.capabilities().shared_fences) {
+        // Another device on `b`'s GPU: on one device a queue may wait for both.
+        let c = discover().into_iter().find(|d| d.info().name == b.info().name).unwrap();
+        let Some((long, _data)) = long_compute(&a, LONG_50_MS) else { return };
+        let gate = Gate::new(&a);
+        let early = long.dispatch_submit(64, 1, 1, &[]).unwrap();
+        a.queue(QueueKind::Main).wait_shared(&gate.0, 1).unwrap();
+        let late = long.dispatch_submit(1, 1, 1, &[]).unwrap();
+        c.queue(QueueKind::Main).wait(&late).unwrap();
+        b.queue(QueueKind::Main).wait(&early).unwrap();
+        let (y, z) = (own(&b, HeapType::Default, WORDS as u64 * 4), own(&c, HeapType::Default, WORDS as u64 * 4));
+        let first = compute(&b, B, &y).dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
+        let second = compute(&c, B, &z).dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
+        let start = std::time::Instant::now();
+        while !first.is_done() && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (first_done, others) = (first.is_done(), late.is_done() || second.is_done());
+        gate.0.signal(1).unwrap(); // before the assertions: their unwinding waits for the GPUs
+        second.wait().unwrap();
+        assert!(first_done, "the earlier fence waited for the later one");
+        assert!(!others);
+        clean(&a);
+        clean(&b);
+        clean(&c);
+    }
+}
+
+/// Another copy of the crate has the source's queue wait for the CPU, which this one cannot see.
+#[test]
+fn a_source_queue_shared_with_another_copy() {
+    for (a, b) in pairs().into_iter().filter(|(a, _)| a.capabilities().shared_fences) {
+        let other = unsafe { Device::adopt_native(&a.export_native().unwrap()) }.unwrap();
+        let (x, y) = shared(&a, &b, WORDS);
+        let gate = Gate::new(&other);
+        other.queue(QueueKind::Main).wait_shared(&gate.0, 1).unwrap();
+        let f = compute(&a, A, &x).dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
+        b.queue(QueueKind::Main).wait(&f).unwrap();
+        let done = compute(&b, B, &y).dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
+        gate.0.signal(1).unwrap();
+        done.wait().unwrap();
+        assert!(words(&y) == expected(1));
+        clean(&a);
+        clean(&b);
+    }
+}

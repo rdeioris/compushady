@@ -176,18 +176,24 @@ impl Queue {
         GpuFuture::from_result(self.submit_recorded(list))
     }
 
-    /// Make later list submissions on this queue wait on the GPU for `fence`, which may come
-    /// from another queue of the same device. Never needed for what the core tracks (resources
-    /// used by command lists); it orders work it cannot see, such as data written through a
-    /// mapped buffer that another queue's lists read. A fence of this queue, or of work
-    /// already done, needs nothing. `Error::Value` for a fence of another device.
+    /// Make later work on this queue wait on the GPU for `fence`; the CPU does not wait.
+    ///
+    /// A fence of another queue of the same device: later list submissions wait. Never needed
+    /// for what the core tracks (resources used by command lists); it orders work it cannot
+    /// see, such as data written through a mapped buffer that another queue's lists read. A
+    /// fence of this queue, or of work already done, needs nothing.
+    ///
+    /// A fence of another device (Vulkan, both sides; `Error::Unsupported` elsewhere): later
+    /// lists and blocking calls wait. Always needed before using what the other device wrote to
+    /// a [`Device::create_cross_device_buffer`]. If that device is lost the queue goes on, with
+    /// whatever is in the memory, and the loss is reported by the fence and its device.
     pub fn wait(&self, fence: &Fence) -> Result<()> {
-        if !fence.of(&self.device) {
-            return Err(Error::Value("Queue::wait on a fence of another device".into()));
-        }
         self.device.alive()?;
-        let Some((on, value)) = fence.point() else { return Ok(()) };
         let queue = self.device.queue_index(self.kind);
+        if !fence.of(&self.device) {
+            return self.device.observe(self.device.inner.queue_wait_foreign(queue, fence.work()));
+        }
+        let Some((on, value)) = fence.point() else { return Ok(()) };
         if on != queue {
             self.device.state.lock().unwrap_or_else(|e| e.into_inner()).store_wait(queue, on, value);
         }

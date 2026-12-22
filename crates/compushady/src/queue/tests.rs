@@ -710,11 +710,16 @@ fn queue_wait_is_stored() {
     let (h, k) = (buffer(&device), buffer(&device));
     submit_copy(&device, QueueKind::Compute, &h, &k);
     assert_eq!(last_waits(&log), []);
-    // A fence of another device.
+    // A fence of another device goes to the backend, which decides (also when it is done).
     let (other, _) = fake_queues(2);
     let (x, y) = (buffer(&other), buffer(&other));
     let foreign = submit_copy(&other, QueueKind::Main, &x, &y);
-    assert!(matches!(device.queue(QueueKind::Compute).wait(&foreign), Err(Error::Value(_))));
+    device.queue(QueueKind::Compute).wait(&foreign).unwrap();
+    assert_eq!(log.lock().unwrap().foreign_waits, [(1, 0, 1)]);
+    submit_copy(&device, QueueKind::Compute, &h, &k);
+    assert_eq!(last_waits(&log), [], "not a wait of this device's own queues");
+    log.lock().unwrap().no_foreign = true;
+    assert!(matches!(device.queue(QueueKind::Compute).wait(&foreign), Err(Error::Unsupported(_))));
 }
 
 #[test]

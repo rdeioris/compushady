@@ -470,6 +470,12 @@ pub trait DeviceImpl: Send + Sync {
         let _ = (q, fence, value);
         Err(crate::Error::Unsupported(format!("shared fences on the {} backend", self.backend().name())))
     }
+    /// Make the later work of queue `q` wait on the GPU for `fence`, of another device and maybe
+    /// another backend. Never blocks; a lost source device releases the queue.
+    fn queue_wait_foreign(&self, q: QueueIndex, fence: &dyn FenceImpl) -> Result<()> {
+        let _ = (q, fence);
+        Err(crate::Error::Unsupported(format!("waiting for another device's fence on the {} backend", self.backend().name())))
+    }
     /// A command list recording work to submit as one unit (`desc.reusable`: from
     /// `Device::create_reusable_command_list`, so `CommandListImpl::finish` may follow).
     fn create_command_list(&self, desc: &CommandListImplDesc) -> Result<Box<dyn CommandListImpl>>;
@@ -1598,6 +1604,10 @@ pub trait FenceImpl: Send + Sync {
     fn point(&self) -> Option<(QueueIndex, u64)> {
         None
     }
+    /// The backend's own type, for its `DeviceImpl::queue_wait_foreign`.
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
 }
 
 /// One tile of a sparse resource and the heap memory (heap, byte offset) to back it, or `None`
@@ -1672,6 +1682,9 @@ impl FenceImpl for SignaledFence {
     }
     fn wait(&self) -> Result<()> {
         Ok(())
+    }
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
     }
 }
 

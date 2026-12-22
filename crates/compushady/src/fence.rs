@@ -70,6 +70,11 @@ impl Fence {
         self.inner.point()
     }
 
+    /// The backend's fence.
+    pub(crate) fn work(&self) -> &dyn FenceImpl {
+        self.inner.as_ref()
+    }
+
     /// Has the work completed? Never blocks.
     pub fn is_done(&self) -> bool {
         self.inner.is_done()

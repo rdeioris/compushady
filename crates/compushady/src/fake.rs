@@ -131,6 +131,10 @@ pub(crate) struct Log {
     pub(crate) fail_host: bool,
     /// Cross-device buffers alive.
     pub(crate) host_buffers: usize,
+    /// Each `queue_wait_foreign`: the waiting queue, then the fence's queue and value.
+    pub(crate) foreign_waits: Vec<(QueueIndex, QueueIndex, u64)>,
+    /// `queue_wait_foreign` is unsupported.
+    pub(crate) no_foreign: bool,
 }
 
 /// A fence a test completes by hand.
@@ -226,6 +230,9 @@ impl FenceImpl for FakeFence {
     }
     fn point(&self) -> Option<(QueueIndex, u64)> {
         Some((self.queue, self.value))
+    }
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
     }
 }
 
@@ -619,6 +626,15 @@ impl FakeDevice {
 }
 
 impl DeviceImpl for FakeDevice {
+    fn queue_wait_foreign(&self, q: QueueIndex, fence: &dyn FenceImpl) -> Result<()> {
+        let mut log = self.log.lock().unwrap();
+        if log.no_foreign {
+            return Err(Error::Unsupported("foreign fences".into()));
+        }
+        let f = fence.as_any().and_then(|f| f.downcast_ref::<FakeFence>()).unwrap();
+        log.foreign_waits.push((q, f.queue, f.value));
+        Ok(())
+    }
     fn hold_queue(&self, q: QueueIndex) -> Option<Box<dyn crate::backend::QueueHold + '_>> {
         struct Held(Arc<Mutex<Log>>);
         impl Drop for Held {

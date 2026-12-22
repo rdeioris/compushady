@@ -6,6 +6,7 @@
 mod clusters;
 mod command_list;
 mod compute;
+mod cross;
 mod format;
 mod heap;
 mod raytracing;
@@ -324,6 +325,8 @@ struct Inflight {
     /// fence's semaphore, the value it waits for). Work from that batch on may wait for a CPU
     /// signal that comes only after a destructor returns: `wait_idle_all` stops before it.
     external: Vec<(u64, vk::Semaphore, u64)>,
+    /// Semaphores of waits across devices, destroyed once their batch is done.
+    retired: Vec<cross::Retired>,
 }
 
 /// The command pool of one command list, with its command buffer and the one of the barriers
@@ -361,6 +364,11 @@ pub(crate) struct Queue {
     inflight: Mutex<Inflight>,
     /// Free acceleration structure scratch chunks, with the timeline value of their last list.
     scratch_pool: Mutex<crate::scratch::Pool<raytracing::ScratchChunk, u64>>,
+    /// The relay thread of other devices' waits for this queue's fences (`cross.rs`).
+    relay: Mutex<Option<cross::Relay>>,
+    /// A command buffer holding one full barrier, from `pool`, submitted any number of times
+    /// (`cross.rs`).
+    barrier: OnceLock<vk::CommandBuffer>,
 }
 
 thread_local! {
@@ -663,6 +671,11 @@ pub(crate) struct Logical {
     pub external_memory: bool,
     /// Shared fences: timeline semaphores with VK_KHR_external_semaphore_win32 or _fd.
     pub external_semaphore: bool,
+    /// What binary semaphores do as SYNC_FD (`cross.rs`).
+    #[cfg(unix)]
+    pub sync_fd: vk::ExternalSemaphoreFeatureFlags,
+    /// `export_native` was called: another copy may submit to the queues.
+    pub exported: std::sync::atomic::AtomicBool,
     /// minImportedHostPointerAlignment; 0 without VK_EXT_external_memory_host.
     pub host_import_alignment: u64,
     /// Inline ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query): buffers get
@@ -1998,7 +2011,7 @@ impl VulkanDevice {
                     let info = FamilyInfo::of(&families[f as usize]);
                     let stages = info.stages();
                     let queue_timestamps = timestamps && !info.transfer_only() && families[f as usize].timestamp_valid_bits > 0;
-                    Ok(Queue { queue, family: f, stages, timestamps: queue_timestamps, pool, cmd: Mutex::new(cmd), fence, timeline, inflight: Mutex::new(Inflight::default()), scratch_pool: Mutex::new(crate::scratch::Pool::new()) })
+                    Ok(Queue { queue, family: f, stages, timestamps: queue_timestamps, pool, cmd: Mutex::new(cmd), fence, timeline, inflight: Mutex::new(Inflight::default()), scratch_pool: Mutex::new(crate::scratch::Pool::new()), relay: Mutex::default(), barrier: OnceLock::new() })
                 })();
                 match made_queue {
                     Ok(q) => made.push(q),
@@ -2188,6 +2201,9 @@ impl VulkanDevice {
                 dmabuf_import: chosen.dmabuf_import,
                 external_memory: chosen.external_memory,
                 external_semaphore: chosen.external_semaphore,
+                #[cfg(unix)]
+                sync_fd: if chosen.external_semaphore { cross::sync_fd_features(i, self.physical) } else { Default::default() },
+                exported: Default::default(),
                 host_import_alignment: if chosen.external_memory_host {
                     let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
                     let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
@@ -3098,6 +3114,9 @@ impl super::FenceImpl for VulkanFence {
             _ => Ok(()),
         }
     }
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
 }
 
 pub(crate) unsafe fn full_barrier(d: &ash::Device, cmd: vk::CommandBuffer) {
@@ -3220,6 +3239,10 @@ impl Drop for Logical {
                 }
                 for (_, pool) in inflight.pools_dead {
                     self.device.destroy_command_pool(pool, None);
+                }
+                // No relay is left to signal one: each holds this `Logical`.
+                for r in inflight.retired {
+                    self.device.destroy_semaphore(r.semaphore, None);
                 }
             }
             for h in dead_buffers {
@@ -3397,6 +3420,7 @@ impl DeviceImpl for VulkanDevice {
     fn export_native(&self) -> Result<crate::NativeDevice> {
         use vk::Handle;
         let l = self.logical()?;
+        l.exported.store(true, std::sync::atomic::Ordering::Release);
         let [main, compute, copy] = self.plan.to_native();
         Ok(crate::NativeDevice {
             version: crate::NATIVE_VERSION,
@@ -3450,6 +3474,13 @@ impl DeviceImpl for VulkanDevice {
     }
     fn queue_signal_fence(&self, q: QueueIndex, fence: &dyn super::TimelineImpl, value: u64) -> Result<()> {
         self.logical()?.queue_signal_fence(q, fence, value)
+    }
+    fn queue_wait_foreign(&self, q: QueueIndex, fence: &dyn super::FenceImpl) -> Result<()> {
+        match fence.as_any() {
+            Some(f) if f.is::<super::SignaledFence>() => Ok(()),
+            Some(f) if f.is::<VulkanFence>() => self.logical()?.wait_foreign(q, f.downcast_ref().unwrap()),
+            _ => Err(Error::Unsupported("waiting on Vulkan for a fence of another backend".into())),
+        }
     }
     /// The queue's mutex, then the queue lock (the order of every queue call, D3), until the
     /// result drops: the body and tail submits inside it, on this queue and thread, take
@@ -4150,6 +4181,7 @@ mod queue_lock_tests {
         let calls = [".queue_submit(", "queue_bind_sparse(", ".queue_present(", ".queue_idle("];
         for (name, src) in [
             ("mod.rs", include_str!("mod.rs")),
+            ("cross.rs", include_str!("cross.rs")),
             ("resource.rs", include_str!("resource.rs")),
             ("swapchain.rs", include_str!("swapchain.rs")),
             ("video.rs", include_str!("video.rs")),
