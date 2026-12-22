@@ -128,6 +128,28 @@ fn write_range_moves_one() {
     }
 }
 
+/// `write_transforms` moves instances out of order (the last of a repeated index wins), keeps
+/// their ids, and an update refits from it. The transform is not symmetric (a turn about z, a
+/// scale and a shift), so a transposed one would miss; instance 2 stays.
+#[test]
+fn cpu_write_transforms_moves_instances() {
+    for device in tlas_devices() {
+        let backend = device.backend();
+        let blas = box_blas(&device);
+        let s = Three::new(&device, &blas);
+        // Local x to -y and y to x, the box 2 long along the ray: hit at 7 - 1.
+        let turned = [[0.0, 2.0, 0.0, 7.0], [-1.0, 0.0, 0.0, 3.0], [0.0, 0.0, 1.0, 0.0]];
+        let shift = |x: f32| [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        s.instances.write_transforms(&[(1, turned), (0, shift(20.0)), (0, shift(9.0))]).unwrap();
+        assert!(matches!(s.instances.write_transforms(&[(0, shift(1.0)), (3, shift(1.0))]), Err(Error::Value(_))), "{backend:?}: past the instances");
+        let mut list = device.create_command_list().unwrap();
+        s.update_and_trace(&mut list);
+        device.submit(list).unwrap().wait().unwrap();
+        assert_hits(backend, &hits(&device, &s.out), &[(8.5, 10), (6.0, 11), (3.5, 12)], "moved");
+        clean(&device);
+    }
+}
+
 /// The 12 floats of the box moved to (`x`, `y`, 0), row-major.
 fn moved(x: f32, y: f32) -> [f32; 12] {
     [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, 0.0]

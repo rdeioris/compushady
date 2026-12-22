@@ -720,6 +720,13 @@ impl TlasInstancesImpl for D3d12TlasInstances {
         }
         Ok(())
     }
+    fn write_transforms(&self, items: &[(u32, [[f32; 4]; 3])]) -> Result<()> {
+        for &(i, transform) in items {
+            // `Transform` is the first 48 bytes of each descriptor, row-major.
+            unsafe { std::ptr::write_unaligned(self.mapped.add(i as usize) as *mut [[f32; 4]; 3], transform) };
+        }
+        Ok(())
+    }
 }
 
 impl Drop for D3d12TlasInstances {

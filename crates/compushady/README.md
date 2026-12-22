@@ -587,6 +587,10 @@ for n in 0u64.. {
   others, with `write`'s checks; `first` must be at most the count written so far, and the count
   grows to `first + len` if that is more. It writes only the range's native descriptors: moving 2
   of 80 instances takes 0.001–0.0015 ms against `write`'s 0.003–0.010 ms on the machines below.
+* `write_transforms(&[(index, transform)])` moves instances already written, in any order, and
+  keeps the rest of each: a copy of the transform per instance, where `write_range` stores whole
+  instances (and their BLAS references). An index past the count written is `Error::Value`, with
+  nothing written. Rust only.
 * On D3D12 and Vulkan the GPU reads the instances when it runs the build. The build is tracked
   like any other operation: it reads the instances' buffer and the BLASes the instances reference
   when it is recorded (and those the list built before it), and writes the TLAS. A BLAS the
@@ -668,10 +672,10 @@ transforms from the buffer `src` at `offset` into instances `first..first + coun
   commands recorded after it, and later submissions, see the new ones. A list may hold any number
   of transform writes and builds of the same instances, and every build sees the writes recorded
   before it, in native execution and in log replays alike.
-* **Persistence:** the transforms stay until a later GPU write or a CPU `write`/`write_range`
+* **Persistence:** the transforms stay until a later GPU write or a CPU `write`/`write_range`/`write_transforms`
   (the last write in time wins). Writes to entries at or past the written count are allowed and
   do nothing (those entries are inactive).
-* **The CPU waits:** `write` and `write_range` are `Error::Value` while a submission holding a
+* **The CPU waits:** `write`, `write_range` and `write_transforms` are `Error::Value` while a submission holding a
   transform write to the instances is in flight, as for builds.
 * **Hazards:** `src` is tracked as read by a copy, so the dispatch that writes it gets the usual
   barrier. On D3D12 and Vulkan the instances' buffer is tracked too: the command writes it and

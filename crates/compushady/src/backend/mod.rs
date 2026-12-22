@@ -1089,6 +1089,10 @@ pub trait TlasInstancesImpl: Any + Send + Sync {
     /// Store `instances` at `first..first + instances.len()` (inside the room; the core checked)
     /// and leave the other entries as they are. Same calling rule as `write`.
     fn write_range(&self, first: u32, instances: &[TlasInstanceImpl<'_>]) -> Result<()>;
+    /// Set the transforms (row-major 3x4) of the entries at `items`' indices, in order, and
+    /// leave the rest of each entry as it is. The core checked that they are written ones. Same
+    /// calling rule as `write`.
+    fn write_transforms(&self, items: &[(u32, [[f32; 4]; 3])]) -> Result<()>;
     /// The backend encodes builds from these instances when they are recorded (Metal), so the
     /// core pins the instances' generation and touches their BLASes then. `false`: builds read
     /// the instances when the GPU runs them (D3D12, Vulkan).

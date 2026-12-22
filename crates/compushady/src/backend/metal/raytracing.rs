@@ -254,6 +254,12 @@ fn tlas_descriptor(instances: &Buffer, count: usize, blases: &[Accel], flags: Ac
 /// `cs_tlas_transforms`.
 pub(super) const DESCRIPTOR_BYTES: usize = std::mem::size_of::<MTLAccelerationStructureUserIDInstanceDescriptor>();
 
+/// A row-major 3x4 transform as Metal's column-major matrix.
+fn column_major(m: &[[f32; 4]; 3]) -> MTLPackedFloat4x3 {
+    let column = |j: usize| MTLPackedFloat3 { x: m[0][j], y: m[1][j], z: m[2][j] };
+    MTLPackedFloat4x3 { columns: [column(0), column(1), column(2), column(3)] }
+}
+
 /// `instances` as UserID descriptors (column-major transforms). Each instance's BLAS is looked up
 /// in `blases` (appended to it and to `accels` when new): its place there is the descriptor's
 /// `accelerationStructureIndex`. `Error::Value` for a BLAS of another backend, `Unsupported` for a
@@ -282,10 +288,8 @@ fn descriptors(
                 blases.len() - 1
             }
         };
-        let m = inst.transform;
-        let column = |j: usize| MTLPackedFloat3 { x: m[0][j], y: m[1][j], z: m[2][j] };
         descs.push(MTLAccelerationStructureUserIDInstanceDescriptor {
-            transformationMatrix: MTLPackedFloat4x3 { columns: [column(0), column(1), column(2), column(3)] },
+            transformationMatrix: column_major(&inst.transform),
             options: instance_options(inst.flags),
             mask: inst.mask as u32,
             intersectionFunctionTableOffset: 0,
@@ -365,6 +369,15 @@ impl TlasInstancesImpl for MetalTlasInstances {
         table.blases = blases;
         table.accels = accels;
         table.count = table.count.max(first as usize + descs.len());
+        Ok(())
+    }
+    fn write_transforms(&self, items: &[(u32, [[f32; 4]; 3])]) -> Result<()> {
+        // (As `store`: no submitted list reads or writes the buffer.)
+        let base = self.buffer.contents().as_ptr() as *mut MTLAccelerationStructureUserIDInstanceDescriptor;
+        for &(i, m) in items {
+            let matrix = column_major(&m);
+            unsafe { std::ptr::write_unaligned(std::ptr::addr_of_mut!((*base.add(i as usize)).transformationMatrix), matrix) };
+        }
         Ok(())
     }
     fn encodes_at_record(&self) -> bool {

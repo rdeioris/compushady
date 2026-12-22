@@ -4487,10 +4487,34 @@ mod tests {
             };
             assert!(value(instances.write(&one)), "write in flight (one-shot {one_shot})");
             assert!(value(instances.write_range(0, &one)), "write_range in flight (one-shot {one_shot})");
+            assert!(value(instances.write_transforms(&[(0, TlasInstance::IDENTITY)])), "write_transforms in flight (one-shot {one_shot})");
             fence.0.store(true, std::sync::atomic::Ordering::SeqCst);
             instances.write(&one).unwrap();
             instances.write_range(0, &one).unwrap();
+            instances.write_transforms(&[(0, TlasInstance::IDENTITY)]).unwrap();
         }
+    }
+
+    /// `write_transforms` reaches the backend in the order given, for written instances only
+    /// (all or nothing), and keeps what the update checks read.
+    #[test]
+    fn write_transforms_checks() {
+        let (device, log, instances) = rt_fake();
+        let blas = fake_blas(&device);
+        let m = TlasInstance::IDENTITY;
+        assert!(value(instances.write_transforms(&[(0, m)])), "none written yet");
+        instances.write(&[TlasInstance::new(&blas, m, 7), TlasInstance::new(&blas, m, 8)]).unwrap();
+        let (generation, record) = { let w = instances.shared.lock(); (w.generation, w.record_address()) };
+        assert!(value(instances.write_transforms(&[(0, m), (2, m)])), "past the 2 written, in room for 4");
+        instances.write_transforms(&[]).unwrap();
+        assert_eq!(instances.shared.lock().generation, generation, "neither changes anything");
+        assert!(log.lock().unwrap().cpu_transform_writes.is_empty(), "nor reaches the backend");
+        instances.write_transforms(&[(1, m), (0, m), (1, m)]).unwrap();
+        assert_eq!(log.lock().unwrap().cpu_transform_writes, [vec![1, 0, 1]]);
+        let w = instances.shared.lock();
+        assert_eq!(w.generation, generation + 1);
+        assert_eq!(w.record_address(), record, "the BLASes and flags stand");
+        assert_eq!(w.instances.iter().map(|i| i.id).collect::<Vec<_>>(), [7, 8]);
     }
 
     /// Spec §4.1: the source is read by a copy, so a dispatch writing it just before gets a

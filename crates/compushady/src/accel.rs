@@ -1085,6 +1085,14 @@ impl Written {
         Arc::as_ptr(&self.record) as usize
     }
 
+    /// Whether the CPU may write the instances: no submission in flight reads or writes them.
+    fn check_unused(&self) -> Result<()> {
+        if self.last_user.as_ref().is_some_and(|f| !f.is_done()) {
+            return Err(Error::Value("the TLAS instances are in use by the GPU: wait for the fence of the last submission that reads or writes them, or write another TlasInstances".into()));
+        }
+        Ok(())
+    }
+
     /// The record and the BLAS set, after a write that changed the instances' BLASes or flags.
     fn index(&mut self) {
         self.record = Arc::new(instance_records(self.instances.iter().map(|i| (&i.blas, i.flags))));
@@ -1150,11 +1158,11 @@ impl InstancesShared {
 ///   build time.
 /// - A `BuildMode::Update` must keep the BLASes, the instance flags and the count of the build it
 ///   refits (checked at submit), and refits only a build from instances.
-/// - What the instances hold is the last write in time: by the CPU (`write`, `write_range`, when
-///   called) or by the GPU
+/// - What the instances hold is the last write in time: by the CPU (`write`, `write_range`,
+///   `write_transforms`, when called) or by the GPU
 ///   ([`CommandList::write_tlas_transforms`](crate::CommandList::write_tlas_transforms), when
 ///   its command runs). GPU writes change transforms only, and stay until a later write.
-/// - `write` and `write_range` are refused while a submission that reads or writes the
+/// - `write`, `write_range` and `write_transforms` are refused while a submission that reads or writes the
 ///   instances runs: wait for its fence, or use one `TlasInstances` (and one recorded list) per
 ///   frame in flight.
 /// - Neither the CPU nor the GPU writes are checked for NaN, infinities or degenerate
@@ -1193,6 +1201,29 @@ impl TlasInstances {
         self.store(Some(first), instances)
     }
 
+    /// Set the transforms (row-major 3x4, as [`TlasInstance::transform`]) of instances already
+    /// written, given by index in any order, and keep the rest of each (BLAS, id, mask, hit
+    /// group, flags): for an instance that only moves, a copy of 48 bytes. An index given more
+    /// than once takes its last transform. `Error::Value`, with nothing written, for an index at
+    /// or past the count written so far, or while a submission that reads or writes the instances
+    /// runs, as [`write`](Self::write). An empty slice changes nothing.
+    pub fn write_transforms(&self, items: &[(u32, [[f32; 4]; 3])]) -> Result<()> {
+        self.device.alive()?;
+        let mut w = self.shared.lock();
+        let count = w.instances.len();
+        if let Some(&(i, _)) = items.iter().find(|&&(i, _)| i as usize >= count) {
+            return Err(Error::Value(format!("a transform for instance {i}, past the {count} written")));
+        }
+        if items.is_empty() {
+            return Ok(());
+        }
+        w.check_unused()?;
+        self.device.observe(self.inner.write_transforms(items))?;
+        w.last_user = None;
+        w.generation += 1;
+        Ok(())
+    }
+
     /// `write` (`first` `None`) or `write_range`.
     fn store(&self, first: Option<u32>, instances: &[TlasInstance<'_>]) -> Result<()> {
         self.device.alive()?;
@@ -1216,9 +1247,7 @@ impl TlasInstances {
                 return Ok(());
             }
         }
-        if w.last_user.as_ref().is_some_and(|f| !f.is_done()) {
-            return Err(Error::Value("the TLAS instances are in use by the GPU: wait for the fence of the last submission that reads or writes them, or write another TlasInstances".into()));
-        }
+        w.check_unused()?;
         self.device.observe(match first {
             None => self.inner.write(&list),
             Some(first) => self.inner.write_range(first, &list),

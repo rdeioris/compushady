@@ -119,6 +119,8 @@ pub(crate) struct Log {
     /// Each `TlasInstancesImpl::write` (`None`) or `write_range` (`Some(first)`), with the
     /// instance count.
     pub(crate) instance_writes: Vec<(Option<u32>, usize)>,
+    /// Each `TlasInstancesImpl::write_transforms`: the instances' indices.
+    pub(crate) cpu_transform_writes: Vec<Vec<u32>>,
     /// Submits return this fence (completed by hand) instead of the queue's next value.
     pub(crate) fence: Option<Arc<ManualFence>>,
     /// TLAS instances created from now on encode builds when recorded, as on Metal.
@@ -153,6 +155,10 @@ impl crate::backend::TlasInstancesImpl for FakeInstances {
     }
     fn write_range(&self, first: u32, instances: &[crate::backend::TlasInstanceImpl<'_>]) -> Result<()> {
         self.0.lock().unwrap().instance_writes.push((Some(first), instances.len()));
+        Ok(())
+    }
+    fn write_transforms(&self, items: &[(u32, [[f32; 4]; 3])]) -> Result<()> {
+        self.0.lock().unwrap().cpu_transform_writes.push(items.iter().map(|i| i.0).collect());
         Ok(())
     }
     fn encodes_at_record(&self) -> bool {

@@ -815,6 +815,14 @@ impl TlasInstancesImpl for VulkanTlasInstances {
         }
         Ok(())
     }
+    fn write_transforms(&self, items: &[(u32, [[f32; 4]; 3])]) -> Result<()> {
+        let out = self.buffer.mapped as *mut vk::AccelerationStructureInstanceKHR;
+        for &(i, transform) in items {
+            // The transform is the first 48 bytes of each instance, row-major.
+            unsafe { std::ptr::write_unaligned(out.add(i as usize) as *mut [[f32; 4]; 3], transform) };
+        }
+        Ok(())
+    }
 }
 
 impl Drop for VulkanTlasInstances {
