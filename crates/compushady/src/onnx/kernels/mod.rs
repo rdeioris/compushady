@@ -30,6 +30,27 @@ pub(crate) struct Kernel {
     pub groups: [u32; 3],
 }
 
+/// The most values one thread walks. A valid model can ask for any number, and a thread that
+/// loops for seconds hangs the GPU until the driver resets the device. A million is a few
+/// milliseconds, and far above the lines, planes and layers of the detectors.
+const MOST_WALKED: usize = 1 << 20;
+
+/// `acc`, the f32 sum of `value` over the loops that `open` and `close` write. Added in parts of
+/// 1024: a running sum grows far above its terms and drops their low digits (one part in a
+/// hundred of a mean over 1024x1024).
+fn sum(open: &str, value: &str, close: &str) -> String {
+    format!(
+        "    var acc = 0.0;
+    var part = 0.0;
+    var seen = 0u;
+{open}        part += {value};
+        seen += 1u;
+        if (seen == 1024u) {{ acc += part; part = 0.0; seen = 0u; }}
+{close}    acc += part;
+"
+    )
+}
+
 /// Constants of these values, which `fits` keeps within the types.
 pub(crate) fn constants(unsigned: &[(&str, usize)], signed: &[(&str, usize)]) -> String {
     let mut out = String::new();
@@ -148,6 +169,26 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
             let name = &graph.values[*value].name;
             return Err(too_large(format!("{name:?} is {shape:?}")));
         }
+    }
+    let first = graph.shape(node.inputs[0]);
+    let walked = match &node.op {
+        Op::Softmax { axis, to_end } => {
+            Some(("a Softmax line", reduce::line(first, *axis, *to_end).1))
+        }
+        Op::Mean { axes } => Some((
+            "a ReduceMean block",
+            axes.iter().map(|a| first[*a]).product(),
+        )),
+        Op::GlobalAveragePool => Some(("a GlobalAveragePool plane", first[2] * first[3])),
+        Op::MatMul => first.last().map(|k| ("the inner size of a MatMul", *k)),
+        Op::Gemm { columns, .. } => Some(("the columns of a Gemm", *columns)),
+        _ => None,
+    };
+    if let Some((what, count)) = walked.filter(|(_, count)| *count > MOST_WALKED) {
+        return Err(Error::Unsupported(format!(
+            "ONNX node {:?}: {what} of {count} values, one thread walks at most {MOST_WALKED}",
+            node.name
+        )));
     }
     let (kernel, strides, dilations, pads) = match &node.op {
         // A dispatch has a row of groups for each row of the batch.
@@ -1033,5 +1074,69 @@ pub(crate) mod tests {
             panic!("accepted")
         };
         assert!(message.contains("MatMul_y"), "{message}");
+    }
+
+    #[test]
+    fn what_one_thread_walks_is_bounded() {
+        const MOST: i64 = 1 << 20;
+        let emitted = |b: &ModelBuilder| {
+            let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+            prepare(&mut graph, &[]).unwrap();
+            emit(&graph, &graph.nodes[0]).map(|kernels| kernels.iter().for_each(validate))
+        };
+        // `over` values past the limit, or none.
+        let of = |op: &str, over: i64| {
+            let mut b = ModelBuilder::new(13);
+            let long = MOST + over;
+            b.output("y", &[-1]);
+            match op {
+                "Softmax" => {
+                    b.input("x", &[2, long]);
+                    b.node(op, &["x"], &["y"], &[])
+                }
+                // Two axes, whose sizes together are the block.
+                "ReduceMean" => {
+                    b.input("x", &[long / 17, 2, 17]);
+                    b.node(op, &["x"], &["y"], &[Attr::Ints("axes", &[0, 2])])
+                }
+                "GlobalAveragePool" => {
+                    b.input("x", &[1, 2, 1, long]);
+                    b.node(op, &["x"], &["y"], &[])
+                }
+                "MatMul" => {
+                    b.input("x", &[1, long]).input("w", &[long, 1]);
+                    b.node(op, &["x", "w"], &["y"], &[])
+                }
+                _ => {
+                    b.input("x", &[1, long]);
+                    b.floats("w", &[long, 1], &vec![0.0; long as usize]);
+                    b.node(op, &["x", "w"], &["y"], &[])
+                }
+            };
+            b
+        };
+        // 17 divides 2^20 + 1: the block of the Mean is then one past the limit too.
+        assert_eq!((MOST + 1) % 17, 0);
+        for (op, what) in [
+            ("Softmax", "a Softmax line"),
+            ("ReduceMean", "a ReduceMean block"),
+            ("GlobalAveragePool", "a GlobalAveragePool plane"),
+            ("MatMul", "the inner size of a MatMul"),
+            ("Gemm", "the columns of a Gemm"),
+        ] {
+            // The Mean's block is a multiple of 17: the largest under the limit is just short.
+            let under = if op == "ReduceMean" { -16 } else { 0 };
+            emitted(&of(op, under)).unwrap();
+            match emitted(&of(op, 1)) {
+                Err(Error::Unsupported(message)) => assert!(
+                    message.contains(&format!("{op}_y"))
+                        && message.contains(what)
+                        && message.contains("1048576"),
+                    "{message}"
+                ),
+                Err(other) => panic!("{op}: {other}"),
+                Ok(()) => panic!("{op} was accepted"),
+            }
+        }
     }
 }

@@ -1,9 +1,21 @@
 //! Kernels that read a line or a block of the input for what they write: Softmax, ReduceMean.
 
 use super::map::{ROW, address, coordinates, groups};
-use super::{Kernel, Operand, constants, storage};
+use super::{Kernel, Operand, constants, storage, sum};
 use crate::onnx::graph::{Graph, Node, Op};
 use crate::onnx::view::{View, collapse};
+
+/// The axis of a Softmax from the front, the number of values in each of its lines, and the
+/// distance between neighbours in one; lines start at every value before that distance.
+pub(crate) fn line(shape: &[usize], axis: i64, to_end: bool) -> (usize, usize, usize) {
+    let rank = shape.len() as i64;
+    let axis = if axis < 0 { axis + rank } else { axis } as usize;
+    if to_end {
+        (axis, shape[axis..].iter().product(), 1)
+    } else {
+        (axis, shape[axis], shape[axis + 1..].iter().product())
+    }
+}
 
 /// One thread per line. It writes the whole line, so nothing is read twice: with one thread per
 /// value, as many times as the line is long.
@@ -12,24 +24,14 @@ pub(crate) fn softmax(graph: &Graph, node: &Node) -> Kernel {
         unreachable!()
     };
     let shape = graph.shape(node.inputs[0]);
-    let axis = if axis < 0 {
-        axis + shape.len() as i64
-    } else {
-        axis
-    } as usize;
     let count: usize = shape.iter().product();
-    let line: usize = if to_end {
-        shape[axis..].iter().product()
-    } else {
-        shape[axis]
-    };
-    // Neighbours in a line are `stride` apart; lines start at every value before that.
-    let stride: usize = if to_end {
-        1
-    } else {
-        shape[axis + 1..].iter().product()
-    };
+    let (_, line, stride) = line(shape, axis, to_end);
     let lines = count / line;
+    let total = sum(
+        "    for (var k = 0u; k < C; k++) {\n",
+        "exp(x[first + k * STRIDE] - top)",
+        "    }\n",
+    );
     let source = format!(
         "{header}{decl}
 @compute @workgroup_size(64, 1, 1)
@@ -39,10 +41,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     let first = (i / STRIDE) * STRIDE * C + i % STRIDE;
     var top = x[first];
     for (var k = 1u; k < C; k++) {{ top = max(top, x[first + k * STRIDE]); }}
-    var sum = 0.0;
-    for (var k = 0u; k < C; k++) {{ sum += exp(x[first + k * STRIDE] - top); }}
-    for (var k = 0u; k < C; k++) {{
-        y[first + k * STRIDE] = exp(x[first + k * STRIDE] - top) / sum;
+{total}    for (var k = 0u; k < C; k++) {{
+        y[first + k * STRIDE] = exp(x[first + k * STRIDE] - top) / acc;
     }}
 }}
 ",
@@ -95,6 +95,7 @@ pub(crate) fn mean(graph: &Graph, node: &Node) -> Kernel {
         at += &format!(" + k{axis} * {stride}u");
     }
     let close = "    }\n".repeat(reduced.len());
+    let total = sum(&open, &format!("x[{at}]"), &close);
     let source = format!(
         "{header}{decl}
 @compute @workgroup_size(64, 1, 1)
@@ -102,9 +103,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     let i = id.y * ROW + id.x;
     if (id.x >= ROW || i >= COUNT) {{ return; }}
 {coordinates}    let first = {first};
-    var acc = 0.0;
-{open}    acc += x[{at}];
-{close}    y[i] = acc / f32(EACH);
+{total}    y[i] = acc / f32(EACH);
 }}
 ",
         header = constants(&[("COUNT", count), ("ROW", ROW), ("EACH", each)], &[]),

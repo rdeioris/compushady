@@ -1311,13 +1311,14 @@ fn reference_softmax(x: &[f32], count: usize, stride: usize) -> Vec<f32> {
 #[test]
 fn softmax_on_an_inner_axis() {
     // 280 lines, five groups. Values from -300 to 300: exp of most of them is no float.
-    let wide = ramp(16 * 4 * 70, 6.0);
+    let wide = ramp(2 * 16 * 4 * 35, 6.0);
     // And values close enough to each other that every one of a line counts.
-    for x in [wide, ramp(16 * 4 * 70, 0.05)] {
+    for x in [wide, ramp(2 * 16 * 4 * 35, 0.05)] {
         let mut b = ModelBuilder::new(13);
-        b.input("x", &[1, 16, 4, 70]).output("y", &[1, 16, 4, 70]);
+        b.input("x", &[2, 16, 4, 35]).output("y", &[2, 16, 4, 35]);
         b.node("Softmax", &["x"], &["y"], &[Attr::Int("axis", 1)]);
-        let expected = reference_softmax(&x, 16, 280);
+        // Two blocks of 140 lines, whose values are 140 apart.
+        let expected = reference_softmax(&x, 16, 140);
         run(&b, Options::default, &x, "y", |actual, _| {
             close(actual, &expected)
         });
@@ -1385,5 +1386,95 @@ fn gemm_of_a_batch() {
     run(&b, Options::default, &x, "y", |actual, shape| {
         assert_eq!(shape, [3, 70]);
         close(actual, &expected);
+    });
+}
+
+#[test]
+fn matmul_with_a_vector_on_either_side() {
+    let (x, right, left) = (ramp(2 * 3 * 4, 0.02), ramp(4, 0.03), ramp(3, 0.04));
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[2, 3, 4])
+        .input("r", &[4])
+        .input("l", &[3])
+        .output("y", &[2, 3])
+        .output("v", &[2, 4]);
+    b.node("MatMul", &["x", "r"], &["y"], &[]);
+    b.node("MatMul", &["l", "x"], &["v"], &[]);
+    let of = |f: &dyn Fn(&[f32]) -> Vec<f32>| x.chunks(12).flat_map(f).collect::<Vec<_>>();
+    let inputs: [(&str, &[f32]); 3] = [("x", &x), ("r", &right), ("l", &left)];
+    let expected = of(&|a| reference_matmul(a, &right, [3, 4, 1]));
+    run_with(&b, &inputs, "y", |actual, shape| {
+        assert_eq!(shape, [2, 3]);
+        close(actual, &expected);
+    });
+    let expected = of(&|a| reference_matmul(&left, a, [1, 3, 4]));
+    run_with(&b, &inputs, "v", |actual, shape| {
+        assert_eq!(shape, [2, 4]);
+        close(actual, &expected);
+    });
+}
+
+#[test]
+fn matmul_over_several_rows_of_the_dispatch() {
+    // 80000 values, more than the 65536 of one row; each operand has its own two matrices.
+    let (x, z) = (ramp(2 * 200 * 3, 0.02), ramp(2 * 3 * 200, 0.03));
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[2, 200, 3])
+        .input("z", &[2, 3, 200])
+        .output("y", &[2, 200, 200]);
+    b.node("MatMul", &["x", "z"], &["y"], &[]);
+    let expected: Vec<f32> = x
+        .chunks(600)
+        .zip(z.chunks(600))
+        .flat_map(|(a, c)| reference_matmul(a, c, [200, 3, 200]))
+        .collect();
+    run_with(&b, &[("x", &x), ("z", &z)], "y", |actual, shape| {
+        assert_eq!(shape, [2, 200, 200]);
+        close(actual, &expected);
+    });
+}
+
+/// A running f32 sum of this many 0.1 is off by one part in a hundred.
+const PLANE: usize = 1024 * 1024;
+
+#[test]
+fn a_global_average_of_a_large_plane_keeps_its_precision() {
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 1, 1024, 1024]).output("y", &[1, 1, 1, 1]);
+    b.node("GlobalAveragePool", &["x"], &["y"], &[]);
+    run(&b, Options::default, &vec![0.1; PLANE], "y", |actual, _| {
+        close(actual, &[0.1])
+    });
+}
+
+#[test]
+fn a_mean_of_a_large_plane_keeps_its_precision() {
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 1, 1024, 1024]).output("y", &[1, 1, 1, 1]);
+    b.node("ReduceMean", &["x"], &["y"], &[Attr::Ints("axes", &[2, 3])]);
+    run(&b, Options::default, &vec![0.1; PLANE], "y", |actual, _| {
+        close(actual, &[0.1])
+    });
+}
+
+#[test]
+fn a_softmax_of_a_long_line_keeps_its_precision() {
+    // One value of weight 1 and 299999 of weight 0.1 or so.
+    const LINE: usize = 300_000;
+    let small = 0.1f32.ln();
+    let mut x = vec![small; LINE];
+    x[0] = 0.0;
+    let weight = f64::from(small).exp();
+    let top = 1.0 / (1.0 + (LINE - 1) as f64 * weight);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, LINE as i64])
+        .output("y", &[1, LINE as i64]);
+    b.node("Softmax", &["x"], &["y"], &[]);
+    // Compared times the length, where the values are about 10 and 1: `close` is absolute below 1.
+    let mut expected = vec![(top * weight * LINE as f64) as f32; LINE];
+    expected[0] = (top * LINE as f64) as f32;
+    run(&b, Options::default, &x, "y", |actual, _| {
+        let scaled: Vec<f32> = actual.iter().map(|v| v * LINE as f32).collect();
+        close(&scaled, &expected);
     });
 }

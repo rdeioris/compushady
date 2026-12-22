@@ -16,14 +16,17 @@
 //! # Ok::<(), compushady::Error>(())
 //! ```
 //!
-//! Supported so far: opsets 7 to 29, static shapes, batch size 1, 32-bit floats, and the
+//! Supported so far: opsets 7 to 29, static shapes, 32-bit floats, and the
 //! operators of classification networks: Conv, ConvTranspose, MaxPool, AveragePool,
 //! GlobalAveragePool, Gemm, Add, Sub, Mul, Div, Pow, Relu, Clip, Sigmoid, HardSigmoid, HardSwish,
 //! LeakyRelu, Tanh, Sqrt, Exp, Concat, Transpose, Slice, Split, Expand, Squeeze, Unsqueeze,
 //! BatchNormalization after a Conv or ConvTranspose, Reshape, Flatten, Dropout, Identity,
 //! MatMul, ReduceMean and Softmax. Of these:
 //!
-//! - ConvTranspose takes no `output_shape`.
+//! - Conv, ConvTranspose and the pools take a batch size of 1 only;
+//! - ConvTranspose takes no `output_shape`;
+//! - what one thread of the GPU walks is at most 1048576 values: a Softmax line, a ReduceMean
+//!   block, a GlobalAveragePool plane, the inner size of a MatMul, the columns of a Gemm.
 //!
 //! Shape, Gather and Constant work only as shape arithmetic or constants, and the shapes, axes
 //! and sizes the other operators take as inputs must be constants.

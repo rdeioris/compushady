@@ -1,6 +1,6 @@
 //! MaxPool, AveragePool and GlobalAveragePool: one output value per thread.
 
-use super::{Kernel, Operand, constants, storage};
+use super::{Kernel, Operand, constants, storage, sum};
 use crate::onnx::graph::{Graph, Node, Op};
 
 pub(crate) fn pool(graph: &Graph, node: &Node) -> Kernel {
@@ -96,14 +96,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 pub(crate) fn global_average(graph: &Graph, node: &Node) -> Kernel {
     let input = graph.shape(node.inputs[0]);
     let (channels, plane) = (input[1], input[2] * input[3]);
+    let total = sum(
+        "    for (var i = 0u; i < PLANE; i++) {\n",
+        "x[id.x * PLANE + i]",
+        "    }\n",
+    );
     let source = format!(
         "{header}{decl}
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (id.x >= C) {{ return; }}
-    var acc = 0.0;
-    for (var i = 0u; i < PLANE; i++) {{ acc += x[id.x * PLANE + i]; }}
-    y[id.x] = acc / f32(PLANE);
+{total}    y[id.x] = acc / f32(PLANE);
 }}
 ",
         header = constants(&[("C", channels), ("PLANE", plane)], &[]),
