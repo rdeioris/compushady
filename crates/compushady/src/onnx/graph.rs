@@ -14,6 +14,9 @@ pub(crate) type ValueId = usize;
 pub(crate) enum Data {
     F32(Vec<f32>),
     I64(Vec<i64>),
+    /// Kept apart from the signed ones, whose arithmetic does not wrap as theirs. A Pow takes
+    /// them as its exponent.
+    U64(Vec<u64>),
     /// Kept apart from the integers, so that no shape arithmetic reads it.
     Bool(Vec<bool>),
 }
@@ -621,9 +624,10 @@ fn data_of(tensor: &proto::TensorProto, name: &str) -> Result<Data> {
         proto::FLOAT => Data::F32(tensor.f32s()?),
         proto::BOOL => Data::Bool(tensor.bools()?),
         proto::INT32 | proto::INT64 => Data::I64(tensor.i64s()?),
+        proto::UINT32 | proto::UINT64 => Data::U64(tensor.u64s()?),
         other => {
             return Err(Error::Unsupported(format!(
-                "ONNX tensor {name:?}: element type {} (float, int32, int64 and bool are supported)",
+                "ONNX tensor {name:?}: element type {} (float, bool and the integers of 32 and 64 bits are supported)",
                 ElementType::from_onnx(other)
             )));
         }
@@ -691,7 +695,7 @@ impl Values {
 fn is_readable(data_type: i32) -> bool {
     matches!(
         data_type,
-        proto::FLOAT | proto::BOOL | proto::INT32 | proto::INT64
+        proto::FLOAT | proto::BOOL | proto::INT32 | proto::INT64 | proto::UINT32 | proto::UINT64
     )
 }
 

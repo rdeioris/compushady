@@ -112,6 +112,8 @@ pub(crate) const FLOAT: i32 = 1;
 pub(crate) const INT32: i32 = 6;
 pub(crate) const INT64: i32 = 7;
 pub(crate) const BOOL: i32 = 9;
+pub(crate) const UINT32: i32 = 12;
+pub(crate) const UINT64: i32 = 13;
 
 #[derive(Default)]
 pub(crate) struct TensorProto<'a> {
@@ -122,6 +124,8 @@ pub(crate) struct TensorProto<'a> {
     floats: Vec<f32>,
     int32s: Vec<i64>,
     int64s: Vec<i64>,
+    /// Of uint32 and uint64, the bits of each.
+    uint64s: Vec<i64>,
     pub external: bool,
 }
 
@@ -225,6 +229,41 @@ impl TensorProto<'_> {
         }
         Ok(values)
     }
+
+    pub(crate) fn u64s(&self) -> Result<Vec<u64>> {
+        let values: Vec<u64> = match (self.data_type, self.raw.is_empty()) {
+            (UINT32 | UINT64, true) => self.uint64s.iter().map(|v| *v as u64).collect(),
+            (UINT64, false) => self
+                .raw
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| u64::from_le_bytes(*c))
+                .collect(),
+            (UINT32, false) => self
+                .raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u64::from(u32::from_le_bytes(*c)))
+                .collect(),
+            _ => {
+                return Err(Error::Value(format!(
+                    "ONNX tensor {:?} is not an unsigned integer tensor (data type {})",
+                    self.name, self.data_type
+                )));
+            }
+        };
+        if values.len() != self.count()? {
+            return Err(malformed(&format!(
+                "tensor {:?} holds {} values for shape {:?}",
+                self.name,
+                values.len(),
+                self.dims
+            )));
+        }
+        Ok(values)
+    }
 }
 
 pub(crate) fn parse_tensor(data: &[u8]) -> Result<TensorProto<'_>> {
@@ -239,6 +278,7 @@ pub(crate) fn parse_tensor(data: &[u8]) -> Result<TensorProto<'_>> {
             (7, f) => push_ints(&mut t.int64s, f)?,
             (8, Field::Bytes(b)) => t.name = text(b)?,
             (9, Field::Bytes(b)) => t.raw = b,
+            (11, f) => push_ints(&mut t.uint64s, f)?,
             (13, _) => t.external = true,
             (14, Field::Varint(1)) => t.external = true,
             _ => {}
@@ -599,6 +639,19 @@ mod tests {
         // One value short of the shape.
         let t = [0x08, 0x02, 0x10, 0x09, 0x2A, 0x01, 0x00];
         assert!(parse_tensor(&t).unwrap().bools().is_err());
+    }
+
+    #[test]
+    fn typed_unsigned_integers() {
+        // dims [2], data_type UINT32 or UINT64, uint64_data (field 11, packed).
+        for data_type in [12, 13] {
+            let t = [0x08, 0x02, 0x10, data_type, 0x5A, 0x03, 0x05, 0x80, 0x01];
+            assert_eq!(parse_tensor(&t).unwrap().u64s().unwrap(), [5, 128]);
+            assert!(parse_tensor(&t).unwrap().i64s().is_err());
+            // One value short of the shape.
+            let t = [0x08, 0x02, 0x10, data_type, 0x5A, 0x01, 0x05];
+            assert!(parse_tensor(&t).unwrap().u64s().is_err());
+        }
     }
 
     #[test]

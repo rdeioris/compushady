@@ -26,6 +26,7 @@ fn length(data: &Data) -> usize {
     match data {
         Data::F32(d) => d.len(),
         Data::I64(d) => d.len(),
+        Data::U64(d) => d.len(),
         Data::Bool(d) => d.len(),
     }
 }
@@ -60,6 +61,7 @@ fn pick(data: &Data, at: &[usize]) -> Option<Data> {
     Some(match data {
         Data::F32(d) => Data::F32(picked(d, at)?),
         Data::I64(d) => Data::I64(picked(d, at)?),
+        Data::U64(d) => Data::U64(picked(d, at)?),
         Data::Bool(d) => Data::Bool(picked(d, at)?),
     })
 }
@@ -251,6 +253,7 @@ fn joined(
     match inputs[0].1 {
         Data::F32(_) => join!(F32),
         Data::I64(_) => join!(I64),
+        Data::U64(_) => join!(U64),
         Data::Bool(_) => join!(Bool),
     }
 }
@@ -324,6 +327,7 @@ pub(crate) fn filled(value: &Data, length: usize) -> Option<Data> {
     Some(match value {
         Data::F32(d) => Data::F32(vec![*d.first()?; length]),
         Data::I64(d) => Data::I64(vec![*d.first()?; length]),
+        Data::U64(d) => Data::U64(vec![*d.first()?; length]),
         Data::Bool(d) => Data::Bool(vec![*d.first()?; length]),
     })
 }
@@ -338,6 +342,7 @@ pub(crate) fn cast(data: &Data, to: i32) -> Option<Data> {
     let narrow = |v: i64| i64::from(v as i32);
     Some(match (numbers, to) {
         (Data::I64(d), proto::FLOAT) => Data::F32(d.iter().map(|v| *v as f32).collect()),
+        (Data::U64(d), proto::FLOAT) => Data::F32(d.iter().map(|v| *v as f32).collect()),
         (data @ Data::F32(_), proto::FLOAT) => data,
         (Data::F32(d), proto::INT64) => Data::I64(d.iter().map(|v| *v as i64).collect()),
         (Data::F32(d), proto::INT32) => Data::I64(d.iter().map(|v| i64::from(*v as i32)).collect()),

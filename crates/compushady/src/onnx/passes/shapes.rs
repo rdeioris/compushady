@@ -645,7 +645,10 @@ fn float_exponent(
         return Ok(0);
     };
     // Integers to integer powers are computed as integers.
-    let integers = matches!(graph.values[base].data, Some(Data::I64(_) | Data::Bool(_)));
+    let integers = matches!(
+        graph.values[base].data,
+        Some(Data::I64(_) | Data::U64(_) | Data::Bool(_))
+    );
     if !matches!(
         node.op,
         Op::Binary {
@@ -661,15 +664,20 @@ fn float_exponent(
         return Ok(0);
     }
     let old = &graph.values[exponent];
-    let Some(Data::I64(data)) = &old.data else {
-        return Ok(0);
+    let count = match &old.data {
+        Some(Data::I64(data)) => data.len(),
+        Some(Data::U64(data)) => data.len(),
+        _ => return Ok(0),
     };
-    let made = bounded(node, data.len(), left)?;
+    let made = bounded(node, count, left)?;
     let value = Value {
         name: old.name.clone(),
         declared: None,
         shape: old.shape.clone(),
-        data: Some(Data::F32(data.iter().map(|v| *v as f32).collect())),
+        data: old
+            .data
+            .as_ref()
+            .and_then(|data| fold::cast(data, proto::FLOAT)),
     };
     converted.insert(exponent, graph.values.len());
     node.inputs[1] = graph.values.len();
@@ -1164,7 +1172,9 @@ fn reads_floats(graph: &Graph, node: &Node) -> Result<()> {
         let what = match value.data {
             None => continue,
             Some(Data::F32(_)) if takes_constants => continue,
-            Some(Data::I64(_) | Data::Bool(_)) if takes_constants => "integer constant",
+            Some(Data::I64(_) | Data::U64(_) | Data::Bool(_)) if takes_constants => {
+                "integer constant"
+            }
             Some(_) => "constant",
         };
         return Err(unsupported(
@@ -1730,6 +1740,34 @@ mod tests {
         // The integers are left as they were, for what else reads them.
         let kept = g.values.iter().find(|v| v.name == "e").unwrap();
         assert_eq!(kept.data, Some(Data::I64(vec![2, 3])));
+    }
+
+    #[test]
+    fn an_unsigned_exponent_becomes_floats_and_nothing_else_reads_it() {
+        let with = |op: &str, data_type: i64, raw: &[u8]| {
+            let mut b = ModelBuilder::new(15);
+            b.input("x", &[2]).output("y", &[2]);
+            b.raw("e", &[2], data_type, raw);
+            b.node(op, &["x", "e"], &["y"], &[]);
+            graph(&b, &[])
+        };
+        let words = [3u32, u32::MAX].map(u32::to_le_bytes).concat();
+        let longs = [3u64, u64::MAX].map(u64::to_le_bytes).concat();
+        for (data_type, raw, last) in [(12, words, 2f32.powi(32)), (13, longs, 2f32.powi(64))] {
+            let g = with("Pow", data_type, &raw).unwrap();
+            let exponent = &g.values[g.nodes[0].inputs[1]];
+            assert_eq!(exponent.data, Some(Data::F32(vec![3.0, last])));
+            unsupported_error(with("Add", data_type, &raw), "integer constant");
+            unsupported_error(with("Reshape", data_type, &raw), "constant integers");
+        }
+        // Their arithmetic would wrap.
+        for op in ["Sub", "Pow"] {
+            let mut b = ModelBuilder::new(15);
+            b.output("y", &[]);
+            b.raw("a", &[], 13, &1u64.to_le_bytes());
+            b.node(op, &["a", "a"], &["y"], &[]);
+            unsupported_error(graph(&b, &[]), "constants of these types");
+        }
     }
 
     #[test]
