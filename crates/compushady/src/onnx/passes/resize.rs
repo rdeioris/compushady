@@ -28,7 +28,9 @@ pub(crate) fn taps(
             Coordinates::HalfPixelSymmetric => {
                 // What a size that was cut leaves over goes to both edges alike.
                 let adjustment = output as f32 / (scale * input as f32);
-                input as f32 / 2.0 * (1.0 - adjustment) + half_pixel
+                // Added from the left, as onnxruntime does: with the half pixel position
+                // computed first, a whole number can come out just below itself.
+                input as f32 / 2.0 * (1.0 - adjustment) + (x + 0.5) / scale - 0.5
             }
             Coordinates::AlignCorners if output == 1 => 0.0,
             Coordinates::AlignCorners => x * last / (output - 1) as f32,
@@ -95,6 +97,25 @@ mod tests {
         assert_eq!(at(I::RoundPreferCeil), (2, 3));
         assert_eq!(at(I::Floor), (2, 2));
         assert_eq!(at(I::Ceil), (2, 3));
+    }
+
+    #[test]
+    fn the_symmetric_rule_adds_in_the_order_of_onnxruntime() {
+        // The last position is 2 exactly. Its offset added to a half pixel position already
+        // computed rounds to 1.9999998, which Floor takes to 1.
+        let t = taps(3, 4, 1.5, I::Floor, C::HalfPixelSymmetric);
+        assert_eq!(t.low, [0, 0, 1, 2]);
+    }
+
+    #[test]
+    fn the_nearest_rules_on_either_side_of_a_half() {
+        // Thirds: 1/3 and 2/3 past each position. The last ones are past the input.
+        let low = |rule| taps(4, 12, 3.0, rule, C::Asymmetric).low;
+        assert_eq!(low(I::Floor), [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]);
+        assert_eq!(low(I::Ceil), [0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3]);
+        let nearest = [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3];
+        assert_eq!(low(I::RoundPreferFloor), nearest);
+        assert_eq!(low(I::RoundPreferCeil), nearest);
     }
 
     #[test]

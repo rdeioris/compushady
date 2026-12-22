@@ -568,6 +568,8 @@ fn resized(
         taps.low.iter().enumerate().all(|(i, low)| *low == i)
             && taps.weight.iter().all(|w| *w == 0.0)
     };
+    // Equal sizes with a scale other than 1 are resampled: onnxruntime returns the input
+    // unchanged there, the ONNX definition reads by the scale, and we follow the definition.
     if sizes == input && stays(&rows) && stays(&columns) {
         return Ok(reshaped(node, sizes));
     }
