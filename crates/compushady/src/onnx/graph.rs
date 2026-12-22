@@ -375,8 +375,8 @@ fn invalid(node: &NodeProto, what: impl std::fmt::Display) -> Error {
     ))
 }
 
-/// Refuses inputs and attributes that the model's operator set does not have, for the operators
-/// that move and compute constants: they would be honoured, or dropped, without a word.
+/// Refuses inputs and attributes that the operator, in the model's operator set, does not have:
+/// they would be honoured, or dropped, without a word. Only for the operators named here.
 fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
     let most = match node.op_type {
         "Slice" if opset < 10 => 1,
@@ -396,9 +396,12 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
             format!("{} inputs, takes at most {most}", node.inputs.len()),
         ));
     }
+    // In no operator set: it is ConvTranspose's, whose lowering we share.
+    if node.op_type == "Conv" && node.attributes.iter().any(|a| a.name == "output_padding") {
+        return Err(invalid(node, "Conv has no attribute output_padding"));
+    }
     // Lists that became inputs, and attributes that came later.
     let absent: &[&str] = match node.op_type {
-        "Conv" => &["output_padding"],
         "Slice" if opset >= 10 => &["starts", "ends", "axes"],
         "Split" if opset >= 18 => &["split"],
         "Split" if opset >= 13 => &["split", "num_outputs"],
@@ -826,16 +829,16 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
     }
     // Before the other nodes, whose attributes some constants are.
     for node in model.graph.nodes.iter().filter(|n| n.op_type == "Constant") {
-        let tensor = Attrs(node)
-            .find("value", AttributeType::Tensor)?
-            .and_then(|a| a.t.as_ref())
-            .ok_or_else(|| match node.attributes.first() {
-                Some(other) => Error::Unsupported(format!(
-                    "ONNX node {:?}: a Constant given by {} (only by a tensor, value)",
-                    node.name, other.name
-                )),
-                None => invalid(node, "no value"),
-            })?;
+        let value = Attrs(node).find("value", AttributeType::Tensor)?;
+        let value = value.ok_or_else(|| match node.attributes.first() {
+            Some(other) => Error::Unsupported(format!(
+                "ONNX node {:?}: a Constant given by {} (only by a tensor, value)",
+                node.name, other.name
+            )),
+            None => invalid(node, "no value"),
+        })?;
+        let tensor = value.t.as_ref();
+        let tensor = tensor.ok_or_else(|| invalid(node, "value holds no tensor"))?;
         if !skipped(tensor, node.outputs[0]) {
             table.constant(tensor, node.outputs[0])?;
         }
@@ -1073,12 +1076,14 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 };
                 (Op::Unary(vec![Unary::Clamp(clip)]), first()?)
             }
-            "Concat" => (
-                Op::Concat {
-                    axis: attrs.int("axis", 1)?,
-                },
-                all.clone(),
-            ),
+            "Concat" => {
+                // Required since operator set 4: there is no default to take.
+                let axis = attrs
+                    .find("axis", AttributeType::Int)?
+                    .ok_or_else(|| invalid(node, "no axis"))?
+                    .i;
+                (Op::Concat { axis }, all.clone())
+            }
             "Softmax" => (
                 Op::Softmax {
                     axis: attrs.int("axis", if opset >= 13 { -1 } else { 1 })?,
@@ -2204,6 +2209,25 @@ mod tests {
     }
 
     #[test]
+    fn a_concat_needs_its_axis() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 4]).output("y", &[2, 4]);
+        b.node("Concat", &["x", "x"], &["y"], &[]);
+        value_error(lowered(&b), &["Concat_y", "no axis"]);
+    }
+
+    #[test]
+    fn a_constant_whose_value_holds_no_tensor_is_malformed() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        // The attribute says it is a tensor and has none.
+        let empty = Attr::Typed(4, &Attr::Int("value", 1));
+        b.node("Constant", &[], &["c"], &[empty])
+            .node("Relu", &["x"], &["y"], &[]);
+        value_error(lowered(&b), &["Constant_c", "no tensor"]);
+    }
+
+    #[test]
     fn a_constant_that_is_no_tensor_is_unsupported() {
         let constant = |attrs: &[Attr]| {
             let mut b = ModelBuilder::new(13);
@@ -2367,7 +2391,7 @@ mod tests {
         for padding in [[0i64, 0], [1, 1]] {
             value_error(
                 of(&["x", "w"], &[Attr::Ints("output_padding", &padding)]),
-                &["Conv_y", "output_padding"],
+                &["Conv_y", "Conv has no attribute output_padding"],
             );
         }
     }
