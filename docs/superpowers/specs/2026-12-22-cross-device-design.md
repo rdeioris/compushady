@@ -24,8 +24,10 @@ Plain Vulkan probe: RX 6650 XT (RADV, Mesa 26.0.8, PCIe 4.0 x16) and GTX 1070 Ti
 | Binary semaphore exported and imported as `SYNC_FD` | 10 of 10 rounds correct, where the memory route worked |
 | Through the CPU, overlapping 8 MiB copies | 2.2 to 2.8 GB/s |
 
-The probe used transfers only. Shader access to the imported RAM is not proven: it is the first
-task (see Tests), and this design is revised if it fails.
+The first probe used transfers only. A second one passed the shader gate (see Tests) the same day:
+compute shaders on both GPUs used the RAM as structured, typed and uniform buffers and with
+atomics, 1,000 round trips in each direction ordered by `SYNC_FD` alone. No value was wrong, and
+a run of 50 round trips under the validation layer gave no messages.
 
 ## Non-goals
 
@@ -84,12 +86,13 @@ It needs `VK_EXT_external_memory_host` and timeline semaphores.
   the program calls `wait`. Without it the other GPU may read old data. The documentation says so
   next to `create_cross_device_buffer`.
 - `Error::Unsupported` when the devices are of different backends, when the backend is not
-  Vulkan, or when either device has no timeline semaphores.
+  Vulkan, or when the waiting device has no timeline semaphores.
 
 ## Memory
 
 An `Arc<HostBlock>` owns the RAM: allocated at the largest `minImportedHostPointerAlignment` of
-the devices, its size rounded up to the same, zeroed. Every Vulkan buffer holds the `Arc` and
+the devices, zeroed, as big as the largest `VkMemoryRequirements` size of the devices' buffers (a
+driver may need more than the buffer's size) rounded up to that alignment. Every Vulkan buffer holds the `Arc` and
 drops it after `vkFreeMemory`, so the RAM outlives every import. The existing parking of
 resources in use (`Kept`) already keeps a buffer until its GPU work is done.
 
@@ -107,10 +110,11 @@ A failure on any device releases what the others made and names the device in th
 Usage flags leave out acceleration structure input: a driver may refuse it for host memory, and
 the rules above do not offer it.
 
-Visibility: every submission already ends with a barrier to `HOST_READ` (`host_barrier`) and
-starts with one from `HOST_WRITE` (`full_barrier`) where it runs one-shot work. The plan must
-check that command lists and recorded lists end and begin the same way when they use such a
-buffer, and add the barriers where they do not.
+The CPU address is the block's own: imported host memory is never mapped.
+
+Visibility: every submission, recorded lists included, already ends with a barrier to
+`HOST_READ` (`host_barrier`). Command lists do not begin with one from `HOST_WRITE`, so the batch
+that waits for the other device holds that barrier (`full_barrier`).
 
 `VK_EXT_external_memory_host` becomes a new `Chosen` bit, appended after the last one: the
 positions are a public contract with adopters (spec 2026-12-08-native-adopt).
@@ -118,29 +122,32 @@ positions are a public contract with adopters (spec 2026-12-08-native-adopt).
 ## The wait
 
 `Queue::wait` compares devices. Same device: today's path. Another: a new backend hook,
-`DeviceImpl::queue_wait_device(q, source, source_queue, value)`, with two routes on Vulkan.
+`DeviceImpl::queue_wait_foreign(q, fence)`, with two routes on Vulkan.
 
 **Direct** (both devices export and import `SYNC_FD` binary semaphores):
 
-1. On the source queue, an empty batch waits for the queue's timeline at the fence's value and
-   signals a binary semaphore created exportable as `SYNC_FD`.
+1. On the source queue, an empty batch after the work submitted so far signals a binary semaphore
+   created exportable as `SYNC_FD`, and the queue's timeline. It may cover a little more than the
+   fence, never less.
 2. Export the file descriptor. The value -1 means already signalled: nothing to wait for.
 3. Import it into a binary semaphore of the waiting device, with `VK_SEMAPHORE_IMPORT_TEMPORARY`.
-4. On the waiting queue, an empty batch waits for that semaphore and signals the queue's own
-   timeline, which the next submission waits for: what `queue_wait_fence` does today.
+4. On the waiting queue, a batch with one full barrier waits for that semaphore and signals the
+   queue's own timeline, which the next submission waits for: what `queue_wait_fence` does today,
+   plus the barrier.
 
-A file descriptor Vulkan did not take over is closed. Semaphores are reused once the batches that
+A file descriptor Vulkan did not take over is closed. Semaphores are destroyed once the batches that
 used them complete.
 
 Exporting a `SYNC_FD` requires that everything the signal depends on has been submitted. The
-direct route is therefore used only when the source queue has no pending wait on a shared fence
-(`wait_shared`) or on a relay.
+direct route is therefore used only when no queue of the source device has a pending wait on a
+shared fence (`wait_shared`) or on a relay: the source queue's work may depend on another queue's.
 
 **Relay** (all other cases): a thread waits for the source fence, then signals a timeline
-semaphore of the waiting device from the CPU; the waiting queue waits for it through
-`queue_wait_fence`. One thread per source device, started on first use, and one timeline per pair
-of source queue and waiting device, so values only grow. `COMPUSHADY_CROSS_DEVICE_RELAY=1` forces
-this route (tests).
+semaphore of the waiting device from the CPU; the waiting queue waits for it with the same batch
+as above. One thread per source queue, started on first use, and a new semaphore per wait. With
+one thread per device, a job could sit behind one that waits for a CPU signal that comes only
+after it: a deadlock. A queue's own fences complete in order, so that cannot happen within one.
+`COMPUSHADY_CROSS_DEVICE_RELAY=1` forces this route (tests).
 
 Locks: the source queue's lock and the waiting queue's are never held together, so two threads
 that wait in opposite directions cannot deadlock. Work cannot wait in a circle either: a fence
@@ -159,7 +166,7 @@ exists only once its work is submitted.
 
 ## Tests
 
-1. **Gate, before anything else:** a throwaway test on 111 where a compute shader on each GPU
+1. **Gate, before anything else (passed):** a throwaway test on 111 where a compute shader on each GPU
    reads and writes the imported RAM as a storage buffer. If either driver fails, stop and revise
    this design.
 2. **No GPU (fake backend):** argument checks, order of the results, release after a partial
@@ -191,7 +198,7 @@ another iteration count in the probe), so the example says seams are possible.
 
 ## Order of work
 
-1. The shader gate.
+1. The shader gate (done).
 2. Buffer: Rust, tests.
 3. Wait: direct route, then relay, tests.
 4. C and Python, documentation, example, measurements against the copy through the CPU.
