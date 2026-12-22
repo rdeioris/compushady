@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::proto::{self, AttributeProto, ModelProto, NodeProto};
+use super::proto::{self, AttributeProto, AttributeType, ModelProto, NodeProto};
 use super::{Dim, ElementType};
 use crate::{Error, Result};
 
@@ -125,6 +125,12 @@ impl Graph {
     }
 }
 
+/// The operator sets whose definitions of the operators below were compared with what `lower`
+/// reads: every change between the two is handled, refused, or only adds element types. To
+/// raise the last one, read what changed in the operators' definitions.
+const OLDEST_OPSET: i64 = 7;
+const NEWEST_OPSET: i64 = 29;
+
 const SUPPORTED: &[&str] = &[
     "Conv",
     "MaxPool",
@@ -147,20 +153,38 @@ const SUPPORTED: &[&str] = &[
     "Constant",
 ];
 
-struct Attrs<'a>(&'a [AttributeProto<'a>]);
+struct Attrs<'n, 'a>(&'n NodeProto<'a>);
 
-impl<'a> Attrs<'a> {
-    fn find(&self, name: &str) -> Option<&'a AttributeProto<'a>> {
-        self.0.iter().find(|a| a.name == name)
+impl<'n, 'a> Attrs<'n, 'a> {
+    /// The attribute of this name. One the file gives another type is an error: its value would
+    /// be in a field we do not read, and what we read a default.
+    fn find(&self, name: &str, kind: AttributeType) -> Result<Option<&'n AttributeProto<'a>>> {
+        let found = self.0.attributes.iter().find(|a| a.name == name);
+        match found {
+            Some(a) if a.kind != 0 && a.kind != kind as i32 => Err(invalid(
+                self.0,
+                format!(
+                    "attribute {name} is of type {}, not {} ({kind:?})",
+                    a.kind, kind as i32
+                ),
+            )),
+            _ => Ok(found),
+        }
     }
-    fn int(&self, name: &str, default: i64) -> i64 {
-        self.find(name).map_or(default, |a| a.i)
+    fn int(&self, name: &str, default: i64) -> Result<i64> {
+        Ok(self
+            .find(name, AttributeType::Int)?
+            .map_or(default, |a| a.i))
     }
-    fn float(&self, name: &str, default: f32) -> f32 {
-        self.find(name).map_or(default, |a| a.f)
+    fn float(&self, name: &str, default: f32) -> Result<f32> {
+        Ok(self
+            .find(name, AttributeType::Float)?
+            .map_or(default, |a| a.f))
     }
-    fn ints(&self, name: &str) -> Option<&'a [i64]> {
-        self.find(name).map(|a| a.ints.as_slice())
+    fn ints(&self, name: &str) -> Result<Option<&'n [i64]>> {
+        Ok(self
+            .find(name, AttributeType::Ints)?
+            .map(|a| a.ints.as_slice()))
     }
 }
 
@@ -188,14 +212,17 @@ fn pair(node: &NodeProto, values: Option<&[i64]>, default: usize) -> Result<[usi
 
 /// `auto_pad` is written by exporters as `NOTSET` (use `pads`); the others compute padding from the shapes.
 fn pads(node: &NodeProto, attrs: &Attrs) -> Result<[usize; 4]> {
-    if let Some(auto) = attrs.find("auto_pad").filter(|a| a.s != b"NOTSET") {
+    if let Some(auto) = attrs
+        .find("auto_pad", AttributeType::String)?
+        .filter(|a| a.s != b"NOTSET")
+    {
         return Err(Error::Unsupported(format!(
             "ONNX node {:?}: auto_pad {:?}",
             node.name,
             String::from_utf8_lossy(auto.s)
         )));
     }
-    match attrs.ints("pads") {
+    match attrs.ints("pads")? {
         None => Ok([0; 4]),
         Some(all @ &[t, l, b, r]) => {
             let pad =
@@ -208,7 +235,7 @@ fn pads(node: &NodeProto, attrs: &Attrs) -> Result<[usize; 4]> {
 
 fn pool(node: &NodeProto, attrs: &Attrs) -> Result<Pool> {
     if attrs
-        .ints("dilations")
+        .ints("dilations")?
         .is_some_and(|d| d.iter().any(|d| *d != 1))
     {
         return Err(Error::Unsupported(format!(
@@ -220,16 +247,16 @@ fn pool(node: &NodeProto, attrs: &Attrs) -> Result<Pool> {
         node,
         Some(
             attrs
-                .ints("kernel_shape")
+                .ints("kernel_shape")?
                 .ok_or_else(|| invalid(node, "no kernel_shape"))?,
         ),
         1,
     )?;
     Ok(Pool {
         kernel,
-        strides: pair(node, attrs.ints("strides"), 1)?,
+        strides: pair(node, attrs.ints("strides")?, 1)?,
         pads: pads(node, attrs)?,
-        ceil: attrs.int("ceil_mode", 0) != 0,
+        ceil: attrs.int("ceil_mode", 0)? != 0,
     })
 }
 
@@ -331,9 +358,14 @@ fn positive(node: &NodeProto, value: i64, what: &str) -> Result<usize> {
 
 pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
     let opset = model.opset;
-    if opset < 7 {
+    if opset < OLDEST_OPSET {
         return Err(Error::Unsupported(format!(
-            "ONNX operator set {opset}: 7 is the oldest supported"
+            "ONNX operator set {opset}: {OLDEST_OPSET} is the oldest supported"
+        )));
+    }
+    if opset > NEWEST_OPSET {
+        return Err(Error::Unsupported(format!(
+            "ONNX operator set {opset}: {NEWEST_OPSET} is the newest supported"
         )));
     }
     let mut unsupported: BTreeMap<(String, i64), Vec<&str>> = BTreeMap::new();
@@ -370,27 +402,21 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         .collect();
     let skipped =
         |tensor: &proto::TensorProto, name| !is_readable(tensor.data_type) && !read.contains(name);
+    // The passes and the kernels take a value to have one writer.
     let mut constants = HashSet::new();
     for tensor in &model.graph.initializers {
-        constants.insert(tensor.name);
+        if !constants.insert(tensor.name) {
+            return Err(Error::Value(format!(
+                "ONNX model has two initializers named {:?}",
+                tensor.name
+            )));
+        }
         if !skipped(tensor, tensor.name) {
             table.constant(tensor, tensor.name)?;
         }
     }
-    for node in model.graph.nodes.iter().filter(|n| n.op_type == "Constant") {
-        let tensor = Attrs(&node.attributes)
-            .find("value")
-            .and_then(|a| a.t.as_ref())
-            .ok_or_else(|| invalid(node, "only tensor constants are supported"))?;
-        let name = node
-            .outputs
-            .first()
-            .ok_or_else(|| invalid(node, "no output"))?;
-        if !skipped(tensor, *name) {
-            table.constant(tensor, name)?;
-        }
-    }
 
+    let mut written = constants.clone();
     let mut inputs = Vec::new();
     for input in &model.graph.inputs {
         // Files of IR version 3 and older list the initializers among the inputs.
@@ -399,6 +425,12 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         }
         if input.elem_type != proto::FLOAT {
             return Err(only_floats(input, "input"));
+        }
+        if !written.insert(input.name) {
+            return Err(Error::Value(format!(
+                "ONNX model has two inputs named {:?}",
+                input.name
+            )));
         }
         let id = table.id_of(input.name);
         table.values[id].declared = super::info(input).shape;
@@ -412,19 +444,44 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         }
     }
 
+    for node in &model.graph.nodes {
+        // The first output is the one every operator here must have; an empty name omits it.
+        if node.outputs.first().is_none_or(|name| name.is_empty()) {
+            return Err(invalid(node, "no first output"));
+        }
+        for name in node.outputs.iter().filter(|name| !name.is_empty()) {
+            if !written.insert(name) {
+                return Err(invalid(
+                    node,
+                    format!(
+                        "writes {name:?}, which is already an input, a constant or the output of a node"
+                    ),
+                ));
+            }
+        }
+    }
+    // Before the other nodes, whose attributes some constants are.
+    for node in model.graph.nodes.iter().filter(|n| n.op_type == "Constant") {
+        let tensor = Attrs(node)
+            .find("value", AttributeType::Tensor)?
+            .and_then(|a| a.t.as_ref())
+            .ok_or_else(|| match node.attributes.first() {
+                Some(other) => Error::Unsupported(format!(
+                    "ONNX node {:?}: a Constant given by {} (only by a tensor, value)",
+                    node.name, other.name
+                )),
+                None => invalid(node, "no value"),
+            })?;
+        if !skipped(tensor, node.outputs[0]) {
+            table.constant(tensor, node.outputs[0])?;
+        }
+    }
+
     let mut nodes = Vec::new();
     for node in model.graph.nodes.iter().filter(|n| n.op_type != "Constant") {
-        let attrs = Attrs(&node.attributes);
+        let attrs = Attrs(node);
         let all: Vec<ValueId> = node.inputs.iter().map(|name| table.id_of(name)).collect();
-        let outputs: Vec<ValueId> = node
-            .outputs
-            .iter()
-            .filter(|name| !name.is_empty())
-            .map(|name| table.id_of(name))
-            .collect();
-        let Some(first_output) = outputs.first().copied() else {
-            return Err(invalid(node, "no output"));
-        };
+        let first_output = table.id_of(node.outputs[0]);
         let values = &table;
         let first = || {
             all.first()
@@ -449,6 +506,14 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                         format!("only 2D convolutions, weights are {shape:?}"),
                     ));
                 };
+                if let Some(given) = attrs.ints("kernel_shape")?
+                    && given != [kh as i64, kw as i64]
+                {
+                    return Err(invalid(
+                        node,
+                        format!("kernel_shape {given:?}, but the weights are {shape:?}"),
+                    ));
+                }
                 let bias = match optional(2) {
                     Some(id) => values.floats(id, node, "a bias")?,
                     None => vec![0.0; out_channels],
@@ -461,10 +526,10 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 }
                 let op = Op::Conv {
                     kernel: [kh, kw],
-                    strides: pair(node, attrs.ints("strides"), 1)?,
-                    dilations: pair(node, attrs.ints("dilations"), 1)?,
+                    strides: pair(node, attrs.ints("strides")?, 1)?,
+                    dilations: pair(node, attrs.ints("dilations")?, 1)?,
                     pads: pads(node, &attrs)?,
-                    group: positive(node, attrs.int("group", 1), "group")?,
+                    group: positive(node, attrs.int("group", 1)?, "group")?,
                     out_channels,
                     weights,
                     bias,
@@ -476,13 +541,13 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             "AveragePool" => (
                 Op::AveragePool {
                     pool: pool(node, &attrs)?,
-                    count_include_pad: attrs.int("count_include_pad", 0) != 0,
+                    count_include_pad: attrs.int("count_include_pad", 0)? != 0,
                 },
                 first()?,
             ),
             "GlobalAveragePool" => (Op::GlobalAveragePool, first()?),
             "Gemm" => {
-                if attrs.int("transA", 0) != 0 {
+                if attrs.int("transA", 0)? != 0 {
                     return Err(Error::Unsupported(format!(
                         "ONNX node {:?}: Gemm with transA",
                         node.name
@@ -494,8 +559,8 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 let [a, b] = shape[..] else {
                     return Err(invalid(node, format!("weights are {shape:?}")));
                 };
-                let alpha = attrs.float("alpha", 1.0);
-                let transposed = attrs.int("transB", 0) != 0;
+                let alpha = attrs.float("alpha", 1.0)?;
+                let transposed = attrs.int("transB", 0)? != 0;
                 let (rows, columns) = if transposed { (a, b) } else { (b, a) };
                 let mut weights = vec![0.0; rows * columns];
                 for row in 0..rows {
@@ -508,8 +573,9 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                         weights[row * columns + column] = given[source] * alpha;
                     }
                 }
-                let beta = attrs.float("beta", 1.0);
-                let bias = match optional(2) {
+                let beta = attrs.float("beta", 1.0)?;
+                // A zero beta drops the bias, whatever it holds: infinity times 0 would be NaN.
+                let bias = match optional(2).filter(|_| beta != 0.0) {
                     Some(id) => {
                         let given = values.floats(id, node, "a bias")?;
                         match given[..] {
@@ -555,7 +621,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                                 .first()
                                 .ok_or_else(|| invalid(node, "an empty bound"))?,
                         ),
-                        None => attrs.find(attribute).map(|a| a.f),
+                        None => attrs.find(attribute, AttributeType::Float)?.map(|a| a.f),
                     };
                     match given {
                         Some(v) if v == unbounded => Ok(None),
@@ -575,13 +641,13 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             }
             "Concat" => (
                 Op::Concat {
-                    axis: attrs.int("axis", 1),
+                    axis: attrs.int("axis", 1)?,
                 },
                 all.clone(),
             ),
             "Softmax" => (
                 Op::Softmax {
-                    axis: attrs.int("axis", if opset >= 13 { -1 } else { 1 }),
+                    axis: attrs.int("axis", if opset >= 13 { -1 } else { 1 })?,
                 },
                 first()?,
             ),
@@ -589,13 +655,20 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 // Training computes the statistics from the batch; `spatial` 0 (opsets 7 and 8)
                 // has one per element of a channel.
                 for (name, inference) in [("training_mode", 0), ("spatial", 1)] {
-                    let value = attrs.int(name, inference);
+                    let value = attrs.int(name, inference)?;
                     if value != inference {
                         return Err(Error::Unsupported(format!(
                             "ONNX node {:?}: BatchNormalization with {name} {value}",
                             node.name
                         )));
                     }
+                }
+                // Before opset 14 these outputs are all that tells training from inference.
+                if node.outputs[1..].iter().any(|name| !name.is_empty()) {
+                    return Err(Error::Unsupported(format!(
+                        "ONNX node {:?}: BatchNormalization with the outputs of training",
+                        node.name
+                    )));
                 }
                 let get = |index: usize, what: &str| {
                     values.floats(
@@ -610,19 +683,19 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                     bias: get(2, "bias")?,
                     mean: get(3, "mean")?,
                     variance: get(4, "variance")?,
-                    epsilon: attrs.float("epsilon", 1e-5),
+                    epsilon: attrs.float("epsilon", 1e-5)?,
                 };
                 (op, first()?)
             }
             "Reshape" => (
                 Op::Reshape {
-                    allowzero: attrs.int("allowzero", 0) != 0,
+                    allowzero: attrs.int("allowzero", 0)? != 0,
                 },
                 all.clone(),
             ),
             "Flatten" => (
                 Op::Flatten {
-                    axis: attrs.int("axis", 1),
+                    axis: attrs.int("axis", 1)?,
                 },
                 first()?,
             ),
@@ -641,18 +714,18 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             "Identity" => (Op::Identity, first()?),
             "Shape" => (
                 Op::Shape {
-                    start: attrs.int("start", 0),
-                    end: attrs.find("end").map(|a| a.i),
+                    start: attrs.int("start", 0)?,
+                    end: attrs.find("end", AttributeType::Int)?.map(|a| a.i),
                 },
                 first()?,
             ),
             "Gather" => (
                 Op::Gather {
-                    axis: attrs.int("axis", 0),
+                    axis: attrs.int("axis", 0)?,
                 },
                 all.clone(),
             ),
-            "Unsqueeze" => match attrs.ints("axes") {
+            "Unsqueeze" => match attrs.ints("axes")? {
                 Some(axes) => (
                     Op::Unsqueeze {
                         axes: axes.to_vec(),
@@ -674,7 +747,8 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             },
             other => unreachable!("{other} passed the supported check"),
         };
-        // Dropout's second output (the mask) is never read by an inference graph.
+        // The others (Dropout's mask, MaxPool's indices) are not computed: a node that reads one
+        // is refused by the shape pass, as it has no shape.
         nodes.push(Node {
             name: node.name.to_string(),
             op,
@@ -1208,5 +1282,246 @@ mod tests {
         unsupported_error(relu(10, 10), &["input \"x\"", "float16"]);
         unsupported_error(relu(1, 11), &["output \"y\"", "double"]);
         unsupported_error(relu(1, 9), &["output \"y\"", "bool"]);
+    }
+
+    fn value_error(result: crate::Result<Graph>, parts: &[&str]) {
+        match result {
+            Err(Error::Value(message)) => {
+                assert!(parts.iter().all(|p| message.contains(p)), "{message}")
+            }
+            Err(other) => panic!("{other}, expected an error about {parts:?}"),
+            Ok(_) => panic!("accepted, expected an error about {parts:?}"),
+        }
+    }
+
+    /// Conv(x, w) -> y, then what `more` adds.
+    fn after_a_conv(more: impl Fn(&mut ModelBuilder)) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 1, 4, 4]).output("y", &[1, 1, 4, 4]);
+        b.floats("w", &[1, 1, 1, 1], &[1.0]);
+        b.node("Conv", &["x", "w"], &["y"], &[]);
+        more(&mut b);
+        lowered(&b)
+    }
+
+    #[test]
+    fn a_node_cannot_write_a_graph_input() {
+        let result = after_a_conv(|b| {
+            b.node("Flatten", &["x"], &["x"], &[]);
+        });
+        value_error(result, &["Flatten_x", "\"x\""]);
+    }
+
+    #[test]
+    fn a_node_cannot_write_an_initializer() {
+        let result = after_a_conv(|b| {
+            b.node("Relu", &["y"], &["w"], &[]);
+        });
+        value_error(result, &["Relu_w", "\"w\""]);
+        // Even one that is skipped for its type.
+        let result = after_a_conv(|b| {
+            b.raw("half", &[1], 10, &[0, 0]);
+            b.node("Relu", &["y"], &["half"], &[]);
+        });
+        value_error(result, &["Relu_half", "\"half\""]);
+    }
+
+    #[test]
+    fn two_nodes_cannot_write_one_value() {
+        let result = after_a_conv(|b| {
+            b.node("Relu", &["x"], &["y"], &[]);
+        });
+        value_error(result, &["Relu_y", "\"y\""]);
+        // Nor one node twice, nor through an output that is dropped.
+        let result = after_a_conv(|b| {
+            b.node("Dropout", &["y"], &["a", "a"], &[]);
+        });
+        value_error(result, &["Dropout_a", "\"a\""]);
+        let result = after_a_conv(|b| {
+            b.node("Dropout", &["y"], &["a", "y"], &[]);
+        });
+        value_error(result, &["Dropout_a", "\"y\""]);
+        // Omitted outputs have no name to repeat.
+        assert!(
+            after_a_conv(|b| {
+                b.node("Dropout", &["y"], &["a", ""], &[]);
+                b.node("Dropout", &["y"], &["b", ""], &[]);
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_constant_node_writes_a_value_of_its_own() {
+        for taken in ["x", "w", "y"] {
+            let result = after_a_conv(|b| {
+                b.constant(taken, &[1], 1, &[0; 4]);
+            });
+            value_error(result, &[&format!("Constant_{taken}")]);
+        }
+        let result = after_a_conv(|b| {
+            b.constant("c", &[1], 1, &[0; 4])
+                .constant("c", &[1], 1, &[0; 4]);
+        });
+        value_error(result, &["Constant_c"]);
+    }
+
+    #[test]
+    fn two_initializers_or_inputs_of_one_name_are_an_error() {
+        let result = after_a_conv(|b| {
+            b.floats("w", &[1, 1, 1, 1], &[2.0]);
+        });
+        value_error(result, &["\"w\""]);
+        let result = after_a_conv(|b| {
+            b.input("x", &[1, 1, 4, 4]);
+        });
+        value_error(result, &["\"x\""]);
+    }
+
+    #[test]
+    fn an_initializer_may_be_listed_among_the_inputs() {
+        let graph = after_a_conv(|b| {
+            b.input("w", &[1, 1, 1, 1]);
+        })
+        .unwrap();
+        assert_eq!(graph.inputs.len(), 1);
+        assert_eq!(graph.values[graph.inputs[0]].name, "x");
+    }
+
+    #[test]
+    fn an_operator_set_out_of_range_is_unsupported() {
+        let relu = |opset: i64| {
+            let mut b = ModelBuilder::new(opset);
+            b.input("x", &[1, 4]).output("y", &[1, 4]);
+            b.node("Relu", &["x"], &["y"], &[]);
+            lowered(&b)
+        };
+        assert!(relu(7).is_ok() && relu(29).is_ok());
+        unsupported_error(relu(6), &["6", "7"]);
+        unsupported_error(relu(30), &["30", "29"]);
+        unsupported_error(relu(99), &["99", "29"]);
+    }
+
+    #[test]
+    fn an_omitted_first_output_is_an_error() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 1, 4, 4]).output("indices", &[1, 1, 2, 2]);
+        b.node(
+            "MaxPool",
+            &["x"],
+            &["", "indices"],
+            &[Attr::Ints("kernel_shape", &[2, 2])],
+        );
+        value_error(lowered(&b), &["MaxPool_", "first output"]);
+        let result = after_a_conv(|b| {
+            b.constant("", &[1], 1, &[0; 4]);
+        });
+        value_error(result, &["Constant_", "first output"]);
+    }
+
+    #[test]
+    fn a_kernel_shape_must_be_that_of_the_weights() {
+        let with = |shape: &[i64]| conv(&[2, 1, 3, 2], None, &[Attr::Ints("kernel_shape", shape)]);
+        assert!(with(&[3, 2]).is_ok());
+        for shape in [&[2i64, 3][..], &[3], &[3, 2, 1], &[], &[-3, 2]] {
+            value_error(with(shape), &["Conv_y", "kernel_shape"]);
+        }
+    }
+
+    #[test]
+    fn an_attribute_of_another_type_is_an_error_when_the_file_says_so() {
+        // FLOAT 1, INT 2, STRING 3, TENSOR 4, INTS 7
+        for (right, wrong, attr) in [
+            (7, 2, Attr::Ints("strides", &[1, 1])),
+            (7, 6, Attr::Ints("pads", &[0, 0, 0, 0])),
+            (2, 1, Attr::Int("group", 1)),
+            (3, 2, Attr::Str("auto_pad", "NOTSET")),
+        ] {
+            assert!(conv_with(Attr::Typed(right, &attr)).is_ok());
+            // UNDEFINED says no more than a type left out.
+            assert!(conv_with(Attr::Typed(0, &attr)).is_ok());
+            let (Attr::Ints(name, _) | Attr::Int(name, _) | Attr::Str(name, _)) = attr else {
+                panic!()
+            };
+            value_error(conv_with(Attr::Typed(wrong, &attr)), &["Conv_y", name]);
+        }
+        // Stored as an integer, it would be read as the 0.0 of a missing float.
+        for name in ["min", "max"] {
+            let mut b = ModelBuilder::new(7);
+            b.input("x", &[1, 4]).output("y", &[1, 4]);
+            b.node(
+                "Clip",
+                &["x"],
+                &["y"],
+                &[Attr::Typed(2, &Attr::Int(name, 6))],
+            );
+            value_error(lowered(&b), &["Clip_y", name]);
+        }
+        let mut b = ModelBuilder::new(15);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        b.node(
+            "Shape",
+            &["x"],
+            &["s"],
+            &[Attr::Typed(1, &Attr::Float("end", 1.0))],
+        );
+        value_error(lowered(&b), &["Shape_s", "end"]);
+        let mut b = ModelBuilder::new(15);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        b.node(
+            "Constant",
+            &[],
+            &["c"],
+            &[Attr::Typed(2, &Attr::Int("value", 1))],
+        );
+        value_error(lowered(&b), &["Constant_c", "value"]);
+    }
+
+    #[test]
+    fn a_constant_that_is_no_tensor_is_unsupported() {
+        let constant = |attrs: &[Attr]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 4]).output("y", &[1, 4]);
+            b.node("Constant", &[], &["c"], attrs)
+                .node("Relu", &["x"], &["y"], &[]);
+            lowered(&b)
+        };
+        unsupported_error(
+            constant(&[Attr::Ints("value_ints", &[1, 2])]),
+            &["Constant_c", "value_ints"],
+        );
+        value_error(constant(&[]), &["Constant_c"]);
+    }
+
+    #[test]
+    fn batch_normalization_with_the_outputs_of_training_is_unsupported() {
+        let normalized = |outputs: &[&str]| {
+            let mut b = ModelBuilder::new(9);
+            b.input("x", &[1, 1, 2, 2]).output("y", &[1, 1, 2, 2]);
+            b.floats("one", &[1], &[1.0]);
+            let inputs = ["x", "one", "one", "one", "one"];
+            b.node("BatchNormalization", &inputs, outputs, &[]);
+            lowered(&b)
+        };
+        assert!(normalized(&["y"]).is_ok() && normalized(&["y", "", ""]).is_ok());
+        unsupported_error(
+            normalized(&["y", "mean", "var"]),
+            &["BatchNormalization_y", "training"],
+        );
+    }
+
+    #[test]
+    fn a_zero_beta_drops_the_gemm_bias() {
+        let mut b = ModelBuilder::new(29);
+        b.input("x", &[1, 3]).output("y", &[1, 2]);
+        b.floats("w", &[3, 2], &[1.0; 6])
+            .floats("c", &[2], &[f32::INFINITY, f32::NAN]);
+        b.node(
+            "Gemm",
+            &["x", "w", "c"],
+            &["y"],
+            &[Attr::Float("beta", 0.0)],
+        );
+        assert_eq!(gemm_bias(&lowered(&b).unwrap()), &[0.0, 0.0]);
     }
 }

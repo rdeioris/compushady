@@ -247,9 +247,22 @@ pub(crate) fn parse_tensor(data: &[u8]) -> Result<TensorProto<'_>> {
     Ok(t)
 }
 
+/// The types of an attribute (AttributeProto.AttributeType) that we read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(i32)]
+pub(crate) enum AttributeType {
+    Float = 1,
+    Int = 2,
+    String = 3,
+    Tensor = 4,
+    Ints = 7,
+}
+
 #[derive(Default)]
 pub(crate) struct AttributeProto<'a> {
     pub name: &'a str,
+    /// An `AttributeType` or another number; 0 when the file (IR version 1) does not give it.
+    pub kind: i32,
     pub f: f32,
     pub i: i64,
     pub t: Option<TensorProto<'a>>,
@@ -270,6 +283,7 @@ fn parse_attribute(data: &[u8]) -> Result<AttributeProto<'_>> {
             (5, Field::Bytes(b)) => a.t = Some(parse_tensor(b)?),
             (7, f) => push_floats(&mut a.floats, f)?,
             (8, f) => push_ints(&mut a.ints, f)?,
+            (20, Field::Varint(v)) => a.kind = v as i32,
             _ => {}
         }
     }

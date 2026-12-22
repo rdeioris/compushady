@@ -272,10 +272,24 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
             vec![n, c, 1, 1]
         }
         Op::Gemm { rows, columns, .. } => {
-            if product(node, input)? != *columns || input.first() != Some(&1) {
+            // Opset 29 gives the other ranks a meaning (the output keeps the leading
+            // dimensions); before it they were not valid.
+            let [batch, width] = input[..] else {
+                return Err(unsupported(
+                    node,
+                    format!("Gemm of {input:?} (only [1, K] for now)"),
+                ));
+            };
+            if width != *columns {
                 return Err(invalid(
                     node,
                     format!("input {input:?} for {columns} columns"),
+                ));
+            }
+            if batch != 1 {
+                return Err(unsupported(
+                    node,
+                    format!("batch size {batch} (only 1 for now)"),
                 ));
             }
             vec![1, *rows]
@@ -763,6 +777,23 @@ mod tests {
         assert_eq!(shape_of(&g, "c"), vec![1, 4, 3, 3]);
         assert_eq!(shape_of(&g, "f"), vec![1, 36]);
         assert_eq!(shape_of(&g, "y"), vec![1, 5]);
+    }
+
+    #[test]
+    fn gemm_takes_a_matrix_of_one_row() {
+        let gemm = |x: &[i64]| {
+            let mut b = ModelBuilder::new(29);
+            b.input("x", x).output("y", &[1, 2]);
+            b.floats("w", &[2, 12], &[0.0; 24]);
+            b.node("Gemm", &["x", "w"], &["y"], &[Attr::Int("transB", 1)]);
+            graph(&b, &[])
+        };
+        assert_eq!(shape_of(&gemm(&[1, 12]).unwrap(), "y"), vec![1, 2]);
+        value_error(gemm(&[1, 11]), "Gemm_y");
+        // Since opset 29 other ranks have a meaning, and an output of their own rank.
+        for x in [&[12i64][..], &[1, 1, 12], &[1, 3, 4], &[2, 12]] {
+            unsupported_error(gemm(x), "Gemm_y");
+        }
     }
 
     #[test]
