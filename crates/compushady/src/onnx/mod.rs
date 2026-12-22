@@ -69,7 +69,7 @@
 //!   integers computed when the session is built. Floats computed then are an output like others.
 //! - Each node has its own copy of the weights it takes (those of Conv, ConvTranspose, Gemm and
 //!   BatchNormalization). Together they are at most 4 times the floats in the file's constants and
-//!   4194304 more, which only a model with one constant in very many nodes passes.
+//!   4194304 more: only a model that shares one constant among very many nodes needs more.
 //! - What one thread of the GPU walks is at most 1048576 values: a Softmax line, a ReduceMean
 //!   block, a GlobalAveragePool plane, a MaxPool or AveragePool kernel, the taps of a Conv or
 //!   ConvTranspose, the inner size of a MatMul, the columns of a Gemm. Nothing bounds the total

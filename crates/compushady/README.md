@@ -2433,7 +2433,7 @@ Constant nodes. The main limits:
 - one thread of the GPU walks at most 1048576 values (a Softmax line, the taps of a convolution and
   the like), but nothing bounds the total work of one dispatch;
 - the weights that all nodes take together are at most 4 times the floats in the file's constants
-  and 4194304 more, which only a model with one constant in very many nodes passes;
+  and 4194304 more: only a model that shares one constant among very many nodes needs more;
 - where a Resize keeps a size with a scale other than 1, we resample as the ONNX definition says,
   and onnxruntime returns the input.
 
