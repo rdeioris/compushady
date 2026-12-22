@@ -865,7 +865,8 @@ fn concat_on_the_last_axis() {
 
 #[test]
 fn views_and_identities_of_constants() {
-    // The input only makes the model one; `y` reads a transposed constant, `s` shares one.
+    // The input only makes the model one: `y` and `s` are computed from the constant when the
+    // model is built, each into a buffer of its own.
     let mut b = ModelBuilder::new(13);
     b.input("x", &[1]).output("y", &[3, 2]).output("s", &[2, 3]);
     b.floats("c", &[1, 2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);

@@ -751,4 +751,81 @@ mod tests {
             Some(Data::I64(vec![i64::MIN, -1, i64::MAX - 1]))
         );
     }
+
+    #[test]
+    fn each_operator_that_makes_values_is_bounded() {
+        let gathered = model(|b| {
+            b.ints("d", &[3], &[1, 2, 3]);
+            // The indices and what they pick are each half of the budget, and a little more.
+            list_of(b, "i", (1 << 21) + 1);
+            b.node("Gather", &["d", "i"], &["g"], &[]);
+        });
+        unsupported_error(gathered, "Gather_g");
+        let ranged = model(|b| {
+            b.ints("s", &[], &[0])
+                .ints("l", &[], &[1 << 40])
+                .ints("d", &[], &[1]);
+            b.node("Range", &["s", "l", "d"], &["r"], &[]);
+        });
+        unsupported_error(ranged, "Range_r");
+        let expanded = model(|b| {
+            b.floats("c", &[1], &[1.0]).ints("t", &[1], &[1 << 40]);
+            b.node("Expand", &["c", "t"], &["e"], &[]);
+        });
+        unsupported_error(expanded, "Expand_e");
+        let transposed = model(|b| {
+            list_of(b, "a", 3 << 20);
+            b.node("Transpose", &["a"], &["t"], &[]);
+        });
+        unsupported_error(transposed, "Transpose_t");
+    }
+
+    #[test]
+    fn casts_to_int32_and_bool() {
+        for (value, integer, to, expected) in [
+            (Some(-1.9), 0, proto::INT32, Data::I64(vec![-1])),
+            (None, (1 << 32) + 5, proto::INT32, Data::I64(vec![5])),
+            (Some(2.5), 0, proto::BOOL, Data::Bool(vec![true])),
+            (Some(0.0), 0, proto::BOOL, Data::Bool(vec![false])),
+            (None, -3, proto::BOOL, Data::Bool(vec![true])),
+            (None, 0, proto::BOOL, Data::Bool(vec![false])),
+        ] {
+            let g = cast(value, integer, to).unwrap();
+            assert_eq!(folded(&g, "d").1, &expected, "{value:?} {integer} {to}");
+        }
+    }
+
+    #[test]
+    fn a_slice_backwards_of_a_constant() {
+        let g = model(|b| {
+            b.floats("c", &[5], &[1.0, 2.0, 3.0, 4.0, 5.0]);
+            b.ints("s", &[1], &[-1])
+                .ints("e", &[1], &[i64::MIN])
+                .ints("a", &[1], &[0])
+                .ints("p", &[1], &[-2]);
+            b.node("Slice", &["c", "s", "e", "a", "p"], &["d"], &[]);
+        })
+        .unwrap();
+        assert_eq!(folded(&g, "d"), (&[3][..], &Data::F32(vec![5.0, 3.0, 1.0])));
+    }
+
+    #[test]
+    fn a_range_with_an_omitted_input_says_it_is_missing() {
+        for omitted in 0..3 {
+            let result = model(|b| {
+                b.ints("n", &[], &[1]);
+                let mut inputs = ["n"; 3];
+                inputs[omitted] = "";
+                b.node("Range", &inputs, &["r"], &[]);
+            });
+            match result {
+                Err(Error::Value(message)) => assert!(
+                    message.contains("Range_r") && message.contains("missing"),
+                    "{message}"
+                ),
+                Err(other) => panic!("{other}"),
+                Ok(_) => panic!("accepted"),
+            }
+        }
+    }
 }

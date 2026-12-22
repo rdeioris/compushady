@@ -1,6 +1,7 @@
 //! Our own form of a model: values and nodes with typed attributes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use super::proto::{self, AttributeProto, AttributeType, ModelProto, NodeProto};
 use super::view::View;
@@ -154,7 +155,8 @@ pub(crate) enum Op {
         axis: i64,
         part: usize,
         parts: usize,
-        sizes: Option<Vec<i64>>,
+        /// Of every part, shared by the nodes of one Split: there can be very many.
+        sizes: Option<Arc<[i64]>>,
         uneven: bool,
     },
     Expand,
@@ -297,8 +299,8 @@ fn invalid(node: &NodeProto, what: impl std::fmt::Display) -> Error {
     ))
 }
 
-/// The inputs and attributes of the operators that move and compute constants, where the
-/// operator set has no more: one it lacks would be honoured, or dropped, without a word.
+/// Refuses inputs and attributes that the model's operator set does not have, for the operators
+/// that move and compute constants: they would be honoured, or dropped, without a word.
 fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
     let most = match node.op_type {
         "Slice" if opset < 10 => 1,
@@ -315,13 +317,17 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
             format!("{} inputs, takes at most {most}", node.inputs.len()),
         ));
     }
-    // Lists that became inputs, and an attribute that came later.
+    // Lists that became inputs, and attributes that came later.
     let absent: &[&str] = match node.op_type {
         "Slice" if opset >= 10 => &["starts", "ends", "axes"],
         "Split" if opset >= 18 => &["split"],
         "Split" if opset >= 13 => &["split", "num_outputs"],
         "Split" => &["num_outputs"],
         "Squeeze" | "Unsqueeze" if opset >= 13 => &["axes"],
+        "Shape" if opset < 15 => &["start", "end"],
+        "Reshape" if opset < 14 => &["allowzero"],
+        "Cast" if opset < 19 => &["saturate", "round_mode"],
+        "Cast" if opset < 24 => &["round_mode"],
         _ => &[],
     };
     if let Some(a) = node.attributes.iter().find(|a| absent.contains(&a.name)) {
@@ -966,7 +972,12 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                     Some(attribute) => {
                         let tensor = attribute.t.as_ref();
                         let tensor = tensor.ok_or_else(|| invalid(node, "no value"))?;
-                        let value = data_of(tensor, "value")?;
+                        let named = |what: String| format!("ONNX node {:?}: {what}", node.name);
+                        let value = data_of(tensor, "value").map_err(|error| match error {
+                            Error::Value(what) => Error::Value(named(what)),
+                            Error::Unsupported(what) => Error::Unsupported(named(what)),
+                            other => other,
+                        })?;
                         if tensor.dims.iter().any(|d| *d != 1) {
                             return Err(invalid(
                                 node,
@@ -990,7 +1001,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                         format!("split has {} sizes for {parts} outputs", sizes.len()),
                     ));
                 }
-                let sizes = sizes.map(<[i64]>::to_vec);
+                let sizes: Option<Arc<[i64]>> = sizes.map(Arc::from);
                 if attrs.find("num_outputs", AttributeType::Int)?.is_some()
                     && node.inputs.get(1).is_some_and(|name| !name.is_empty())
                 {
@@ -1055,6 +1066,7 @@ mod tests {
     use crate::Error;
     use crate::onnx::proto::parse_model;
     use crate::onnx::testing::{Attr, ModelBuilder};
+    use std::sync::Arc;
 
     fn lowered(b: &ModelBuilder) -> crate::Result<Graph> {
         lower(&parse_model(&b.build())?)
@@ -1915,9 +1927,15 @@ mod tests {
             (10, "Slice", "starts"),
             (10, "Slice", "ends"),
             (10, "Slice", "axes"),
+            (14, "Shape", "start"),
+            (14, "Shape", "end"),
+            (13, "Reshape", "allowzero"),
+            (18, "Cast", "saturate"),
+            (23, "Cast", "round_mode"),
         ] {
             let attr = match name {
-                "num_outputs" => Attr::Int(name, 1),
+                "num_outputs" | "start" | "end" | "allowzero" | "saturate" => Attr::Int(name, 1),
+                "round_mode" => Attr::Str(name, "up"),
                 _ => Attr::Ints(name, &list),
             };
             value_error(
@@ -1938,5 +1956,45 @@ mod tests {
             with_inputs(11, "Split", 1, &[Attr::Ints("split", &[1, 1])]),
             &["Split_y", "split"],
         );
+    }
+
+    #[test]
+    fn the_parts_of_a_split_share_one_list_of_sizes() {
+        let mut b = ModelBuilder::new(11);
+        b.input("x", &[3]).output("a", &[1]);
+        b.node(
+            "Split",
+            &["x"],
+            &["a", "b", "c"],
+            &[Attr::Ints("split", &[1, 1, 1])],
+        );
+        let graph = lowered(&b).unwrap();
+        let lists: Vec<_> = graph
+            .nodes
+            .iter()
+            .map(|node| match &node.op {
+                Op::Split {
+                    sizes: Some(sizes), ..
+                } => sizes,
+                _ => panic!("no sizes"),
+            })
+            .collect();
+        assert_eq!(lists.len(), 3);
+        assert!(lists.iter().all(|list| Arc::ptr_eq(list, lists[0])));
+    }
+
+    #[test]
+    fn a_value_constants_cannot_hold_names_its_node() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1]).output("y", &[1]);
+        // 11 is double.
+        let value = 1f64.to_le_bytes();
+        b.node(
+            "ConstantOfShape",
+            &["x"],
+            &["y"],
+            &[Attr::Tensor("value", &[1], 11, &value)],
+        );
+        unsupported_error(lowered(&b), &["ConstantOfShape_y", "double"]);
     }
 }

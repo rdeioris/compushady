@@ -287,42 +287,44 @@ fn part(
     uneven: bool,
 ) -> Result<(View, Vec<usize>)> {
     let size = input[a];
-    if let Some(sizes) = sizes.filter(|sizes| sizes.len() != parts) {
-        return Err(invalid(
-            node,
-            format!("{} sizes for {parts} outputs", sizes.len()),
-        ));
-    }
-    let sizes: Vec<usize> = match sizes {
-        Some(sizes) => sizes
-            .iter()
-            .map(|s| usize::try_from(*s).ok())
-            .collect::<Option<_>>()
-            .ok_or_else(|| invalid(node, format!("parts of {sizes:?}")))?,
+    // The sizes of the parts before this one added up, and its own. Nothing is kept for the
+    // others: this runs for each of them.
+    let (before, own) = match sizes {
+        Some(sizes) => {
+            if sizes.len() != parts {
+                return Err(invalid(
+                    node,
+                    format!("{} sizes for {parts} outputs", sizes.len()),
+                ));
+            }
+            let (mut total, mut before, mut own) = (Some(0usize), 0, 0);
+            for (part, given) in sizes.iter().enumerate() {
+                let given = usize::try_from(*given)
+                    .map_err(|_| invalid(node, format!("a part of {given}")))?;
+                if part == index {
+                    (before, own) = (total.unwrap_or(0), given);
+                }
+                total = total.and_then(|total| total.checked_add(given));
+            }
+            if total != Some(size) {
+                return Err(invalid(
+                    node,
+                    format!("parts for {parts} outputs do not add up to {size}"),
+                ));
+            }
+            (before, own)
+        }
         None if uneven || size.is_multiple_of(parts) => {
             let each = size.div_ceil(parts);
-            (0..parts)
-                .map(|p| size.saturating_sub(p.saturating_mul(each)).min(each))
-                .collect()
+            let before = index.saturating_mul(each).min(size);
+            (before, (size - before).min(each))
         }
         None => return Err(invalid(node, format!("{size} in {parts} equal parts"))),
     };
-    if count_sum(&sizes) != Some(size) {
-        return Err(invalid(
-            node,
-            format!("parts of {sizes:?} for {parts} outputs of {size}"),
-        ));
-    }
     let (mut view, mut shape) = (View::of(input), input.to_vec());
-    let before = sizes[..index].iter().sum::<usize>() as i64;
-    view.offset = before.saturating_mul(view.strides[a]);
-    shape[a] = sizes[index];
+    view.offset = (before as i64).saturating_mul(view.strides[a]);
+    shape[a] = own;
     Ok((view, shape))
-}
-
-/// The sum of these, `None` when it does not fit.
-fn count_sum(sizes: &[usize]) -> Option<usize> {
-    sizes.iter().try_fold(0usize, |n, s| n.checked_add(*s))
 }
 
 /// The shape without the dimensions of 1 that `axes` name, or without all of them.
@@ -591,6 +593,9 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
         Some(Data::I64(data)) => Some(data),
         _ => None,
     };
+    if matches!(node.op, Op::Range) && (0..3).any(|index| given(graph, node, index).is_none()) {
+        return Err(invalid(node, "an input of Range is missing"));
+    }
     let input = shape_of(node.inputs[0])?;
     let shape = match &node.op {
         Op::Conv {
