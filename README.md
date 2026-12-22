@@ -344,7 +344,8 @@ readback_buffer = compushady.Buffer(256, compushady.HEAP_READBACK)
   * `readback(bytearray_or_memoryview, offset=0)`: fills an existing buffer
   * `readback2d(pitch, width, height, bytes_per_pixel)`
 * Every buffer exposes the `size` property, returning its size in bytes.
-* HEAP_UPLOAD and HEAP_READBACK buffers also expose their memory directly, with no copy:
+* HEAP_UPLOAD, HEAP_READBACK and [cross-device](#several-gpus-one-buffer) buffers also expose
+  their memory directly, with no copy:
   * `map()`: a `memoryview` of the buffer's own memory. What you write to an upload buffer's
     view is what the GPU reads; a readback buffer's view shows what finished work wrote (it is
     read-only on Python 3.8+). The view keeps the buffer alive. Not for range views
@@ -794,9 +795,10 @@ second.queue(QueueKind.MAIN).wait(fence)     # on the GPU: the CPU does not wait
 on_second.dispatch_submit(64, 1, 1).wait()
 ```
 
-**You must call `wait`.** compushady cannot see that `a` and `b` are the same memory. Each time a
-device is about to use what another one wrote, make its queue wait for the fence of that work.
-Without it the GPU may read old data, and nothing reports the mistake.
+**You must call `wait`.** compushady cannot see that `a` and `b` are the same memory. Before a
+device reads what another wrote, or writes what another still reads or writes, make its queue wait
+for the fence of that work. Without it the data may be old or wrong, and nothing reports the
+mistake.
 
 The CPU reaches the memory too, through `map`, `upload` and `readback` of any of the buffers.
 Wait for the GPU's work first (`fence.wait()`), as with `HEAP_READBACK` buffers.
@@ -804,8 +806,8 @@ Wait for the GPU's work first (`fence.wait()`), as with `HEAP_READBACK` buffers.
 **Every GPU access crosses the PCIe bus.** On an RX 6650 XT (PCIe 4.0 x16, Mesa 26.0.8) copies
 between VRAM and the buffer run at 7 GB/s, on a GTX 1070 Ti (PCIe 3.0 x4, 580.196.07) at 3 GB/s,
 with several in flight, against 50 and 79 GB/s within VRAM. A single 8 MiB copy that is waited for
-gets 4 and 2.7 GB/s. Passing 8 MiB from one GPU's VRAM to the other's crosses the bus twice and runs at 1.7 to
-1.8 GB/s. That is about the speed of the old way, through the CPU with a readback and an upload
+gets 4 and 2.7 GB/s. Passing 8 MiB from one GPU's VRAM to the other's crosses the bus twice and
+runs at 1.7 to 1.8 GB/s, measured one hand-over at a time. That is about the speed of the old way, through the CPU with a readback and an upload
 buffer (1.3 to 1.8 GB/s). The CPU does less: 1.3 ms a hand-over instead of 3 to 5 from the AMD to
 the NVIDIA, 1.6 instead of 1.6 to 2 the other way. So pass only what the other GPU needs, and copy
 data that shaders read many times into a buffer of the device's own.

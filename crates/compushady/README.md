@@ -126,9 +126,9 @@ fn main() -> Result<()> {
 Memory is either GPU-only (`HeapType::Default`, the default), CPU-writable (`HeapType::Upload`)
 or CPU-readable (`HeapType::Readback`). You move data between them with `copy_to`.
 
-`Resource::map` gives the address of an Upload or Readback buffer's own memory (a `Mapped`, which
-keeps the buffer alive): no copy in either direction, on every native backend. `upload` and
-`readback` copy:
+`Resource::map` gives the address of an Upload, Readback or
+[cross-device](#several-gpus-one-buffer) buffer's own memory (a `Mapped`, which keeps the buffer
+alive): no copy in either direction, on every native backend. `upload` and `readback` copy:
 
 ```rust,no_run
 use compushady::*;
@@ -1979,24 +1979,25 @@ let result = buffers[0].readback(16, 0)?; // the CPU reads the same memory, afte
 ```
 
 **You must call [`Queue::wait`].** compushady tracks each device alone and cannot see that the
-buffers are the same memory. Each time a device is about to use what another one wrote, make its
-queue wait for the fence of that work. Without it the GPU may read old data, and nothing reports
-the mistake.
+buffers are the same memory. Before a device reads what another wrote, or writes what another
+still reads or writes, make its queue wait for the fence of that work. Without it the data may be
+old or wrong, and nothing reports the mistake.
 
 * The buffers are ordinary ones (SRV, UAV, CBV, copies, views, indirect arguments), one per
   device in the order given. `map`, `upload` and `readback` work on any of them: wait for the
   GPU's work first, as with Readback buffers.
 * Every GPU access crosses the PCIe bus. On an RX 6650 XT (PCIe 4.0 x16, Mesa 26.0.8) and a GTX
   1070 Ti (PCIe 3.0 x4, 580.196.07), copies between VRAM and the buffer run at 7 and 3 GB/s with
-  several in flight (4 and 2.7 for a single 8 MiB copy that is waited for). Passing 8 MiB from one GPU's VRAM to the
-  other's runs at 1.7 to 1.8 GB/s: about as through the CPU (1.3 to 1.8 GB/s), with less CPU time.
+  several in flight (4 and 2.7 for a single 8 MiB copy that is waited for). Passing 8 MiB from one
+  GPU's VRAM to the other's, measured one hand-over at a time, runs at 1.7 to 1.8 GB/s: about as
+  through the CPU (1.3 to 1.8 GB/s), with less CPU time.
   Copy data that shaders read many times into a buffer of the device's own.
 * Buffers only, not textures. `desc.heap_type` is `Default`, and `sparse` and `shared` are
   `Error::Value`; there is no heap placement. Acceleration structures are not built from them.
 * If the device that was waited for is lost, the waiting queue goes on with whatever is in the
   memory, and the loss is reported by the fence and its device.
-* An adopted device ([`Device::adopt_native`]) that is dropped blocks until the waits between it
-  and other devices are over.
+* Dropping an adopted device ([`Device::adopt_native`]) and everything made from it blocks until
+  the waits between it and other devices are over.
 * C API: `compushady_device_has_cross_device_buffers`,
   `compushady_create_cross_device_buffer`, `compushady_queue_wait`. Python:
   `Device.has_cross_device_buffers`, `create_cross_device_buffer`, `Queue.wait`.

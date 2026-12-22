@@ -865,7 +865,9 @@ pub unsafe extern "C" fn compushady_device_export_native(device: *const Compusha
 }
 
 /// Adopts the device `native` exported by another copy (`compushady_device_export_native`).
-/// UNSUPPORTED (naming both versions) when `native->version` is not this copy's.
+/// UNSUPPORTED (naming both versions) when `native->version` is not this copy's. Freeing the
+/// adopted device and everything made from it blocks until its waits with other devices
+/// (`compushady_queue_wait`) are over.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_adopt_native(native: *const cs::NativeDevice, device: *mut *mut CompushadyDevice) -> i32 {
     guard(|| {
@@ -1140,9 +1142,10 @@ pub unsafe extern "C" fn compushady_device_has_cross_device_buffers(device: *con
 }
 
 /// One block of system RAM of `size` bytes as a buffer of each of the `count` devices: `buffers`
-/// receives `count` resources in their order, or nothing on failure. Before a device uses what
-/// another wrote, its queue must wait for that work's fence (`compushady_queue_wait`). Wait for
-/// the GPU's work before reading or writing the memory from the CPU, as with Readback buffers.
+/// receives `count` resources in their order, or nothing on failure. Before a device reads what
+/// another wrote, or writes what another still reads or writes, its queue must wait for that
+/// work's fence (`compushady_queue_wait`). Wait for the GPU's work before reading or writing the
+/// memory from the CPU, as with Readback buffers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_create_cross_device_buffer(
     devices: *const *const CompushadyDevice,
@@ -6321,8 +6324,8 @@ pub unsafe extern "C" fn compushady_queue_submit_recorded(queue: *const Compusha
 /// another queue of the same device: later list submissions wait; never needed for what command
 /// lists use, it orders work compushady can't see, such as data written through a mapped buffer. A
 /// fence of another device (Vulkan on both sides, else `COMPUSHADY_ERROR_UNSUPPORTED`): later lists
-/// and blocking calls wait; always needed before using what that device wrote to a
-/// `compushady_create_cross_device_buffer`.
+/// and blocking calls wait; always needed on a `compushady_create_cross_device_buffer` before this
+/// device reads what the other wrote, or writes what the other still reads or writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_queue_wait(queue: *const CompushadyQueue, fence: *const CompushadyFence) -> i32 {
     guard(|| {

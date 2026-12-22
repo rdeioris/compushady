@@ -184,9 +184,15 @@ impl Queue {
     /// fence of this queue, or of work already done, needs nothing.
     ///
     /// A fence of another device (Vulkan, both sides; `Error::Unsupported` elsewhere): later
-    /// lists and blocking calls wait. Always needed before using what the other device wrote to
-    /// a [`Device::create_cross_device_buffer`]. If that device is lost the queue goes on, with
-    /// whatever is in the memory, and the loss is reported by the fence and its device.
+    /// lists and blocking calls wait. Always needed on a [`Device::create_cross_device_buffer`]
+    /// before this device reads what the other wrote, or writes what the other still reads or
+    /// writes. If that device is lost the queue goes on, with whatever is in the memory, and the
+    /// loss is reported by the fence and its device.
+    ///
+    /// Presenting to a swapchain needs rendering that is not waiting, even through other work, for
+    /// a signal the CPU has still to give. A wait for another device can be such a wait although
+    /// the program signals nothing (compushady may pass it on from a thread): before presenting,
+    /// call [`Fence::wait`] on the fence of the rendering submitted after it.
     pub fn wait(&self, fence: &Fence) -> Result<()> {
         self.device.alive()?;
         let queue = self.device.queue_index(self.kind);

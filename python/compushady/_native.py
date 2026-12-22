@@ -1817,7 +1817,9 @@ class Device(_Handle):
 
     @classmethod
     def adopt(cls, native, owner=None):
-        """The device a NativeDevice (bytes or int address) describes. `owner` stays referenced."""
+        """The device a NativeDevice (bytes or int address) describes. `owner` stays referenced.
+        Dropping the device and everything made from it blocks until its waits with other devices
+        (``Queue.wait``) are over."""
         handle = _create(_lib.compushady_device_adopt_native, ctypes.byref(_struct_from(_NativeDevice, native)))
         device = cls(handle)
         device._owner = owner
@@ -3206,8 +3208,9 @@ class Queue(_Labelled):
         A fence of another queue of the device: later list submissions wait; never needed for
         what command lists use, it orders work compushady cannot see, such as data written
         through a mapped buffer. A fence of another device (Vulkan on both sides, else
-        NotImplementedError): later lists and blocking calls wait; always needed before using
-        what that device wrote to a ``create_cross_device_buffer``."""
+        NotImplementedError): later lists and blocking calls wait; always needed on a
+        ``create_cross_device_buffer`` before this device reads what the other wrote, or writes
+        what the other still reads or writes."""
         _check(_lib.compushady_queue_wait(self, fence))
 
     def wait_shared(self, timeline, value):

@@ -689,8 +689,9 @@ def create_cross_device_buffer(size, devices, stride=0, format=0):
     Wait for the GPU's work before reading or writing the memory from the CPU, as with
     HEAP_READBACK buffers.
 
-    compushady cannot see that the buffers are the same memory. Before a device uses what
-    another wrote, make its queue wait for that work, or it may read old data::
+    compushady cannot see that the buffers are the same memory. Before a device reads what
+    another wrote, or writes what another still reads or writes, make its queue wait for that
+    work, or the data may be old or wrong::
 
         fence = on_first.dispatch_submit(64, 64, 1)
         second.queue(QueueKind.MAIN).wait(fence)
