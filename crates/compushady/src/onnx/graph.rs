@@ -122,6 +122,21 @@ pub(crate) enum Op {
     },
     Softmax {
         axis: i64,
+        /// Before opset 13 the dimensions from the axis on are one line.
+        to_end: bool,
+    },
+    MatMul,
+    /// As the file gives it, until the shape pass makes it a `Mean` or an `Identity`.
+    ReduceMean {
+        /// The attribute, before opset 18; from it on, input 1.
+        axes: Option<Vec<i64>>,
+        keep: bool,
+        /// Without axes the input is left as it is, instead of reducing every one.
+        noop: bool,
+    },
+    /// The mean over `axes`, in ascending order and not empty.
+    Mean {
+        axes: Vec<usize>,
     },
     BatchNormalization {
         scale: Vec<f32>,
@@ -242,6 +257,8 @@ const SUPPORTED: &[&str] = &[
     "Exp",
     "Concat",
     "Softmax",
+    "MatMul",
+    "ReduceMean",
     "BatchNormalization",
     "Reshape",
     "Flatten",
@@ -312,7 +329,9 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Split" | "Squeeze" | "Unsqueeze" if opset < 13 => 1,
         "Split" | "Squeeze" | "Unsqueeze" | "Expand" | "Gather" => 2,
         "Range" | "ConvTranspose" => 3,
-        "Transpose" | "Cast" | "ConstantOfShape" => 1,
+        "MatMul" => 2,
+        "ReduceMean" if opset >= 18 => 2,
+        "Transpose" | "Cast" | "ConstantOfShape" | "Softmax" | "ReduceMean" => 1,
         _ => usize::MAX,
     };
     if node.inputs.len() > most {
@@ -328,6 +347,8 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Split" if opset >= 13 => &["split", "num_outputs"],
         "Split" => &["num_outputs"],
         "Squeeze" | "Unsqueeze" if opset >= 13 => &["axes"],
+        "ReduceMean" if opset >= 18 => &["axes"],
+        "ReduceMean" => &["noop_with_empty_axes"],
         "Shape" if opset < 15 => &["start", "end"],
         "Reshape" if opset < 14 => &["allowzero"],
         "Cast" if opset < 19 => &["saturate", "round_mode"],
@@ -826,15 +847,19 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 // A zero beta drops the bias, whatever it holds: infinity times 0 would be NaN.
                 let bias = match optional(2).filter(|_| beta != 0.0) {
                     Some(id) => {
+                        // By its shape: [N, 1] is a value for each row of the batch, which the
+                        // kernel does not read, though it has `rows` values when N is that.
+                        let shape = values.values[id].shape.as_deref().unwrap_or_default();
                         let given = values.floats(id, node, "a bias")?;
-                        match given[..] {
-                            [single] => vec![single * beta; rows],
-                            _ if given.len() == rows => given.iter().map(|v| v * beta).collect(),
+                        match (shape, &given[..]) {
+                            ([] | [1] | [1, 1], [single]) => vec![single * beta; rows],
+                            ([n] | [1, n], given) if *n == rows => {
+                                given.iter().map(|v| v * beta).collect()
+                            }
                             _ => {
                                 return Err(Error::Unsupported(format!(
-                                    "ONNX node {:?}: Gemm with {} bias values for {rows} rows",
-                                    node.name,
-                                    given.len()
+                                    "ONNX node {:?}: Gemm with a bias of {shape:?} for {rows} rows",
+                                    node.name
                                 )));
                             }
                         }
@@ -927,8 +952,18 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             "Softmax" => (
                 Op::Softmax {
                     axis: attrs.int("axis", if opset >= 13 { -1 } else { 1 })?,
+                    to_end: opset < 13,
                 },
                 first()?,
+            ),
+            "MatMul" => (Op::MatMul, all.clone()),
+            "ReduceMean" => (
+                Op::ReduceMean {
+                    axes: attrs.ints("axes")?.map(<[i64]>::to_vec),
+                    keep: attrs.int("keepdims", 1)? != 0,
+                    noop: attrs.int("noop_with_empty_axes", 0)? != 0,
+                },
+                if opset >= 18 { all.clone() } else { first()? },
             ),
             "BatchNormalization" => {
                 // Training computes the statistics from the batch; `spatial` 0 (opsets 7 and 8)
@@ -2124,6 +2159,10 @@ mod tests {
             (13, "Squeeze", 2),
             (12, "Unsqueeze", 1),
             (13, "Unsqueeze", 2),
+            (13, "MatMul", 2),
+            (13, "Softmax", 1),
+            (17, "ReduceMean", 1),
+            (18, "ReduceMean", 2),
             (13, "Transpose", 1),
             (13, "Range", 3),
             (13, "Gather", 2),
@@ -2152,6 +2191,8 @@ mod tests {
             (17, "Split", "num_outputs"),
             (13, "Squeeze", "axes"),
             (13, "Unsqueeze", "axes"),
+            (18, "ReduceMean", "axes"),
+            (17, "ReduceMean", "noop_with_empty_axes"),
             (10, "Slice", "starts"),
             (10, "Slice", "ends"),
             (10, "Slice", "axes"),
@@ -2224,5 +2265,38 @@ mod tests {
             &[Attr::Tensor("value", &[1], 11, &value)],
         );
         unsupported_error(lowered(&b), &["ConstantOfShape_y", "double"]);
+    }
+
+    #[test]
+    fn softmax_before_opset_13_joins_the_dimensions_after_its_axis() {
+        for (opset, axis, to_end) in [(11, 1, true), (12, 1, true), (13, -1, false)] {
+            let graph = with_inputs(opset, "Softmax", 1, &[]).unwrap();
+            let Op::Softmax { axis: a, to_end: t } = graph.nodes[0].op else {
+                panic!()
+            };
+            assert_eq!((a, t), (axis, to_end), "opset {opset}");
+        }
+    }
+
+    #[test]
+    fn a_gemm_bias_is_taken_by_its_shape() {
+        for (dims, data) in [
+            (&[1, 4][..], &[1.0, 2.0, 3.0, 4.0][..]),
+            (&[4], &[1.0, 2.0, 3.0, 4.0]),
+            (&[1], &[2.0]),
+            (&[], &[2.0]),
+        ] {
+            let graph = gemm(&[3, 4], Some((dims, data))).unwrap();
+            let expected: Vec<f32> = (0..4).map(|i| 3.0 * data[i % data.len()]).collect();
+            assert_eq!(gemm_bias(&graph), expected, "{dims:?}");
+        }
+        // One value a row of the batch, or one for each output of each: not one a column.
+        for dims in [&[3, 1][..], &[4, 1], &[3, 4]] {
+            let data = vec![1.0; dims.iter().product::<i64>() as usize];
+            let Err(Error::Unsupported(message)) = gemm(&[3, 4], Some((dims, &data))) else {
+                panic!("{dims:?}")
+            };
+            assert!(message.contains("Gemm_y"), "{message}");
+        }
     }
 }

@@ -5,6 +5,7 @@ mod conv;
 pub(crate) mod map;
 mod matrix;
 mod pool;
+mod reduce;
 
 use crate::onnx::graph::{Activation, Arithmetic, Graph, Node, Op, Pool, Unary, ValueId};
 use crate::{Error, Result};
@@ -133,6 +134,7 @@ pub(crate) fn storage(reads: &[&str], write: &str) -> String {
 /// where padding makes a position negative.
 fn fits(graph: &Graph, node: &Node) -> Result<()> {
     const MAX: usize = i32::MAX as usize;
+    const MOST_GROUPS: usize = 65535;
     let too_large = |what: String| {
         Error::Unsupported(format!(
             "ONNX node {:?}: {what}, the kernels count to {MAX}",
@@ -148,6 +150,17 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
         }
     }
     let (kernel, strides, dilations, pads) = match &node.op {
+        // A dispatch has a row of groups for each row of the batch.
+        Op::Gemm { rows, .. } => {
+            let batch = graph.shape(node.inputs[0])[0];
+            if batch > MOST_GROUPS || rows.div_ceil(64) > MOST_GROUPS {
+                return Err(Error::Unsupported(format!(
+                    "ONNX node {:?}: Gemm of a batch of {batch} to {rows} rows, a dispatch has at most {MOST_GROUPS} groups a dimension",
+                    node.name
+                )));
+            }
+            return Ok(());
+        }
         Op::Conv {
             kernel,
             strides,
@@ -219,8 +232,11 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
             map::concat(graph, node, axis)
         }
         Op::Gemm { .. } => vec![matrix::gemm(graph, node)],
-        Op::Softmax { .. } => vec![matrix::softmax(graph, node)],
-        Op::Reshape { .. }
+        Op::MatMul => vec![matrix::matmul(graph, node)],
+        Op::Softmax { .. } => vec![reduce::softmax(graph, node)],
+        Op::Mean { .. } => vec![reduce::mean(graph, node)],
+        Op::ReduceMean { .. }
+        | Op::Reshape { .. }
         | Op::Flatten { .. }
         | Op::Identity
         | Op::BatchNormalization { .. }
@@ -895,5 +911,126 @@ pub(crate) mod tests {
             "{}",
             kernel.source
         );
+    }
+
+    #[test]
+    fn matmul_reads_a_row_and_a_column_of_each_matrix() {
+        let mut b = ModelBuilder::new(13);
+        b.input("a", &[2, 1, 3, 4]).output("y", &[2, 2, 3, 5]);
+        b.floats("w", &[2, 4, 5], &[1.0; 40]);
+        b.node("MatMul", &["a", "w"], &["y"], &[]);
+        let (_, kernels) = kernels_of(&b);
+        let [kernel] = &kernels[..] else { panic!() };
+        validate(kernel);
+        assert_eq!(kernel.groups, [1, 1, 1]);
+        assert!(kernel.label.starts_with("MatMul 3x4x5"), "{}", kernel.label);
+        for part in [
+            "const COUNT: u32 = 60u;",
+            "const K: u32 = 4u;",
+            "const N: u32 = 5u;",
+        ] {
+            assert!(kernel.source.contains(part), "{}", kernel.source);
+        }
+    }
+
+    #[test]
+    fn matmul_of_vectors_and_of_many_values() {
+        for (a, w, count, groups) in [
+            (&[4i64][..], &[2i64, 4, 1][..], 2, [1, 1, 1]),
+            (&[1, 2, 4, 3], &[3], 8, [1, 1, 1]),
+            (&[3], &[3], 1, [1, 1, 1]),
+            (&[1 << 15, 1], &[1, 1 << 6], 1 << 21, [1024, 32, 1]),
+        ] {
+            let mut b = ModelBuilder::new(13);
+            b.input("a", a).input("w", w).output("y", &[-1]);
+            b.node("MatMul", &["a", "w"], &["y"], &[]);
+            let (_, kernels) = kernels_of(&b);
+            let [kernel] = &kernels[..] else { panic!() };
+            validate(kernel);
+            assert_eq!(kernel.groups, groups, "{a:?} x {w:?}");
+            let count = format!("const COUNT: u32 = {count}u;");
+            assert!(kernel.source.contains(&count), "{}", kernel.source);
+        }
+    }
+
+    #[test]
+    fn softmax_lines_follow_the_opset() {
+        for (opset, lines, each, stride, groups) in
+            [(13, 36, 16, 36, [1, 1, 1]), (11, 1, 576, 1, [1, 1, 1])]
+        {
+            let mut b = ModelBuilder::new(opset);
+            b.input("x", &[1, 16, 4, 9]).output("y", &[1, 16, 4, 9]);
+            b.node("Softmax", &["x"], &["y"], &[Attr::Int("axis", 1)]);
+            let (_, kernels) = kernels_of(&b);
+            let [kernel] = &kernels[..] else { panic!() };
+            validate(kernel);
+            assert_eq!(kernel.groups, groups);
+            for (name, value) in [("LINES", lines), ("C", each), ("STRIDE", stride)] {
+                let part = format!("const {name}: u32 = {value}u;");
+                assert!(kernel.source.contains(&part), "{part}\n{}", kernel.source);
+            }
+        }
+    }
+
+    #[test]
+    fn a_mean_loops_over_the_dimensions_it_reduces() {
+        for (axes, keep, each, loops) in [
+            (&[1i64, 3][..], 1, 15, 2),
+            // Neighbours are one loop.
+            (&[2, 3], 0, 20, 1),
+            (&[0, 1, 2, 3], 0, 120, 1),
+        ] {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[2, 3, 4, 5]).output("y", &[-1]);
+            let attrs = [Attr::Ints("axes", axes), Attr::Int("keepdims", keep)];
+            b.node("ReduceMean", &["x"], &["y"], &attrs);
+            let (_, kernels) = kernels_of(&b);
+            let [kernel] = &kernels[..] else { panic!() };
+            validate(kernel);
+            let part = format!("const EACH: u32 = {each}u;");
+            assert!(kernel.source.contains(&part), "{}", kernel.source);
+            assert_eq!(
+                kernel.source.matches("for (").count(),
+                loops,
+                "{}",
+                kernel.source
+            );
+        }
+    }
+
+    #[test]
+    fn a_gemm_of_a_batch_dispatches_its_rows() {
+        let gemm = |batch: i64, rows: i64| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[batch, 2]).output("y", &[batch, rows]);
+            b.floats("w", &[rows, 2], &vec![1.0; 2 * rows as usize]);
+            b.node("Gemm", &["x", "w"], &["y"], &[Attr::Int("transB", 1)]);
+            let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+            prepare(&mut graph, &[]).unwrap();
+            emit(&graph, &graph.nodes[0])
+        };
+        let kernels = gemm(3, 70).unwrap();
+        validate(&kernels[0]);
+        assert_eq!(kernels[0].groups, [2, 3, 1]);
+        assert_eq!(gemm(65535, 1).unwrap()[0].groups, [1, 65535, 1]);
+        let Err(Error::Unsupported(message)) = gemm(65536, 1) else {
+            panic!("accepted")
+        };
+        assert!(message.contains("Gemm_y"), "{message}");
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_matmul_of_more_values_than_a_kernel_counts_is_unsupported() {
+        let mut b = ModelBuilder::new(13);
+        b.input("a", &[1 << 16, 1]).input("w", &[1, 1 << 16]);
+        b.output("y", &[-1]);
+        b.node("MatMul", &["a", "w"], &["y"], &[]);
+        let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+        prepare(&mut graph, &[]).unwrap();
+        let Err(Error::Unsupported(message)) = emit(&graph, &graph.nodes[0]) else {
+            panic!("accepted")
+        };
+        assert!(message.contains("MatMul_y"), "{message}");
     }
 }

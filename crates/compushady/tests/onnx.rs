@@ -1204,3 +1204,150 @@ fn batch_normalization_and_silu_after_a_transposed_conv() {
         close(actual, &expected)
     });
 }
+
+/// The product of an `[m, k]` matrix and a `[k, n]` one.
+fn reference_matmul(a: &[f32], b: &[f32], [m, k, n]: [usize; 3]) -> Vec<f32> {
+    (0..m * n)
+        .map(|at| (0..k).map(|i| a[at / n * k + i] * b[i * n + at % n]).sum())
+        .collect()
+}
+
+#[test]
+fn matmul_of_a_batch() {
+    let (x, z) = (ramp(2 * 3 * 4, 0.02), ramp(2 * 4 * 5, 0.03));
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[2, 1, 3, 4])
+        .input("z", &[2, 4, 5])
+        .output("y", &[2, 2, 3, 5]);
+    b.node("MatMul", &["x", "z"], &["y"], &[]);
+    // The batch of the left one's 1 is that of the right one.
+    let mut expected = Vec::new();
+    for a in x.chunks(12) {
+        for c in z.chunks(20) {
+            expected.extend(reference_matmul(a, c, [3, 4, 5]));
+        }
+    }
+    run_with(&b, &[("x", &x), ("z", &z)], "y", |actual, shape| {
+        assert_eq!(shape, [2, 2, 3, 5]);
+        close(actual, &expected);
+    });
+}
+
+#[test]
+fn matmul_by_a_constant() {
+    let x = ramp(2 * 3 * 4, 0.02);
+    let (right, left) = (ramp(4 * 5, 0.03), ramp(3, 0.04));
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[2, 3, 4])
+        .output("y", &[2, 3, 5])
+        .output("v", &[2, 4]);
+    b.floats("w", &[4, 5], &right).floats("u", &[3], &left);
+    b.node("MatMul", &["x", "w"], &["y"], &[]);
+    // A vector on the left is a row, and the output has no dimension for it.
+    b.node("MatMul", &["u", "x"], &["v"], &[]);
+    let of = |f: &dyn Fn(&[f32]) -> Vec<f32>| x.chunks(12).flat_map(f).collect::<Vec<_>>();
+    let expected = of(&|a| reference_matmul(a, &right, [3, 4, 5]));
+    run(&b, Options::default, &x, "y", |actual, shape| {
+        assert_eq!(shape, [2, 3, 5]);
+        close(actual, &expected);
+    });
+    let expected = of(&|a| reference_matmul(&left, a, [1, 3, 4]));
+    run(&b, Options::default, &x, "v", |actual, shape| {
+        assert_eq!(shape, [2, 4]);
+        close(actual, &expected);
+    });
+}
+
+/// The softmax of each line: the values from `first`, `stride` apart, `count` of them.
+fn reference_softmax(x: &[f32], count: usize, stride: usize) -> Vec<f32> {
+    let mut y = vec![0.0; x.len()];
+    for block in (0..x.len()).step_by(count * stride) {
+        for first in block..block + stride {
+            let line = (0..count).map(|k| first + k * stride);
+            let top = line.clone().fold(f32::MIN, |top, at| top.max(x[at]));
+            let sum: f32 = line.clone().map(|at| (x[at] - top).exp()).sum();
+            line.for_each(|at| y[at] = (x[at] - top).exp() / sum);
+        }
+    }
+    y
+}
+
+#[test]
+fn softmax_on_an_inner_axis() {
+    // 280 lines, five groups. Values from -300 to 300: exp of most of them is no float.
+    let wide = ramp(16 * 4 * 70, 6.0);
+    // And values close enough to each other that every one of a line counts.
+    for x in [wide, ramp(16 * 4 * 70, 0.05)] {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 16, 4, 70]).output("y", &[1, 16, 4, 70]);
+        b.node("Softmax", &["x"], &["y"], &[Attr::Int("axis", 1)]);
+        let expected = reference_softmax(&x, 16, 280);
+        run(&b, Options::default, &x, "y", |actual, _| {
+            close(actual, &expected)
+        });
+    }
+}
+
+#[test]
+fn softmax_before_opset_13() {
+    let x = ramp(2 * 3 * 4, 0.05);
+    let mut b = ModelBuilder::new(11);
+    b.input("x", &[2, 3, 4]).output("y", &[2, 3, 4]);
+    b.node("Softmax", &["x"], &["y"], &[]);
+    // Axis 1, and all after it: two lines of 12.
+    let expected = reference_softmax(&x, 12, 1);
+    run(&b, Options::default, &x, "y", |actual, _| {
+        close(actual, &expected)
+    });
+}
+
+#[test]
+fn mean_over_two_separate_axes() {
+    let x = ramp(2 * 3 * 4 * 5, 0.1);
+    let mut expected = vec![0.0; 2 * 4];
+    for (at, v) in x.iter().enumerate() {
+        expected[at / 60 * 4 + at / 5 % 4] += v / 15.0;
+    }
+    let mut attribute = ModelBuilder::new(13);
+    attribute
+        .input("x", &[2, 3, 4, 5])
+        .output("y", &[2, 1, 4, 1]);
+    attribute.node("ReduceMean", &["x"], &["y"], &[Attr::Ints("axes", &[1, 3])]);
+    let mut input = ModelBuilder::new(18);
+    input.input("x", &[2, 3, 4, 5]).output("y", &[2, 4]);
+    input.ints("a", &[2], &[-1, 1]);
+    input.node(
+        "ReduceMean",
+        &["x", "a"],
+        &["y"],
+        &[Attr::Int("keepdims", 0)],
+    );
+    for (b, dims) in [(attribute, &[2, 1, 4, 1][..]), (input, &[2, 4])] {
+        run(&b, Options::default, &x, "y", |actual, shape| {
+            assert_eq!(shape, dims);
+            close(actual, &expected);
+        });
+    }
+}
+
+#[test]
+fn gemm_of_a_batch() {
+    let (x, w, c) = (ramp(3 * 5, 0.05), ramp(70 * 5, 0.02), ramp(70, 0.1));
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[3, 5]).output("y", &[3, 70]);
+    b.floats("w", &[70, 5], &w).floats("c", &[1, 70], &c);
+    b.node("Gemm", &["x", "w", "c"], &["y"], &[Attr::Int("transB", 1)]);
+    let expected: Vec<f32> = (0..3 * 70)
+        .map(|at| {
+            let (row, column) = (at / 70, at % 70);
+            c[column]
+                + (0..5)
+                    .map(|i| x[row * 5 + i] * w[column * 5 + i])
+                    .sum::<f32>()
+        })
+        .collect();
+    run(&b, Options::default, &x, "y", |actual, shape| {
+        assert_eq!(shape, [3, 70]);
+        close(actual, &expected);
+    });
+}

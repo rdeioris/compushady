@@ -20,11 +20,10 @@
 //! operators of classification networks: Conv, ConvTranspose, MaxPool, AveragePool,
 //! GlobalAveragePool, Gemm, Add, Sub, Mul, Div, Pow, Relu, Clip, Sigmoid, HardSigmoid, HardSwish,
 //! LeakyRelu, Tanh, Sqrt, Exp, Concat, Transpose, Slice, Split, Expand, Squeeze, Unsqueeze,
-//! BatchNormalization after a Conv or ConvTranspose, Reshape, Flatten, Dropout, Identity and
-//! Softmax. Of these:
+//! BatchNormalization after a Conv or ConvTranspose, Reshape, Flatten, Dropout, Identity,
+//! MatMul, ReduceMean and Softmax. Of these:
 //!
-//! - ConvTranspose takes no `output_shape`;
-//! - Softmax takes `[1, C]`, on the last axis.
+//! - ConvTranspose takes no `output_shape`.
 //!
 //! Shape, Gather and Constant work only as shape arithmetic or constants, and the shapes, axes
 //! and sizes the other operators take as inputs must be constants.

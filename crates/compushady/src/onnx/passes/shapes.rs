@@ -392,6 +392,55 @@ fn unsqueezed(node: &Node, input: &[usize], axes: &[i64]) -> Result<Vec<usize>> 
         .collect())
 }
 
+/// The shape of a MatMul of `a` by `b`: the batches broadcast, and a vector is a row on the
+/// left and a column on the right, with no dimension in the output.
+fn matrix_product(node: &Node, a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
+    let bad = || invalid(node, format!("cannot multiply {a:?} by {b:?}"));
+    let (batch_a, rows, inner) = match *a {
+        [] => return Err(bad()),
+        [k] => (&a[..0], None, k),
+        [.., m, k] => (&a[..a.len() - 2], Some(m), k),
+    };
+    let (batch_b, other, columns) = match *b {
+        [] => return Err(bad()),
+        [k] => (&b[..0], k, None),
+        [.., k, n] => (&b[..b.len() - 2], k, Some(n)),
+    };
+    if inner != other {
+        return Err(bad());
+    }
+    let mut shape = broadcast(node, batch_a, batch_b)?;
+    shape.extend(rows);
+    shape.extend(columns);
+    Ok(shape)
+}
+
+/// ReduceMean as a `Mean` over the axes it reduces, or an `Identity` when there are none.
+fn mean(node: &Node, input: &[usize], axes: &[i64], keep: bool, noop: bool) -> Result<Outcome> {
+    let mut reduced = vec![axes.is_empty() && !noop; input.len()];
+    for given in axes {
+        let a = axis(node, *given, input.len())?;
+        if std::mem::replace(&mut reduced[a], true) {
+            return Err(invalid(node, format!("axis {a} twice")));
+        }
+    }
+    let chosen: Vec<usize> = (0..input.len()).filter(|a| reduced[*a]).collect();
+    if chosen.is_empty() {
+        return Ok(reshaped(node, input.to_vec()));
+    }
+    let shape = input
+        .iter()
+        .zip(&reduced)
+        .filter_map(|(size, reduced)| match (reduced, keep) {
+            (false, _) => Some(*size),
+            (true, true) => Some(1),
+            (true, false) => None,
+        })
+        .collect();
+    let op = Op::Mean { axes: chosen };
+    Ok(Outcome::Becomes(op, vec![node.inputs[0]], shape))
+}
+
 /// The node reads its first input through `view`, or is that input when this changes nothing.
 fn viewing(node: &Node, input: &[usize], (view, shape): (View, Vec<usize>)) -> Outcome {
     let op = if view.is_whole(&shape, input) {
@@ -583,7 +632,7 @@ fn bounded(node: &Node, count: usize, left: usize) -> Result<usize> {
 /// `left` is how many values may still be made on the CPU.
 fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
     let needed = match node.op {
-        Op::Binary { .. } | Op::Gather { .. } | Op::Reshape { .. } | Op::Expand => 2,
+        Op::Binary { .. } | Op::MatMul | Op::Gather { .. } | Op::Reshape { .. } | Op::Expand => 2,
         Op::Slice { given: None } | Op::Range => 3,
         _ => 1,
     };
@@ -685,7 +734,7 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             let [batch, width] = input[..] else {
                 return Err(unsupported(
                     node,
-                    format!("Gemm of {input:?} (only [1, K] for now)"),
+                    format!("Gemm of {input:?} (only [N, K])"),
                 ));
             };
             if width != *columns {
@@ -694,13 +743,7 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
                     format!("input {input:?} for {columns} columns"),
                 ));
             }
-            if batch != 1 {
-                return Err(unsupported(
-                    node,
-                    format!("batch size {batch} (only 1 for now)"),
-                ));
-            }
-            vec![1, *rows]
+            vec![batch, *rows]
         }
         Op::Binary { op, .. } => {
             let shape = broadcast(node, input, shape_of(node.inputs[1])?)?;
@@ -708,16 +751,17 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             return Ok(with_scalar(graph, node, *op, &shape).unwrap_or(Outcome::Shape(shape)));
         }
         Op::Unary(_) | Op::Identity | Op::BatchNormalization { .. } => input.to_vec(),
-        Op::Softmax { axis: a } => {
-            if input.len() != 2 || input[0] != 1 || axis(node, *a, 2)? != 1 {
-                return Err(unsupported(
-                    node,
-                    format!(
-                        "Softmax of {input:?} on axis {a} (only [1, C] on the last axis for now)"
-                    ),
-                ));
-            }
+        Op::Softmax { axis: a, .. } => {
+            axis(node, *a, input.len())?;
             input.to_vec()
+        }
+        Op::MatMul => matrix_product(node, input, shape_of(node.inputs[1])?)?,
+        Op::ReduceMean { axes, keep, noop } => {
+            let axes = match axes {
+                Some(axes) => Some(&axes[..]),
+                None => numbers(graph, node, 1, "axes")?,
+            };
+            return mean(node, input, axes.unwrap_or_default(), *keep, *noop);
         }
         Op::Concat { axis: a } => {
             let a = axis(node, *a, input.len())?;
@@ -941,6 +985,7 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             };
             return Ok(reshaped(node, unsqueezed(node, input, axes)?));
         }
+        Op::Mean { .. } => unreachable!("only this pass makes means"),
         Op::View(_) => unreachable!("only this pass makes views"),
     };
     product(node, &shape)?;
@@ -950,7 +995,15 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
 /// Only graph inputs and the outputs of nodes get their buffers filled.
 fn reads_floats(graph: &Graph, node: &Node) -> Result<()> {
     // The session uploads a float constant for the kernels that read their operands as they are.
-    let takes_constants = matches!(node.op, Op::Binary { .. } | Op::Concat { .. });
+    // A MatMul of two constants would be computed here, which it is not.
+    let takes_constants = match node.op {
+        Op::Binary { .. } | Op::Concat { .. } => true,
+        Op::MatMul => node
+            .inputs
+            .iter()
+            .any(|id| graph.values[*id].data.is_none()),
+        _ => false,
+    };
     for id in &node.inputs {
         let value = &graph.values[*id];
         let what = match value.data {
@@ -1398,9 +1451,18 @@ mod tests {
         assert_eq!(shape_of(&gemm(&[1, 12]).unwrap(), "y"), vec![1, 2]);
         value_error(gemm(&[1, 11]), "Gemm_y");
         // Since opset 29 other ranks have a meaning, and an output of their own rank.
-        for x in [&[12i64][..], &[1, 1, 12], &[1, 3, 4], &[2, 12]] {
+        for x in [&[12i64][..], &[1, 1, 12], &[1, 3, 4]] {
             unsupported_error(gemm(x), "Gemm_y");
         }
+    }
+
+    #[test]
+    fn gemm_takes_a_batch() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[3, 5]).output("y", &[3, 4]);
+        b.floats("w", &[4, 5], &[0.0; 20]);
+        b.node("Gemm", &["x", "w"], &["y"], &[Attr::Int("transB", 1)]);
+        assert_eq!(shape_of(&graph(&b, &[]).unwrap(), "y"), [3, 4]);
     }
 
     #[test]
@@ -2101,5 +2163,181 @@ mod tests {
             }
             refused("ConstantOfShape", &["s"], "s", dims);
         }
+    }
+
+    /// A MatMul of two inputs.
+    fn matmul(a: &[i64], b: &[i64]) -> crate::Result<Graph> {
+        let mut m = ModelBuilder::new(13);
+        m.input("a", a).input("b", b).output("y", &[-1]);
+        m.node("MatMul", &["a", "b"], &["y"], &[]);
+        graph(&m, &[])
+    }
+
+    #[test]
+    fn matmul_shapes() {
+        for (a, b, y) in [
+            (
+                &[1i64, 2, 4, 3][..],
+                &[1i64, 2, 3, 5][..],
+                &[1usize, 2, 4, 5][..],
+            ),
+            (&[3, 1, 3, 4], &[1, 2, 4, 2], &[3, 2, 3, 2]),
+            (&[4], &[2, 4, 1], &[2, 1]),
+            (&[1, 2, 4, 3], &[3], &[1, 2, 4]),
+            (&[3], &[3], &[]),
+        ] {
+            let g = matmul(a, b).unwrap();
+            assert_eq!(shape_of(&g, "y"), y, "{a:?} x {b:?}");
+            assert!(matches!(g.nodes[0].op, Op::MatMul));
+        }
+        for (a, b) in [
+            // Inner sizes that differ, batches that do not broadcast, and rank 0.
+            (&[2i64, 3][..], &[4i64, 2][..]),
+            (&[3], &[4]),
+            (&[2, 2, 3], &[3, 3, 2]),
+            (&[], &[3]),
+            (&[3], &[]),
+        ] {
+            value_error(matmul(a, b), "MatMul_y");
+        }
+    }
+
+    #[test]
+    fn a_matmul_takes_one_constant_but_not_two() {
+        let of = |a: &str, b: &str| {
+            let mut m = ModelBuilder::new(13);
+            m.input("x", &[2, 2]).output("y", &[2, 2]);
+            m.floats("c", &[2, 2], &[1.0; 4])
+                .floats("d", &[2, 2], &[1.0; 4]);
+            m.ints("i", &[2, 2], &[1; 4]);
+            m.node("MatMul", &[a, b], &["y"], &[]);
+            graph(&m, &[])
+        };
+        for (a, b) in [("x", "c"), ("c", "x")] {
+            let g = of(a, b).unwrap();
+            assert_eq!(g.nodes.len(), 1, "{a} x {b}");
+            assert_eq!(shape_of(&g, "y"), [2, 2]);
+        }
+        unsupported_error(of("c", "d"), "MatMul_y");
+        unsupported_error(of("c", "d"), "the constant \"c\" as data");
+        unsupported_error(of("x", "i"), "the integer constant \"i\" as data");
+    }
+
+    #[test]
+    fn softmax_mean_and_gemm_of_constants_are_refused() {
+        for (op, attrs) in [
+            ("Softmax", &[][..]),
+            ("ReduceMean", &[]),
+            ("Gemm", &[Attr::Int("transB", 1)]),
+        ] {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1]).output("y", &[-1]);
+            b.floats("c", &[1, 3], &[1.0; 3])
+                .floats("w", &[2, 3], &[1.0; 6]);
+            let inputs = if op == "Gemm" {
+                &["c", "w"][..]
+            } else {
+                &["c"]
+            };
+            b.node(op, inputs, &["y"], attrs);
+            unsupported_error(graph(&b, &[]), &format!("{op}_y"));
+            unsupported_error(graph(&b, &[]), "the constant \"c\" as data");
+        }
+    }
+
+    /// A ReduceMean of `x: [2, 3, 4]`. `list` is the second input, which opset 18 added.
+    fn mean(opset: i64, list: Option<&[i64]>, attrs: &[Attr]) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(opset);
+        b.input("x", &[2, 3, 4]).output("y", &[-1]);
+        let inputs = match list {
+            Some(list) => {
+                b.ints("a", &[list.len() as i64], list);
+                &["x", "a"][..]
+            }
+            None => &["x"],
+        };
+        b.node("ReduceMean", inputs, &["y"], attrs);
+        graph(&b, &[])
+    }
+
+    fn mean_of(g: &Graph) -> (&[usize], Vec<usize>) {
+        let Op::Mean { axes } = &g.nodes[0].op else {
+            panic!("not a mean")
+        };
+        assert_eq!(g.nodes[0].inputs.len(), 1);
+        (axes, shape_of(g, "y"))
+    }
+
+    #[test]
+    fn mean_axes_from_the_attribute_and_from_the_input() {
+        let attr = |axes: &'static [i64]| mean(13, None, &[Attr::Ints("axes", axes)]).unwrap();
+        let input = |axes: &[i64]| mean(18, Some(axes), &[]).unwrap();
+        for g in [attr(&[1]), input(&[1]), attr(&[-2]), input(&[-2])] {
+            assert_eq!(mean_of(&g), (&[1][..], vec![2, 1, 4]));
+        }
+        // Two axes in any order, and no list at all for every one.
+        assert_eq!(mean_of(&input(&[-1, 0])), (&[0, 2][..], vec![1, 3, 1]));
+        for g in [
+            mean(13, None, &[]).unwrap(),
+            mean(18, None, &[]).unwrap(),
+            input(&[]),
+        ] {
+            assert_eq!(mean_of(&g), (&[0, 1, 2][..], vec![1, 1, 1]));
+        }
+        let dropped = mean(18, Some(&[0, 2]), &[Attr::Int("keepdims", 0)]).unwrap();
+        assert_eq!(mean_of(&dropped), (&[0, 2][..], vec![3]));
+        let scalar = mean(13, None, &[Attr::Int("keepdims", 0)]).unwrap();
+        assert_eq!(mean_of(&scalar).1, [0usize; 0]);
+        for axes in [&[1, 1][..], &[1, -2], &[3], &[-4]] {
+            value_error(mean(18, Some(axes), &[]), "ReduceMean_y");
+            value_error(mean(13, None, &[Attr::Ints("axes", axes)]), "ReduceMean_y");
+        }
+    }
+
+    #[test]
+    fn a_mean_over_no_axes_is_an_identity_when_asked() {
+        let noop = [Attr::Int("noop_with_empty_axes", 1)];
+        for list in [None, Some(&[][..])] {
+            let g = mean(18, list, &noop).unwrap();
+            assert!(matches!(g.nodes[0].op, Op::Identity), "{list:?}");
+            assert_eq!(g.nodes[0].inputs.len(), 1);
+            assert_eq!(shape_of(&g, "y"), [2, 3, 4]);
+        }
+        // With axes it changes nothing.
+        let g = mean(18, Some(&[1]), &noop).unwrap();
+        assert_eq!(mean_of(&g).0, [1]);
+        // Of a constant, that identity is folded like any other.
+        let mut b = ModelBuilder::new(18);
+        b.input("x", &[1]).output("y", &[2]);
+        b.floats("c", &[2], &[1.0, 2.0]);
+        b.node("ReduceMean", &["c"], &["y"], &noop);
+        let g = graph(&b, &[]).unwrap();
+        assert!(g.nodes.is_empty());
+        assert_eq!(*constant(&g, "y"), Data::F32(vec![1.0, 2.0]));
+    }
+
+    #[test]
+    fn softmax_takes_any_axis_and_shape() {
+        let softmax = |opset: i64, x: &[i64], attrs: &[Attr]| {
+            let mut b = ModelBuilder::new(opset);
+            b.input("x", x).output("y", x);
+            b.node("Softmax", &["x"], &["y"], attrs);
+            graph(&b, &[])
+        };
+        for opset in [11, 13] {
+            for axis in [-4, 0, 1, 3] {
+                let g = softmax(opset, &[2, 16, 4, 9], &[Attr::Int("axis", axis)]).unwrap();
+                assert_eq!(shape_of(&g, "y"), [2, 16, 4, 9]);
+            }
+            for axis in [-5, 4] {
+                value_error(
+                    softmax(opset, &[2, 16, 4, 9], &[Attr::Int("axis", axis)]),
+                    "Softmax_y",
+                );
+            }
+        }
+        // The default is axis 1 before opset 13, which a vector does not have.
+        value_error(softmax(11, &[5], &[]), "Softmax_y");
+        softmax(13, &[5], &[]).unwrap();
     }
 }

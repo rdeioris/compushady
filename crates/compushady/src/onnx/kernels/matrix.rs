@@ -1,9 +1,12 @@
-//! Gemm (a fully connected layer) and Softmax over a `[1, C]` tensor.
+//! Gemm (a fully connected layer) and MatMul.
 
+use super::map::{ROW, address, coordinates, groups};
 use super::{Kernel, Operand, constants, storage};
 use crate::onnx::graph::{Graph, Node, Op};
+use crate::onnx::view::{View, collapse};
 
-pub(crate) fn gemm(_graph: &Graph, node: &Node) -> Kernel {
+/// One output value per thread; `id.y` is the row of the batch.
+pub(crate) fn gemm(graph: &Graph, node: &Node) -> Kernel {
     let Op::Gemm {
         rows,
         columns,
@@ -13,14 +16,16 @@ pub(crate) fn gemm(_graph: &Graph, node: &Node) -> Kernel {
     else {
         unreachable!()
     };
+    // `fits` keeps it within the groups of a dimension.
+    let batch = graph.shape(node.inputs[0])[0];
     let source = format!(
         "{header}{decl}
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (id.x >= ROWS) {{ return; }}
     var acc = b[id.x];
-    for (var i = 0u; i < COLUMNS; i++) {{ acc += x[i] * w[id.x * COLUMNS + i]; }}
-    y[id.x] = acc;
+    for (var i = 0u; i < COLUMNS; i++) {{ acc += x[id.y * COLUMNS + i] * w[id.x * COLUMNS + i]; }}
+    y[id.y * ROWS + id.x] = acc;
 }}
 ",
         header = constants(&[("ROWS", *rows), ("COLUMNS", *columns)], &[]),
@@ -42,34 +47,58 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
         source,
         reads,
         write: node.outputs[0],
-        groups: [rows.div_ceil(64) as u32, 1, 1],
+        groups: [rows.div_ceil(64) as u32, batch as u32, 1],
     }
 }
 
-/// Every thread finds the maximum and the sum again: C is the number of classes, and one
-/// pass keeps this a single kernel.
-pub(crate) fn softmax(graph: &Graph, node: &Node) -> Kernel {
-    let classes = graph.shape(node.inputs[0])[1];
+/// One output value per thread: a row of `a` by a column of `b`, for every matrix of the batch.
+pub(crate) fn matmul(graph: &Graph, node: &Node) -> Kernel {
+    let (a, b) = (graph.shape(node.inputs[0]), graph.shape(node.inputs[1]));
+    // A vector is a row on the left and a column on the right; the output has no such dimension.
+    let a = if let [k] = *a { vec![1, k] } else { a.to_vec() };
+    let b = if let [k] = *b { vec![k, 1] } else { b.to_vec() };
+    let (batch_a, [m, k]) = a.split_last_chunk::<2>().unwrap();
+    let (batch_b, [_, n]) = b.split_last_chunk::<2>().unwrap();
+    // The batches broadcast to what the output's shape begins with.
+    let rank = batch_a.len().max(batch_b.len());
+    let mut dims = graph.shape(node.outputs[0])[..rank].to_vec();
+    let view = |batch: &[usize], matrix: usize, last: [i64; 2]| {
+        let mut view = View::broadcast(batch, &dims);
+        view.strides.iter_mut().for_each(|s| *s *= matrix as i64);
+        view.strides.extend(last);
+        view
+    };
+    let mut views = [
+        view(batch_a, m * k, [*k as i64, 0]),
+        view(batch_b, k * n, [0, 1]),
+    ];
+    dims.extend([*m, *n]);
+    let count: usize = dims.iter().product();
+    let dims = collapse(&dims, &mut views);
     let source = format!(
         "{header}{decl}
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
-    if (id.x >= C) {{ return; }}
-    var top = x[0];
-    for (var i = 1u; i < C; i++) {{ top = max(top, x[i]); }}
-    var sum = 0.0;
-    for (var i = 0u; i < C; i++) {{ sum += exp(x[i] - top); }}
-    y[id.x] = exp(x[id.x] - top) / sum;
+    let i = id.y * ROW + id.x;
+    if (id.x >= ROW || i >= COUNT) {{ return; }}
+{coordinates}    let row = {row};
+    let column = {column};
+    var acc = 0.0;
+    for (var k = 0u; k < K; k++) {{ acc += a[row + k] * b[column + k * N]; }}
+    y[i] = acc;
 }}
 ",
-        header = constants(&[("C", classes)], &[]),
-        decl = storage(&["x: array<f32>"], "y"),
+        header = constants(&[("COUNT", count), ("ROW", ROW), ("K", *k), ("N", *n)], &[]),
+        decl = storage(&["a: array<f32>", "b: array<f32>"], "y"),
+        coordinates = coordinates(&dims),
+        row = address(&views[0]),
+        column = address(&views[1]),
     );
     Kernel {
-        label: format!("Softmax ({})", node.name),
+        label: format!("MatMul {m}x{k}x{n} ({})", node.name),
         source,
-        reads: vec![Operand::Value(node.inputs[0])],
+        reads: node.inputs.iter().map(|id| Operand::Value(*id)).collect(),
         write: node.outputs[0],
-        groups: [classes.div_ceil(64) as u32, 1, 1],
+        groups: groups(count),
     }
 }
