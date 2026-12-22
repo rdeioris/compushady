@@ -1,0 +1,180 @@
+# compushady::onnx — design
+
+Date: 2026-12-22. Status: approved design, not implemented.
+
+## Goal
+
+Run ONNX vision models on any GPU compushady drives, on the same device as the rest of the
+application, so a decoded video frame or a render target can feed a model (and a model's output
+can feed a rasterizer) without going through the CPU.
+
+It is not an attempt to beat vendor inference libraries. The bar is "fast enough for real-time
+vision models, on every backend, with no extra install".
+
+## Evidence from the spike
+
+A throwaway Python script (`onnx-spike/onnx_spike.py`, not committed) generated one HLSL compute
+shader per node and recorded the network in a reusable command list. On an RX 6650 XT (Vulkan,
+RADV), batch 1, 224x224, with another job loading the machine:
+
+| Model | GPU only | upload + run + readback | onnxruntime CPU (i7-8700) |
+|---|---|---|---|
+| SqueezeNet 1.1 | 1.1 ms | 1.4 ms | 1.9 ms |
+| MobileNetV2 | 2.6 ms | 3.3 ms | 3.0 ms |
+| ResNet-50 | 10-12 ms | 11.5 ms | 40-65 ms |
+
+Outputs matched onnxruntime to about 1e-5 with identical top-5. Naive convolution (one thread per
+output value, no fusion) gave 17 ms for ResNet-50; computing four output channels per thread and
+folding BatchNormalization, Relu and Clip into the convolution gave the numbers above. Depthwise
+convolutions stayed naive, which is why MobileNetV2 only ties the CPU. compushady itself needed no
+changes. Not measured: GPU runtimes (onnxruntime GPU providers, TensorRT, ncnn), other backends,
+memory use.
+
+## Scope of the first version
+
+In:
+
+- Static-shape, 32-bit float convolutional models: classification (SqueezeNet 1.1, MobileNetV2,
+  ResNet-50) and detection/segmentation (a YOLO-class detector and its segmentation variant).
+- Every backend with compute: Vulkan, D3D12, Metal, WebGPU.
+- Inputs and outputs as compushady Buffers, plus texture helpers.
+
+Out:
+
+- Half floats and int8-quantized models.
+- Dynamic shapes and control flow (`If`, `Loop`, `Scan`).
+- Transformers (MatMul-heavy models, LayerNormalization, attention).
+- `NonMaxSuppression` on the GPU: models are exported without it and the step stays on the CPU.
+- Weights in external data files.
+- Any CPU fallback for unsupported operators.
+- WebGL2 (no compute there).
+
+## Decisions
+
+- **A module, not a crate.** Feature `onnx = ["naga"]` of the compushady crate, module
+  `compushady::onnx`, Python `compushady.onnx`, and the same surface in the wasm package. On by
+  default in `compushady-capi`: it adds no dependency beyond naga.
+- **Graph compiler.** The model is compiled for fixed shapes: passes over our own graph, then one
+  generated shader per node with the shapes baked in, cached by source, recorded once into a
+  reusable command list. A new input size means a new `Session`. Rejected: a fixed library of
+  generic shaders (slower loops, fusion becomes a set of variants) and an execution provider inside
+  Microsoft's onnxruntime (C++ plugin interface, no browser, no Rust module).
+- **WGSL through naga**, as the html painter does: one generator for every backend, no DXC needed
+  to run a model.
+- **A seam for shadewire.** Shader emission sits behind one internal boundary (`kernels`).
+  Shadewire's material IR does not fit (per-pixel expressions, no arrays, loops or buffers) and its
+  shader syntax tree has no storage buffers, arrays or compute entry points today. When it gains
+  them, a shadewire emitter can replace `kernels` without touching the passes.
+- **Tensors** are 32-bit floats in plain Buffers, in ONNX's own order (NCHW for images), index
+  `((n * C + c) * H + y) * W + x`.
+- **No protobuf dependency.** A small hand-written reader for the part of the ONNX format we use.
+
+## Public API
+
+Rust:
+
+```rust
+let model = onnx::Model::load(bytes)?;          // parse only, no GPU
+model.inputs();                                 // names, element types, shapes (free dimensions named)
+model.outputs();
+model.operators();                              // operator, opset, count
+
+let session = onnx::Session::new(
+    &device,
+    &model,
+    onnx::Options::default().shape("images", [1, 3, 640, 640]),
+)?;
+
+let input = session.input("images")?;           // Tensor: buffer(), shape()
+let output = session.output("output0")?;
+session.run()?;                                 // one submit; returns a Fence
+session.record(&mut command_list)?;             // or record into the caller's list
+```
+
+- `Model` owns the parsed graph and the weights and is independent of any device.
+- `Session` owns the buffers, the pipelines and a recorded list. `run` submits that list;
+  `record` appends the same dispatches to a caller's `CommandList`, between the caller's own
+  passes.
+- Inputs and outputs are ordinary default-heap Buffers: the caller copies into and out of them, or
+  binds them to its own pipelines.
+
+Texture helpers, each one compute pass the caller records before or after the model:
+
+- `onnx::TextureToTensor`: a `Texture2D` into an input tensor, with resize (stretch or letterbox),
+  mean and standard deviation per channel, and channel order (RGB or BGR).
+- `onnx::TensorToTexture`: a 1-, 3- or 4-channel tensor into a `Texture2D`, with scale and offset.
+
+Python mirrors it: `Model(path_or_bytes)`, `Session(model, shapes={...}, device=None)`,
+`session.inputs["images"].buffer`, `.shape`, `session.run()`, `session.record(command_list)`, and
+`session.run_numpy({"images": array}) -> {"output0": array}` as a convenience that stages through
+upload and readback buffers. Python sources stay 3.6-compatible; the C API follows the
+`compushady_html_*` pattern as `compushady_onnx_*`.
+
+## Units
+
+| Unit | Does | Depends on | GPU |
+|---|---|---|---|
+| `proto` | Reads `ModelProto`, `GraphProto`, `NodeProto`, `AttributeProto`, `TensorProto` (typed fields and `raw_data`), `ValueInfoProto` | — | no |
+| `graph` | Our representation: values (name, element type, shape, optional constant data) and nodes (operator enum with typed attributes); lowering from `proto` with opset checks | `proto` | no |
+| `passes` | Shape inference; constant folding, including shape arithmetic; BatchNormalization folded into the convolution's weights; activations fused into Conv and Add; Reshape-like nodes as aliases; liveness-based buffer reuse | `graph` | no |
+| `kernels` | The seam: from a node and its shapes to WGSL source, bindings and dispatch counts; one file per operator family | `graph` | no |
+| `session` | Compiles kernels (cached by source), allocates buffers, uploads weights, records the list | all, compushady core | yes |
+| `image` | The two texture helpers | compushady core | yes |
+
+`passes` and `kernels` are pure functions over the graph, so they are tested without a device.
+
+Kernel families: convolution (general, four output channels per thread; depthwise; transposed),
+pooling, elementwise (a fused expression chain with broadcasting), copy (Concat, Split, Slice,
+Transpose), resize, matrix (Gemm, MatMul), reduction (Softmax, ReduceMean, GlobalAveragePool).
+
+## Operators
+
+Classification: Conv, MaxPool, AveragePool, GlobalAveragePool, Gemm, Add, Relu, Clip, Concat,
+BatchNormalization, Reshape, Flatten, Dropout, Identity, Softmax.
+
+Detection and segmentation: ConvTranspose, Resize (nearest, linear), Sigmoid, HardSigmoid,
+HardSwish, LeakyRelu, Tanh, Mul, Sub, Div, Pow, Sqrt, Exp, MatMul, Split, Slice, Transpose,
+Squeeze, Unsqueeze, ReduceMean.
+
+Folded at build time, never run on the GPU: Constant, ConstantOfShape, Shape, Gather, Cast, Range,
+and any operator above whose inputs are all constants.
+
+Opsets 7 to the current one are accepted where the operator's meaning is the same; an attribute
+or opset we do not handle is an error, not a guess.
+
+## Errors
+
+- Unsupported operators: `Session::new` fails with the whole list (operator, opset, node names).
+- `NonMaxSuppression`: its own message, saying to export the model without it.
+- A free dimension with no shape given: an error naming the input and the dimension.
+- External data, non-float tensors where floats are required, shapes that do not agree: errors
+  naming the node.
+- Device limits (buffer size, dispatch counts): checked when the session is built.
+
+## Tests
+
+- `proto`, `graph`, `passes`, `kernels`: unit tests with small hand-built models, no GPU. Kernel
+  sources are validated by naga in these tests.
+- Per operator: the ONNX project's conformance cases for the supported operators, fetched by a
+  script into a git-ignored directory, run on each backend through `BackendKind::for_tests()`.
+- Whole models: outputs compared with references produced once by onnxruntime (a script writes
+  them); models are downloaded by the script, not committed, and the tests skip when absent.
+- Machines: GPU runs on the Linux AMD box and the Mac; D3D12 locally on WARP only.
+- Speed: a benchmark example prints per-model timings; ResNet-50 should stay near the spike's
+  10-12 ms on the RX 6650 XT.
+
+## Build order
+
+1. Rust core with the classification operators, end to end, against the three spike models.
+2. Detection and segmentation operators, with the YOLO-class test models.
+3. Texture helpers.
+4. C API and Python module.
+5. wasm and JS package.
+6. Buffer reuse and depthwise-convolution tuning.
+
+Each step lands on its own and leaves main working.
+
+## Later
+
+Half floats, int8-quantized models, transformers, input sizes that change without a rebuild,
+a shadewire emitter behind `kernels`.
