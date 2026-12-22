@@ -203,6 +203,21 @@ enum Outcome {
     Constant(Vec<usize>, Data),
 }
 
+/// The most values a folded list may have. Shapes need a few; without a limit, every node that
+/// joins a list to itself doubles it, and a small file fills the memory.
+const LONGEST_LIST: usize = 1024;
+
+/// Checks the length of a list before it is built; `None` is one that does not fit a usize.
+fn short(node: &Node, length: Option<usize>) -> Result<()> {
+    match length {
+        Some(length) if length <= LONGEST_LIST => Ok(()),
+        _ => Err(unsupported(
+            node,
+            format!("shape arithmetic on more than {LONGEST_LIST} values"),
+        )),
+    }
+}
+
 /// A 1D tensor of integers: what shape arithmetic produces.
 fn list(data: Vec<i64>) -> Outcome {
     Outcome::Constant(vec![data.len()], Data::I64(data))
@@ -331,6 +346,10 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
                         return Err(unsupported(node, "Concat of integers that are not 1D"));
                     }
                 }
+                let length = parts
+                    .iter()
+                    .try_fold(0usize, |n, part| n.checked_add(part.len()));
+                short(node, length)?;
                 return Ok(list(parts.into_iter().flatten().copied().collect()));
             }
             let mut shape = input.to_vec();
@@ -416,6 +435,7 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
             if *a != 0 || input.len() != 1 || rank > 1 {
                 return Err(unsupported(node, "Gather on anything but a 1D shape"));
             }
+            short(node, Some(indices.len()))?;
             let mut picked = Vec::new();
             for index in indices {
                 let value = from_end(*index, data.len()).ok_or_else(|| {
@@ -794,6 +814,37 @@ mod tests {
         for x in [&[12i64][..], &[1, 1, 12], &[1, 3, 4], &[2, 12]] {
             unsupported_error(gemm(x), "Gemm_y");
         }
+    }
+
+    /// Relu(x) -> y beside a list `l0` of one value doubled `times` by `Concat(l, l)`.
+    fn doubled(times: usize) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        b.ints("l0", &[1], &[1]);
+        for i in 0..times {
+            let (from, to) = (format!("l{i}"), format!("l{}", i + 1));
+            b.node("Concat", &[&from, &from], &[&to], &[Attr::Int("axis", 0)]);
+        }
+        b.node("Relu", &["x"], &["y"], &[]);
+        graph(&b, &[])
+    }
+
+    #[test]
+    fn folded_lists_are_bounded() {
+        assert!(doubled(10).is_ok());
+        // 2048 values. Few enough doublings that a missing check fails the test, not the machine.
+        unsupported_error(doubled(11), "Concat_l11");
+        let picked = |count: usize| {
+            let mut b = ModelBuilder::new(12);
+            b.input("x", &[1, 4]).output("y", &[1, 4]);
+            b.ints("i", &[count as i64], &vec![0; count]);
+            b.node("Shape", &["x"], &["s"], &[]);
+            b.node("Gather", &["s", "i"], &["g"], &[]);
+            b.node("Relu", &["x"], &["y"], &[]);
+            graph(&b, &[])
+        };
+        assert!(picked(1024).is_ok());
+        unsupported_error(picked(1025), "Gather_g");
     }
 
     #[test]

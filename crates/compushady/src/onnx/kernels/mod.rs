@@ -6,8 +6,8 @@ mod elementwise;
 mod matrix;
 mod pool;
 
-use crate::Result;
-use crate::onnx::graph::{Activation, Graph, Node, Op, ValueId};
+use crate::onnx::graph::{Activation, Graph, Node, Op, Pool, ValueId};
+use crate::{Error, Result};
 
 pub(crate) enum Operand {
     Value(ValueId),
@@ -29,6 +29,7 @@ pub(crate) struct Kernel {
     pub groups: [u32; 3],
 }
 
+/// Constants of these values, which `fits` keeps within the types.
 pub(crate) fn constants(unsigned: &[(&str, usize)], signed: &[(&str, usize)]) -> String {
     let mut out = String::new();
     for (name, value) in unsigned {
@@ -74,8 +75,78 @@ pub(crate) fn storage(reads: &[&str], write: &str) -> String {
     )
 }
 
+/// Checks that the kernels can hold the node's numbers: they count and index in 32 bits, signed
+/// where padding makes a position negative.
+fn fits(graph: &Graph, node: &Node) -> Result<()> {
+    const MAX: usize = i32::MAX as usize;
+    let too_large = |what: String| {
+        Error::Unsupported(format!(
+            "ONNX node {:?}: {what}, the kernels count to {MAX}",
+            node.name
+        ))
+    };
+    for value in node.inputs.iter().chain(&node.outputs) {
+        let shape = graph.shape(*value);
+        // The product does not wrap: the shape pass checked it.
+        if shape.iter().any(|d| *d > MAX) || shape.iter().product::<usize>() > MAX {
+            let name = &graph.values[*value].name;
+            return Err(too_large(format!("{name:?} is {shape:?}")));
+        }
+    }
+    let (kernel, strides, dilations, pads) = match &node.op {
+        Op::Conv {
+            kernel,
+            strides,
+            dilations,
+            pads,
+            ..
+        } => (kernel, strides, dilations, pads),
+        Op::MaxPool(pool) | Op::AveragePool { pool, .. } => {
+            let Pool {
+                kernel,
+                strides,
+                pads,
+                ..
+            } = pool;
+            (kernel, strides, &[1; 2], pads)
+        }
+        _ => return Ok(()),
+    };
+    for (what, numbers) in [
+        ("kernel", &kernel[..]),
+        ("strides", strides),
+        ("dilations", dilations),
+        ("pads", pads),
+    ] {
+        if numbers.iter().any(|n| *n > MAX) {
+            return Err(too_large(format!("{what} {numbers:?}")));
+        }
+    }
+    // No position a kernel computes is beyond the padded input and one window more.
+    let input = graph.shape(node.inputs[0]);
+    for axis in 0..2 {
+        let window = (kernel[axis] - 1).saturating_mul(dilations[axis]);
+        let reach = [input[2 + axis], pads[axis], pads[axis + 2], window, 1]
+            .into_iter()
+            .fold(0usize, usize::saturating_add);
+        if reach > MAX {
+            return Err(too_large(format!(
+                "pads {pads:?} with kernel {kernel:?} and dilations {dilations:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The kernels computing `node`'s output, in order; none for a node that moves no data.
 pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
+    if matches!(
+        node.op,
+        Op::Reshape { .. } | Op::Flatten { .. } | Op::Identity
+    ) {
+        return Ok(Vec::new());
+    }
+    fits(graph, node)?;
     Ok(match &node.op {
         Op::Conv { .. } => vec![conv::conv(graph, node)],
         Op::MaxPool(_) | Op::AveragePool { .. } => vec![pool::pool(graph, node)],
@@ -85,12 +156,14 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         Op::Concat { .. } => elementwise::concat(graph, node),
         Op::Gemm { .. } => vec![matrix::gemm(graph, node)],
         Op::Softmax { .. } => vec![matrix::softmax(graph, node)],
-        Op::Reshape { .. } | Op::Flatten { .. } | Op::Identity => Vec::new(),
-        Op::BatchNormalization { .. }
+        Op::Reshape { .. }
+        | Op::Flatten { .. }
+        | Op::Identity
+        | Op::BatchNormalization { .. }
         | Op::Shape { .. }
         | Op::Gather { .. }
         | Op::Unsqueeze { .. } => {
-            return Err(crate::Error::Unsupported(format!(
+            return Err(Error::Unsupported(format!(
                 "ONNX node {:?}: left over after the passes",
                 node.name
             )));
@@ -316,7 +389,7 @@ pub(crate) mod tests {
         assert_eq!(kernel.groups, [1, 1, 2]);
         assert!(
             kernel.source.contains(
-                "acc = acc / f32(min(KH, IH + PB - (i32(id.y) * SH - PT)) * min(KW, IW + PR - (i32(id.x) * SW - PL)));"
+                "acc = acc / (f32(min(KH, IH + PB - (i32(id.y) * SH - PT))) * f32(min(KW, IW + PR - (i32(id.x) * SW - PL))));"
             ),
             "{}",
             kernel.source
@@ -386,5 +459,133 @@ pub(crate) mod tests {
         assert!(
             matches!(&kernels[0].reads[1], Operand::Constant { data, stride: 4 } if data.len() == 6)
         );
+    }
+
+    /// The kernels of a node on a 4x4 input `x`, validated, or why there are none.
+    fn sized(op: &str, attrs: &[Attr]) -> Result<()> {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 1, 4, 4]).output("y", &[1, 1, 1, 1]);
+        b.floats("w", &[1, 1, 3, 3], &[1.0; 9]);
+        let inputs = if op == "Conv" {
+            &["x", "w"][..]
+        } else {
+            &["x"]
+        };
+        b.node(op, inputs, &["y"], attrs);
+        let mut graph = lower(&parse_model(&b.build())?)?;
+        prepare(&mut graph, &[])?;
+        for node in &graph.nodes {
+            emit(&graph, node)?.iter().for_each(validate);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn numbers_a_kernel_cannot_hold_are_unsupported() {
+        const MAX: i64 = i32::MAX as i64;
+        let half = 1i64 << 30;
+        // The largest that fit.
+        for (op, attrs) in [
+            ("Conv", &[Attr::Ints("strides", &[MAX, MAX])][..]),
+            (
+                "Conv",
+                &[
+                    Attr::Ints("strides", &[half, 1]),
+                    Attr::Ints("pads", &[half, 0, 0, 0]),
+                ],
+            ),
+        ] {
+            sized(op, attrs).unwrap();
+        }
+        for (op, what, attrs) in [
+            (
+                "Conv",
+                "strides",
+                &[Attr::Ints("strides", &[MAX + 1, 1])][..],
+            ),
+            (
+                "Conv",
+                "pads",
+                &[
+                    Attr::Ints("strides", &[MAX, 1]),
+                    Attr::Ints("pads", &[MAX + 1, 0, 0, 0]),
+                ],
+            ),
+            // Each fits, the padded input does not.
+            (
+                "Conv",
+                "pads",
+                &[
+                    Attr::Ints("strides", &[1, MAX]),
+                    Attr::Ints("pads", &[0, half, 0, half]),
+                ],
+            ),
+            (
+                "Conv",
+                "dilations",
+                &[
+                    Attr::Ints("strides", &[MAX, 1]),
+                    Attr::Ints("dilations", &[MAX + 1, 1]),
+                    Attr::Ints("pads", &[4 * half, 0, 4 * half, 0]),
+                ],
+            ),
+            (
+                "MaxPool",
+                "strides",
+                &[
+                    Attr::Ints("kernel_shape", &[2, 2]),
+                    Attr::Ints("strides", &[1, MAX + 1]),
+                ],
+            ),
+            (
+                "AveragePool",
+                "kernel",
+                &[
+                    Attr::Ints("kernel_shape", &[MAX + 1, 1]),
+                    Attr::Ints("strides", &[MAX, 1]),
+                    Attr::Ints("pads", &[MAX, 0, MAX, 0]),
+                ],
+            ),
+        ] {
+            match sized(op, attrs) {
+                Err(Error::Unsupported(message)) => assert!(
+                    message.contains(&format!("{op}_y")) && message.contains(what),
+                    "{message}"
+                ),
+                Err(other) => panic!("{op} {what}: {other}"),
+                Ok(()) => panic!("{op} {what} was accepted"),
+            }
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_tensor_of_more_values_than_a_kernel_counts_is_unsupported() {
+        for (op, x) in [
+            ("Relu", &[1i64, 1 << 31][..]),
+            ("Relu", &[1, 1 << 16, 1 << 16]),
+            ("GlobalAveragePool", &[1, 1, 1 << 16, 1 << 16]),
+            ("Softmax", &[1, 1 << 32]),
+        ] {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", x).output("y", x);
+            b.node(op, &["x"], &["y"], &[]);
+            let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+            prepare(&mut graph, &[]).unwrap();
+            let Err(Error::Unsupported(message)) = emit(&graph, &graph.nodes[0]) else {
+                panic!("{op} of {x:?} was accepted")
+            };
+            assert!(message.contains(&format!("{op}_y")), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_node_that_moves_no_data_takes_any_size() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, i64::from(i32::MAX) + 1])
+            .output("y", &[1, 1]);
+        b.node("Flatten", &["x"], &["y"], &[]);
+        assert!(kernels_of(&b).1.is_empty());
     }
 }

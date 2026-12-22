@@ -18,9 +18,10 @@ pub(crate) fn pool(graph: &Graph, node: &Node) -> Kernel {
         } => {
             // With the padding counted, the divisor is the taps inside the padded input: less
             // than the kernel where ceil mode lets the last window hang past its end. Padding
-            // is smaller than the kernel, so no window starts too early.
+            // is smaller than the kernel, so no window starts too early. Multiplied as floats: the
+            // product of two sizes can be over i32::MAX.
             let divisor = if *count_include_pad {
-                "f32(min(KH, IH + PB - (i32(id.y) * SH - PT)) * min(KW, IW + PR - (i32(id.x) * SW - PL)))"
+                "(f32(min(KH, IH + PB - (i32(id.y) * SH - PT))) * f32(min(KW, IW + PR - (i32(id.x) * SW - PL))))"
             } else {
                 "max(count, 1.0)"
             };
