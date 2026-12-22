@@ -258,6 +258,10 @@ required-features = ["onnx"]
 name = "onnx_models"
 required-features = ["onnx"]
 
+[[test]]
+name = "onnx_conformance"
+required-features = ["onnx"]
+
 [[example]]
 name = "onnx_bench"
 required-features = ["onnx"]
