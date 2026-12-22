@@ -155,7 +155,14 @@ impl Session {
                 }
                 let shader = shaders_by_source
                     .entry(kernel.source.clone())
-                    .or_insert_with(|| shaders::wgsl(kernel.source.clone(), "main"));
+                    .or_insert_with(|| {
+                        // Every loop of a kernel counts up to a constant, so naga's loop guard
+                        // (a counter and an exit test in each) would only cost time.
+                        let options = shaders::WgslOptions {
+                            loop_bounding: false,
+                        };
+                        shaders::wgsl_with(kernel.source.clone(), "main", options)
+                    });
                 let srv: Vec<&Buffer> = reads.iter().collect();
                 let compute = device.create_compute(
                     shader,
