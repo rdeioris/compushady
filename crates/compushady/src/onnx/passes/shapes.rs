@@ -1,0 +1,753 @@
+//! Fixes the input shapes, then walks the nodes in file order (ONNX files are sorted) giving
+//! each output its shape. Integer shape arithmetic is evaluated here and its nodes dropped.
+
+use crate::onnx::Dim;
+use crate::onnx::graph::{Data, Graph, Node, Op, Pool, ValueId};
+use crate::{Error, Result};
+
+/// `pad` is the padding of both sides together. The kernel must fit in the padded input.
+pub(crate) fn conv_output(
+    input: usize,
+    kernel: usize,
+    stride: usize,
+    dilation: usize,
+    pad: usize,
+) -> usize {
+    (input + pad).saturating_sub(dilation * (kernel - 1) + 1) / stride + 1
+}
+
+/// `pads` are those of the beginning and of the end.
+pub(crate) fn pool_output(
+    input: usize,
+    kernel: usize,
+    stride: usize,
+    pads: [usize; 2],
+    ceil: bool,
+) -> usize {
+    let span = (input + pads[0] + pads[1]).saturating_sub(kernel);
+    if !ceil {
+        return span / stride + 1;
+    }
+    let out = span.div_ceil(stride) + 1;
+    // As onnxruntime: a last window that would start in the end padding is dropped.
+    if (out - 1).saturating_mul(stride) >= input + pads[0] {
+        out - 1
+    } else {
+        out
+    }
+}
+
+fn invalid(node: &Node, what: impl std::fmt::Display) -> Error {
+    Error::Value(format!("ONNX node {:?}: {what}", node.name))
+}
+
+fn unsupported(node: &Node, what: impl std::fmt::Display) -> Error {
+    Error::Unsupported(format!("ONNX node {:?}: {what}", node.name))
+}
+
+/// The number of elements, `None` when it does not fit (usize is 32 bits on wasm32).
+fn count(shape: &[usize]) -> Option<usize> {
+    shape.iter().try_fold(1usize, |n, d| n.checked_mul(*d))
+}
+
+fn product(node: &Node, shape: &[usize]) -> Result<usize> {
+    count(shape).ok_or_else(|| invalid(node, format!("{shape:?} is too large")))
+}
+
+/// Checks that a window fits in the padded input, so the size formulas cannot wrap.
+fn window(
+    node: &Node,
+    input: usize,
+    kernel: usize,
+    dilation: usize,
+    pads: [usize; 2],
+) -> Result<()> {
+    let padded = input
+        .checked_add(pads[0])
+        .and_then(|n| n.checked_add(pads[1]));
+    let effective = dilation
+        .checked_mul(kernel - 1)
+        .and_then(|n| n.checked_add(1));
+    match (padded, effective) {
+        (Some(padded), Some(effective)) if effective <= padded => Ok(()),
+        _ => Err(invalid(
+            node,
+            format!(
+                "a kernel of {kernel} with dilation {dilation} does not fit an input of {input} with pads {pads:?}"
+            ),
+        )),
+    }
+}
+
+fn image(node: &Node, shape: &[usize]) -> Result<[usize; 4]> {
+    let [n, c, h, w] = shape[..] else {
+        return Err(invalid(node, format!("needs a 4D input, got {shape:?}")));
+    };
+    if n != 1 {
+        return Err(unsupported(
+            node,
+            format!("batch size {n} (only 1 for now)"),
+        ));
+    }
+    Ok([n, c, h, w])
+}
+
+/// A negative file integer counts from the end; `None` when it is still outside `0..len`.
+fn from_end(value: i64, len: usize) -> Option<usize> {
+    let resolved = if value < 0 {
+        value.checked_add(i64::try_from(len).ok()?)?
+    } else {
+        value
+    };
+    usize::try_from(resolved).ok().filter(|v| *v < len)
+}
+
+fn axis(node: &Node, axis: i64, rank: usize) -> Result<usize> {
+    from_end(axis, rank)
+        .ok_or_else(|| invalid(node, format!("axis {axis} of a rank {rank} tensor")))
+}
+
+fn pooled(node: &Node, pool: &Pool, shape: &[usize]) -> Result<Vec<usize>> {
+    let [n, c, h, w] = image(node, shape)?;
+    let [top, left, bottom, right] = pool.pads;
+    let size = |input, dimension: usize, pads| -> Result<usize> {
+        let (kernel, stride) = (pool.kernel[dimension], pool.strides[dimension]);
+        window(node, input, kernel, 1, pads)?;
+        Ok(pool_output(input, kernel, stride, pads, pool.ceil))
+    };
+    Ok(vec![
+        n,
+        c,
+        size(h, 0, [top, bottom])?,
+        size(w, 1, [left, right])?,
+    ])
+}
+
+fn set_inputs(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<()> {
+    for (name, _) in given {
+        if !graph
+            .inputs
+            .iter()
+            .any(|id| graph.values[*id].name == *name)
+        {
+            return Err(Error::Value(format!("ONNX model has no input {name:?}")));
+        }
+    }
+    for id in graph.inputs.clone() {
+        let value = &mut graph.values[id];
+        let shape = match given.iter().find(|(name, _)| *name == value.name) {
+            Some((_, shape)) => {
+                let fits = shape.len() == value.declared.len()
+                    && shape
+                        .iter()
+                        .zip(&value.declared)
+                        .all(|(s, d)| matches!(d, Dim::Free(_)) || *d == Dim::Fixed(*s));
+                if !fits || shape.contains(&0) {
+                    return Err(Error::Value(format!(
+                        "ONNX input {:?} is {:?}, not {shape:?}",
+                        value.name, value.declared
+                    )));
+                }
+                shape.clone()
+            }
+            None => {
+                let mut shape = Vec::new();
+                for (index, dim) in value.declared.iter().enumerate() {
+                    match dim {
+                        Dim::Fixed(size) => shape.push(*size),
+                        Dim::Free(free) => {
+                            return Err(Error::Value(format!(
+                                "ONNX input {:?}: dimension {index} ({free}) is free, give its shape in Options",
+                                value.name
+                            )));
+                        }
+                    }
+                }
+                shape
+            }
+        };
+        if count(&shape).is_none() {
+            return Err(Error::Value(format!(
+                "ONNX input {:?}: {shape:?} is too large",
+                value.name
+            )));
+        }
+        value.shape = Some(shape);
+    }
+    Ok(())
+}
+
+/// The shape of the node's output, or the constant it folds to (then with its shape).
+enum Outcome {
+    Shape(Vec<usize>),
+    Constant(Vec<usize>, Data),
+}
+
+/// A 1D tensor of integers: what shape arithmetic produces.
+fn list(data: Vec<i64>) -> Outcome {
+    Outcome::Constant(vec![data.len()], Data::I64(data))
+}
+
+fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
+    let needed = match node.op {
+        Op::Add { .. } | Op::Gather { .. } | Op::Reshape => 2,
+        _ => 1,
+    };
+    if node.inputs.len() < needed {
+        return Err(invalid(
+            node,
+            format!("{} inputs, needs {needed}", node.inputs.len()),
+        ));
+    }
+    let shape_of = |id: ValueId| -> Result<&[usize]> {
+        graph.values[id].shape.as_deref().ok_or_else(|| {
+            invalid(
+                node,
+                format!("input {:?} has no shape", graph.values[id].name),
+            )
+        })
+    };
+    let integers = |id: ValueId| match &graph.values[id].data {
+        Some(Data::I64(data)) => Some(data),
+        _ => None,
+    };
+    let input = shape_of(node.inputs[0])?;
+    let shape = match &node.op {
+        Op::Conv {
+            kernel,
+            strides,
+            dilations,
+            pads,
+            group,
+            out_channels,
+            weights,
+            ..
+        } => {
+            let [n, c, h, w] = image(node, input)?;
+            if *group == 0
+                || c % group != 0
+                || out_channels % group != 0
+                || count(&[*out_channels, c / group, kernel[0], kernel[1]]) != Some(weights.len())
+            {
+                return Err(invalid(
+                    node,
+                    format!(
+                        "weights for {out_channels} outputs and group {group} do not fit {c} input channels"
+                    ),
+                ));
+            }
+            let [top, left, bottom, right] = *pads;
+            window(node, h, kernel[0], dilations[0], [top, bottom])?;
+            window(node, w, kernel[1], dilations[1], [left, right])?;
+            vec![
+                n,
+                *out_channels,
+                conv_output(h, kernel[0], strides[0], dilations[0], top + bottom),
+                conv_output(w, kernel[1], strides[1], dilations[1], left + right),
+            ]
+        }
+        Op::MaxPool(pool) | Op::AveragePool { pool, .. } => pooled(node, pool, input)?,
+        Op::GlobalAveragePool => {
+            let [n, c, _, _] = image(node, input)?;
+            vec![n, c, 1, 1]
+        }
+        Op::Gemm { rows, columns, .. } => {
+            if product(node, input)? != *columns || input.first() != Some(&1) {
+                return Err(invalid(
+                    node,
+                    format!("input {input:?} for {columns} columns"),
+                ));
+            }
+            vec![1, *rows]
+        }
+        Op::Add { .. } => {
+            let other = shape_of(node.inputs[1])?;
+            if input != other {
+                return Err(unsupported(
+                    node,
+                    format!(
+                        "Add of {input:?} and {other:?} (broadcasting comes with the detection operators)"
+                    ),
+                ));
+            }
+            input.to_vec()
+        }
+        Op::Clamp(_) | Op::Identity | Op::BatchNormalization { .. } => input.to_vec(),
+        Op::Softmax { axis: a } => {
+            if input.len() != 2 || input[0] != 1 || axis(node, *a, 2)? != 1 {
+                return Err(unsupported(
+                    node,
+                    format!(
+                        "Softmax of {input:?} on axis {a} (only [1, C] on the last axis for now)"
+                    ),
+                ));
+            }
+            input.to_vec()
+        }
+        Op::Concat { axis: a } => {
+            let a = axis(node, *a, input.len())?;
+            if let Some(parts) = node
+                .inputs
+                .iter()
+                .map(|id| integers(*id))
+                .collect::<Option<Vec<_>>>()
+            {
+                for id in &node.inputs {
+                    if shape_of(*id)?.len() != 1 {
+                        return Err(unsupported(node, "Concat of integers that are not 1D"));
+                    }
+                }
+                return Ok(list(parts.into_iter().flatten().copied().collect()));
+            }
+            let mut shape = input.to_vec();
+            for id in &node.inputs[1..] {
+                let other = shape_of(*id)?;
+                if other.len() != shape.len()
+                    || (0..shape.len()).any(|i| i != a && other[i] != shape[i])
+                {
+                    return Err(invalid(
+                        node,
+                        format!("cannot join {other:?} to {shape:?} on axis {a}"),
+                    ));
+                }
+                shape[a] = shape[a]
+                    .checked_add(other[a])
+                    .ok_or_else(|| invalid(node, "the output is too large"))?;
+            }
+            if shape[..a].iter().any(|d| *d != 1) {
+                return Err(unsupported(
+                    node,
+                    format!("Concat on axis {a} of {shape:?} (an inner axis)"),
+                ));
+            }
+            shape
+        }
+        Op::Flatten { axis: a } => {
+            // The rank itself is a valid axis here.
+            let split = from_end(*a, input.len())
+                .or_else(|| (usize::try_from(*a).ok() == Some(input.len())).then_some(input.len()))
+                .ok_or_else(|| invalid(node, format!("axis {a} of {input:?}")))?;
+            vec![
+                product(node, &input[..split])?,
+                product(node, &input[split..])?,
+            ]
+        }
+        Op::Reshape => {
+            let target = integers(node.inputs[1])
+                .ok_or_else(|| unsupported(node, "a target shape that is not a constant"))?;
+            let bad = || invalid(node, format!("cannot reshape {input:?} to {target:?}"));
+            let total = product(node, input)?;
+            let mut shape = Vec::new();
+            let mut open = None;
+            for (index, dim) in target.iter().enumerate() {
+                shape.push(match *dim {
+                    0 => *input.get(index).ok_or_else(bad)?,
+                    -1 if open.is_none() => {
+                        open = Some(index);
+                        1
+                    }
+                    d => usize::try_from(d).ok().filter(|d| *d > 0).ok_or_else(bad)?,
+                });
+            }
+            if let Some(open) = open {
+                let known = product(node, &shape)?;
+                shape[open] = total.checked_div(known).ok_or_else(bad)?;
+            }
+            if count(&shape) != Some(total) {
+                return Err(bad());
+            }
+            shape
+        }
+        Op::Shape => {
+            let data = input
+                .iter()
+                .map(|d| i64::try_from(*d).map_err(|_| invalid(node, "a dimension is too large")))
+                .collect::<Result<_>>()?;
+            return Ok(list(data));
+        }
+        Op::Gather { axis: a } => {
+            let (Some(data), Some(indices)) = (integers(node.inputs[0]), integers(node.inputs[1]))
+            else {
+                return Err(unsupported(node, "Gather outside of shape arithmetic"));
+            };
+            let rank = shape_of(node.inputs[1])?.len();
+            if *a != 0 || input.len() != 1 || rank > 1 {
+                return Err(unsupported(node, "Gather on anything but a 1D shape"));
+            }
+            let mut picked = Vec::new();
+            for index in indices {
+                let value = from_end(*index, data.len()).ok_or_else(|| {
+                    invalid(node, format!("index {index} of {} values", data.len()))
+                })?;
+                picked.push(data[value]);
+            }
+            let shape = if rank == 0 {
+                vec![]
+            } else {
+                vec![picked.len()]
+            };
+            return Ok(Outcome::Constant(shape, Data::I64(picked)));
+        }
+        Op::Unsqueeze { .. } => {
+            // A scalar or 1-element shape value becomes a 1D tensor: all shape arithmetic needs.
+            let Some(data) = integers(node.inputs[0]).filter(|data| data.len() == 1) else {
+                return Err(unsupported(node, "Unsqueeze outside of shape arithmetic"));
+            };
+            return Ok(list(data.clone()));
+        }
+    };
+    product(node, &shape)?;
+    Ok(Outcome::Shape(shape))
+}
+
+/// Only graph inputs and the outputs of nodes get their buffers filled.
+fn reads_no_constant(graph: &Graph, node: &Node) -> Result<()> {
+    match node
+        .inputs
+        .iter()
+        .find(|id| graph.values[**id].data.is_some())
+    {
+        Some(id) => Err(unsupported(
+            node,
+            format!("the constant {:?} as data", graph.values[*id].name),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn check_outputs(graph: &Graph) -> Result<()> {
+    for id in &graph.outputs {
+        let value = &graph.values[*id];
+        if value.data.is_some() {
+            return Err(Error::Unsupported(format!(
+                "ONNX output {:?} is a constant",
+                value.name
+            )));
+        }
+        if value.shape.is_none() {
+            return Err(Error::Value(format!(
+                "ONNX output {:?} is written by no node",
+                value.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<()> {
+    set_inputs(graph, given)?;
+    let mut folded = Vec::new();
+    for index in 0..graph.nodes.len() {
+        let outcome = node_outcome(graph, &graph.nodes[index])?;
+        // The target shape was read; the node only depends on its data input from here on.
+        if matches!(graph.nodes[index].op, Op::Reshape) {
+            graph.nodes[index].inputs.truncate(1);
+        }
+        let output = graph.nodes[index].outputs[0];
+        match outcome {
+            Outcome::Shape(shape) => {
+                reads_no_constant(graph, &graph.nodes[index])?;
+                graph.values[output].shape = Some(shape);
+            }
+            Outcome::Constant(shape, data) => {
+                graph.values[output].shape = Some(shape);
+                graph.values[output].data = Some(data);
+                folded.push(index);
+            }
+        }
+    }
+    for index in folded.into_iter().rev() {
+        graph.nodes.remove(index);
+    }
+    check_outputs(graph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+    use crate::onnx::graph::lower;
+    use crate::onnx::proto::parse_model;
+    use crate::onnx::testing::{Attr, ModelBuilder};
+
+    fn graph(b: &ModelBuilder, given: &[(&str, &[usize])]) -> crate::Result<Graph> {
+        let mut graph = lower(&parse_model(&b.build())?)?;
+        let given: Vec<(String, Vec<usize>)> = given
+            .iter()
+            .map(|(n, s)| (n.to_string(), s.to_vec()))
+            .collect();
+        infer(&mut graph, &given)?;
+        Ok(graph)
+    }
+
+    fn shape_of(graph: &Graph, name: &str) -> Vec<usize> {
+        graph
+            .values
+            .iter()
+            .find(|v| v.name == name)
+            .unwrap()
+            .shape
+            .clone()
+            .unwrap()
+    }
+
+    fn value_error(result: crate::Result<Graph>, part: &str) {
+        match result {
+            Err(Error::Value(message)) => assert!(message.contains(part), "{message}"),
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("accepted, expected an error about {part}"),
+        }
+    }
+
+    fn unsupported_error(result: crate::Result<Graph>, part: &str) {
+        match result {
+            Err(Error::Unsupported(message)) => assert!(message.contains(part), "{message}"),
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("accepted, expected {part} to be unsupported"),
+        }
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(conv_output(224, 7, 2, 1, 6), 112);
+        assert_eq!(conv_output(5, 3, 1, 2, 0), 1);
+        assert_eq!(pool_output(112, 3, 2, [0, 0], false), 55);
+        assert_eq!(pool_output(112, 3, 2, [0, 0], true), 56);
+        // The third window would start in the end padding.
+        assert_eq!(pool_output(4, 2, 2, [0, 1], true), 2);
+    }
+
+    #[test]
+    fn a_free_dimension_needs_a_shape() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[-1, 4]).output("y", &[-1, 4]);
+        b.node("Relu", &["x"], &["y"], &[]);
+        let Err(Error::Value(message)) = graph(&b, &[]) else {
+            panic!()
+        };
+        assert!(
+            message.contains("\"x\"") && message.contains("dimension 0") && message.contains("N"),
+            "{message}"
+        );
+        assert_eq!(
+            shape_of(&graph(&b, &[("x", &[1, 4])]).unwrap(), "y"),
+            vec![1, 4]
+        );
+        assert!(graph(&b, &[("x", &[1, 5])]).is_err());
+        assert!(graph(&b, &[("nope", &[1, 4])]).is_err());
+    }
+
+    #[test]
+    fn conv_pool_and_global_pool() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 3, 224, 224]).output("y", &[1, 8, 1, 1]);
+        b.floats("w", &[8, 3, 7, 7], &[0.0; 8 * 3 * 49]);
+        b.node(
+            "Conv",
+            &["x", "w"],
+            &["a"],
+            &[
+                Attr::Ints("strides", &[2, 2]),
+                Attr::Ints("pads", &[3, 3, 3, 3]),
+            ],
+        );
+        b.node(
+            "MaxPool",
+            &["a"],
+            &["b"],
+            &[
+                Attr::Ints("kernel_shape", &[3, 3]),
+                Attr::Ints("strides", &[2, 2]),
+                Attr::Ints("pads", &[1, 1, 1, 1]),
+            ],
+        );
+        b.node("GlobalAveragePool", &["b"], &["y"], &[]);
+        let g = graph(&b, &[]).unwrap();
+        assert_eq!(shape_of(&g, "a"), vec![1, 8, 112, 112]);
+        assert_eq!(shape_of(&g, "b"), vec![1, 8, 56, 56]);
+        assert_eq!(shape_of(&g, "y"), vec![1, 8, 1, 1]);
+    }
+
+    #[test]
+    fn conv_checks_its_channels() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 4, 8, 8]).output("y", &[1, 8, 8, 8]);
+        b.floats("w", &[8, 3, 1, 1], &[0.0; 24]);
+        b.node("Conv", &["x", "w"], &["y"], &[]);
+        assert!(matches!(graph(&b, &[]), Err(Error::Value(_))));
+    }
+
+    fn conv3x3(attrs: &[Attr]) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 1, 4, 4]).output("y", &[1, 1, 2, 2]);
+        b.floats("w", &[1, 1, 3, 3], &[0.0; 9]);
+        b.node("Conv", &["x", "w"], &["y"], attrs);
+        graph(&b, &[])
+    }
+
+    #[test]
+    fn a_kernel_larger_than_the_padded_input_is_an_error() {
+        // Dilation 2 makes the 3x3 kernel 5 wide, one more than the input.
+        value_error(conv3x3(&[Attr::Ints("dilations", &[2, 2])]), "Conv_y");
+        assert!(
+            conv3x3(&[
+                Attr::Ints("dilations", &[2, 2]),
+                Attr::Ints("pads", &[1, 1, 0, 0]),
+            ])
+            .is_ok()
+        );
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 1, 2, 2]).output("y", &[1, 1, 1, 1]);
+        b.node(
+            "MaxPool",
+            &["x"],
+            &["y"],
+            &[Attr::Ints("kernel_shape", &[3, 3])],
+        );
+        value_error(graph(&b, &[]), "MaxPool_y");
+    }
+
+    #[test]
+    fn sizes_that_overflow_are_errors() {
+        let huge = i64::MAX;
+        value_error(conv3x3(&[Attr::Ints("dilations", &[huge, 1])]), "Conv_y");
+        value_error(
+            conv3x3(&[Attr::Ints("pads", &[huge, 0, huge, 0])]),
+            "Conv_y",
+        );
+        // Each side fits, the number of elements does not.
+        let pad = 1i64 << 40;
+        value_error(
+            conv3x3(&[Attr::Ints("pads", &[pad, pad, pad, pad])]),
+            "Conv_y",
+        );
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[-1, -1]).output("y", &[-1, -1]);
+        b.node("Relu", &["x"], &["y"], &[]);
+        value_error(graph(&b, &[("x", &[usize::MAX, 2])]), "\"x\"");
+    }
+
+    #[test]
+    fn the_reshape_of_mobilenet_folds() {
+        // Shape -> Gather(0) -> Unsqueeze -> Concat([n], [-1]) -> Reshape, as MobileNetV2 exports it.
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[-1, 8, 1, 1]).output("y", &[-1, 8]);
+        b.ints("zero", &[], &[0]).ints("minus", &[1], &[-1]);
+        b.node("Shape", &["x"], &["s"], &[]);
+        b.node("Gather", &["s", "zero"], &["n"], &[Attr::Int("axis", 0)]);
+        b.node("Unsqueeze", &["n"], &["n1"], &[Attr::Ints("axes", &[0])]);
+        b.node(
+            "Concat",
+            &["n1", "minus"],
+            &["target"],
+            &[Attr::Int("axis", 0)],
+        );
+        b.node("Reshape", &["x", "target"], &["y"], &[]);
+        let g = graph(&b, &[("x", &[1, 8, 1, 1])]).unwrap();
+        assert_eq!(shape_of(&g, "y"), vec![1, 8]);
+        assert_eq!(g.nodes.len(), 1);
+        assert!(matches!(g.nodes[0].op, Op::Reshape));
+        assert_eq!(g.nodes[0].inputs.len(), 1);
+    }
+
+    #[test]
+    fn bad_reshape_flatten_and_gather_numbers_are_errors() {
+        for target in [&[-1i64, -1][..], &[3, -1], &[-2, 4], &[0, 0, 0]] {
+            let mut b = ModelBuilder::new(12);
+            b.input("x", &[2, 4]).output("y", &[2, 4]);
+            b.ints("t", &[target.len() as i64], target);
+            b.node("Reshape", &["x", "t"], &["y"], &[]);
+            value_error(graph(&b, &[]), "Reshape_y");
+        }
+        for axis in [-3, 3, i64::MIN] {
+            let mut b = ModelBuilder::new(12);
+            b.input("x", &[2, 4]).output("y", &[2, 4]);
+            b.node("Flatten", &["x"], &["y"], &[Attr::Int("axis", axis)]);
+            value_error(graph(&b, &[]), "Flatten_y");
+        }
+        for index in [2, -3, i64::MIN, 1 << 32] {
+            let mut b = ModelBuilder::new(12);
+            b.input("x", &[2, 4]).output("y", &[2, 4]);
+            b.ints("i", &[], &[index]);
+            b.node("Shape", &["x"], &["s"], &[]);
+            b.node("Gather", &["s", "i"], &["g"], &[]);
+            b.node("Relu", &["x"], &["y"], &[]);
+            value_error(graph(&b, &[]), "Gather_g");
+        }
+    }
+
+    #[test]
+    fn concat_flatten_gemm_add() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 2, 3, 3]).output("y", &[1, 5]);
+        b.floats("w", &[5, 36], &[0.0; 180]);
+        b.node("Concat", &["x", "x"], &["c"], &[Attr::Int("axis", 1)]);
+        b.node("Add", &["c", "c"], &["d"], &[]);
+        b.node("Flatten", &["d"], &["f"], &[]);
+        b.node("Gemm", &["f", "w"], &["y"], &[Attr::Int("transB", 1)]);
+        let g = graph(&b, &[]).unwrap();
+        assert_eq!(shape_of(&g, "c"), vec![1, 4, 3, 3]);
+        assert_eq!(shape_of(&g, "f"), vec![1, 36]);
+        assert_eq!(shape_of(&g, "y"), vec![1, 5]);
+    }
+
+    #[test]
+    fn add_needs_equal_shapes() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 2, 3, 3])
+            .input("z", &[1, 2, 1, 1])
+            .output("y", &[1, 2, 3, 3]);
+        b.node("Add", &["x", "z"], &["y"], &[]);
+        assert!(matches!(graph(&b, &[]), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn a_node_that_stays_cannot_read_a_constant() {
+        for (op, inputs) in [
+            ("Concat", &["x", "c"][..]),
+            ("Add", &["x", "c"]),
+            ("Relu", &["c"]),
+        ] {
+            let mut b = ModelBuilder::new(12);
+            b.input("x", &[1, 1, 1, 1]).output("y", &[1, 1, 1, 1]);
+            b.floats("c", &[1, 1, 1, 1], &[1.0]);
+            b.node(op, inputs, &["y"], &[]);
+            unsupported_error(graph(&b, &[]), &format!("{op}_y"));
+        }
+    }
+
+    #[test]
+    fn a_constant_graph_output_is_unsupported() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 4]).output("s", &[2]);
+        b.node("Shape", &["x"], &["s"], &[]);
+        unsupported_error(graph(&b, &[]), "output \"s\"");
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 4]).output("c", &[1]);
+        b.floats("c", &[1], &[1.0]);
+        unsupported_error(graph(&b, &[]), "output \"c\"");
+    }
+
+    #[test]
+    fn a_graph_output_nothing_writes_is_an_error() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        value_error(graph(&b, &[]), "output \"y\"");
+    }
+
+    #[test]
+    fn a_missing_input_is_an_error() {
+        for (op, inputs) in [
+            ("Add", &["x"][..]),
+            ("Add", &[]),
+            ("Concat", &[]),
+            ("Gather", &["x"]),
+            ("Reshape", &["x"]),
+        ] {
+            let mut b = ModelBuilder::new(12);
+            b.input("x", &[1, 4]).output("y", &[1, 4]);
+            b.node(op, inputs, &["y"], &[]);
+            value_error(graph(&b, &[]), &format!("{op}_y"));
+        }
+    }
+}
