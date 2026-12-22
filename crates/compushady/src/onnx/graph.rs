@@ -79,12 +79,19 @@ pub(crate) enum Op {
         variance: Vec<f32>,
         epsilon: f32,
     },
-    Reshape,
+    Reshape {
+        /// A 0 in the target is then a size of zero, not a copy of the input's.
+        allowzero: bool,
+    },
     Flatten {
         axis: i64,
     },
     Identity,
-    Shape,
+    /// The dimensions from `start` to `end`; negative ones count from the last.
+    Shape {
+        start: i64,
+        end: Option<i64>,
+    },
     Gather {
         axis: i64,
     },
@@ -546,7 +553,12 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 };
                 (op, first()?)
             }
-            "Reshape" => (Op::Reshape, all.clone()),
+            "Reshape" => (
+                Op::Reshape {
+                    allowzero: attrs.int("allowzero", 0) != 0,
+                },
+                all.clone(),
+            ),
             "Flatten" => (
                 Op::Flatten {
                     axis: attrs.int("axis", 1),
@@ -554,7 +566,13 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 first()?,
             ),
             "Dropout" | "Identity" => (Op::Identity, first()?),
-            "Shape" => (Op::Shape, first()?),
+            "Shape" => (
+                Op::Shape {
+                    start: attrs.int("start", 0),
+                    end: attrs.find("end").map(|a| a.i),
+                },
+                first()?,
+            ),
             "Gather" => (
                 Op::Gather {
                     axis: attrs.int("axis", 0),

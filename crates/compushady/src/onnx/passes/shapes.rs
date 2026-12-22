@@ -190,7 +190,7 @@ fn list(data: Vec<i64>) -> Outcome {
 
 fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
     let needed = match node.op {
-        Op::Add { .. } | Op::Gather { .. } | Op::Reshape => 2,
+        Op::Add { .. } | Op::Gather { .. } | Op::Reshape { .. } => 2,
         _ => 1,
     };
     if node.inputs.len() < needed {
@@ -332,9 +332,12 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
                 product(node, &input[split..])?,
             ]
         }
-        Op::Reshape => {
+        Op::Reshape { allowzero } => {
             let target = integers(node.inputs[1])
                 .ok_or_else(|| unsupported(node, "a target shape that is not a constant"))?;
+            if *allowzero && target.contains(&0) {
+                return Err(unsupported(node, "allowzero with a 0 in the target shape"));
+            }
             let bad = || invalid(node, format!("cannot reshape {input:?} to {target:?}"));
             let total = product(node, input)?;
             let mut shape = Vec::new();
@@ -358,8 +361,13 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
             }
             shape
         }
-        Op::Shape => {
-            let data = input
+        Op::Shape { start, end } => {
+            let rank = input.len();
+            let clamp =
+                |value: i64| from_end(value, rank).unwrap_or(if value < 0 { 0 } else { rank });
+            let start = clamp(*start);
+            let end = end.map_or(rank, clamp).max(start);
+            let data = input[start..end]
                 .iter()
                 .map(|d| i64::try_from(*d).map_err(|_| invalid(node, "a dimension is too large")))
                 .collect::<Result<_>>()?;
@@ -388,10 +396,14 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
             };
             return Ok(Outcome::Constant(shape, Data::I64(picked)));
         }
-        Op::Unsqueeze { .. } => {
-            // A scalar or 1-element shape value becomes a 1D tensor: all shape arithmetic needs.
-            let Some(data) = integers(node.inputs[0]).filter(|data| data.len() == 1) else {
-                return Err(unsupported(node, "Unsqueeze outside of shape arithmetic"));
+        Op::Unsqueeze { axes } => {
+            // All shape arithmetic needs: a scalar becomes a 1D value of one element.
+            let data = integers(node.inputs[0]);
+            let (Some(data), true, [0 | -1]) = (data, input.is_empty(), axes.as_slice()) else {
+                return Err(unsupported(
+                    node,
+                    format!("Unsqueeze of {input:?} on axes {axes:?} (only a scalar shape value)"),
+                ));
             };
             return Ok(list(data.clone()));
         }
@@ -440,7 +452,7 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
     for index in 0..graph.nodes.len() {
         let outcome = node_outcome(graph, &graph.nodes[index])?;
         // The target shape was read; the node only depends on its data input from here on.
-        if matches!(graph.nodes[index].op, Op::Reshape) {
+        if matches!(graph.nodes[index].op, Op::Reshape { .. }) {
             graph.nodes[index].inputs.truncate(1);
         }
         let output = graph.nodes[index].outputs[0];
@@ -646,7 +658,7 @@ mod tests {
         let g = graph(&b, &[("x", &[1, 8, 1, 1])]).unwrap();
         assert_eq!(shape_of(&g, "y"), vec![1, 8]);
         assert_eq!(g.nodes.len(), 1);
-        assert!(matches!(g.nodes[0].op, Op::Reshape));
+        assert!(matches!(g.nodes[0].op, Op::Reshape { .. }));
         assert_eq!(g.nodes[0].inputs.len(), 1);
     }
 
@@ -749,5 +761,77 @@ mod tests {
             b.node(op, inputs, &["y"], &[]);
             value_error(graph(&b, &[]), &format!("{op}_y"));
         }
+    }
+
+    /// The shape `Reshape` gives x when its target is `Shape(x, attrs)` followed by `tail`.
+    fn reshaped_by_shape(x: &[usize], attrs: &[Attr], tail: &[i64]) -> Vec<usize> {
+        let mut b = ModelBuilder::new(15);
+        let dims: Vec<i64> = x.iter().map(|d| *d as i64).collect();
+        b.input("x", &dims).output("y", &[-1]);
+        b.ints("tail", &[tail.len() as i64], tail);
+        b.node("Shape", &["x"], &["s"], attrs);
+        b.node("Concat", &["s", "tail"], &["t"], &[Attr::Int("axis", 0)]);
+        b.node("Reshape", &["x", "t"], &["y"], &[]);
+        shape_of(&graph(&b, &[]).unwrap(), "y")
+    }
+
+    #[test]
+    fn shape_takes_its_start_and_end() {
+        let x = [1, 8, 1, 1];
+        assert_eq!(
+            reshaped_by_shape(&x, &[Attr::Int("end", 1)], &[-1]),
+            vec![1, 8]
+        );
+        let x = [1, 2, 3, 4];
+        assert_eq!(
+            reshaped_by_shape(&x, &[Attr::Int("start", -2)], &[-1]),
+            vec![3, 4, 2]
+        );
+        // Both are clamped to the rank.
+        assert_eq!(
+            reshaped_by_shape(
+                &x,
+                &[Attr::Int("start", i64::MIN), Attr::Int("end", i64::MAX)],
+                &[]
+            ),
+            vec![1, 2, 3, 4]
+        );
+        // A start past the end leaves nothing.
+        assert_eq!(
+            reshaped_by_shape(&x, &[Attr::Int("start", 3), Attr::Int("end", 1)], &[-1]),
+            vec![24]
+        );
+    }
+
+    #[test]
+    fn unsqueeze_only_makes_a_list_of_a_scalar() {
+        let unsqueezed = |from_scalar: bool, axes: &[i64]| {
+            let mut b = ModelBuilder::new(12);
+            b.input("x", &[1, 4]).output("y", &[1, 4]);
+            b.ints("i", if from_scalar { &[] } else { &[1] }, &[0]);
+            b.node("Shape", &["x"], &["s"], &[]);
+            b.node("Gather", &["s", "i"], &["g"], &[]);
+            b.node("Unsqueeze", &["g"], &["u"], &[Attr::Ints("axes", axes)]);
+            b.node("Relu", &["x"], &["y"], &[]);
+            graph(&b, &[])
+        };
+        assert!(unsqueezed(true, &[0]).is_ok());
+        assert!(unsqueezed(true, &[-1]).is_ok());
+        unsupported_error(unsqueezed(true, &[0, 1]), "Unsqueeze_u");
+        unsupported_error(unsqueezed(true, &[1]), "Unsqueeze_u");
+        unsupported_error(unsqueezed(false, &[0]), "Unsqueeze_u");
+    }
+
+    #[test]
+    fn a_zero_with_allowzero_is_unsupported() {
+        let reshape = |target: &[i64]| {
+            let mut b = ModelBuilder::new(14);
+            b.input("x", &[2, 4]).output("y", &[2, 4]);
+            b.ints("t", &[target.len() as i64], target);
+            b.node("Reshape", &["x", "t"], &["y"], &[Attr::Int("allowzero", 1)]);
+            graph(&b, &[])
+        };
+        unsupported_error(reshape(&[0, 4]), "Reshape_y");
+        assert_eq!(shape_of(&reshape(&[4, -1]).unwrap(), "y"), vec![4, 2]);
     }
 }
