@@ -29,6 +29,43 @@ compute shaders on both GPUs used the RAM as structured, typed and uniform buffe
 atomics, 1,000 round trips in each direction ordered by `SYNC_FD` alone. No value was wrong, and
 a run of 50 round trips under the validation layer gave no messages.
 
+### compushady (2026-12-22)
+
+The finished library, from Python with a release build, on the same machine (kernel 7.0.0-48,
+RADV Mesa 26.0.8, NVIDIA 580.196.07), under the measure lock. The copy measurements started with
+a load below 1.5; the machine is shared, and has 12 threads.
+
+8 MiB from one GPU's VRAM to the other's, one hand-over at a time, each waited for. Shared:
+`copy_to` the shared buffer, `Queue.wait` (direct route), `copy_to` VRAM. CPU: `copy_to` a
+Readback buffer, `fence.wait()`, `upload` to an Upload buffer of the other device, `copy_to`
+VRAM. Three runs of 10 s each, lowest and highest; the data was right after each.
+
+| Direction | Route | GB/s | CPU time a round |
+|---|---|---|---|
+| AMD to NVIDIA | shared | 1.66 to 1.67 | 1.25 to 1.30 ms |
+| AMD to NVIDIA | CPU | 1.29 to 1.84 | 3.1 to 4.8 ms |
+| NVIDIA to AMD | shared | 1.83 to 1.84 | 1.59 to 1.61 ms |
+| NVIDIA to AMD | CPU | 1.68 to 1.80 | 1.61 to 1.96 ms |
+
+The shared buffer is not faster than the CPU route: both cross PCIe twice, one crossing after the
+other (in the CPU route the CPU's write crosses it: these Upload buffers are in VRAM, going by the
+speed of copies from them). It costs
+less CPU time, mostly from the AMD to the NVIDIA, and needs no CPU wait between the two copies.
+CPU time is the whole process's, the wait for the last copy included. An earlier set of runs, with
+a build of someone else's starting during it, gave the same picture.
+
+One copy between VRAM and the shared buffer (either direction):
+
+| Copies | AMD | NVIDIA |
+|---|---|---|
+| 8 MiB, one at a time | 4.0 to 4.1 GB/s | 2.7 to 2.9 GB/s |
+| 64 MiB, one at a time | 5.3 to 5.4 GB/s | 3.0 to 3.2 GB/s |
+| 8 or 64 MiB, 8 in flight | 6.9 to 7.1 GB/s | 3.0 to 3.3 GB/s |
+
+`examples/multi_gpu.py`, 20000 iterations, six runs: the RX 6650 XT alone 44 to 45 ms, the
+GTX 1070 Ti alone 79 to 86 ms, both 29 to 30 ms (1.46 to 1.53 times the faster one, 11 or 12 of
+the 32 tiles on the NVIDIA; load 1.5 to 6.7, just after a build). The image was complete.
+
 ## Non-goals
 
 D3D12 and Metal (no machine with two GPUs to test them; the API leaves room for both), textures,
@@ -142,16 +179,21 @@ Exporting a `SYNC_FD` requires that everything the signal depends on has been su
 direct route is therefore used only when no queue of the source device has a pending wait on a
 shared fence (`wait_shared`) or on a relay: the source queue's work may depend on another queue's.
 
+A source device that was adopted, or whose native handles were exported, always uses the relay:
+another copy's pending waits are invisible to us, and a `SYNC_FD` export would hang behind them.
+
 **Relay** (all other cases): a thread waits for the source fence, then signals a timeline
 semaphore of the waiting device from the CPU; the waiting queue waits for it with the same batch
-as above. One thread per source queue, started on first use, and a new semaphore per wait. With
-one thread per device, a job could sit behind one that waits for a CPU signal that comes only
-after it: a deadlock. A queue's own fences complete in order, so that cannot happen within one.
+as above. A thread per source queue, started on first use, and a new semaphore per wait. A
+thread's jobs never go back: a wait for an earlier fence than the last relayed one gets a new
+thread, and the old one finishes its jobs and ends. Without that (or with one thread per device)
+a job could sit behind one that waits for a CPU signal that comes only after it: a deadlock.
 `COMPUSHADY_CROSS_DEVICE_RELAY=1` forces this route (tests).
 
 Locks: the source queue's lock and the waiting queue's are never held together, so two threads
-that wait in opposite directions cannot deadlock. Work cannot wait in a circle either: a fence
-exists only once its work is submitted.
+that wait in opposite directions cannot deadlock. No lock of the source is held while the waiting
+queue's are taken: the job is sent to the thread first, then the wait is submitted. Work cannot
+wait in a circle either: a fence exists only once its work is submitted.
 
 ## Errors and lifetimes
 
@@ -159,10 +201,15 @@ exists only once its work is submitted.
   failure too). Its results are then meaningless, and the loss is reported by the source fence
   and the source device. The waiting device is not marked lost.
 - **Waiting device lost:** its calls fail as they do today; the source is untouched.
-- **Dropping the source device** with a wait pending: the relay keeps the fence, and with it the
-  device's Vulkan objects, until the wait is over.
-- **Dropping the waiting device:** its queues finish first, as today. The relay must still signal
-  meanwhile: its thread keeps the native device it signals, not the `Device` being dropped.
+- **Dropping a device** with a relayed wait pending, the source or the waiting one: the relay
+  keeps a device compushady made (its Vulkan device and queues) until its waits are over, and the
+  drop does not wait. Destructors do not wait for work behind a relayed wait, as for a shared
+  fence's.
+- **Dropping an adopted device:** the relay does not keep it, since its owner may destroy it next.
+  The drop blocks until the relayed waits that use it are over, so give any CPU signal they depend
+  on first.
+- **Dropping a `SharedTimeline`** waits, as before, until every queue of its device is idle, waits
+  for another device included.
 
 ## Tests
 
@@ -179,7 +226,10 @@ exists only once its work is submitted.
    - command lists, recorded lists and blocking calls after a wait;
    - buffers and fences dropped while in use; each device dropped first;
    - two threads waiting in opposite directions.
-   All of them also run with the validation layer, with no messages.
+   All of them also run with the validation layer, with no messages. The relay runs under it
+   with `COMPUSHADY_SYNC_VALIDATION=0`: layer 1.4.341 crashes when one thread calls
+   `vkSignalSemaphore` while another submits (reproduced with the older shared-fence API alone).
+   No test loses a device.
 4. **Python and C:** the round trip, the errors, and `has_feature`.
 
 A missing wait is not tested for failure: stale data is possible, not certain.

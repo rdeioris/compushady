@@ -686,6 +686,9 @@ def create_cross_device_buffer(size, devices, stride=0, format=0):
     vendor, each with ``has_cross_device_buffers``), in their order: what one GPU writes, the
     others and the CPU (``map``, ``upload``, ``readback``) read with no copy.
 
+    Wait for the GPU's work before reading or writing the memory from the CPU, as with
+    HEAP_READBACK buffers.
+
     compushady cannot see that the buffers are the same memory. Before a device uses what
     another wrote, make its queue wait for that work, or it may read old data::
 
@@ -820,10 +823,10 @@ class Buffer(Resource):
 
     def map(self):
         """A memoryview (format 'B') of the buffer's own memory: no copy in either direction.
-        HEAP_UPLOAD and HEAP_READBACK buffers only, not range views.
-        Writable for upload buffers; read-only for readback buffers on Python 3.8+ (on older
-        versions do not write it). The view keeps the buffer alive. Readback memory shows what
-        finished work wrote."""
+        HEAP_UPLOAD, HEAP_READBACK and cross-device buffers only, not range views.
+        Writable for upload and cross-device buffers; read-only for readback buffers on
+        Python 3.8+ (on older versions do not write it). The view keeps the buffer alive.
+        Readback memory shows what finished work wrote."""
         if getattr(self, "_parent", None) is not None:
             raise ValueError("views cannot be mapped: map the buffer itself")
         return self.handle.map(self.handle.heap_type == HEAP_READBACK)

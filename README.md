@@ -295,6 +295,7 @@ A compushady.Device object has the following fields:
 * `shading_rate_limits`: what [variable rate shading](#variable-rate-shading) can do, or None without it
 * `has_shared_memory`: True if buffers and textures can be created `shared` (see [Sharing GPU memory](#sharing-gpu-memory-cuda-and-other-devices))
 * `has_shared_fences`: True if timeline fences can be shared with other devices and APIs (same section)
+* `has_cross_device_buffers`: True if the device can take part in [buffers several GPUs share](#several-gpus-one-buffer)
 
 `compushady.get_current_device()` returns the GPU device currently in use. You can switch it
 with `compushady.set_current_device(index)`, where `index` is the position of one of the
@@ -762,6 +763,61 @@ thing over mapped readback and upload buffers.
 [examples/discover_formula.py](https://github.com/rdeioris/compushady/blob/main/examples/discover_formula.py)
 has no window: a compute shader hides a formula, and PyTorch finds it from the shared buffers
 the shader reads and writes.
+
+### Several GPUs, one buffer
+
+`compushady.create_cross_device_buffer(size, devices, stride=0, format=0)` makes one block of
+system RAM and returns it as a `Buffer` of each of two or more GPUs, of any vendors: what one
+writes, the others and the CPU read, with no copy. It needs Vulkan with timeline semaphores and
+`VK_EXT_external_memory_host` on every device (`device.has_cross_device_buffers`). It is tested
+on Linux, with an AMD and an NVIDIA GPU.
+
+```python
+import compushady
+from compushady import Compute, QueueKind
+from compushady.shaders import hlsl
+
+shader = hlsl.compile("""
+RWStructuredBuffer<uint> data : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { data[id.x] += 1; }
+""")
+first, second = [d for d in compushady.get_discovered_devices()
+                 if d.is_hardware and d.has_feature("cross_device_buffers")][:2]
+
+a, b = compushady.create_cross_device_buffer(1 << 20, devices=[first, second], stride=4)
+on_first = Compute(shader, uav=[a], device=first)
+on_second = Compute(shader, uav=[b], device=second)
+
+fence = on_first.dispatch_submit(64, 1, 1)
+second.queue(QueueKind.MAIN).wait(fence)     # on the GPU: the CPU does not wait
+on_second.dispatch_submit(64, 1, 1).wait()
+```
+
+**You must call `wait`.** compushady cannot see that `a` and `b` are the same memory. Each time a
+device is about to use what another one wrote, make its queue wait for the fence of that work.
+Without it the GPU may read old data, and nothing reports the mistake.
+
+The CPU reaches the memory too, through `map`, `upload` and `readback` of any of the buffers.
+Wait for the GPU's work first (`fence.wait()`), as with `HEAP_READBACK` buffers.
+
+**Every GPU access crosses the PCIe bus.** On an RX 6650 XT (PCIe 4.0 x16, Mesa 26.0.8) copies
+between VRAM and the buffer run at 7 GB/s, on a GTX 1070 Ti (PCIe 3.0 x4, 580.196.07) at 3 GB/s,
+with several in flight, against 50 and 79 GB/s within VRAM. A single 8 MiB copy that is waited for
+gets 4 and 2.7 GB/s. Passing 8 MiB from one GPU's VRAM to the other's crosses the bus twice and runs at 1.7 to
+1.8 GB/s. That is about the speed of the old way, through the CPU with a readback and an upload
+buffer (1.3 to 1.8 GB/s). The CPU does less: 1.3 ms a hand-over instead of 3 to 5 from the AMD to
+the NVIDIA, 1.6 instead of 1.6 to 2 the other way. So pass only what the other GPU needs, and copy
+data that shaders read many times into a buffer of the device's own.
+
+These are buffers only, not textures. They cannot be sparse, placed in a `Heap` or `shared=True`,
+and acceleration structures are not built from them. If the GPU that was waited for is lost, the
+waiting queue goes on with whatever is in the memory: the fence and its device report the loss.
+
+[examples/multi_gpu.py](https://github.com/rdeioris/compushady/blob/main/examples/multi_gpu.py)
+renders a Mandelbrot image with two GPUs, giving tiles to whichever is free. On the two GPUs
+above it takes 29 to 30 ms, against 44 to 45 ms on the RX 6650 XT alone: 1.5 times as fast (20000
+iterations).
 
 ### Formats and capabilities
 
@@ -2781,6 +2837,7 @@ The `webgl2` backend (browsers without WebGPU, or on request) only rasterizes:
 | `COMPUSHADY_NO_HIT_OBJECTS` | `1` runs ray tracing libraries without the device's [hit objects](#hit-objects) |
 | `COMPUSHADY_VULKAN_NV_REORDER` | `1` prefers `VK_NV_ray_tracing_invocation_reorder` where Vulkan has the EXT extension too (tests) |
 | `COMPUSHADY_D3D12_WARP` | `1` makes D3D12 list only WARP, the software adapter (no GPU is probed or opened) |
+| `COMPUSHADY_CROSS_DEVICE_RELAY` | `1` makes every [wait for another GPU](#several-gpus-one-buffer) go through a thread of the CPU (tests) |
 | `COMPUSHADY_TEST_BACKEND` | (Rust tests) the only backend the tests open (`d3d12`, `vulkan`, `metal`); with `d3d12`, `COMPUSHADY_D3D12_WARP=1` keeps them on the CPU |
 | `COMPUSHADY_HTML_FLAT` | (Rust `html` feature, `compushady.html`) `1` makes the HTML page shader take its instances as flat varyings, `0` makes it load them from the buffer, on any device (by default flat on Adreno only); for measuring and testing either shader |
 | `COMPUSHADY_TEST_DEBUG` | (Rust tests) `1` runs the tests on debug devices, with the validation layers (on Vulkan, synchronization validation included) |

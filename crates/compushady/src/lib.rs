@@ -791,6 +791,9 @@ impl Device {
     /// result uses what the device was declared with and nothing else, and destroys neither the
     /// device nor the instance: drop it, and everything made from it, before they go.
     ///
+    /// Dropping the adopted device blocks until the waits between it and other devices
+    /// ([`Queue::wait`]) are over, so give any CPU signal they depend on first.
+    ///
     /// # Safety
     /// `native` comes from [`Device::export_native`] (any copy) and its device is alive. Or it
     /// names a live Vulkan 1.1 (or later) instance and device, the main queue of a family with
@@ -1878,11 +1881,12 @@ impl Resource {
         self.device.lost.poll()
     }
 
-    /// The CPU address of a host-visible buffer's memory: no copy in either direction. Upload
-    /// and Readback buffers only (not views, textures or sparse buffers; not on WebGPU). Every
-    /// call returns the same address and the mapping lasts as long as the buffer, which the
-    /// returned [`Mapped`] keeps alive. Readback memory shows what finished work wrote: wait
-    /// for the work first, as with `readback`. Do not write Readback memory (D3D12 forbids it).
+    /// The CPU address of a host-visible buffer's memory: no copy in either direction. Upload,
+    /// Readback and cross-device buffers only (not views, textures or sparse buffers; not on
+    /// WebGPU). Every call returns the same address and the mapping lasts as long as the buffer,
+    /// which the returned [`Mapped`] keeps alive. Readback memory shows what finished work wrote:
+    /// wait for the work first, as with `readback`. Do not write Readback memory (D3D12 forbids
+    /// it).
     pub fn map(&self) -> Result<Mapped> {
         self.device.alive()?;
         self.check_host_visible()?;

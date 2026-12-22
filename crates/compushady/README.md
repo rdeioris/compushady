@@ -1954,6 +1954,55 @@ reaches the value: every list submitted meanwhile waits for it.
   `create_shared_fence`, `import_fence`, `SharedFence`, `SharedTimeline`,
   `Queue.wait_shared`, `Queue.signal_shared`. No JS: browsers share nothing.
 
+## Several GPUs, one buffer
+
+[`Device::create_cross_device_buffer`] makes one block of system RAM and returns it as a buffer of
+each of two or more GPUs, of any vendors: what one writes, the others and the CPU read, with no
+copy. It needs Vulkan with timeline semaphores and `VK_EXT_external_memory_host` on every device
+([`Capabilities::cross_device_buffers`]). It is tested on Linux, with an AMD and an NVIDIA GPU.
+
+```rust
+# use compushady::*;
+# fn run(first: Device, second: Device, pipeline: impl Fn(&Device, &Buffer) -> Result<Compute>) -> Result<()> {
+let desc = BufferDesc { size: 1 << 20, stride: 4, ..Default::default() };
+let buffers = Device::create_cross_device_buffer(&[&first, &second], &desc)?;
+let on_first = pipeline(&first, &buffers[0])?;
+let on_second = pipeline(&second, &buffers[1])?;
+
+let fence = on_first.dispatch_submit(64, 1, 1, &[])?;
+second.queue(QueueKind::Main).wait(&fence)?; // on the GPU: the CPU does not wait
+on_second.dispatch_submit(64, 1, 1, &[])?.wait()?;
+
+let result = buffers[0].readback(16, 0)?; // the CPU reads the same memory, after waiting
+# Ok(())
+# }
+```
+
+**You must call [`Queue::wait`].** compushady tracks each device alone and cannot see that the
+buffers are the same memory. Each time a device is about to use what another one wrote, make its
+queue wait for the fence of that work. Without it the GPU may read old data, and nothing reports
+the mistake.
+
+* The buffers are ordinary ones (SRV, UAV, CBV, copies, views, indirect arguments), one per
+  device in the order given. `map`, `upload` and `readback` work on any of them: wait for the
+  GPU's work first, as with Readback buffers.
+* Every GPU access crosses the PCIe bus. On an RX 6650 XT (PCIe 4.0 x16, Mesa 26.0.8) and a GTX
+  1070 Ti (PCIe 3.0 x4, 580.196.07), copies between VRAM and the buffer run at 7 and 3 GB/s with
+  several in flight (4 and 2.7 for a single 8 MiB copy that is waited for). Passing 8 MiB from one GPU's VRAM to the
+  other's runs at 1.7 to 1.8 GB/s: about as through the CPU (1.3 to 1.8 GB/s), with less CPU time.
+  Copy data that shaders read many times into a buffer of the device's own.
+* Buffers only, not textures. `desc.heap_type` is `Default`, and `sparse` and `shared` are
+  `Error::Value`; there is no heap placement. Acceleration structures are not built from them.
+* If the device that was waited for is lost, the waiting queue goes on with whatever is in the
+  memory, and the loss is reported by the fence and its device.
+* An adopted device ([`Device::adopt_native`]) that is dropped blocks until the waits between it
+  and other devices are over.
+* C API: `compushady_device_has_cross_device_buffers`,
+  `compushady_create_cross_device_buffer`, `compushady_queue_wait`. Python:
+  `Device.has_cross_device_buffers`, `create_cross_device_buffer`, `Queue.wait`.
+* [examples/multi_gpu.py](https://github.com/rdeioris/compushady/blob/main/examples/multi_gpu.py)
+  splits a Mandelbrot image over two GPUs.
+
 ## Native handles and foreign textures
 
 `Device::export_native` gives the device's own handles, for code that talks to the API directly
@@ -2426,6 +2475,7 @@ compushady = { version = "1.0.0-alpha.5", default-features = false, features = [
 | `COMPUSHADY_NO_HIT_OBJECTS` | `1` runs ray tracing libraries without the device's [hit objects](#hit-objects) |
 | `COMPUSHADY_VULKAN_NV_REORDER` | `1` prefers `VK_NV_ray_tracing_invocation_reorder` where Vulkan has the EXT extension too (tests) |
 | `COMPUSHADY_D3D12_WARP` | `1` makes D3D12 list only WARP, the software adapter (no GPU is probed or opened) |
+| `COMPUSHADY_CROSS_DEVICE_RELAY` | `1` makes every [wait for another GPU](#several-gpus-one-buffer) go through a thread of the CPU (tests) |
 | `COMPUSHADY_HTML_FLAT` | `1` makes the `html` page shader take its instances as flat varyings, `0` makes it load them from the buffer, on any device (by default flat on Adreno only); for measuring and testing either shader |
 
 ## Examples

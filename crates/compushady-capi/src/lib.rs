@@ -1141,7 +1141,8 @@ pub unsafe extern "C" fn compushady_device_has_cross_device_buffers(device: *con
 
 /// One block of system RAM of `size` bytes as a buffer of each of the `count` devices: `buffers`
 /// receives `count` resources in their order, or nothing on failure. Before a device uses what
-/// another wrote, its queue must wait for that work's fence (`compushady_queue_wait`).
+/// another wrote, its queue must wait for that work's fence (`compushady_queue_wait`). Wait for
+/// the GPU's work before reading or writing the memory from the CPU, as with Readback buffers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_create_cross_device_buffer(
     devices: *const *const CompushadyDevice,
