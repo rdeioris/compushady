@@ -506,21 +506,30 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 first()?,
             ),
             "Clip" => {
-                let bound = |index: usize, attribute: &str| -> Result<Option<f32>> {
-                    match optional(index) {
-                        Some(id) => values
-                            .floats(id, node, "a bound")?
-                            .first()
-                            .copied()
-                            .map(Some)
-                            .ok_or_else(|| invalid(node, "an empty bound")),
-                        None => Ok(attrs.find(attribute).map(|a| a.f)),
+                // `unbounded` is the infinity that limits nothing. It becomes no bound, and what
+                // else is not finite is refused: WGSL has no literal for it.
+                let bound = |index: usize, attribute: &str, unbounded: f32| {
+                    let given = match optional(index) {
+                        Some(id) => Some(
+                            *values
+                                .floats(id, node, "a bound")?
+                                .first()
+                                .ok_or_else(|| invalid(node, "an empty bound"))?,
+                        ),
+                        None => attrs.find(attribute).map(|a| a.f),
+                    };
+                    match given {
+                        Some(v) if v == unbounded => Ok(None),
+                        Some(v) if !v.is_finite() => {
+                            Err(invalid(node, format!("{attribute} is {v}")))
+                        }
+                        _ => Ok(given),
                     }
                 };
                 (
                     Op::Clamp(Activation {
-                        min: bound(1, "min")?,
-                        max: bound(2, "max")?,
+                        min: bound(1, "min", f32::NEG_INFINITY)?,
+                        max: bound(2, "max", f32::INFINITY)?,
                     }),
                     first()?,
                 )
@@ -874,6 +883,48 @@ mod tests {
             (a.min, a.max, graph.nodes[0].inputs.len()),
             (Some(0.0), Some(6.0), 1)
         );
+    }
+
+    /// A Clip with these bounds, given as attributes (opset 7) or as inputs.
+    fn clip(min: f32, max: f32, inputs: bool) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(if inputs { 12 } else { 7 });
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        if inputs {
+            b.floats("lo", &[], &[min]).floats("hi", &[], &[max]);
+            b.node("Clip", &["x", "lo", "hi"], &["y"], &[]);
+        } else {
+            let attrs = [Attr::Float("min", min), Attr::Float("max", max)];
+            b.node("Clip", &["x"], &["y"], &attrs);
+        }
+        lowered(&b)
+    }
+
+    #[test]
+    fn an_infinite_clip_bound_is_no_bound() {
+        for inputs in [false, true] {
+            let graph = clip(f32::NEG_INFINITY, f32::INFINITY, inputs).unwrap();
+            let Op::Clamp(a) = &graph.nodes[0].op else {
+                panic!()
+            };
+            assert_eq!((a.min, a.max), (None, None));
+        }
+    }
+
+    #[test]
+    fn a_clip_bound_that_nothing_satisfies_is_an_error() {
+        for (min, max) in [
+            (f32::NAN, 6.0),
+            (0.0, f32::NAN),
+            (f32::INFINITY, 6.0),
+            (0.0, f32::NEG_INFINITY),
+        ] {
+            for inputs in [false, true] {
+                let Err(Error::Value(message)) = clip(min, max, inputs) else {
+                    panic!("{min}..{max} was accepted")
+                };
+                assert!(message.contains("Clip_y"), "{message}");
+            }
+        }
     }
 
     #[test]
