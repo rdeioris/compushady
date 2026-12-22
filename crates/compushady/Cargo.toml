@@ -51,6 +51,8 @@ utils-hid = ["dep:hidapi"]
 html = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:blitz-paint", "dep:anyrender", "dep:peniko", "dep:kurbo", "dep:skrifa", "dep:bytemuck", "dep:parley", "dep:keyboard-types", "dep:cursor-icon", "dep:url", "dep:bytes", "dep:data-url", "dep:fontique", "naga", "dxc", "spirv-cross"]
 # The CPU renderer (vello_cpu) that the html tests compare the GPU painter against. Not for run time.
 html-reference = ["html", "dep:anyrender_vello_cpu"]
+# compushady::onnx: ONNX vision models on compute shaders. The generated WGSL goes through naga.
+onnx = ["naga"]
 
 [dependencies]
 thiserror.workspace = true

@@ -65,6 +65,8 @@ pub mod shaders;
 pub mod utils;
 #[cfg(all(feature = "html", not(target_arch = "wasm32")))]
 pub mod html;
+#[cfg(feature = "onnx")]
+pub mod onnx;
 mod timestamps;
 mod tracker;
 mod types;
