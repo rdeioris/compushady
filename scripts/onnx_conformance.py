@@ -4,11 +4,14 @@
 
 Needs the onnx package (1.24.0 was used), whose code holds the cases. The test
 (crates/compushady/tests/onnx_conformance.rs) reads the directory from COMPUSHADY_ONNX_CASES.
-For each case: <name>.onnx, the values of its inputs and outputs in order as 32-bit floats in
-<name>.input<i>.f32 and <name>.output<i>.f32, and <name>.shapes, a line for each output with its
-position, its name and its dimensions. Prints what was written and what was left out, by
-operator."""
+Takes every case whose nodes are all supported operators, also those that spell a function out
+as several nodes. For each: <name>.onnx, the values of its inputs and outputs in order as 32-bit
+floats in <name>.input<i>.f32 and <name>.output<i>.f32, and <name>.shapes, a line for each output
+with its position, its name and its dimensions. The last file is manifest.txt: the number of
+cases, then their names. Prints what was written and what was left out, by operator."""
+import collections
 import os
+import re
 import sys
 
 import numpy
@@ -16,54 +19,68 @@ import onnx
 from onnx import numpy_helper
 from onnx.backend.test.case.node import collect_testcases
 
-OPERATORS = set("""Add AveragePool BatchNormalization Clip Concat Conv ConvTranspose Div Dropout Exp Expand
-Flatten Gemm GlobalAveragePool HardSigmoid HardSwish Identity LeakyRelu MatMul MaxPool Mul Pow ReduceMean
-Relu Reshape Resize Sigmoid Slice Softmax Split Sqrt Squeeze Sub Tanh Transpose Unsqueeze""".split())
-# Their inputs after the first are weights or parameters: constants in every real model.
-CONSTANTS_AFTER_FIRST = {"BatchNormalization", "Clip", "Conv", "ConvTranspose", "Dropout", "Gemm", "Resize"}
+GRAPH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../crates/compushady/src/onnx/graph.rs")
+# The first input we give as a constant, with all after it: weights, bounds, shapes, scales. In a
+# model some can be computed (those of Gemm and Clip, say), which the module refuses.
+CONSTANTS_FROM = {"BatchNormalization": 1, "Clip": 1, "Conv": 1, "ConvTranspose": 1, "Dropout": 1, "Gemm": 1,
+                  "Resize": 1, "Range": 0, "ConstantOfShape": 0}
+
+
+def supported():
+    """The operators the module takes, from its own list."""
+    with open(GRAPH, encoding="utf-8") as file:
+        listed = re.search(r"const SUPPORTED: &\[&str\] = &\[(.*?)\];", file.read(), re.S)
+    return set(re.findall(r'"(\w+)"', listed.group(1)))
 
 
 def floats(value):
     return isinstance(value, numpy.ndarray) and value.dtype == numpy.float32
 
 
-def operator(case):
-    """The operator a case is for, or None: the others, and the cases that spell an operator out
-    as the nodes of its function."""
-    nodes = case.model.graph.node
-    if len(nodes) == 1 and nodes[0].op_type in OPERATORS and nodes[0].domain in ("", "ai.onnx"):
-        return nodes[0].op_type
-    return None
+def array(value):
+    """Some values are numpy's scalars, and those of the casts TensorProtos."""
+    if isinstance(value, onnx.TensorProto):
+        value = numpy_helper.to_array(value)
+    return numpy.asarray(value) if isinstance(value, numpy.generic) else value
 
 
-def write(case, directory):
-    """The reason the case is left out, or None."""
+def write(case, directory, operators, moved):
+    """The reason the case is left out, or None. Counts in `moved` what the case has and the
+    file does not."""
     model = onnx.ModelProto()
     model.CopyFrom(case.model)
     graph = model.graph
+    missing = {("" if node.domain in ("", "ai.onnx") else node.domain + ".") + node.op_type
+               for node in graph.node} - operators
+    if missing:
+        return "needs " + ", ".join(sorted(missing))
     values, results = case.data_sets[0]
+    parameters = {name for node in graph.node
+                  for name in list(node.input)[CONSTANTS_FROM.get(node.op_type, len(node.input)):]}
     inputs = []
+    constants = 0
     declared = list(graph.input)
     assert len(declared) == len(values), case.name
     del graph.input[:]
     for index, (info, value) in enumerate(zip(declared, values)):
-        # Some are numpy's scalars; a sequence or a missing optional becomes no float32 array.
-        value = numpy.asarray(value) if isinstance(value, numpy.generic) else value
-        if index == 0 and not floats(value):
+        value = array(value)
+        if info.name in parameters or (index > 0 and isinstance(value, numpy.ndarray) and not floats(value)):
+            graph.initializer.append(numpy_helper.from_array(value, info.name))
+            constants += 1
+        elif not floats(value):
             return "input of %s" % getattr(value, "dtype", type(value).__name__)
-        if index > 0 and (graph.node[0].op_type in CONSTANTS_AFTER_FIRST or not floats(value)):
-            graph.initializer.append(numpy_helper.from_array(numpy.asarray(value), info.name))
         elif value.size == 0:
             return "an empty tensor"
         else:
             graph.input.append(info)
             inputs.append(value)
+    if not inputs:
+        return "every input is a constant"
     outputs = []
     declared = list(graph.output)
     assert len(declared) == len(results), case.name
     del graph.output[:]
-    for info, value in zip(declared, results):
-        value = numpy.asarray(value) if isinstance(value, numpy.generic) else value
+    for info, value in zip(declared, map(array, results)):
         # Dropout's mask and MaxPool's indices are not computed.
         if floats(value):
             graph.output.append(info)
@@ -72,6 +89,8 @@ def write(case, directory):
         return "no output in float32"
     if any(value.size == 0 for value in outputs):
         return "an empty tensor"
+    moved["inputs"] += constants
+    moved["outputs"] += len(declared) - len(outputs)
     path = os.path.join(directory, case.name)
     onnx.save(model, path + ".onnx")
     for kind, arrays in (("input", inputs), ("output", outputs)):
@@ -87,23 +106,39 @@ def main(directory):
     os.makedirs(directory, exist_ok=True)
     if os.listdir(directory):
         sys.exit("%s is not empty: the test would also read the cases of an older run" % directory)
-    written, left, others = {}, {}, 0
-    for case in collect_testcases(None):
-        name = operator(case)
-        if name is None:
-            others += 1
-            continue
-        reason = write(case, directory)
+    operators = supported()
+    cases = collect_testcases(None)
+    whole = {case.name: case.model.graph.node[0].op_type for case in cases if "_expanded" not in case.name}
+    names = []
+    written, total = collections.Counter(), collections.Counter()
+    moved = collections.defaultdict(collections.Counter)
+    left = collections.defaultdict(lambda: collections.defaultdict(list))
+    for case in cases:
+        base, expanded, _ = case.name.partition("_expanded")
+        name = whole.get(base, "?") + (" as its function" if expanded else "")
+        total[name] += 1
+        reason = write(case, directory, operators, moved[name])
         if reason is None:
-            written[name] = written.get(name, 0) + 1
+            written[name] += 1
+            names.append(case.name)
         else:
-            left.setdefault(name, []).append("%s (%s)" % (case.name, reason))
-    for name in sorted(OPERATORS):
-        print("%-18s %3d written, %d left out" % (name, written.get(name, 0), len(left.get(name, []))))
-        for case in left.get(name, []):
-            print("    " + case)
-    print("%d written, %d left out, %d for other operators or of several nodes"
-          % (sum(written.values()), sum(map(len, left.values())), others))
+            left[name][reason].append(case.name)
+    # Of these every case is left out, for the operator itself (of ONNX's domains, any).
+    others = [name for name in sorted(total) if name not in operators and not written[name]
+              and all(re.fullmatch(r"needs ([a-z.]+\.)?" + re.escape(name), reason) for reason in left[name])]
+    print("Not supported: " + ", ".join("%s (%d)" % (name, total[name]) for name in others))
+    for name in sorted((set(total) | operators) - set(others)):
+        print("%s: %d of %d written, %d inputs made constants, %d outputs dropped"
+              % (name, written[name], total[name], moved[name]["inputs"], moved[name]["outputs"]))
+        for reason, cases in sorted(left[name].items()):
+            shown = len(cases) if name.split()[0] in operators else 0
+            print("    %d left out, %s%s" % (len(cases), reason, "".join("\n        " + c for c in cases[:shown])))
+    # Last: without it, or with another number of files, the test takes the set for a partial one.
+    with open(os.path.join(directory, "manifest.txt"), "w", newline="\n") as file:
+        print(len(names), *sorted(names), sep="\n", file=file)
+    print("%d of %d cases written, %d inputs made constants, %d outputs dropped"
+          % (len(names), sum(total.values()), sum(m["inputs"] for m in moved.values()),
+             sum(m["outputs"] for m in moved.values())))
 
 
 if __name__ == "__main__":

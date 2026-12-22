@@ -148,6 +148,37 @@ const REFUSED: &[(&str, &[&str])] = &[
             "test_resize_tf_crop_and_resize_extrapolation_value",
         ],
     ),
+    (
+        "Gather of a tensor the model computes",
+        &[
+            "test_gather_0",
+            "test_gather_1",
+            "test_gather_2d_indices",
+            "test_gather_negative_indices",
+            "test_groupedmatmul_expanded",
+            "test_groupedmatmul_single_group_expanded",
+            "test_groupedmatmul_transB_expanded",
+            "test_groupedmatmul_transB_explicit_empty_bias_expanded",
+            "test_groupedmatmul_transB_nonzero_-1_expanded",
+            "test_groupedmatmul_transB_nonzero_2_expanded",
+            "test_groupedmatmul_transB_with_bias_expanded",
+            "test_groupedmatmul_with_bias_expanded",
+            "test_groupedmatmul_with_unused_group_expanded",
+            "test_groupedmatmul_without_bias_explicit_empty_input_expanded",
+            "test_rotary_embedding_with_interleaved_rotary_dim_expanded",
+            "test_rotary_embedding_with_rotary_dim_expanded",
+        ],
+    ),
+    (
+        "an output with no elements",
+        &[
+            "test_rotary_embedding_3d_input_expanded",
+            "test_rotary_embedding_expanded",
+            "test_rotary_embedding_interleaved_expanded",
+            "test_rotary_embedding_no_position_ids_expanded",
+            "test_rotary_embedding_no_position_ids_interleaved_expanded",
+        ],
+    ),
 ];
 
 fn values(path: &Path) -> Vec<f32> {
@@ -193,18 +224,24 @@ fn run(device: &Device, directory: &Path, name: &str) -> Ran {
         Ok(session) => session,
         Err(error) => return Ran::Refused(error),
     };
-    for (index, (_, tensor)) in session.inputs().enumerate() {
+    for (index, (input, tensor)) in session.inputs().enumerate() {
         let data = values(&file(format!(".input{index}.f32")));
-        assert_eq!(
-            tensor.shape().iter().product::<usize>(),
-            data.len(),
-            "{name}"
-        );
-        gpu_buffer(device, &bytes(&data), 4)
-            .copy_to(tensor.buffer(), &CopyRegion::default())
-            .unwrap();
+        if tensor.shape().iter().product::<usize>() != data.len() {
+            return Ran::Wrong(format!(
+                "input {input:?} is {:?}, the case has {} values",
+                tensor.shape(),
+                data.len()
+            ));
+        }
+        let filled =
+            gpu_buffer(device, &bytes(&data), 4).copy_to(tensor.buffer(), &CopyRegion::default());
+        if let Err(error) = filled {
+            return Ran::Wrong(format!("filling input {input:?}: {error:?}"));
+        }
     }
-    session.run().unwrap().wait().unwrap();
+    if let Err(error) = session.run().and_then(|fence| fence.wait()) {
+        return Ran::Wrong(format!("running it: {error:?}"));
+    }
     let expected = expected_outputs(&file(".shapes".into()));
     let shapes: Vec<(String, Vec<usize>)> = session
         .outputs()
@@ -219,7 +256,13 @@ fn run(device: &Device, directory: &Path, name: &str) -> Ran {
     for (index, (_, tensor)) in session.outputs().enumerate() {
         let expected = values(&file(format!(".output{index}.f32")));
         let actual = words_of(device, tensor.buffer());
-        assert_eq!(actual.len(), expected.len(), "{name}");
+        if actual.len() != expected.len() {
+            return Ran::Wrong(format!(
+                "output {index} has {} values instead of {}",
+                actual.len(),
+                expected.len()
+            ));
+        }
         let mut wrong = Vec::new();
         for (at, (a, e)) in actual.into_iter().zip(expected).enumerate() {
             let a = f32::from_le_bytes(a);
@@ -252,10 +295,21 @@ fn conformance() {
         .filter_map(|name| name.strip_suffix(".onnx").map(str::to_string))
         .collect();
     names.sort();
+    // The script writes the manifest last: a set it did not finish, or copied in part, has none
+    // or another one.
+    let manifest = std::fs::read_to_string(directory.join("manifest.txt"))
+        .unwrap_or_else(|e| panic!("{directory:?} has no manifest, run the script again: {e}"));
+    let mut listed: Vec<&str> = manifest.lines().collect();
+    let count: usize = listed.remove(0).parse().unwrap();
+    listed.sort();
+    assert!(count > 0 && listed.len() == count, "the manifest is cut");
+    let differ: Vec<&str> = (listed.iter().copied())
+        .filter(|name| !names.iter().any(|n| n == name))
+        .chain((names.iter().map(String::as_str)).filter(|name| !listed.contains(name)))
+        .collect();
     assert!(
-        names.len() > 100,
-        "only {} cases in {directory:?}",
-        names.len()
+        differ.is_empty(),
+        "only in the directory or only in its manifest: {differ:?}"
     );
     // An entry of no case says nothing, and would hide that one was renamed.
     let mut stale = Vec::new();
@@ -267,7 +321,9 @@ fn conformance() {
         }
     }
     assert!(stale.is_empty(), "{}", stale.join("\n"));
-    for device in devices() {
+    let devices = devices();
+    assert!(!devices.is_empty(), "no device to run the cases on");
+    for device in devices {
         let mut wrong = Vec::new();
         let (mut passed, mut refused, mut skipped) = (0, 0, 0);
         for name in &names {
