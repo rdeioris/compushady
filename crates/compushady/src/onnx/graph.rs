@@ -1,9 +1,9 @@
 //! Our own form of a model: values and nodes with typed attributes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::Dim;
 use super::proto::{self, AttributeProto, ModelProto, NodeProto};
+use super::{Dim, ElementType};
 use crate::{Error, Result};
 
 pub(crate) type ValueId = usize;
@@ -18,8 +18,8 @@ pub(crate) enum Data {
 
 pub(crate) struct Value {
     pub name: String,
-    /// What the file says of a graph input (empty for every other value).
-    pub declared: Vec<Dim>,
+    /// The shape the file gives a graph input, if it does (`None` for every other value).
+    pub declared: Option<Vec<Dim>>,
     /// Known for constants at once, for the rest after `passes::shapes`.
     pub shape: Option<Vec<usize>>,
     pub data: Option<Data>,
@@ -246,7 +246,7 @@ impl Values {
         }
         self.values.push(Value {
             name: name.to_string(),
-            declared: Vec::new(),
+            declared: None,
             shape: None,
             data: None,
         });
@@ -264,7 +264,13 @@ impl Values {
         let data = match tensor.data_type {
             proto::FLOAT => Data::F32(tensor.f32s()?),
             proto::BOOL => Data::Bool(tensor.bools()?),
-            _ => Data::I64(tensor.i64s()?),
+            proto::INT32 | proto::INT64 => Data::I64(tensor.i64s()?),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "ONNX tensor {name:?}: element type {} (float, int32, int64 and bool are supported)",
+                    ElementType::from_onnx(other)
+                )));
+            }
         };
         let id = self.id_of(name);
         let dims = tensor.dims.iter().map(|d| usize::try_from(*d));
@@ -299,6 +305,22 @@ impl Values {
     }
 }
 
+/// Whether `constant` can hold a tensor of this type.
+fn is_readable(data_type: i32) -> bool {
+    matches!(
+        data_type,
+        proto::FLOAT | proto::BOOL | proto::INT32 | proto::INT64
+    )
+}
+
+fn only_floats(value: &proto::ValueInfoProto, what: &str) -> Error {
+    Error::Unsupported(format!(
+        "ONNX {what} {:?}: element type {} (only 32-bit float {what}s are supported)",
+        value.name,
+        ElementType::from_onnx(value.elem_type)
+    ))
+}
+
 /// A file integer that must be a positive count.
 fn positive(node: &NodeProto, value: i64, what: &str) -> Result<usize> {
     usize::try_from(value)
@@ -314,15 +336,14 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             "ONNX operator set {opset}: 7 is the oldest supported"
         )));
     }
-    let mut unsupported: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut unsupported: BTreeMap<(String, i64), Vec<&str>> = BTreeMap::new();
     for node in &model.graph.nodes {
-        if !SUPPORTED.contains(&node.op_type)
-            || !(node.domain.is_empty() || node.domain == "ai.onnx")
-        {
-            unsupported.entry(node.op_type).or_default().push(node.name);
+        if !SUPPORTED.contains(&node.op_type) || !proto::is_default(node.domain) {
+            let nodes = unsupported.entry(model.operator(node)).or_default();
+            nodes.push(node.name);
         }
     }
-    if unsupported.contains_key("NonMaxSuppression") {
+    if unsupported.contains_key(&("NonMaxSuppression".to_string(), opset)) {
         return Err(Error::Unsupported(
             "ONNX operator NonMaxSuppression: export the model without it and run that step on the CPU".into(),
         ));
@@ -330,7 +351,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
     if !unsupported.is_empty() {
         let list: Vec<String> = unsupported
             .iter()
-            .map(|(op, nodes)| format!("{op} (opset {opset}; nodes {})", nodes.join(", ")))
+            .map(|((op, opset), nodes)| format!("{op} (opset {opset}; nodes {})", nodes.join(", ")))
             .collect();
         return Err(Error::Unsupported(format!(
             "ONNX operators not supported: {}",
@@ -342,8 +363,19 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         values: Vec::new(),
         ids: HashMap::new(),
     };
+    // A constant of a type we do not read only matters if something reads it.
+    let read: HashSet<&str> = (model.graph.nodes.iter())
+        .flat_map(|n| n.inputs.iter().copied())
+        .chain(model.graph.outputs.iter().map(|o| o.name))
+        .collect();
+    let skipped =
+        |tensor: &proto::TensorProto, name| !is_readable(tensor.data_type) && !read.contains(name);
+    let mut constants = HashSet::new();
     for tensor in &model.graph.initializers {
-        table.constant(tensor, tensor.name)?;
+        constants.insert(tensor.name);
+        if !skipped(tensor, tensor.name) {
+            table.constant(tensor, tensor.name)?;
+        }
     }
     for node in model.graph.nodes.iter().filter(|n| n.op_type == "Constant") {
         let tensor = Attrs(&node.attributes)
@@ -354,23 +386,30 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             .outputs
             .first()
             .ok_or_else(|| invalid(node, "no output"))?;
-        table.constant(tensor, name)?;
+        if !skipped(tensor, *name) {
+            table.constant(tensor, name)?;
+        }
     }
 
     let mut inputs = Vec::new();
     for input in &model.graph.inputs {
-        let id = table.id_of(input.name);
-        if table.values[id].data.is_some() {
+        // Files of IR version 3 and older list the initializers among the inputs.
+        if constants.contains(input.name) {
             continue;
         }
         if input.elem_type != proto::FLOAT {
-            return Err(Error::Unsupported(format!(
-                "ONNX input {:?}: only 32-bit float inputs (element type {})",
-                input.name, input.elem_type
-            )));
+            return Err(only_floats(input, "input"));
         }
+        let id = table.id_of(input.name);
         table.values[id].declared = super::info(input).shape;
         inputs.push(id);
+    }
+
+    for output in &model.graph.outputs {
+        // A type the file leaves out contradicts nothing: every output is computed as floats.
+        if output.elem_type != proto::FLOAT && output.elem_type != 0 {
+            return Err(only_floats(output, "output"));
+        }
     }
 
     let mut nodes = Vec::new();
@@ -984,24 +1023,52 @@ mod tests {
 
     #[test]
     fn model_summary() {
+        use crate::onnx::{Dim, ElementType, Model};
         let mut b = ModelBuilder::new(12);
-        b.input("x", &[-1, 4]).output("y", &[-1, 4]);
+        b.input("x", &[-1, 4])
+            .input_of("half", 10, None)
+            .input_of("odd", 99, Some(&[]))
+            .output_of("y", 7, Some(&[-1, 4]));
         b.floats("w", &[4], &[0.0; 4]);
+        b.domain_version("com.microsoft", 3);
         b.node("Relu", &["x"], &["a"], &[])
-            .node("Erf", &["a"], &["y"], &[]);
-        let model = crate::onnx::Model::load(&b.build()).unwrap();
-        assert_eq!(model.inputs().len(), 1);
-        assert_eq!(model.inputs()[0].name, "x");
+            .node("Erf", &["a"], &["b"], &[])
+            .node("Erf", &["b"], &["c"], &[])
+            .node_in("com.microsoft", "Erf", &["c"], &["d"], &[])
+            .node_in("nowhere", "Erf", &["d"], &["y"], &[]);
+        let model = Model::load(&b.build()).unwrap();
+        let of = |values: &[crate::onnx::ValueInfo]| {
+            values
+                .iter()
+                .map(|v| (v.name.clone(), v.element_type, v.shape.clone()))
+                .collect::<Vec<_>>()
+        };
+        let free = Some(vec![Dim::Free("N".into()), Dim::Fixed(4)]);
         assert_eq!(
-            model.inputs()[0].shape,
-            vec![
-                crate::onnx::Dim::Free("N".into()),
-                crate::onnx::Dim::Fixed(4)
+            of(model.inputs()),
+            [
+                ("x".to_string(), ElementType::Float32, free.clone()),
+                ("half".to_string(), ElementType::Float16, None),
+                ("odd".to_string(), ElementType::Other(99), Some(vec![])),
             ]
         );
         assert_eq!(
-            model.operators(),
-            &[("Erf".to_string(), 1), ("Relu".to_string(), 1)]
+            of(model.outputs()),
+            [("y".to_string(), ElementType::Int64, free)]
+        );
+        let operators: Vec<(&str, i64, usize)> = model
+            .operators()
+            .iter()
+            .map(|o| (o.name.as_str(), o.opset, o.count))
+            .collect();
+        assert_eq!(
+            operators,
+            [
+                ("Erf", 12, 2),
+                ("Relu", 12, 1),
+                ("com.microsoft.Erf", 3, 1),
+                ("nowhere.Erf", 0, 1),
+            ]
         );
     }
 
@@ -1061,5 +1128,85 @@ mod tests {
             };
             assert!(message.contains("Dropout_y"), "{message}");
         }
+    }
+
+    fn unsupported_error(result: crate::Result<Graph>, parts: &[&str]) {
+        match result {
+            Err(Error::Unsupported(message)) => {
+                assert!(parts.iter().all(|p| message.contains(p)), "{message}")
+            }
+            Err(other) => panic!("{other}, expected {parts:?} to be unsupported"),
+            Ok(_) => panic!("accepted, expected {parts:?} to be unsupported"),
+        }
+    }
+
+    #[test]
+    fn a_constant_of_another_type_is_unsupported_by_name() {
+        for (data_type, size, name) in [
+            (10, 2, "float16"),
+            (11, 8, "double"),
+            (3, 1, "int8"),
+            (2, 1, "uint8"),
+            (16, 2, "bfloat16"),
+            (77, 1, "type 77"),
+        ] {
+            let build = |node: bool| {
+                let mut b = ModelBuilder::new(13);
+                b.input("x", &[1, 1, 4, 4]).output("y", &[1, 1, 4, 4]);
+                let data = vec![0; size];
+                if node {
+                    b.constant("w", &[1, 1, 1, 1], data_type, &data);
+                } else {
+                    b.raw("w", &[1, 1, 1, 1], data_type, &data);
+                }
+                b.node("Conv", &["x", "w"], &["y"], &[]);
+                lowered(&b)
+            };
+            unsupported_error(build(false), &["\"w\"", name]);
+            unsupported_error(build(true), &["\"w\"", name]);
+        }
+    }
+
+    #[test]
+    fn a_constant_nothing_reads_may_be_of_any_type() {
+        let mut b = ModelBuilder::new(13);
+        // Listed among the inputs too, as old files do: it must not become an input.
+        b.input("x", &[1, 4])
+            .input_of("left", 10, Some(&[1]))
+            .output("y", &[1, 4]);
+        b.raw("left", &[1], 10, &[0, 0]);
+        b.constant("over", &[1], 11, &[0; 8]);
+        b.node("Relu", &["x"], &["y"], &[]);
+        assert_eq!(lowered(&b).unwrap().inputs.len(), 1);
+        // Read as a graph output, it counts as used.
+        b.output_of("left", 1, None);
+        unsupported_error(lowered(&b), &["\"left\"", "float16"]);
+    }
+
+    #[test]
+    fn integers_of_both_sizes_are_constants() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4]).output("y", &[2, 2]);
+        b.raw("t", &[2], 6, &[2, 0, 0, 0, 2, 0, 0, 0]);
+        b.node("Reshape", &["x", "t"], &["y"], &[]);
+        let graph = lowered(&b).unwrap();
+        let target = graph.nodes[0].inputs[1];
+        assert_eq!(graph.values[target].data, Some(Data::I64(vec![2, 2])));
+    }
+
+    #[test]
+    fn inputs_and_outputs_that_are_not_floats_are_unsupported() {
+        let relu = |input: i64, output: i64| {
+            let mut b = ModelBuilder::new(13);
+            b.input_of("x", input, Some(&[1, 4]))
+                .output_of("y", output, Some(&[1, 4]));
+            b.node("Relu", &["x"], &["y"], &[]);
+            lowered(&b)
+        };
+        assert!(relu(1, 1).is_ok());
+        unsupported_error(relu(7, 1), &["input \"x\"", "int64"]);
+        unsupported_error(relu(10, 10), &["input \"x\"", "float16"]);
+        unsupported_error(relu(1, 11), &["output \"y\"", "double"]);
+        unsupported_error(relu(1, 9), &["output \"y\"", "bool"]);
     }
 }

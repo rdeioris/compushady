@@ -24,12 +24,45 @@ pub enum Attr<'a> {
     Ints(&'a str, &'a [i64]),
     Float(&'a str, f32),
     Str(&'a str, &'a str),
+    /// Another one, with the attribute's type (AttributeProto.type) in the file: exporters write
+    /// it, the variants above do not.
+    Typed(i64, &'a Attr<'a>),
 }
 
-/// `dims`: a negative number is a free dimension named `N`.
-fn value_info(name: &str, dims: &[i64]) -> Vec<u8> {
+fn attribute(attr: &Attr) -> Vec<u8> {
+    let mut a = Vec::new();
+    match attr {
+        Attr::Int(name, value) => {
+            bytes_field(&mut a, 1, name.as_bytes());
+            int_field(&mut a, 3, *value);
+        }
+        Attr::Ints(name, values) => {
+            bytes_field(&mut a, 1, name.as_bytes());
+            for value in *values {
+                int_field(&mut a, 8, *value);
+            }
+        }
+        Attr::Str(name, value) => {
+            bytes_field(&mut a, 1, name.as_bytes());
+            bytes_field(&mut a, 4, value.as_bytes());
+        }
+        Attr::Float(name, value) => {
+            bytes_field(&mut a, 1, name.as_bytes());
+            varint(&mut a, 2 << 3 | 5);
+            a.extend_from_slice(&value.to_le_bytes());
+        }
+        Attr::Typed(kind, attr) => {
+            a = attribute(attr);
+            int_field(&mut a, 20, *kind);
+        }
+    }
+    a
+}
+
+/// `dims`: a negative number is a free dimension named `N`; `None` leaves the shape out.
+fn value_info(name: &str, elem_type: i64, dims: Option<&[i64]>) -> Vec<u8> {
     let mut shape = Vec::new();
-    for dim in dims {
+    for dim in dims.unwrap_or_default() {
         let mut d = Vec::new();
         if *dim < 0 {
             bytes_field(&mut d, 2, b"N");
@@ -39,8 +72,10 @@ fn value_info(name: &str, dims: &[i64]) -> Vec<u8> {
         bytes_field(&mut shape, 1, &d);
     }
     let mut tensor = Vec::new();
-    int_field(&mut tensor, 1, 1); // elem_type FLOAT
-    bytes_field(&mut tensor, 2, &shape);
+    int_field(&mut tensor, 1, elem_type);
+    if dims.is_some() {
+        bytes_field(&mut tensor, 2, &shape);
+    }
     let mut ty = Vec::new();
     bytes_field(&mut ty, 1, &tensor);
     let mut info = Vec::new();
@@ -62,6 +97,8 @@ fn tensor(name: &str, dims: &[i64], data_type: i64, raw: &[u8]) -> Vec<u8> {
 
 pub struct ModelBuilder {
     opset: i64,
+    /// OperatorSetIdProto messages of the other domains.
+    domains: Vec<Vec<u8>>,
     graph: Vec<u8>,
 }
 
@@ -69,17 +106,57 @@ impl ModelBuilder {
     pub fn new(opset: i64) -> Self {
         ModelBuilder {
             opset,
+            domains: Vec::new(),
             graph: Vec::new(),
         }
     }
 
+    /// The version of another operator domain.
+    pub fn domain_version(&mut self, domain: &str, version: i64) -> &mut Self {
+        let mut opset = Vec::new();
+        bytes_field(&mut opset, 1, domain.as_bytes());
+        int_field(&mut opset, 2, version);
+        self.domains.push(opset);
+        self
+    }
+
     pub fn input(&mut self, name: &str, dims: &[i64]) -> &mut Self {
-        bytes_field(&mut self.graph, 11, &value_info(name, dims));
+        self.input_of(name, 1, Some(dims))
+    }
+
+    /// An input of an ONNX element type (1 is float), with no shape in the file for `None`.
+    pub fn input_of(&mut self, name: &str, elem_type: i64, dims: Option<&[i64]>) -> &mut Self {
+        bytes_field(&mut self.graph, 11, &value_info(name, elem_type, dims));
         self
     }
 
     pub fn output(&mut self, name: &str, dims: &[i64]) -> &mut Self {
-        bytes_field(&mut self.graph, 12, &value_info(name, dims));
+        self.output_of(name, 1, Some(dims))
+    }
+
+    /// The counterpart of `input_of`.
+    pub fn output_of(&mut self, name: &str, elem_type: i64, dims: Option<&[i64]>) -> &mut Self {
+        bytes_field(&mut self.graph, 12, &value_info(name, elem_type, dims));
+        self
+    }
+
+    /// An initializer of any ONNX element type, from its bytes.
+    pub fn raw(&mut self, name: &str, dims: &[i64], data_type: i64, raw: &[u8]) -> &mut Self {
+        bytes_field(&mut self.graph, 5, &tensor(name, dims, data_type, raw));
+        self
+    }
+
+    /// A Constant node holding a tensor of any ONNX element type.
+    pub fn constant(&mut self, name: &str, dims: &[i64], data_type: i64, raw: &[u8]) -> &mut Self {
+        let mut attr = Vec::new();
+        bytes_field(&mut attr, 1, b"value");
+        bytes_field(&mut attr, 5, &tensor("", dims, data_type, raw));
+        let mut node = Vec::new();
+        bytes_field(&mut node, 2, name.as_bytes());
+        bytes_field(&mut node, 3, format!("Constant_{name}").as_bytes());
+        bytes_field(&mut node, 4, b"Constant");
+        bytes_field(&mut node, 5, &attr);
+        bytes_field(&mut self.graph, 1, &node);
         self
     }
 
@@ -109,6 +186,19 @@ impl ModelBuilder {
         outputs: &[&str],
         attrs: &[Attr],
     ) -> &mut Self {
+        self.node_in("", op, inputs, outputs, attrs)
+    }
+
+    /// A node of another operator domain than ONNX's own (then without `domain_version`, its
+    /// version is not in the file).
+    pub fn node_in(
+        &mut self,
+        domain: &str,
+        op: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+        attrs: &[Attr],
+    ) -> &mut Self {
         let mut node = Vec::new();
         for input in inputs {
             bytes_field(&mut node, 1, input.as_bytes());
@@ -118,30 +208,11 @@ impl ModelBuilder {
         }
         bytes_field(&mut node, 3, format!("{op}_{}", outputs[0]).as_bytes());
         bytes_field(&mut node, 4, op.as_bytes());
+        if !domain.is_empty() {
+            bytes_field(&mut node, 7, domain.as_bytes());
+        }
         for attr in attrs {
-            let mut a = Vec::new();
-            match attr {
-                Attr::Int(name, value) => {
-                    bytes_field(&mut a, 1, name.as_bytes());
-                    int_field(&mut a, 3, *value);
-                }
-                Attr::Ints(name, values) => {
-                    bytes_field(&mut a, 1, name.as_bytes());
-                    for value in *values {
-                        int_field(&mut a, 8, *value);
-                    }
-                }
-                Attr::Str(name, value) => {
-                    bytes_field(&mut a, 1, name.as_bytes());
-                    bytes_field(&mut a, 4, value.as_bytes());
-                }
-                Attr::Float(name, value) => {
-                    bytes_field(&mut a, 1, name.as_bytes());
-                    varint(&mut a, 2 << 3 | 5);
-                    a.extend_from_slice(&value.to_le_bytes());
-                }
-            }
-            bytes_field(&mut node, 5, &a);
+            bytes_field(&mut node, 5, &attribute(attr));
         }
         bytes_field(&mut self.graph, 1, &node);
         self
@@ -154,6 +225,9 @@ impl ModelBuilder {
         int_field(&mut model, 1, 8); // ir_version
         bytes_field(&mut model, 7, &self.graph);
         bytes_field(&mut model, 8, &opset);
+        for domain in &self.domains {
+            bytes_field(&mut model, 8, domain);
+        }
         model
     }
 }

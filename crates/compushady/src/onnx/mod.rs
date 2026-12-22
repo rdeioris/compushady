@@ -42,10 +42,98 @@ pub enum Dim {
     Free(String),
 }
 
+/// The type of a tensor's elements in a file. [`Session`] takes only [`Float32`](Self::Float32)
+/// inputs and outputs. It displays as ONNX's own name: `float`, `float16`, `int64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ElementType {
+    Float32,
+    Float64,
+    Float16,
+    BFloat16,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    Uint8,
+    Uint16,
+    Uint32,
+    Uint64,
+    Bool,
+    String,
+    /// Another type, by its number in ONNX's `TensorProto.DataType`. 0 is a type the file does
+    /// not give, or a value that is no tensor.
+    Other(i32),
+}
+
+impl ElementType {
+    pub(crate) fn from_onnx(number: i32) -> ElementType {
+        match number {
+            proto::FLOAT => ElementType::Float32,
+            2 => ElementType::Uint8,
+            3 => ElementType::Int8,
+            4 => ElementType::Uint16,
+            5 => ElementType::Int16,
+            proto::INT32 => ElementType::Int32,
+            proto::INT64 => ElementType::Int64,
+            8 => ElementType::String,
+            proto::BOOL => ElementType::Bool,
+            10 => ElementType::Float16,
+            11 => ElementType::Float64,
+            12 => ElementType::Uint32,
+            13 => ElementType::Uint64,
+            16 => ElementType::BFloat16,
+            other => ElementType::Other(other),
+        }
+    }
+}
+
+impl std::fmt::Display for ElementType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ElementType::Float32 => "float",
+            ElementType::Float64 => "double",
+            ElementType::Float16 => "float16",
+            ElementType::BFloat16 => "bfloat16",
+            ElementType::Int8 => "int8",
+            ElementType::Int16 => "int16",
+            ElementType::Int32 => "int32",
+            ElementType::Int64 => "int64",
+            ElementType::Uint8 => "uint8",
+            ElementType::Uint16 => "uint16",
+            ElementType::Uint32 => "uint32",
+            ElementType::Uint64 => "uint64",
+            ElementType::Bool => "bool",
+            ElementType::String => "string",
+            ElementType::Other(0) => "undefined",
+            ElementType::Other(number) => return write!(f, "type {number}"),
+        })
+    }
+}
+
+/// What the file says of an input or an output of the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ValueInfo {
+    /// The name [`Options::shape`], [`Session::input`] and [`Session::output`] take.
     pub name: String,
-    pub shape: Vec<Dim>,
+    pub element_type: ElementType,
+    /// The dimensions in ONNX order, none for a scalar. `None` when the file gives no shape: an
+    /// input then needs one in [`Options`].
+    pub shape: Option<Vec<Dim>>,
+}
+
+/// An operator a model uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Operator {
+    /// ONNX's name for it (`Conv`), after its domain when that is not ONNX's own
+    /// (`com.microsoft.Gelu`).
+    pub name: String,
+    /// The version of its operator set the model asks for; 0 when the file does not give it.
+    pub opset: i64,
+    /// How many nodes of the model are this operator.
+    pub count: usize,
 }
 
 /// A parsed ONNX file. It belongs to no device: [`Session`] compiles it for one.
@@ -53,29 +141,31 @@ pub struct Model {
     pub(crate) bytes: Vec<u8>,
     inputs: Vec<ValueInfo>,
     outputs: Vec<ValueInfo>,
-    operators: Vec<(String, usize)>,
+    operators: Vec<Operator>,
 }
 
 pub(crate) fn info(value: &proto::ValueInfoProto) -> ValueInfo {
-    let shape = value
-        .dims
-        .iter()
-        .map(|d| match d {
-            proto::DimProto::Value(v) if *v > 0 => {
-                usize::try_from(*v).map_or_else(|_| Dim::Free("?".into()), Dim::Fixed)
-            }
-            proto::DimProto::Param(name) => Dim::Free(name.to_string()),
-            _ => Dim::Free("?".into()),
-        })
-        .collect();
+    let shape = value.dims.as_ref().map(|dims| {
+        dims.iter()
+            .map(|d| match d {
+                proto::DimProto::Value(v) if *v > 0 => {
+                    usize::try_from(*v).map_or_else(|_| Dim::Free("?".into()), Dim::Fixed)
+                }
+                proto::DimProto::Param(name) => Dim::Free(name.to_string()),
+                _ => Dim::Free("?".into()),
+            })
+            .collect()
+    });
     ValueInfo {
         name: value.name.to_string(),
+        element_type: ElementType::from_onnx(value.elem_type),
         shape,
     }
 }
 
 impl Model {
-    /// Reads the contents of a `.onnx` file. Operators are checked later, by `Session::new`.
+    /// Reads the contents of a `.onnx` file. Operators and element types are checked later, by
+    /// [`Session::new`]: a model it refuses can still be described.
     pub fn load(bytes: &[u8]) -> Result<Model> {
         let parsed = proto::parse_model(bytes)?;
         let constants: std::collections::HashSet<&str> =
@@ -91,26 +181,31 @@ impl Model {
         let outputs = parsed.graph.outputs.iter().map(info).collect();
         let mut counts = std::collections::BTreeMap::new();
         for node in &parsed.graph.nodes {
-            *counts.entry(node.op_type.to_string()).or_insert(0) += 1;
+            *counts.entry(parsed.operator(node)).or_insert(0) += 1;
         }
         Ok(Model {
             bytes: bytes.to_vec(),
             inputs,
             outputs,
-            operators: counts.into_iter().collect(),
+            operators: counts
+                .into_iter()
+                .map(|((name, opset), count)| Operator { name, opset, count })
+                .collect(),
         })
     }
 
+    /// The inputs the caller fills, in the file's order: not the weights, which old files list too.
     pub fn inputs(&self) -> &[ValueInfo] {
         &self.inputs
     }
 
+    /// The outputs, in the file's order.
     pub fn outputs(&self) -> &[ValueInfo] {
         &self.outputs
     }
 
-    /// The operators the model uses and how many nodes of each, by name.
-    pub fn operators(&self) -> &[(String, usize)] {
+    /// The operators the model uses, sorted by name, whether they are supported or not.
+    pub fn operators(&self) -> &[Operator] {
         &self.operators
     }
 }

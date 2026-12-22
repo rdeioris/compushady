@@ -144,22 +144,35 @@ fn set_inputs(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<()> {
         let value = &mut graph.values[id];
         let shape = match given.iter().find(|(name, _)| *name == value.name) {
             Some((_, shape)) => {
-                let fits = shape.len() == value.declared.len()
-                    && shape
-                        .iter()
-                        .zip(&value.declared)
-                        .all(|(s, d)| matches!(d, Dim::Free(_)) || *d == Dim::Fixed(*s));
-                if !fits || shape.contains(&0) {
+                if shape.contains(&0) {
                     return Err(Error::Value(format!(
-                        "ONNX input {:?} is {:?}, not {shape:?}",
-                        value.name, value.declared
+                        "ONNX input {:?}: a dimension of zero in {shape:?}",
+                        value.name
+                    )));
+                }
+                if let Some(declared) = &value.declared
+                    && (shape.len() != declared.len()
+                        || shape
+                            .iter()
+                            .zip(declared)
+                            .any(|(s, d)| matches!(d, Dim::Fixed(size) if size != s)))
+                {
+                    return Err(Error::Value(format!(
+                        "ONNX input {:?} is {declared:?}, not {shape:?}",
+                        value.name
                     )));
                 }
                 shape.clone()
             }
             None => {
+                let declared = value.declared.as_ref().ok_or_else(|| {
+                    Error::Value(format!(
+                        "ONNX input {:?}: the file has no shape for it, give its shape in Options",
+                        value.name
+                    ))
+                })?;
                 let mut shape = Vec::new();
-                for (index, dim) in value.declared.iter().enumerate() {
+                for (index, dim) in declared.iter().enumerate() {
                     match dim {
                         Dim::Fixed(size) => shape.push(*size),
                         Dim::Free(free) => {
@@ -554,6 +567,24 @@ mod tests {
         );
         assert!(graph(&b, &[("x", &[1, 5])]).is_err());
         assert!(graph(&b, &[("nope", &[1, 4])]).is_err());
+    }
+
+    #[test]
+    fn an_input_with_no_shape_in_the_file_takes_the_given_one() {
+        let mut b = ModelBuilder::new(12);
+        b.input_of("x", 1, None).output_of("y", 1, None);
+        b.node("Relu", &["x"], &["y"], &[]);
+        let g = graph(&b, &[("x", &[1, 4, 2])]).unwrap();
+        assert_eq!(shape_of(&g, "y"), vec![1, 4, 2]);
+        value_error(graph(&b, &[]), "\"x\"");
+        value_error(graph(&b, &[]), "give its shape in Options");
+        value_error(graph(&b, &[("x", &[1, 0])]), "\"x\"");
+        // A shape of no dimensions is a scalar, whose rank is known.
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[]).output("y", &[]);
+        b.node("Relu", &["x"], &["y"], &[]);
+        assert_eq!(shape_of(&graph(&b, &[]).unwrap(), "y"), vec![]);
+        value_error(graph(&b, &[("x", &[1, 4])]), "\"x\"");
     }
 
     #[test]

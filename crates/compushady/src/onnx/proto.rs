@@ -314,7 +314,8 @@ pub(crate) enum DimProto<'a> {
 pub(crate) struct ValueInfoProto<'a> {
     pub name: &'a str,
     pub elem_type: i32,
-    pub dims: Vec<DimProto<'a>>,
+    /// `None` when the file gives no shape: not even the rank is known, unlike a scalar's.
+    pub dims: Option<Vec<DimProto<'a>>>,
 }
 
 /// The message at `path` (nested field numbers) inside `data`, if present.
@@ -349,6 +350,7 @@ fn parse_value_info(data: &[u8]) -> Result<ValueInfoProto<'_>> {
                         (1, Field::Varint(e)) => v.elem_type = e as i32,
                         // TensorShapeProto.dim = 1
                         (2, Field::Bytes(shape)) => {
+                            let dims = v.dims.insert(Vec::new());
                             let mut shape_reader = Reader::new(shape);
                             while let Some((1, Field::Bytes(dim))) = shape_reader.next()? {
                                 let mut d = DimProto::Unknown;
@@ -364,7 +366,7 @@ fn parse_value_info(data: &[u8]) -> Result<ValueInfoProto<'_>> {
                                         _ => {}
                                     }
                                 }
-                                v.dims.push(d);
+                                dims.push(d);
                             }
                         }
                         _ => {}
@@ -388,11 +390,34 @@ pub(crate) struct GraphProto<'a> {
 pub(crate) struct ModelProto<'a> {
     /// The version of the default (`""` or `ai.onnx`) operator set.
     pub opset: i64,
+    /// The versions of the other operator domains.
+    domains: Vec<(&'a str, i64)>,
     pub graph: GraphProto<'a>,
+}
+
+impl ModelProto<'_> {
+    /// The operator of a node, with its domain before it unless that is the default one, and the
+    /// version of its operator set (0 when the file does not give it).
+    pub(crate) fn operator(&self, node: &NodeProto) -> (String, i64) {
+        if is_default(node.domain) {
+            return (node.op_type.to_string(), self.opset);
+        }
+        let version = self.domains.iter().find(|(d, _)| *d == node.domain);
+        (
+            format!("{}.{}", node.domain, node.op_type),
+            version.map_or(0, |(_, version)| *version),
+        )
+    }
+}
+
+/// ONNX's own operators have two names for their domain.
+pub(crate) fn is_default(domain: &str) -> bool {
+    domain.is_empty() || domain == "ai.onnx"
 }
 
 pub(crate) fn parse_model(data: &[u8]) -> Result<ModelProto<'_>> {
     let mut opset = 0;
+    let mut domains = Vec::new();
     let mut graph = None;
     let mut reader = Reader::new(data);
     while let Some((number, field)) = reader.next()? {
@@ -421,8 +446,10 @@ pub(crate) fn parse_model(data: &[u8]) -> Result<ModelProto<'_>> {
                         _ => {}
                     }
                 }
-                if domain.is_empty() || domain == "ai.onnx" {
+                if is_default(domain) {
                     opset = version;
+                } else {
+                    domains.push((domain, version));
                 }
             }
             _ => {}
@@ -432,7 +459,11 @@ pub(crate) fn parse_model(data: &[u8]) -> Result<ModelProto<'_>> {
     if opset == 0 {
         return Err(malformed("no version of the default operator set"));
     }
-    Ok(ModelProto { opset, graph })
+    Ok(ModelProto {
+        opset,
+        domains,
+        graph,
+    })
 }
 
 #[cfg(test)]
@@ -510,13 +541,13 @@ mod tests {
         let graph = &model.graph;
         assert_eq!(graph.inputs[0].name, "x");
         assert!(matches!(
-            graph.inputs[0].dims[..],
-            [
+            graph.inputs[0].dims.as_deref(),
+            Some([
                 DimProto::Param("N"),
                 DimProto::Value(3),
                 DimProto::Value(4),
                 DimProto::Value(4)
-            ]
+            ])
         ));
         assert_eq!(graph.outputs[0].name, "y");
         let w = &graph.initializers[0];
