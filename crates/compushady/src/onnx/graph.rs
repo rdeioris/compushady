@@ -583,6 +583,15 @@ fn output_padding(
 }
 
 fn pool(node: &NodeProto, attrs: &Attrs) -> Result<Pool> {
+    let kernel = attrs
+        .ints("kernel_shape")?
+        .ok_or_else(|| invalid(node, "no kernel_shape"))?;
+    if !matches!(kernel.len(), 0 | 2) {
+        return Err(Error::Unsupported(format!(
+            "ONNX node {:?}: only 2D pools, the kernel is {kernel:?}",
+            node.name
+        )));
+    }
     if attrs
         .ints("dilations")?
         .is_some_and(|d| d.iter().any(|d| *d != 1))
@@ -592,17 +601,8 @@ fn pool(node: &NodeProto, attrs: &Attrs) -> Result<Pool> {
             node.name
         )));
     }
-    let kernel = pair(
-        node,
-        Some(
-            attrs
-                .ints("kernel_shape")?
-                .ok_or_else(|| invalid(node, "no kernel_shape"))?,
-        ),
-        1,
-    )?;
     Ok(Pool {
-        kernel,
+        kernel: pair(node, Some(kernel), 1)?,
         strides: pair(node, attrs.ints("strides")?, 1)?,
         pads: pads(node, attrs)?,
         ceil: attrs.int("ceil_mode", 0)? != 0,
@@ -879,10 +879,13 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 let shape = values.weight_shape(weights_id, node)?;
                 // [out][in / group] for a Conv, [in][out / group] transposed.
                 let [first_channels, second_channels, kh, kw] = shape[..] else {
-                    return Err(invalid(
-                        node,
-                        format!("only 2D convolutions, weights are {shape:?}"),
-                    ));
+                    if shape.len() < 3 {
+                        return Err(invalid(node, format!("weights are {shape:?}")));
+                    }
+                    return Err(Error::Unsupported(format!(
+                        "ONNX node {:?}: only 2D convolutions, weights are {shape:?}",
+                        node.name
+                    )));
                 };
                 let group = positive(node, attrs.int("group", 1)?, "group")?;
                 let (out_channels, weights) = if transposed {
@@ -1505,7 +1508,6 @@ mod tests {
             );
         };
         let dims = [4, 3, 1, 1];
-        error(transposed(&[4, 6, 1], None, &[]), "2D");
         error(transposed(&[0, 6, 1, 1], None, &[]), "weights are");
         error(transposed(&[4, 6, 0, 1], None, &[]), "weights are");
         error(transposed(&[1 << 62, 0, 1, 1], None, &[]), "weights are");
@@ -1608,6 +1610,43 @@ mod tests {
             panic!()
         };
         assert!(message.contains("Conv_y"), "{message}");
+    }
+
+    /// ONNX defines them; what is not supported is no malformed model.
+    #[test]
+    fn convolutions_and_pools_of_other_ranks_are_unsupported() {
+        let unsupported = |result: crate::Result<Graph>, node: &str| {
+            let Err(Error::Unsupported(message)) = result else {
+                panic!("{node}")
+            };
+            assert!(
+                message.contains(node) && message.contains("only 2D"),
+                "{message}"
+            );
+        };
+        for dims in [&[4, 1, 3][..], &[4, 1, 3, 3, 3]] {
+            unsupported(conv(dims, None, &[]), "Conv_y");
+            unsupported(transposed(dims, None, &[]), "ConvTranspose_y");
+        }
+        let pool = |op: &str, kernel: &[i64], dilations: &[i64]| {
+            let mut b = ModelBuilder::new(19);
+            b.input("x", &[1, 1, 8]).output("y", &[1, 1, 7]);
+            let attrs = [
+                Attr::Ints("kernel_shape", kernel),
+                Attr::Ints("dilations", dilations),
+            ];
+            b.node(op, &["x"], &["y"], &attrs);
+            lowered(&b)
+        };
+        for op in ["MaxPool", "AveragePool"] {
+            let node = format!("{op}_y");
+            // The rank first: without the dilations they would still be refused.
+            unsupported(pool(op, &[2], &[2]), &node);
+            unsupported(pool(op, &[2, 2, 2], &[1, 1, 1]), &node);
+            assert!(matches!(pool(op, &[], &[]), Err(Error::Value(_))));
+        }
+        // Fewer than three dimensions are no weights of a convolution.
+        assert!(matches!(conv(&[4, 1], None, &[]), Err(Error::Value(_))));
     }
 
     #[test]

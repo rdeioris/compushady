@@ -865,6 +865,12 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
         }
         Op::MaxPool(pool) | Op::AveragePool { pool, .. } => pooled(node, pool, input)?,
         Op::GlobalAveragePool => {
+            if input.len() == 3 || input.len() > 4 {
+                return Err(unsupported(
+                    node,
+                    format!("only 2D pools, the input is {input:?}"),
+                ));
+            }
             let [n, c, _, _] = image(node, input)?;
             vec![n, c, 1, 1]
         }
@@ -1380,6 +1386,19 @@ mod tests {
         assert_eq!(shape_of(&g, "a"), vec![1, 8, 112, 112]);
         assert_eq!(shape_of(&g, "b"), vec![1, 8, 56, 56]);
         assert_eq!(shape_of(&g, "y"), vec![1, 8, 1, 1]);
+    }
+
+    #[test]
+    fn a_global_pool_of_another_rank_is_unsupported() {
+        let pooled = |x: &[i64]| {
+            let mut b = ModelBuilder::new(12);
+            b.input("x", x).output("y", x);
+            b.node("GlobalAveragePool", &["x"], &["y"], &[]);
+            graph(&b, &[])
+        };
+        unsupported_error(pooled(&[1, 3, 8]), "only 2D");
+        unsupported_error(pooled(&[1, 3, 8, 8, 8]), "only 2D");
+        value_error(pooled(&[1, 3]), "GlobalAveragePool_y");
     }
 
     #[test]
