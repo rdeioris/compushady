@@ -57,12 +57,19 @@
 //!   unsupported.
 //! - BatchNormalization must come right after a Conv or ConvTranspose whose output nothing else
 //!   reads.
-//! - Gemm takes an `[N, K]` input, no `transA`, and a bias of one value or one for each row.
+//! - Gemm takes an `[N, K]` input, no `transA`, and a bias of one value or one for each output
+//!   column (`[N]` or `[1, N]`, with N columns in the output).
 //! - Resize changes H and W of a 4D tensor. Cubic, `antialias`, `exclude_outside`, the
 //!   aspect-keeping policies, the `tf_` coordinate modes and Resize of opset 10 are unsupported.
 //!   Where it keeps a size with a scale other than 1, the input is resampled by the scale, as the
 //!   ONNX definition says; onnxruntime returns the input there.
 //! - A tensor with no elements cannot be computed on the GPU.
+//! - Weights in external data files are unsupported: the `.onnx` file must hold them.
+//! - An output of the model that is an initializer or a Constant is unsupported, and so is one of
+//!   integers computed when the session is built. Floats computed then are an output like others.
+//! - Each node has its own copy of the weights it takes (those of Conv, ConvTranspose, Gemm and
+//!   BatchNormalization). Together they are at most 4 times the floats in the file's constants and
+//!   4194304 more, which only a model with one constant in very many nodes passes.
 //! - What one thread of the GPU walks is at most 1048576 values: a Softmax line, a ReduceMean
 //!   block, a GlobalAveragePool plane, a MaxPool or AveragePool kernel, the taps of a Conv or
 //!   ConvTranspose, the inner size of a MatMul, the columns of a Gemm. Nothing bounds the total

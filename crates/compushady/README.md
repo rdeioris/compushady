@@ -2432,12 +2432,15 @@ Constant nodes. The main limits:
   count);
 - one thread of the GPU walks at most 1048576 values (a Softmax line, the taps of a convolution and
   the like), but nothing bounds the total work of one dispatch;
+- the weights that all nodes take together are at most 4 times the floats in the file's constants
+  and 4194304 more, which only a model with one constant in very many nodes passes;
 - where a Resize keeps a size with a scale other than 1, we resample as the ONNX definition says,
   and onnxruntime returns the input.
 
-The documentation of the module has them all. `Session::new` lists every operator of a model that is not supported, except for a model with
-NonMaxSuppression (that error only says to export the model without it) or an operator set out of
-range. `Model::operators`, `inputs` and `outputs` describe any model, supported or not.
+The documentation of the module lists the limits. `Session::new` lists every operator of a model
+that is not supported, except for a model with NonMaxSuppression (that error only says to export the
+model without it) or an operator set out of range. `Model::operators`, `inputs` and `outputs`
+describe any model, supported or not.
 
 The feature turns on `naga`, which reads the kernels' WGSL. On D3D12 they then go through DXC and on
 Metal through SPIRV-Cross: with `default-features = false`, enable `dxc` (and `dxc-download`, unless
@@ -2454,9 +2457,9 @@ is not filled. onnxruntime 1.32.0 ran on the CPU, an Intel Core i7-8700.
 
 | Model | Input | Radeon RX 6650 XT | GeForce GTX 1070 Ti | onnxruntime, i7-8700 |
 |---|---|---|---|---|
-| SqueezeNet 1.1 | 1x3x224x224 | 1.33 | 1.73 | |
-| MobileNetV2 | 1x3x224x224 | 3.28 | 1.79 | |
-| ResNet-50 | 1x3x224x224 | 10.66 | 14.52 | |
+| SqueezeNet 1.1 | 1x3x224x224 | 1.33 | 1.73 | not timed |
+| MobileNetV2 | 1x3x224x224 | 3.28 | 1.79 | not timed |
+| ResNet-50 | 1x3x224x224 | 10.66 | 14.52 | not timed |
 | YOLO11n | 1x3x640x640 | 6.84 | 11.36 | 24.95 |
 | YOLO11n-seg | 1x3x640x640 | 9.21 | 16.62 | 33.19 |
 | YOLOX-Nano | 1x3x416x416 | 2.81 | 2.41 | 4.63 |
@@ -2464,9 +2467,9 @@ is not filled. onnxruntime 1.32.0 ran on the CPU, an Intel Core i7-8700.
 ### Tests
 
 `scripts/onnx_models.py <directory>` downloads these models and writes the outputs onnxruntime
-computes for them (it needs numpy and onnxruntime); `COMPUSHADY_ONNX_MODELS=<directory>` makes
-`--test onnx_models` compare with them. The YOLO11 files are AGPL-3.0 and YOLOX is Apache-2.0: they
-are downloaded for the tests, and none of the models is shipped with compushady.
+computes for them (it needs numpy and onnxruntime); `COMPUSHADY_ONNX_MODELS=<directory>`, an
+absolute path, makes `--test onnx_models` compare with them. The YOLO11 files are AGPL-3.0 and YOLOX
+is Apache-2.0: they are downloaded for the tests, and none of the models is shipped with compushady.
 
 `scripts/onnx_conformance.py <directory>` writes the ONNX project's conformance cases for these
 operators from the `onnx` package (1.24.0 was used). Then, with an absolute path:
