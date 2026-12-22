@@ -176,11 +176,18 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
             return Err(too_large(format!("{what} {numbers:?}")));
         }
     }
-    // No position a kernel computes is beyond the padded input and one window more.
-    let input = graph.shape(node.inputs[0]);
+    // No position a kernel computes is beyond the padded input and one window more; transposed,
+    // beyond the padded output, which is where its positions start.
+    let from = match node.op {
+        Op::Conv {
+            transposed: true, ..
+        } => &node.outputs,
+        _ => &node.inputs,
+    };
+    let from = graph.shape(from[0]);
     for axis in 0..2 {
         let window = (kernel[axis] - 1).saturating_mul(dilations[axis]);
-        let reach = [input[2 + axis], pads[axis], pads[axis + 2], window, 1]
+        let reach = [from[2 + axis], pads[axis], pads[axis + 2], window, 1]
             .into_iter()
             .fold(0usize, usize::saturating_add);
         if reach > MAX {
@@ -398,6 +405,45 @@ pub(crate) mod tests {
         assert!(
             matches!(&kernel.reads[1], Operand::Constant { data, stride: 4 } if data.len() == 36)
         );
+    }
+
+    #[test]
+    fn a_transposed_conv_takes_the_steps_after_it_into_its_kernel() {
+        for (group, per_group) in [(1, 6), (2, 3)] {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 4, 5, 6]).output("y", &[1, 6, 10, 12]);
+            b.floats(
+                "w",
+                &[4, per_group, 2, 2],
+                &vec![0.25; 16 * per_group as usize],
+            );
+            b.floats("one", &[6], &[1.0; 6]);
+            b.node(
+                "ConvTranspose",
+                &["x", "w"],
+                &["c"],
+                &[Attr::Int("group", group), Attr::Ints("strides", &[2, 2])],
+            );
+            b.node(
+                "BatchNormalization",
+                &["c", "one", "one", "one", "one"],
+                &["n"],
+                &[],
+            );
+            b.node("Sigmoid", &["n"], &["s"], &[]);
+            b.node("Mul", &["n", "s"], &["y"], &[]);
+            let (graph, kernels) = kernels_of(&b);
+            let [kernel] = &kernels[..] else { panic!() };
+            validate(kernel);
+            assert_eq!(graph.values[kernel.write].name, "y");
+            assert!(
+                kernel.label.starts_with("ConvTranspose 2x2 4->6"),
+                "{}",
+                kernel.label
+            );
+            // Two quads of channels, or one group a channel.
+            assert_eq!(kernel.groups, [2, 2, if group == 1 { 2 } else { 6 }]);
+        }
     }
 
     #[test]
@@ -622,6 +668,35 @@ pub(crate) mod tests {
                 Ok(()) => panic!("{op} {what} was accepted"),
             }
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_transposed_conv_reaches_from_its_output() {
+        let half = 1i64 << 30;
+        // One row and column out of a huge padded size: the positions start at the pad.
+        let of = |pad: i64| {
+            let mut b = ModelBuilder::new(12);
+            b.input("x", &[1, 1, 2, 2]).output("y", &[1, 1, 2, 2]);
+            b.floats("w", &[1, 1, 1, 1], &[1.0]);
+            b.node(
+                "ConvTranspose",
+                &["x", "w"],
+                &["y"],
+                &[
+                    Attr::Ints("strides", &[pad, 1]),
+                    Attr::Ints("pads", &[pad / 2, 0, pad / 2, 0]),
+                ],
+            );
+            let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+            prepare(&mut graph, &[]).unwrap();
+            emit(&graph, &graph.nodes[0]).map(|kernels| kernels.iter().for_each(validate))
+        };
+        of(half).unwrap();
+        let Err(Error::Unsupported(message)) = of(4 * half) else {
+            panic!("accepted")
+        };
+        assert!(message.contains("ConvTranspose_y"), "{message}");
     }
 
     #[cfg(target_pointer_width = "64")]

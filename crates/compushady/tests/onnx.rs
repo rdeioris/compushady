@@ -988,3 +988,219 @@ fn a_conv_output_read_by_a_silu_and_by_the_caller() {
         close(actual, &expected)
     });
 }
+
+/// The definition: every input value adds the kernel, scaled, to the output.
+fn reference_transposed(
+    x: &[f32],
+    [c, h, w]: [usize; 3],
+    weights: &[f32],
+    out_channels: usize,
+    window: Window,
+    group: usize,
+    [oh, ow]: [usize; 2],
+) -> Vec<f32> {
+    let Window {
+        kernel: [kh, kw],
+        strides: [sh, sw],
+        dilations: [dh, dw],
+        pads: [top, left, ..],
+    } = window;
+    let (per_group, out_per_group) = (c / group, out_channels / group);
+    let mut y = vec![0.0; out_channels * oh * ow];
+    for ic in 0..c {
+        for oc in 0..out_per_group {
+            for (iy, ix, ky, kx) in (0..h * w * kh * kw)
+                .map(|i| (i / (w * kh * kw), i / (kh * kw) % w, i / kw % kh, i % kw))
+            {
+                let (oy, ox) = (
+                    (iy * sh + ky * dh).wrapping_sub(top),
+                    (ix * sw + kx * dw).wrapping_sub(left),
+                );
+                if oy < oh && ox < ow {
+                    let channel = ic / per_group * out_per_group + oc;
+                    y[(channel * oh + oy) * ow + ox] += x[(ic * h + iy) * w + ix]
+                        * weights[((ic * out_per_group + oc) * kh + ky) * kw + kx];
+                }
+            }
+        }
+    }
+    y
+}
+
+fn add_bias(y: &mut [f32], bias: &[f32]) {
+    let plane = y.len() / bias.len();
+    for (channel, values) in y.chunks_mut(plane).enumerate() {
+        values.iter_mut().for_each(|v| *v += bias[channel]);
+    }
+}
+
+#[test]
+fn transposed_convolutions() {
+    // (window, output padding, output channels, group, rows and columns of the output)
+    let cases = [
+        (
+            Window {
+                kernel: [2, 2],
+                strides: [2, 2],
+                dilations: [1, 1],
+                pads: [0; 4],
+            },
+            [0, 0],
+            6,
+            1,
+            [18, 22],
+        ),
+        (
+            Window {
+                kernel: [3, 4],
+                strides: [2, 3],
+                dilations: [2, 1],
+                pads: [1, 0, 2, 1],
+            },
+            [1, 2],
+            6,
+            1,
+            [19, 35],
+        ),
+        (
+            Window {
+                kernel: [3, 2],
+                strides: [1, 2],
+                dilations: [1, 2],
+                pads: [0, 1, 1, 0],
+            },
+            [0, 1],
+            6,
+            2,
+            [10, 23],
+        ),
+    ];
+    for (window, output_padding, out_channels, group, size) in cases {
+        let [kh, kw] = window.kernel;
+        let in_channels = if group == 1 { 8 } else { 4 };
+        let x = ramp(in_channels * 9 * 11, 0.02);
+        let w = ramp(in_channels * out_channels / group * kh * kw, 0.01);
+        let c = ramp(out_channels, 0.1);
+        let weight_dims = [in_channels, out_channels / group, kh, kw].map(|d| d as i64);
+        let ints = |numbers: &[usize]| numbers.iter().map(|n| *n as i64).collect::<Vec<_>>();
+        let (strides, dilations, pads, padding) = (
+            ints(&window.strides),
+            ints(&window.dilations),
+            ints(&window.pads),
+            ints(&output_padding),
+        );
+        let out_dims = [1, out_channels, size[0], size[1]];
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, in_channels as i64, 9, 11])
+            .output("y", &out_dims.map(|d| d as i64));
+        b.floats("w", &weight_dims, &w)
+            .floats("c", &[out_channels as i64], &c);
+        b.node(
+            "ConvTranspose",
+            &["x", "w", "c"],
+            &["y"],
+            &[
+                Attr::Int("group", group as i64),
+                Attr::Ints("strides", &strides),
+                Attr::Ints("dilations", &dilations),
+                Attr::Ints("pads", &pads),
+                Attr::Ints("output_padding", &padding),
+            ],
+        );
+        let shape = [in_channels, 9, 11];
+        let mut expected = reference_transposed(&x, shape, &w, out_channels, window, group, size);
+        add_bias(&mut expected, &c);
+        run(&b, Options::default, &x, "y", |actual, out_shape| {
+            assert_eq!(out_shape, out_dims);
+            close(actual, &expected);
+        });
+    }
+}
+
+#[test]
+fn output_that_no_input_reaches_is_the_bias() {
+    // A kernel of 2 and a stride of 3 end two rows and one column before the output does.
+    let (x, w) = (ramp(5 * 3 * 4, 0.02), ramp(5 * 2 * 2 * 2, 0.01));
+    let c = [1.5, -2.5];
+    let mut b = ModelBuilder::new(12);
+    b.input("x", &[1, 5, 3, 4]).output("y", &[1, 2, 10, 12]);
+    b.floats("w", &[5, 2, 2, 2], &w).floats("c", &[2], &c);
+    b.node(
+        "ConvTranspose",
+        &["x", "w", "c"],
+        &["y"],
+        &[
+            Attr::Ints("strides", &[3, 3]),
+            Attr::Ints("output_padding", &[2, 1]),
+        ],
+    );
+    let window = Window {
+        kernel: [2, 2],
+        strides: [3, 3],
+        dilations: [1, 1],
+        pads: [0; 4],
+    };
+    let mut expected = reference_transposed(&x, [5, 3, 4], &w, 2, window, 1, [10, 12]);
+    add_bias(&mut expected, &c);
+    run(&b, Options::default, &x, "y", |actual, _| {
+        close(actual, &expected);
+        for (channel, plane) in actual.chunks(120).enumerate() {
+            for (at, value) in plane.iter().enumerate() {
+                if at / 12 >= 8 || at % 12 == 11 {
+                    assert_eq!(*value, c[channel], "value {at} of channel {channel}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn batch_normalization_and_silu_after_a_transposed_conv() {
+    // More output channels than inputs, and other numbers for each.
+    let (x, w) = (ramp(3 * 4 * 5, 0.02), ramp(3 * 6 * 2 * 2, 0.01));
+    let c = ramp(6, 0.1);
+    let scale = [0.5, 1.0, 1.5, 2.0, -0.5, -1.0];
+    let beta = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6];
+    let mean = [-0.3, 0.2, -0.1, 0.4, -0.5, 0.6];
+    let variance = [0.25, 0.5, 1.0, 2.0, 4.0, 0.75];
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 3, 4, 5]).output("y", &[1, 6, 8, 10]);
+    b.floats("w", &[3, 6, 2, 2], &w).floats("c", &[6], &c);
+    for (name, values) in [
+        ("scale", scale),
+        ("beta", beta),
+        ("mean", mean),
+        ("variance", variance),
+    ] {
+        b.floats(name, &[6], &values);
+    }
+    b.node(
+        "ConvTranspose",
+        &["x", "w", "c"],
+        &["t"],
+        &[Attr::Ints("strides", &[2, 2])],
+    );
+    b.node(
+        "BatchNormalization",
+        &["t", "scale", "beta", "mean", "variance"],
+        &["n"],
+        &[],
+    );
+    b.node("Sigmoid", &["n"], &["s"], &[]);
+    b.node("Mul", &["n", "s"], &["y"], &[]);
+    let window = Window {
+        kernel: [2, 2],
+        strides: [2, 2],
+        dilations: [1, 1],
+        pads: [0; 4],
+    };
+    let mut expected = reference_transposed(&x, [3, 4, 5], &w, 6, window, 1, [8, 10]);
+    add_bias(&mut expected, &c);
+    for (at, v) in expected.iter_mut().enumerate() {
+        let k = at / 80;
+        *v = silu((*v - mean[k]) * scale[k] / (variance[k] + 1e-5).sqrt() + beta[k]);
+    }
+    run(&b, Options::default, &x, "y", |actual, _| {
+        close(actual, &expected)
+    });
+}

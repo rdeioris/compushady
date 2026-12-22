@@ -83,7 +83,12 @@ pub(crate) struct Pool {
 }
 
 pub(crate) enum Op {
+    /// Conv and ConvTranspose. `weights` are `[out_channels][in / group][kh][kw]` for both.
     Conv {
+        /// The input is spread by the stride: ConvTranspose.
+        transposed: bool,
+        /// Rows and columns added at the end of a transposed output.
+        output_padding: [usize; 2],
         kernel: [usize; 2],
         strides: [usize; 2],
         dilations: [usize; 2],
@@ -216,6 +221,7 @@ const NEWEST_OPSET: i64 = 29;
 
 const SUPPORTED: &[&str] = &[
     "Conv",
+    "ConvTranspose",
     "MaxPool",
     "AveragePool",
     "GlobalAveragePool",
@@ -305,7 +311,7 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Slice" => 5,
         "Split" | "Squeeze" | "Unsqueeze" if opset < 13 => 1,
         "Split" | "Squeeze" | "Unsqueeze" | "Expand" | "Gather" => 2,
-        "Range" => 3,
+        "Range" | "ConvTranspose" => 3,
         "Transpose" | "Cast" | "ConstantOfShape" => 1,
         _ => usize::MAX,
     };
@@ -373,6 +379,64 @@ fn pads(node: &NodeProto, attrs: &Attrs) -> Result<[usize; 4]> {
         }
         Some(other) => Err(invalid(node, format!("pads {other:?}"))),
     }
+}
+
+/// The weights of a ConvTranspose, `[in][out / group]` in the file, in the order of a Conv's,
+/// `[out][in / group]`, with the number of output channels.
+fn by_output(
+    node: &NodeProto,
+    given: &[f32],
+    [in_channels, per_group_out]: [usize; 2],
+    group: usize,
+) -> Result<(usize, Vec<f32>)> {
+    if in_channels % group != 0 {
+        return Err(invalid(
+            node,
+            format!("{in_channels} input channels in {group} groups"),
+        ));
+    }
+    let out_channels = per_group_out
+        .checked_mul(group)
+        .ok_or_else(|| invalid(node, "too many channels"))?;
+    let per_group_in = in_channels / group;
+    // No size is 0 (`weight_shape`), and the data holds all of them.
+    let taps = given.len() / (in_channels * per_group_out);
+    let mut weights = Vec::with_capacity(given.len());
+    for out in 0..out_channels {
+        for input in 0..per_group_in {
+            let row = out / per_group_out * per_group_in + input;
+            let first = (row * per_group_out + out % per_group_out) * taps;
+            weights.extend_from_slice(&given[first..first + taps]);
+        }
+    }
+    Ok((out_channels, weights))
+}
+
+/// Rows and columns a ConvTranspose adds at the end: fewer than a step of the stride or the
+/// dilation.
+fn output_padding(
+    node: &NodeProto,
+    given: &[i64],
+    strides: [usize; 2],
+    dilations: [usize; 2],
+) -> Result<[usize; 2]> {
+    let below = |value: i64, axis: usize| {
+        usize::try_from(value)
+            .ok()
+            .filter(|v| *v < strides[axis].max(dilations[axis]))
+    };
+    match *given {
+        [h, w] => below(h, 0).zip(below(w, 1)).map(|(h, w)| [h, w]),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        invalid(
+            node,
+            format!(
+                "output_padding {given:?} with strides {strides:?} and dilations {dilations:?}"
+            ),
+        )
+    })
 }
 
 fn pool(node: &NodeProto, attrs: &Attrs) -> Result<Pool> {
@@ -659,15 +723,29 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             }
         };
         let (op, inputs) = match node.op_type {
-            "Conv" => {
+            "Conv" | "ConvTranspose" => {
+                let transposed = node.op_type == "ConvTranspose";
+                if transposed && attrs.ints("output_shape")?.is_some() {
+                    return Err(Error::Unsupported(format!(
+                        "ONNX node {:?}: ConvTranspose with output_shape",
+                        node.name
+                    )));
+                }
                 let weights_id = *all.get(1).ok_or_else(|| invalid(node, "no weights"))?;
                 let weights = values.floats(weights_id, node, "weights")?;
                 let shape = values.weight_shape(weights_id, node)?;
-                let [out_channels, _, kh, kw] = shape[..] else {
+                // [out][in / group] for a Conv, [in][out / group] transposed.
+                let [first_channels, second_channels, kh, kw] = shape[..] else {
                     return Err(invalid(
                         node,
                         format!("only 2D convolutions, weights are {shape:?}"),
                     ));
+                };
+                let group = positive(node, attrs.int("group", 1)?, "group")?;
+                let (out_channels, weights) = if transposed {
+                    by_output(node, &weights, [first_channels, second_channels], group)?
+                } else {
+                    (first_channels, weights)
                 };
                 if let Some(given) = attrs.ints("kernel_shape")?
                     && given != [kh as i64, kw as i64]
@@ -687,12 +765,20 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                         format!("{} bias values for {out_channels} channels", bias.len()),
                     ));
                 }
+                let strides = pair(node, attrs.ints("strides")?, 1)?;
+                let dilations = pair(node, attrs.ints("dilations")?, 1)?;
+                let output_padding = match attrs.ints("output_padding")? {
+                    Some(given) if transposed => output_padding(node, given, strides, dilations)?,
+                    _ => [0; 2],
+                };
                 let op = Op::Conv {
+                    transposed,
+                    output_padding,
                     kernel: [kh, kw],
-                    strides: pair(node, attrs.ints("strides")?, 1)?,
-                    dilations: pair(node, attrs.ints("dilations")?, 1)?,
+                    strides,
+                    dilations,
                     pads: pads(node, &attrs)?,
-                    group: positive(node, attrs.int("group", 1)?, "group")?,
+                    group,
                     out_channels,
                     weights,
                     bias,
@@ -1098,6 +1184,7 @@ mod tests {
             weights,
             bias,
             act,
+            ..
         } = &node.op
         else {
             panic!()
@@ -1155,6 +1242,149 @@ mod tests {
         };
         b.node("Conv", &["x", "w", third], &["y"], attrs);
         lowered(&b)
+    }
+
+    fn transposed(
+        weight_dims: &[i64],
+        bias: Option<&[f32]>,
+        attrs: &[Attr],
+    ) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 4, 4, 4]).output("y", &[1, 6, 4, 4]);
+        let count = weight_dims.iter().product::<i64>() as usize;
+        let data: Vec<f32> = (0..count).map(|i| i as f32).collect();
+        b.floats("w", weight_dims, &data);
+        let third = match bias {
+            Some(data) => {
+                b.floats("c", &[data.len() as i64], data);
+                "c"
+            }
+            None => "",
+        };
+        b.node("ConvTranspose", &["x", "w", third], &["y"], attrs);
+        lowered(&b)
+    }
+
+    #[test]
+    fn transposed_weights_are_kept_by_output() {
+        let graph = transposed(&[4, 3, 1, 1], None, &[Attr::Int("group", 2)]).unwrap();
+        let Op::Conv {
+            transposed: true,
+            out_channels,
+            weights,
+            bias,
+            output_padding,
+            ..
+        } = &graph.nodes[0].op
+        else {
+            panic!()
+        };
+        assert_eq!((*out_channels, *output_padding), (6, [0, 0]));
+        assert_eq!(
+            weights.as_slice(),
+            [0., 3., 1., 4., 2., 5., 6., 9., 7., 10., 8., 11.]
+        );
+        assert_eq!(bias.as_slice(), [0.0; 6]);
+    }
+
+    #[test]
+    fn what_a_transposed_conv_cannot_do_is_unsupported_by_name() {
+        for (attr, what) in [
+            (Attr::Ints("output_shape", &[8, 8]), "output_shape"),
+            (Attr::Str("auto_pad", "SAME_UPPER"), "SAME_UPPER"),
+        ] {
+            let Err(Error::Unsupported(message)) = transposed(&[4, 6, 1, 1], None, &[attr]) else {
+                panic!("{what}")
+            };
+            assert!(
+                message.contains("ConvTranspose_y") && message.contains(what),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_padding_is_below_the_stride_or_the_dilation() {
+        let of = |attrs: &[Attr]| transposed(&[4, 6, 3, 3], None, attrs);
+        let strides = Attr::Ints("strides", &[3, 2]);
+        let dilations = Attr::Ints("dilations", &[1, 4]);
+        let graph = of(&[strides, dilations, Attr::Ints("output_padding", &[2, 3])]).unwrap();
+        assert!(matches!(
+            graph.nodes[0].op,
+            Op::Conv {
+                output_padding: [2, 3],
+                ..
+            }
+        ));
+        for bad in [&[3i64, 0][..], &[0, 4], &[-1, 0], &[1], &[0, 0, 0]] {
+            let attrs = [
+                Attr::Ints("strides", &[3, 2]),
+                Attr::Ints("dilations", &[1, 4]),
+                Attr::Ints("output_padding", bad),
+            ];
+            let Err(Error::Value(message)) = of(&attrs) else {
+                panic!("{bad:?}")
+            };
+            assert!(
+                message.contains("ConvTranspose_y") && message.contains("output_padding"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_transposed_convs_are_errors() {
+        let error = |result: crate::Result<Graph>, what: &str| {
+            let Err(Error::Value(message)) = result else {
+                panic!("{what}")
+            };
+            assert!(
+                message.contains("ConvTranspose_y") && message.contains(what),
+                "{message}"
+            );
+        };
+        let dims = [4, 3, 1, 1];
+        error(transposed(&[4, 6, 1], None, &[]), "2D");
+        error(transposed(&[0, 6, 1, 1], None, &[]), "weights are");
+        error(transposed(&[4, 6, 0, 1], None, &[]), "weights are");
+        error(transposed(&[1 << 62, 0, 1, 1], None, &[]), "weights are");
+        error(transposed(&dims, None, &[Attr::Int("group", 0)]), "group");
+        error(transposed(&dims, None, &[Attr::Int("group", -2)]), "group");
+        error(transposed(&dims, None, &[Attr::Int("group", 3)]), "group");
+        error(
+            transposed(&dims, None, &[Attr::Int("group", i64::MAX)]),
+            "group",
+        );
+        error(transposed(&dims, Some(&[1.0; 4]), &[]), "bias");
+        for attr in [
+            Attr::Ints("kernel_shape", &[1]),
+            Attr::Ints("strides", &[2]),
+            Attr::Ints("dilations", &[1, 1, 1]),
+            Attr::Ints("pads", &[0, 0]),
+        ] {
+            let Err(Error::Value(_)) = transposed(&dims, None, &[attr]) else {
+                panic!()
+            };
+        }
+
+        let node = |inputs: &[&str]| {
+            let mut b = ModelBuilder::new(12);
+            b.input("x", &[1, 1, 4, 4])
+                .input("v", &[1, 1, 3, 3])
+                .output("y", &[1, 1, 6, 6]);
+            b.floats("w", &[1, 1, 3, 3], &[1.0; 9])
+                .floats("c", &[1], &[0.0]);
+            b.node("ConvTranspose", inputs, &["y"], &[]);
+            lowered(&b)
+        };
+        error(node(&["x"]), "no weights");
+        error(node(&["x", "w", "c", "c"]), "inputs");
+        for inputs in [&["x", "v"][..], &["x", "w", "x"]] {
+            let Err(Error::Unsupported(message)) = node(inputs) else {
+                panic!("{inputs:?}")
+            };
+            assert!(message.contains("not a constant"), "{message}");
+        }
     }
 
     fn gemm(weight_dims: &[i64], bias: Option<(&[i64], &[f32])>) -> crate::Result<Graph> {

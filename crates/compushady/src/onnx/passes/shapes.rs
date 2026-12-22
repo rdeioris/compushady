@@ -21,6 +21,26 @@ pub(crate) fn conv_output(
     (input + pad).saturating_sub(dilation * (kernel - 1) + 1) / stride + 1
 }
 
+/// The size of a ConvTranspose's output along an axis, `None` when there is none or it does
+/// not fit. `pads` are taken off the beginning and the end.
+fn transposed_output(
+    input: usize,
+    kernel: usize,
+    stride: usize,
+    dilation: usize,
+    pads: [usize; 2],
+    output_padding: usize,
+) -> Option<usize> {
+    stride
+        .checked_mul(input.checked_sub(1)?)?
+        .checked_add(dilation.checked_mul(kernel - 1)?)?
+        .checked_add(output_padding)?
+        .checked_add(1)?
+        .checked_sub(pads[0])?
+        .checked_sub(pads[1])
+        .filter(|size| *size > 0)
+}
+
 /// `pads` are those of the beginning and of the end.
 pub(crate) fn pool_output(
     input: usize,
@@ -599,6 +619,8 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
     let input = shape_of(node.inputs[0])?;
     let shape = match &node.op {
         Op::Conv {
+            transposed,
+            output_padding,
             kernel,
             strides,
             dilations,
@@ -622,13 +644,34 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
                 ));
             }
             let [top, left, bottom, right] = *pads;
-            window(node, h, kernel[0], dilations[0], [top, bottom])?;
-            window(node, w, kernel[1], dilations[1], [left, right])?;
+            let size = |input, axis: usize, pads: [usize; 2]| -> Result<usize> {
+                let (kernel, stride, dilation) = (kernel[axis], strides[axis], dilations[axis]);
+                if *transposed {
+                    let more = output_padding[axis];
+                    return transposed_output(input, kernel, stride, dilation, pads, more)
+                        .ok_or_else(|| {
+                            invalid(
+                                node,
+                                format!(
+                                    "no output size for an input of {input} with a kernel of {kernel}, stride {stride}, dilation {dilation} and pads {pads:?}"
+                                ),
+                            )
+                        });
+                }
+                window(node, input, kernel, dilation, pads)?;
+                Ok(conv_output(
+                    input,
+                    kernel,
+                    stride,
+                    dilation,
+                    pads[0] + pads[1],
+                ))
+            };
             vec![
                 n,
                 *out_channels,
-                conv_output(h, kernel[0], strides[0], dilations[0], top + bottom),
-                conv_output(w, kernel[1], strides[1], dilations[1], left + right),
+                size(h, 0, [top, bottom])?,
+                size(w, 1, [left, right])?,
             ]
         }
         Op::MaxPool(pool) | Op::AveragePool { pool, .. } => pooled(node, pool, input)?,
@@ -1215,6 +1258,68 @@ mod tests {
         b.input("x", &[-1, -1]).output("y", &[-1, -1]);
         b.node("Relu", &["x"], &["y"], &[]);
         value_error(graph(&b, &[("x", &[usize::MAX, 2])]), "\"x\"");
+    }
+
+    /// A ConvTranspose of one channel, kernel `k` by `k`, on `x`.
+    fn transposed(x: &[i64], k: i64, attrs: &[Attr]) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", x).output("y", &[-1, -1, -1, -1]);
+        b.floats("w", &[1, 1, k, k], &vec![0.0; (k * k) as usize]);
+        b.node("ConvTranspose", &["x", "w"], &["y"], attrs);
+        graph(&b, &[])
+    }
+
+    #[test]
+    fn a_transposed_conv_grows_its_input() {
+        let padded = [
+            Attr::Ints("strides", &[2, 2]),
+            Attr::Ints("pads", &[1, 1, 1, 1]),
+            Attr::Ints("output_padding", &[1, 1]),
+        ];
+        let g = transposed(&[1, 1, 3, 3], 3, &padded).unwrap();
+        assert_eq!(shape_of(&g, "y"), vec![1, 1, 6, 6]);
+        let attrs = [
+            Attr::Ints("strides", &[2, 3]),
+            Attr::Ints("pads", &[1, 0, 1, 2]),
+            Attr::Ints("output_padding", &[1, 0]),
+        ];
+        // 2 * 2 + 1 + 2 + 1 - 2 rows, 3 * 3 + 0 + 2 + 1 - 2 columns.
+        let g = transposed(&[1, 1, 3, 4], 3, &attrs).unwrap();
+        assert_eq!(shape_of(&g, "y"), vec![1, 1, 6, 10]);
+        let dilated = [Attr::Ints("dilations", &[2, 3])];
+        let g = transposed(&[1, 1, 3, 3], 3, &dilated).unwrap();
+        assert_eq!(shape_of(&g, "y"), vec![1, 1, 7, 9]);
+    }
+
+    #[test]
+    fn a_transposed_conv_of_no_size_or_too_much_is_an_error() {
+        let x = [1, 1, 3, 3];
+        // 2 + 3 = 5 rows before the pads.
+        assert!(transposed(&x, 3, &[Attr::Ints("pads", &[2, 0, 2, 0])]).is_ok());
+        let huge = i64::MAX;
+        for attr in [
+            Attr::Ints("pads", &[3, 0, 2, 0]),
+            Attr::Ints("pads", &[0, 4, 0, 4]),
+            Attr::Ints("pads", &[huge, 0, huge, 0]),
+            Attr::Ints("strides", &[huge, 1]),
+            Attr::Ints("dilations", &[1, huge]),
+            Attr::Ints("strides", &[1 << 40, 1 << 40]),
+        ] {
+            value_error(transposed(&x, 3, &[attr]), "ConvTranspose_y");
+        }
+        // An input with no rows, which only a constant can be.
+        let mut b = ModelBuilder::new(12);
+        b.output("y", &[1, 1, 1, 1]);
+        b.floats("x", &[1, 1, 0, 3], &[])
+            .floats("w", &[1, 1, 3, 3], &[0.0; 9]);
+        b.node("ConvTranspose", &["x", "w"], &["y"], &[]);
+        value_error(graph(&b, &[]), "ConvTranspose_y");
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 2, 3, 3]).output("y", &[1, 1, 5, 5]);
+        b.floats("w", &[1, 1, 3, 3], &[0.0; 9]);
+        b.node("ConvTranspose", &["x", "w"], &["y"], &[]);
+        value_error(graph(&b, &[]), "ConvTranspose_y");
+        unsupported_error(transposed(&[2, 1, 3, 3], 3, &[]), "ConvTranspose_y");
     }
 
     #[test]

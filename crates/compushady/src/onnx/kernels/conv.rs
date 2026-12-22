@@ -1,12 +1,14 @@
 //! Convolution. Without groups, a thread computes four output channels at once: the input is
 //! read once for the four (ResNet-50 went from 17 ms to 10 ms in the spike). With groups
-//! (depthwise included), one output value per thread.
+//! (depthwise included), one output value per thread. ConvTranspose uses the same two shaders:
+//! only the input value a tap meets differs.
 
 use super::{Kernel, Operand, activation, constants, storage};
 use crate::onnx::graph::{Graph, Node, Op};
 
 pub(crate) fn conv(graph: &Graph, node: &Node) -> Kernel {
     let Op::Conv {
+        transposed,
         kernel,
         strides,
         dilations,
@@ -16,6 +18,7 @@ pub(crate) fn conv(graph: &Graph, node: &Node) -> Kernel {
         weights,
         bias,
         act,
+        ..
     } = &node.op
     else {
         unreachable!()
@@ -46,8 +49,34 @@ pub(crate) fn conv(graph: &Graph, node: &Node) -> Kernel {
         ],
     );
     let groups_xy = [ow.div_ceil(8) as u32, oh.div_ceil(8) as u32];
+    // Which input value a tap meets, as the lines of the two loops over the taps. Transposed, an
+    // output position meets one only where the input, spread by the stride, has a value. Not
+    // transposed, the part that no tap changes (`y0`, `x0`) stays outside the loops.
+    let tap = |i: &str, o: &str, k: &str, [stride, dilation, pad, size]: [&str; 4]| {
+        if *transposed {
+            format!(
+                "let t{i} = i32(id.{o}) + {pad} - {k} * {dilation};
+            if (t{i} < 0 || t{i} % {stride} != 0) {{ continue; }}
+            let {i} = t{i} / {stride};
+            if ({i} >= {size}) {{ continue; }}"
+            )
+        } else {
+            format!(
+                "let {i} = {o}0 + {k} * {dilation};
+            if ({i} < 0 || {i} >= {size}) {{ continue; }}"
+            )
+        }
+    };
+    let row = tap("iy", "y", "ky", ["SH", "DH", "PT", "IH"]);
+    let column = tap("ix", "x", "kx", ["SW", "DW", "PL", "IW"]);
+    let origin = if *transposed {
+        ""
+    } else {
+        "    let y0 = i32(id.y) * SH - PT;\n    let x0 = i32(id.x) * SW - PL;\n"
+    };
+    let name = if *transposed { "ConvTranspose" } else { "Conv" };
     let label = format!(
-        "Conv {}x{} {channels}->{out_channels} g{group} @{oh}x{ow} ({})",
+        "{name} {}x{} {channels}->{out_channels} g{group} @{oh}x{ow} ({})",
         kernel[0], kernel[1], node.name
     );
 
@@ -70,15 +99,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (id.x >= OW || id.y >= OH) {{ return; }}
     let quad = id.z;
     var acc = b[quad];
-    let y0 = i32(id.y) * SH - PT;
-    let x0 = i32(id.x) * SW - PL;
-    for (var ic = 0u; ic < ICG; ic++) {{
+{origin}    for (var ic = 0u; ic < ICG; ic++) {{
         for (var ky = 0; ky < KH; ky++) {{
-            let iy = y0 + ky * DH;
-            if (iy < 0 || iy >= IH) {{ continue; }}
+            {row}
             for (var kx = 0; kx < KW; kx++) {{
-                let ix = x0 + kx * DW;
-                if (ix < 0 || ix >= IW) {{ continue; }}
+                {column}
                 acc += x[(ic * u32(IH) + u32(iy)) * u32(IW) + u32(ix)] * w[((quad * ICG + ic) * u32(KH) + u32(ky)) * u32(KW) + u32(kx)];
             }}
         }}
@@ -122,15 +147,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     let oc = id.z;
     let first = (oc / OCG) * ICG;
     var acc = b[oc];
-    let y0 = i32(id.y) * SH - PT;
-    let x0 = i32(id.x) * SW - PL;
-    for (var ic = 0u; ic < ICG; ic++) {{
+{origin}    for (var ic = 0u; ic < ICG; ic++) {{
         for (var ky = 0; ky < KH; ky++) {{
-            let iy = y0 + ky * DH;
-            if (iy < 0 || iy >= IH) {{ continue; }}
+            {row}
             for (var kx = 0; kx < KW; kx++) {{
-                let ix = x0 + kx * DW;
-                if (ix < 0 || ix >= IW) {{ continue; }}
+                {column}
                 acc += x[((first + ic) * u32(IH) + u32(iy)) * u32(IW) + u32(ix)] * w[((oc * ICG + ic) * u32(KH) + u32(ky)) * u32(KW) + u32(kx)];
             }}
         }}
