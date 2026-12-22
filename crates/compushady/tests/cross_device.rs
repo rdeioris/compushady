@@ -333,3 +333,101 @@ fn a_source_queue_shared_with_another_copy() {
         clean(&b);
     }
 }
+
+/// A thread that waits for a busy queue of one device must not hold up another device's wait
+/// for the same source, on which the CPU signal that frees that queue may depend.
+#[test]
+fn a_busy_waiting_queue_holds_up_no_other_device() {
+    for (a, b) in pairs().into_iter().filter(|(a, b)| a.capabilities().shared_fences && b.capabilities().async_compute) {
+        let c = discover().into_iter().find(|d| d.info().name == b.info().name).unwrap();
+        let (x, y) = (own(&a, HeapType::Default, WORDS as u64 * 4), own(&b, HeapType::Default, WORDS as u64 * 4));
+        let dropped = own(&b, HeapType::Default, 64);
+        let (ca, cb) = (compute(&a, A, &x), compute(&b, B, &y));
+        let gate = Gate::new(&a);
+        a.queue(QueueKind::Main).wait_shared(&gate.0, 1).unwrap();
+        let f = ca.dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
+        b.queue(QueueKind::Main).wait(&f).unwrap();
+        cb.dispatch_submit(WORDS / 64, 1, 1, &[]).unwrap();
+        // The compute queue waits for the main one, which waits for the gate.
+        let mut list = b.create_command_list_for(QueueKind::Compute).unwrap();
+        list.dispatch(&cb, WORDS / 64, 1, 1, &[]).unwrap();
+        b.submit(list).unwrap();
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
+        let (done, finished) = std::sync::mpsc::channel();
+        let in_time = std::thread::scope(|s| {
+            s.spawn(move || drop(dropped)); // holds the compute queue until it is idle
+            pause();
+            s.spawn(|| b.queue(QueueKind::Compute).wait(&f).unwrap());
+            pause();
+            s.spawn(|| done.send(c.queue(QueueKind::Main).wait(&f)).unwrap());
+            let in_time = finished.recv_timeout(std::time::Duration::from_secs(10));
+            gate.0.signal(1).unwrap();
+            in_time
+        });
+        in_time.expect("the other device's wait was held up").unwrap();
+        for d in [&a, &b, &c] {
+            d.wait_idle().unwrap();
+            clean(d);
+        }
+    }
+}
+
+/// An adopted device, waiting (`source` false) or waited for, dropped with a wait pending: once
+/// the drop returns nothing uses the native device any more, so its owner may destroy it.
+#[test]
+fn an_adopted_device_dropped_before_its_owner() {
+    for (a, b) in pairs().into_iter().filter(|(a, b)| a.capabilities().shared_fences && b.capabilities().shared_fences) {
+        for source in [true, false] {
+            // The adopted device's owner, opened here so that this is its last handle.
+            let owner = discover().into_iter().find(|d| d.info().name == a.info().name).unwrap();
+            let adopted = unsafe { Device::adopt_native(&owner.export_native().unwrap()) }.unwrap();
+            let gate = Gate::new(if source { &owner } else { &b });
+            let opened = std::sync::atomic::AtomicBool::new(false);
+            // The owner's wait: the adopted device's work follows it on their queue.
+            let (from, to) = if source { (&adopted, &b) } else { (&b, &adopted) };
+            (if source { &owner } else { &b }).queue(QueueKind::Main).wait_shared(&gate.0, 1).unwrap();
+            // An empty list: nothing for the device's drop to wait for but the relay.
+            let f = from.submit(from.create_command_list().unwrap()).unwrap();
+            to.queue(QueueKind::Main).wait(&f).unwrap();
+            drop(f);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    opened.store(true, std::sync::atomic::Ordering::SeqCst);
+                    gate.0.signal(1).unwrap();
+                });
+                drop(adopted);
+                assert!(opened.load(std::sync::atomic::Ordering::SeqCst), "the drop left the relay with the device (source: {source})");
+            });
+            drop(gate);
+            drop(owner);
+            b.wait_idle().unwrap();
+            clean(&b);
+        }
+    }
+}
+
+/// Dropping a device that waits for another does not wait for the CPU signal the other needs:
+/// the same thread may give it afterwards.
+#[test]
+fn a_waiting_device_dropped_before_the_signal() {
+    for (a, b) in pairs().into_iter().filter(|(a, _)| a.capabilities().shared_fences) {
+        // Opened here, so that this is its last handle.
+        let waiting = discover().into_iter().find(|d| d.info().name == b.info().name).unwrap();
+        let gate = Gate::new(&a);
+        a.queue(QueueKind::Main).wait_shared(&gate.0, 1).unwrap();
+        let f = a.submit(a.create_command_list().unwrap()).unwrap();
+        waiting.queue(QueueKind::Main).wait(&f).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let dropping = std::thread::spawn(move || {
+            drop(waiting);
+            done.send(()).unwrap();
+        });
+        let in_time = finished.recv_timeout(std::time::Duration::from_secs(10));
+        gate.0.signal(1).unwrap();
+        dropping.join().unwrap();
+        in_time.expect("the drop waited for the CPU signal");
+        a.wait_idle().unwrap();
+        clean(&a);
+    }
+}

@@ -676,6 +676,8 @@ pub(crate) struct Logical {
     pub sync_fd: vk::ExternalSemaphoreFeatureFlags,
     /// `export_native` was called: another copy may submit to the queues.
     pub exported: std::sync::atomic::AtomicBool,
+    /// The relay jobs that use this device, when adopted (`cross.rs`).
+    jobs: Arc<cross::Jobs>,
     /// minImportedHostPointerAlignment; 0 without VK_EXT_external_memory_host.
     pub host_import_alignment: u64,
     /// Inline ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query): buffers get
@@ -2204,6 +2206,7 @@ impl VulkanDevice {
                 #[cfg(unix)]
                 sync_fd: if chosen.external_semaphore { cross::sync_fd_features(i, self.physical) } else { Default::default() },
                 exported: Default::default(),
+                jobs: Default::default(),
                 host_import_alignment: if chosen.external_memory_host {
                     let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
                     let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
@@ -3208,6 +3211,8 @@ fn submit_err(e: vk::Result) -> Error {
 
 impl Drop for Logical {
     fn drop(&mut self) {
+        // Of an adopted device. Before the driver lock: they may wait for a CPU signal.
+        self.jobs.wait();
         let _driver = crate::backend::driver_lock();
         unsafe {
             if self.owned {
@@ -3240,7 +3245,7 @@ impl Drop for Logical {
                 for (_, pool) in inflight.pools_dead {
                     self.device.destroy_command_pool(pool, None);
                 }
-                // No relay is left to signal one: each holds this `Logical`.
+                // No relay is left to signal one: each holds this `Logical`, or was waited for (`jobs`).
                 for r in inflight.retired {
                     self.device.destroy_semaphore(r.semaphore, None);
                 }

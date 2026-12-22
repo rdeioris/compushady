@@ -6,10 +6,11 @@
 //! way a batch on the waiting queue waits for the semaphore and signals the queue's own timeline,
 //! which the next submission waits for (as `queue_wait_fence`).
 //!
-//! The source queue's locks and the waiting queue's are never held together. A queue's `relay`
-//! lock comes before every other: it is held while the waiting queue's are taken.
+//! The source queue's locks, `relay` included, and the waiting queue's are never held together: a
+//! queue's mutex may be held until the queue is idle (`wait_idle_all`), and that may take a CPU
+//! signal which comes only after another wait for the same source.
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SendError, Sender, channel};
 
@@ -27,23 +28,72 @@ pub(crate) struct Retired {
     signaled: Option<Arc<AtomicBool>>,
 }
 
-/// A relay's work: once `source`'s queue reaches `value` (or the device is lost), signal
-/// `semaphore` of `target`.
+/// The relay jobs that use an adopted device. They do not own it: its `Logical` waits for them when
+/// it is dropped, on the thread that drops it, and nothing uses the device afterwards (its owner
+/// may destroy it).
+#[derive(Default)]
+pub(crate) struct Jobs {
+    running: Mutex<usize>,
+    ended: Condvar,
+}
+
+impl Jobs {
+    /// Wait until no job uses the device.
+    pub(crate) fn wait(&self) {
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.ended.wait_while(running, |n| *n > 0));
+    }
+}
+
+/// A job's use of a device, until it is dropped.
+enum InUse {
+    /// The job keeps it alive: dropping it elsewhere does not wait for the job, which may need a
+    /// CPU signal that comes later.
+    Owned { _device: Arc<Logical> },
+    /// Counted in its `Jobs`.
+    Adopted(Arc<Jobs>),
+}
+
+impl InUse {
+    fn new(device: &Arc<Logical>) -> Self {
+        if device.owned {
+            return Self::Owned { _device: device.clone() };
+        }
+        *device.jobs.running.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Self::Adopted(device.jobs.clone())
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        if let Self::Adopted(jobs) = self {
+            *jobs.running.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            jobs.ended.notify_all();
+        }
+    }
+}
+
+/// A relay's work: once `reached`, a queue's timeline on `source`, is at `value` (or the device is
+/// lost), signal `semaphore` of `target`.
 struct Job {
-    source: Arc<Logical>,
-    queue: QueueIndex,
+    source: ash::Device,
+    reached: vk::Semaphore,
     value: u64,
-    target: Arc<Logical>,
+    target: ash::Device,
     semaphore: vk::Semaphore,
     signaled: Arc<AtomicBool>,
+    /// Both devices, which are not used once the job is dropped.
+    _in_use: [InUse; 2],
 }
 
 impl Job {
     fn run(self) {
+        let (reached, values) = ([self.reached], [self.value]);
+        let info = vk::SemaphoreWaitInfo::default().semaphores(&reached).values(&values);
         // An error is a lost source: its own fences report it, and the target must not hang.
-        let _ = self.source.wait_value(self.queue, self.value);
+        let _ = unsafe { self.source.wait_semaphores(&info, u64::MAX) };
         let info = vk::SemaphoreSignalInfo::default().semaphore(self.semaphore).value(1);
-        if let Err(e) = unsafe { self.target.device.signal_semaphore(&info) } {
+        if let Err(e) = unsafe { self.target.signal_semaphore(&info) } {
             log::warn!("compushady: a wait for another device could not be released: {e}");
         }
         self.signaled.store(true, Ordering::Release);
@@ -67,6 +117,26 @@ impl Relay {
             .spawn(move || received.into_iter().for_each(Job::run))
             .map_err(|e| Error::Backend(format!("unable to start the thread that relays waits between devices: {e}")))?;
         Ok(Self { jobs, last: 0 })
+    }
+}
+
+impl Queue {
+    /// Give `job`, for this queue's timeline, to its relay thread.
+    fn relay(&self, job: Job) -> Result<()> {
+        let mut relay = self.relay.lock().unwrap_or_else(|e| e.into_inner());
+        // A fence earlier than the last job's gets a new thread: the old one may be waiting for a
+        // CPU signal that comes only after this wait is over. It finishes its jobs and ends.
+        let thread = match &mut *relay {
+            Some(r) if r.last <= job.value => r,
+            r => r.insert(Relay::start()?),
+        };
+        thread.last = job.value;
+        // The thread outlives its sender; were it gone, the wait must still end.
+        if let Err(SendError(job)) = thread.jobs.send(job) {
+            drop(relay);
+            job.run();
+        }
+        Ok(())
     }
 }
 
@@ -96,25 +166,27 @@ impl Logical {
 
     /// `wait_foreign` through the source queue's relay thread.
     fn wait_relayed(self: &Arc<Self>, q: QueueIndex, fence: &VulkanFence) -> Result<()> {
-        // Held until the job is sent, so that `last` is the order of the jobs.
-        let mut relay = fence.logical.queue(fence.queue).relay.lock().unwrap_or_else(|e| e.into_inner());
-        // A fence earlier than the last job's gets a new thread: the old one may be waiting for a
-        // CPU signal that comes only after this wait is over. It finishes its jobs and ends.
-        let relay = match &mut *relay {
-            Some(r) if r.last <= fence.value => r,
-            r => r.insert(Relay::start()?),
-        };
+        let source = fence.logical.queue(fence.queue);
+        let Some(reached) = source.timeline else { return Ok(()) };
         let mut timeline = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let semaphore = unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut timeline), None) }.map_err(vkerr)?;
         let signaled = Arc::new(AtomicBool::new(false));
-        self.wait_batch(q, semaphore, Some(signaled.clone()))?;
-        relay.last = fence.value;
-        let job = Job { source: fence.logical.clone(), queue: fence.queue, value: fence.value, target: self.clone(), semaphore, signaled };
-        // The thread outlives its sender; were it gone, the wait must still end.
-        if let Err(SendError(job)) = relay.jobs.send(job) {
-            job.run();
+        let job = Job {
+            source: fence.logical.device.clone(),
+            reached,
+            value: fence.value,
+            target: self.device.clone(),
+            semaphore,
+            signaled: signaled.clone(),
+            _in_use: [InUse::new(&fence.logical), InUse::new(self)],
+        };
+        if let Err(e) = source.relay(job) {
+            unsafe { self.device.destroy_semaphore(semaphore, None) };
+            return Err(e);
         }
-        Ok(())
+        // After the job, which may signal first: the queue's mutex may be long in coming, and
+        // `relay` is not held meanwhile.
+        self.wait_batch(q, semaphore, Some(signaled))
     }
 
     /// Submit to queue `q` a barrier that waits for `semaphore` (a relay's timeline to reach 1
@@ -150,7 +222,11 @@ impl Logical {
             unsafe { self.device.queue_submit(queue.queue, &submit, vk::Fence::null()) }.map_err(submit_err)
         })();
         if let Err(e) = submitted {
-            unsafe { self.device.destroy_semaphore(semaphore, None) };
+            match signaled {
+                // The relay still signals it.
+                Some(_) => inflight.retired.push(Retired { value: 0, semaphore, signaled }),
+                None => unsafe { self.device.destroy_semaphore(semaphore, None) },
+            }
             return Err(e);
         }
         inflight.value = next;
