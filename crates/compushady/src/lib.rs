@@ -23,6 +23,7 @@ mod bindings;
 mod clusters;
 mod command_list;
 mod copy;
+mod cross_device;
 mod error;
 #[cfg(test)]
 mod fake;
@@ -194,6 +195,17 @@ pub(crate) fn tracked_parent(r: &Arc<dyn ResourceImpl>) -> Option<&Arc<dyn Resou
 pub(crate) fn not_a_buffer_view(r: &Resource, what: &str) -> Result<()> {
     if r.inner.buffer_view_of().is_some() {
         return Err(Error::Value(format!("{what}: a buffer view cannot be used here: give its buffer (and an offset)")));
+    }
+    Ok(())
+}
+
+/// Refuse what acceleration structures and micromaps are not built from: buffer views, and
+/// cross-device buffers (their Vulkan buffers lack the usage, which drivers may refuse for
+/// system memory).
+pub(crate) fn not_a_build_input(r: &Resource, what: &str) -> Result<()> {
+    not_a_buffer_view(r, what)?;
+    if r.inner.host_memory() {
+        return Err(Error::Unsupported(format!("{what}: a cross-device buffer cannot be a build input: copy it to a buffer of this device")));
     }
     Ok(())
 }
@@ -1745,7 +1757,7 @@ impl Resource {
         if self.inner.is_view() {
             return Err(Error::Value("views cannot be mapped: upload to or read the resource itself (with an offset)".into()));
         }
-        if self.info().heap_type == HeapType::Default {
+        if self.info().heap_type == HeapType::Default && !self.inner.host_memory() {
             return Err(Error::Value("resource is not CPU visible (use HEAP_UPLOAD or HEAP_READBACK)".into()));
         }
         Ok(())

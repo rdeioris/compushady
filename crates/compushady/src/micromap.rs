@@ -199,7 +199,7 @@ impl Device {
             if !self.same(&m.micromap.device) || !self.same(&m.indices.device) {
                 return Err(Error::Value(format!("geometry {k}: the micromap and its indices must come from this device")));
             }
-            crate::not_a_buffer_view(m.indices, "micromap indices")?;
+            crate::not_a_build_input(m.indices, "micromap indices")?;
             if !m.indices.info().is_buffer() || m.indices.inner.is_acceleration_structure() {
                 return Err(Error::Value(format!("geometry {k}: micromap indices must be a Buffer")));
             }

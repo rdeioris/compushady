@@ -1518,6 +1518,7 @@ impl DeviceImpl for D3d12Device {
             tessellation: true,
             density_map: false,
             frame_pacing: true,
+            cross_device_buffers: false,
         }
     }
     fn int64_ops(&self) -> bool {

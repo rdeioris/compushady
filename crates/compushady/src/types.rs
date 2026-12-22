@@ -254,6 +254,10 @@ pub struct Capabilities {
     /// Swapchains can pace frames ([`SwapchainDesc::frame_latency`](crate::SwapchainDesc::frame_latency)):
     /// D3D12 (waitable swapchains), Vulkan with `VK_KHR_present_wait`, and Metal.
     pub frame_pacing: bool,
+    /// The device takes part in buffers several GPUs share
+    /// ([`Device::create_cross_device_buffer`](crate::Device::create_cross_device_buffer)): Vulkan
+    /// with `VK_EXT_external_memory_host` and timeline semaphores.
+    pub cross_device_buffers: bool,
 }
 
 impl Capabilities {
@@ -302,6 +306,7 @@ impl Capabilities {
             tessellation,
             density_map,
             frame_pacing,
+            cross_device_buffers,
             max_views: _,
         } = *self;
         [
@@ -347,6 +352,7 @@ impl Capabilities {
             ("tessellation", tessellation),
             ("density_map", density_map),
             ("frame_pacing", frame_pacing),
+            ("cross_device_buffers", cross_device_buffers),
         ]
         .into_iter()
     }

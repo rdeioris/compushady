@@ -7,6 +7,7 @@ use super::format::{vk_family, vk_format};
 use super::{Logical, vkerr};
 use crate::backend::{HeapImpl, ResourceImpl, ResourceInfo, TileInfo};
 use crate::copy::ResolvedCopy;
+use crate::cross_device::HostBlock;
 use crate::types::*;
 use crate::{Error, Result};
 
@@ -21,11 +22,19 @@ pub(crate) struct Mapping {
     memory: vk::DeviceMemory,
     /// The address of the whole memory object; 0 until mapped.
     ptr: Mutex<usize>,
+    /// The system memory this memory object imports (cross-device buffers).
+    host: Option<Arc<HostBlock>>,
 }
 
 impl Mapping {
     fn new(memory: vk::DeviceMemory) -> Arc<Self> {
-        Arc::new(Self { memory, ptr: Mutex::new(0) })
+        Arc::new(Self { memory, ptr: Mutex::new(0), host: None })
+    }
+
+    /// Memory imported from `block`: its address is the CPU's (imported host memory is not
+    /// mapped), and it outlives the memory object, which its owner frees before dropping this.
+    fn imported(memory: vk::DeviceMemory, block: &Arc<HostBlock>) -> Arc<Self> {
+        Arc::new(Self { memory, ptr: Mutex::new(block.ptr() as usize), host: Some(block.clone()) })
     }
 
     fn ptr(&self, d: &ash::Device) -> Result<*mut u8> {
@@ -152,6 +161,43 @@ fn allocate_external(
     }
     let memory = logical.allocate_memory(&info).map_err(|e| e.to_string())?;
     Ok((memory, index, size))
+}
+
+/// The usage of a buffer of `desc`. `host`: over imported system memory, which is no
+/// acceleration structure or micromap build input (a driver may refuse that usage for it); it
+/// keeps its device address, by which indirect ray dispatches read their arguments.
+fn buffer_usage(logical: &Logical, desc: &BufferDesc, host: bool) -> vk::BufferUsageFlags {
+    use vk::BufferUsageFlags as U;
+    let mut usage = U::TRANSFER_DST
+        | U::TRANSFER_SRC
+        | U::UNIFORM_BUFFER
+        | U::STORAGE_BUFFER
+        | U::UNIFORM_TEXEL_BUFFER
+        | U::STORAGE_TEXEL_BUFFER
+        | U::INDIRECT_BUFFER
+        | U::INDEX_BUFFER
+        | U::VERTEX_BUFFER;
+    if logical.raytracing && !desc.sparse {
+        usage |= U::SHADER_DEVICE_ADDRESS;
+        if !host {
+            usage |= U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        }
+    }
+    if logical.micromap.is_some() && !desc.sparse && !host {
+        usage |= U::MICROMAP_BUILD_INPUT_READ_ONLY_EXT;
+    }
+    usage
+}
+
+/// Refuse buffers of `usage` the driver cannot `needed` (export or import) through `handle_type`.
+fn check_external_buffer(logical: &Logical, usage: vk::BufferUsageFlags, handle_type: vk::ExternalMemoryHandleTypeFlags, needed: vk::ExternalMemoryFeatureFlags) -> Result<()> {
+    let query = vk::PhysicalDeviceExternalBufferInfo::default().usage(usage).handle_type(handle_type);
+    let mut props = vk::ExternalBufferProperties::default();
+    unsafe { logical.instance.instance.get_physical_device_external_buffer_properties(logical.physical, &query, &mut props) };
+    if !props.external_memory_properties.external_memory_features.contains(needed) {
+        return Err(Error::Unsupported(format!("{needed:?} buffers of handle type {handle_type:?} on this Vulkan device")));
+    }
+    Ok(())
 }
 
 impl VulkanHeap {
@@ -448,16 +494,24 @@ impl VulkanResource {
     }
 
     pub fn new_buffer(logical: Arc<Logical>, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Self> {
-        Self::build_buffer(logical, desc, heap, None)
+        Self::build_buffer(logical, desc, heap, None, None)
     }
 
     /// A new buffer; with `import`, over that memory instead of memory of its own (the core
-    /// checked the description and that the device shares memory).
-    pub(crate) fn build_buffer(logical: Arc<Logical>, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>, import: Option<&crate::SharedMemory>) -> Result<Self> {
+    /// checked the description and that the device shares memory). With `host`, over that system
+    /// memory, which satisfies `host_layout`.
+    pub(crate) fn build_buffer(
+        logical: Arc<Logical>,
+        desc: &BufferDesc,
+        heap: Option<(&Arc<dyn HeapImpl>, u64)>,
+        import: Option<&crate::SharedMemory>,
+        host: Option<&Arc<HostBlock>>,
+    ) -> Result<Self> {
         let d = &logical.device;
-        let external = match import {
-            Some(s) => Some(import_type(s)?),
-            None => desc.shared.then_some(EXPORT_TYPE),
+        let external = match (import, host) {
+            (Some(s), _) => Some(import_type(s)?),
+            (None, Some(_)) => Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT),
+            (None, None) => desc.shared.then_some(EXPORT_TYPE),
         };
         let mut external_info = vk::ExternalMemoryBufferCreateInfo::default().handle_types(external.unwrap_or_default());
         let sparse_supported = logical.features.sparse_binding != 0 && logical.queue_sparse;
@@ -469,41 +523,13 @@ impl VulkanResource {
             None => None,
         };
         // Shared across the queue families in use (spec 2026-12-02-async-queues §6.2).
-        let mut info = super::sharing(vk::BufferCreateInfo::default(), logical.concurrent())
-            .size(desc.size)
-            .usage(
-                vk::BufferUsageFlags::TRANSFER_DST
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::UNIFORM_BUFFER
-                    | vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
-                    | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
-                    | vk::BufferUsageFlags::INDIRECT_BUFFER
-                    | vk::BufferUsageFlags::INDEX_BUFFER
-                    | vk::BufferUsageFlags::VERTEX_BUFFER
-                    | if logical.raytracing && !desc.sparse {
-                        vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
-                    } else {
-                        vk::BufferUsageFlags::empty()
-                    }
-                    | if logical.micromap.is_some() && !desc.sparse {
-                        vk::BufferUsageFlags::MICROMAP_BUILD_INPUT_READ_ONLY_EXT
-                    } else {
-                        vk::BufferUsageFlags::empty()
-                    },
-            );
+        let mut info = super::sharing(vk::BufferCreateInfo::default(), logical.concurrent()).size(desc.size).usage(buffer_usage(&logical, desc, host.is_some()));
         if desc.sparse {
             info = info.flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY | vk::BufferCreateFlags::SPARSE_ALIASED);
         }
         if let Some(handle_type) = external {
-            // Whether the driver shares buffers of this usage through this handle type.
-            let query = vk::PhysicalDeviceExternalBufferInfo::default().usage(info.usage).handle_type(handle_type);
-            let mut props = vk::ExternalBufferProperties::default();
-            unsafe { logical.instance.instance.get_physical_device_external_buffer_properties(logical.physical, &query, &mut props) };
-            let needed = if import.is_some() { vk::ExternalMemoryFeatureFlags::IMPORTABLE } else { vk::ExternalMemoryFeatureFlags::EXPORTABLE };
-            if !props.external_memory_properties.external_memory_features.contains(needed) {
-                return Err(Error::Unsupported(format!("{needed:?} buffers of handle type {handle_type:?} on this Vulkan device")));
-            }
+            let needed = if import.is_some() || host.is_some() { vk::ExternalMemoryFeatureFlags::IMPORTABLE } else { vk::ExternalMemoryFeatureFlags::EXPORTABLE };
+            check_external_buffer(&logical, info.usage, handle_type, needed)?;
             info = info.push_next(&mut external_info);
         }
         let buffer = unsafe { d.create_buffer(&info, None) }.map_err(|e| Error::Buffer(format!("unable to create vulkan Buffer: {e}")))?;
@@ -548,9 +574,10 @@ impl VulkanResource {
                 tiles_z: 1,
             };
         } else {
-            match external {
-                Some(handle_type) => res.attach_external(req, handle_type, Dedicated::Buffer(buffer), import, Error::Buffer)?,
-                None => res.attach_memory(req, desc.heap_type, heap, Error::Buffer)?,
+            match (external, host) {
+                (_, Some(block)) => res.attach_host(req, block)?,
+                (Some(handle_type), None) => res.attach_external(req, handle_type, Dedicated::Buffer(buffer), import, Error::Buffer)?,
+                (None, None) => res.attach_memory(req, desc.heap_type, heap, Error::Buffer)?,
             }
             unsafe { d.bind_buffer_memory(buffer, res.memory, res.offset) }
                 .map_err(|e| Error::Buffer(format!("unable to bind vulkan Buffer memory: {e}")))?;
@@ -566,6 +593,41 @@ impl VulkanResource {
             res.kind = Kind::Buffer { buffer, view };
         }
         Ok(res)
+    }
+
+    /// What `DeviceImpl::host_buffer_layout` returns: a driver may need more than the buffer's size.
+    pub(crate) fn host_layout(logical: &Logical, desc: &BufferDesc) -> Result<(u64, u64)> {
+        let (handle_type, usage) = (vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, buffer_usage(logical, desc, true));
+        check_external_buffer(logical, usage, handle_type, vk::ExternalMemoryFeatureFlags::IMPORTABLE)?;
+        let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
+        let info = super::sharing(vk::BufferCreateInfo::default(), logical.concurrent()).size(desc.size).usage(usage).push_next(&mut external);
+        let buffer = unsafe { logical.device.create_buffer(&info, None) }.map_err(|e| Error::Buffer(format!("unable to create vulkan Buffer: {e}")))?;
+        let size = unsafe { logical.device.get_buffer_memory_requirements(buffer) }.size;
+        unsafe { logical.device.destroy_buffer(buffer, None) };
+        Ok((size, logical.host_import_alignment))
+    }
+
+    /// Import `block` as this buffer's memory.
+    fn attach_host(&mut self, req: vk::MemoryRequirements, block: &Arc<HostBlock>) -> Result<()> {
+        use vk::ExternalMemoryHandleTypeFlags as T;
+        let l = self.logical.clone();
+        let mut props = vk::MemoryHostPointerPropertiesEXT::default();
+        // ash 0.38 has no wrapper for this one: the raw function.
+        let host = ash::ext::external_memory_host::Device::new(&l.instance.instance, &l.device);
+        unsafe { (host.fp().get_memory_host_pointer_properties_ext)(host.device(), T::HOST_ALLOCATION_EXT, block.ptr().cast(), &mut props) }
+            .result()
+            .map_err(|e| Error::Buffer(format!("the driver imports no system memory: {e}")))?;
+        // Coherent, cached where there is such a type: Readback's choice.
+        let bits = req.memory_type_bits & props.memory_type_bits;
+        let index = *l.memory_types(bits, HeapType::Readback).first().ok_or_else(|| Error::Buffer("no coherent vulkan memory type for imported system memory".into()))?;
+        let mut import = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(T::HOST_ALLOCATION_EXT).host_pointer(block.ptr().cast());
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let info = address_flags(&l, vk::MemoryAllocateInfo::default().allocation_size(block.size()).memory_type_index(index), &mut flags).push_next(&mut import);
+        let memory = l.allocate_memory(&info).map_err(|e| Error::Buffer(format!("unable to import system memory: {e}")))?;
+        self.owned_memory = memory;
+        self.memory = memory;
+        self.mapping = Some(Mapping::imported(memory, block));
+        Ok(())
     }
 
     fn attach_memory(
@@ -1362,6 +1424,9 @@ impl ResourceImpl for VulkanResource {
         let ptr = self.mapped_ptr()?;
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(offset as usize), data.len()) };
         Ok(())
+    }
+    fn host_memory(&self) -> bool {
+        self.mapping.as_ref().is_some_and(|m| m.host.is_some())
     }
     fn map(&self) -> Result<*mut u8> {
         if self.info.buffer.is_some_and(|b| b.sparse) {

@@ -433,6 +433,18 @@ pub trait DeviceImpl: Send + Sync {
         let _ = (shared, desc);
         Err(crate::Error::Unsupported(format!("shared memory import on the {} backend", self.backend().name())))
     }
+    /// The bytes and alignment of the system memory a cross-device buffer of `desc` needs here
+    /// (the core checked `Capabilities::cross_device_buffers`).
+    fn host_buffer_layout(&self, desc: &BufferDesc) -> Result<(u64, u64)> {
+        let _ = desc;
+        Err(crate::Error::Unsupported(format!("cross-device buffers on the {} backend", self.backend().name())))
+    }
+    /// A buffer of `desc` over `block`, which satisfies `host_buffer_layout` and which the
+    /// resource keeps alive.
+    fn create_host_buffer(&self, block: &Arc<crate::cross_device::HostBlock>, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
+        let _ = (block, desc);
+        Err(crate::Error::Unsupported(format!("cross-device buffers on the {} backend", self.backend().name())))
+    }
     /// A timeline fence of this device that can be exported (`TimelineImpl::export_shared`),
     /// at `initial`.
     fn create_shared_fence(&self, initial: u64) -> Result<Arc<dyn TimelineImpl>> {
@@ -1304,6 +1316,10 @@ pub trait ResourceImpl: Any + Send + Sync {
     /// dropped (`Resource::map`). The core refuses views, textures and Default-heap buffers.
     fn map(&self) -> Result<*mut u8> {
         Err(crate::Error::Unsupported("mapped buffers on this backend".into()))
+    }
+    /// A cross-device buffer: Default heap, but in system memory the CPU reaches too.
+    fn host_memory(&self) -> bool {
+        false
     }
     /// Read `out.len()` bytes at `offset` of a CPU visible (readback) resource. Bounds already checked.
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()>;

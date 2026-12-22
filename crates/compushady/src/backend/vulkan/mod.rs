@@ -663,6 +663,8 @@ pub(crate) struct Logical {
     pub external_memory: bool,
     /// Shared fences: timeline semaphores with VK_KHR_external_semaphore_win32 or _fd.
     pub external_semaphore: bool,
+    /// minImportedHostPointerAlignment; 0 without VK_EXT_external_memory_host.
+    pub host_import_alignment: u64,
     /// Inline ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query): buffers get
     /// device addresses and the acceleration structure entry points are loaded.
     pub raytracing: bool,
@@ -1154,6 +1156,7 @@ chosen!(
     reorder_nv,
     clusters,
     conservative_raster,
+    external_memory_host,
 );
 
 /// What VK_KHR_fragment_shading_rate (present on `physical`) offers: `None` without
@@ -1591,6 +1594,15 @@ impl VulkanDevice {
                     }
                 }
             }
+            // System memory several devices import (spec 2026-12-22-cross-device).
+            let external_memory_host = timeline && has(ash::ext::external_memory_host::NAME);
+            if external_memory_host {
+                for name in [ash::khr::external_memory::NAME, ash::ext::external_memory_host::NAME] {
+                    if has(name) && !extensions.contains(&name) {
+                        extensions.push(name);
+                    }
+                }
+            }
             // ASTC HDR (spec §5.2). The instance asks for Vulkan 1.2, so the 1.3 core feature
             // (VkPhysicalDeviceVulkan13Features) cannot be chained: only the extension enables it.
             let astc_hdr = has(ash::ext::texture_compression_astc_hdr::NAME) && {
@@ -1743,6 +1755,7 @@ impl VulkanDevice {
                 surfaces: self.instance.surfaces,
                 external_memory,
                 external_semaphore,
+                external_memory_host,
                 shading_rate,
                 shading_rate_image,
                 extensions,
@@ -2175,6 +2188,14 @@ impl VulkanDevice {
                 dmabuf_import: chosen.dmabuf_import,
                 external_memory: chosen.external_memory,
                 external_semaphore: chosen.external_semaphore,
+                host_import_alignment: if chosen.external_memory_host {
+                    let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+                    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
+                    i.get_physical_device_properties2(self.physical, &mut props);
+                    host.min_imported_host_pointer_alignment.max(1)
+                } else {
+                    0
+                },
                 raytracing: chosen.raytracing,
                 accel,
                 rt_pipeline,
@@ -3358,6 +3379,7 @@ impl DeviceImpl for VulkanDevice {
             depth_bounds: l.as_ref().is_some_and(|l| l.features.depth_bounds != 0),
             density_map: l.as_ref().is_some_and(|l| l.density_map.is_some()),
             frame_pacing: l.as_ref().is_some_and(|l| l.swapchain && l.present_wait.is_some()),
+            cross_device_buffers: l.as_ref().is_some_and(|l| l.host_import_alignment != 0),
             tessellation: l.as_ref().is_some_and(|l| l.features.tessellation_shader != 0),
             occlusion_queries: l.is_some(),
             pipeline_statistics: l.as_ref().is_some_and(|l| l.features.pipeline_statistics_query != 0),
@@ -3406,10 +3428,16 @@ impl DeviceImpl for VulkanDevice {
         Ok(Arc::new(unsafe { raytracing::VulkanAccelerationStructure::adopt(self.logical()?, native, tlas)? }))
     }
     unsafe fn import_buffer(&self, shared: &crate::SharedMemory, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
-        Ok(Arc::new(VulkanResource::build_buffer(self.logical()?, desc, None, Some(shared))?))
+        Ok(Arc::new(VulkanResource::build_buffer(self.logical()?, desc, None, Some(shared), None)?))
     }
     unsafe fn import_texture(&self, shared: &crate::SharedMemory, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(VulkanResource::build_texture(self.logical()?, desc, None, Some(shared), vk::ImageUsageFlags::empty())?))
+    }
+    fn host_buffer_layout(&self, desc: &BufferDesc) -> Result<(u64, u64)> {
+        VulkanResource::host_layout(&*self.logical()?, desc)
+    }
+    fn create_host_buffer(&self, block: &Arc<crate::cross_device::HostBlock>, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(VulkanResource::build_buffer(self.logical()?, desc, None, None, Some(block))?))
     }
     fn create_shared_fence(&self, initial: u64) -> Result<Arc<dyn super::TimelineImpl>> {
         Ok(Arc::new(timeline::VulkanTimeline::create(self.logical()?, initial)?))

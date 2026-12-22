@@ -125,6 +125,12 @@ pub(crate) struct Log {
     pub(crate) fence: Option<Arc<ManualFence>>,
     /// TLAS instances created from now on encode builds when recorded, as on Metal.
     pub(crate) instances_at_record: bool,
+    /// What `host_buffer_layout` returns (`None`: no cross-device buffers).
+    pub(crate) host_layout: Option<(u64, u64)>,
+    /// `create_host_buffer` fails.
+    pub(crate) fail_host: bool,
+    /// Cross-device buffers alive.
+    pub(crate) host_buffers: usize,
 }
 
 /// A fence a test completes by hand.
@@ -461,6 +467,42 @@ impl ResourceImpl for FakeResource {
     }
 }
 
+/// A cross-device buffer of the fake backend.
+struct FakeHostBuffer {
+    info: ResourceInfo,
+    block: Arc<crate::cross_device::HostBlock>,
+    log: Arc<Mutex<Log>>,
+}
+
+impl Drop for FakeHostBuffer {
+    fn drop(&mut self) {
+        self.log.lock().unwrap_or_else(|e| e.into_inner()).host_buffers -= 1;
+    }
+}
+
+impl ResourceImpl for FakeHostBuffer {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn info(&self) -> &ResourceInfo {
+        &self.info
+    }
+    fn host_memory(&self) -> bool {
+        true
+    }
+    fn map(&self) -> Result<*mut u8> {
+        Ok(self.block.ptr())
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.block.ptr().add(offset as usize), data.len()) };
+        Ok(())
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        unsafe { std::ptr::copy_nonoverlapping(self.block.ptr().add(offset as usize), out.as_mut_ptr(), out.len()) };
+        Ok(())
+    }
+}
+
 /// A texture view of the fake backend.
 pub(crate) struct FakeView {
     parent: Arc<dyn ResourceImpl>,
@@ -628,6 +670,7 @@ impl DeviceImpl for FakeDevice {
             depth_bounds: true,
             occlusion_queries: true,
             pipeline_statistics: true,
+            cross_device_buffers: log.host_layout.is_some(),
             ..Default::default()
         }
     }
@@ -660,6 +703,19 @@ impl DeviceImpl for FakeDevice {
     }
     fn create_buffer(&self, desc: &BufferDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(FakeResource(Self::buffer_info(desc), self.log.clone(), false)))
+    }
+    fn host_buffer_layout(&self, _desc: &BufferDesc) -> Result<(u64, u64)> {
+        Ok(self.log.lock().unwrap().host_layout.unwrap())
+    }
+    fn create_host_buffer(&self, block: &Arc<crate::cross_device::HostBlock>, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
+        let mut log = self.log.lock().unwrap();
+        let (size, alignment) = log.host_layout.unwrap();
+        assert!(block.size() >= size && block.size().is_multiple_of(alignment) && (block.ptr() as u64).is_multiple_of(alignment));
+        if log.fail_host {
+            return Err(Error::Buffer("no".into()));
+        }
+        log.host_buffers += 1;
+        Ok(Arc::new(FakeHostBuffer { info: Self::buffer_info(desc), block: block.clone(), log: self.log.clone() }))
     }
     fn create_texture(&self, desc: &TextureDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(FakeResource(Self::texture_info(desc), self.log.clone(), false)))

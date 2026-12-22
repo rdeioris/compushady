@@ -2684,7 +2684,7 @@ impl CommandList {
             };
             for b in buffers.into_iter().flatten() {
                 self.check_device(&b.device)?;
-                crate::not_a_buffer_view(b, "build_blas")?;
+                crate::not_a_build_input(b, "build_blas")?;
             }
         }
         if blas.state.flags.frozen && self.accel.built_before(&blas.state) {
@@ -2804,7 +2804,7 @@ impl CommandList {
     /// Refuse a build input that is not a whole buffer of this device.
     fn build_input(&self, b: &Buffer, what: &str) -> Result<()> {
         self.check_device(&b.device)?;
-        crate::not_a_buffer_view(b, what)?;
+        crate::not_a_build_input(b, what)?;
         if !b.info().is_buffer() || b.inner.is_acceleration_structure() {
             return Err(Error::Value(format!("{what} reads from Buffers")));
         }
@@ -2843,7 +2843,7 @@ impl CommandList {
             return Err(Error::Unsupported("opacity micromaps on this device".into()));
         }
         for (b, what) in [(data, "micromap data"), (triangles, "micromap triangles")] {
-            crate::not_a_buffer_view(b, "build_micromap")?;
+            crate::not_a_build_input(b, "build_micromap")?;
             if !b.info().is_buffer() || b.inner.is_acceleration_structure() {
                 return Err(Error::Value(format!("{what} must be a Buffer")));
             }
