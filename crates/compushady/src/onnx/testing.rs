@@ -95,6 +95,13 @@ impl ModelBuilder {
         self
     }
 
+    /// Data type BOOL: one byte per element.
+    pub fn bools(&mut self, name: &str, dims: &[i64], data: &[bool]) -> &mut Self {
+        let raw: Vec<u8> = data.iter().map(|v| u8::from(*v)).collect();
+        bytes_field(&mut self.graph, 5, &tensor(name, dims, 9, &raw));
+        self
+    }
+
     pub fn node(
         &mut self,
         op: &str,

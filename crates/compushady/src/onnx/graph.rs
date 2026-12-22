@@ -12,6 +12,8 @@ pub(crate) type ValueId = usize;
 pub(crate) enum Data {
     F32(Vec<f32>),
     I64(Vec<i64>),
+    /// Kept apart from the integers, so that no shape arithmetic reads it.
+    Bool(Vec<bool>),
 }
 
 pub(crate) struct Value {
@@ -259,10 +261,10 @@ impl Values {
             )));
         }
         // Reading the data checks the dimensions, so they are known to fit when converted below.
-        let data = if tensor.data_type == proto::FLOAT {
-            Data::F32(tensor.f32s()?)
-        } else {
-            Data::I64(tensor.i64s()?)
+        let data = match tensor.data_type {
+            proto::FLOAT => Data::F32(tensor.f32s()?),
+            proto::BOOL => Data::Bool(tensor.bools()?),
+            _ => Data::I64(tensor.i64s()?),
         };
         let id = self.id_of(name);
         let dims = tensor.dims.iter().map(|d| usize::try_from(*d));
@@ -536,6 +538,17 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 first()?,
             ),
             "BatchNormalization" => {
+                // Training computes the statistics from the batch; `spatial` 0 (opsets 7 and 8)
+                // has one per element of a channel.
+                for (name, inference) in [("training_mode", 0), ("spatial", 1)] {
+                    let value = attrs.int(name, inference);
+                    if value != inference {
+                        return Err(Error::Unsupported(format!(
+                            "ONNX node {:?}: BatchNormalization with {name} {value}",
+                            node.name
+                        )));
+                    }
+                }
                 let get = |index: usize, what: &str| {
                     values.floats(
                         *all.get(index)
@@ -565,7 +578,19 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 },
                 first()?,
             ),
-            "Dropout" | "Identity" => (Op::Identity, first()?),
+            "Dropout" => {
+                // Since opset 12 an input can turn the training behaviour on.
+                if let Some(id) = optional(2)
+                    && !matches!(&values.values[id].data, Some(Data::Bool(mode)) if mode[..] == [false])
+                {
+                    return Err(Error::Unsupported(format!(
+                        "ONNX node {:?}: Dropout whose training_mode is not a constant false",
+                        node.name
+                    )));
+                }
+                (Op::Identity, first()?)
+            }
+            "Identity" => (Op::Identity, first()?),
             "Shape" => (
                 Op::Shape {
                     start: attrs.int("start", 0),
@@ -927,5 +952,63 @@ mod tests {
             model.operators(),
             &[("Erf".to_string(), 1), ("Relu".to_string(), 1)]
         );
+    }
+
+    fn normalized(attr: Attr) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(14);
+        b.input("x", &[1, 1, 2, 2]).output("y", &[1, 1, 2, 2]);
+        b.floats("one", &[1], &[1.0]);
+        b.node(
+            "BatchNormalization",
+            &["x", "one", "one", "one", "one"],
+            &["y"],
+            &[attr],
+        );
+        lowered(&b)
+    }
+
+    #[test]
+    fn batch_normalization_in_training_or_not_spatial_is_unsupported() {
+        for (name, value) in [("training_mode", 1), ("spatial", 0)] {
+            let Err(Error::Unsupported(message)) = normalized(Attr::Int(name, value)) else {
+                panic!("{name} = {value} was accepted")
+            };
+            assert!(
+                message.contains("BatchNormalization_y") && message.contains(name),
+                "{message}"
+            );
+        }
+        for attr in [
+            Attr::Int("training_mode", 0),
+            Attr::Int("spatial", 1),
+            Attr::Float("momentum", 0.5),
+        ] {
+            assert!(normalized(attr).is_ok());
+        }
+    }
+
+    /// `mode` is the name of the third input; `training` the constant called "t".
+    fn dropout(mode: &str, training: bool) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        b.floats("ratio", &[], &[0.5]).bools("t", &[], &[training]);
+        b.node("Dropout", &["x", "ratio", mode], &["y"], &[]);
+        lowered(&b)
+    }
+
+    #[test]
+    fn dropout_is_the_identity_only_outside_training() {
+        for mode in ["t", ""] {
+            let graph = dropout(mode, false).unwrap();
+            assert!(matches!(graph.nodes[0].op, Op::Identity));
+            assert_eq!(graph.nodes[0].inputs.len(), 1);
+        }
+        // "later" is no constant: what it will hold is not known.
+        for mode in ["t", "later"] {
+            let Err(Error::Unsupported(message)) = dropout(mode, true) else {
+                panic!("training_mode {mode:?} was accepted")
+            };
+            assert!(message.contains("Dropout_y"), "{message}");
+        }
     }
 }

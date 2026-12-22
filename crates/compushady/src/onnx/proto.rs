@@ -111,6 +111,7 @@ fn push_floats(into: &mut Vec<f32>, field: Field) -> Result<()> {
 pub(crate) const FLOAT: i32 = 1;
 pub(crate) const INT32: i32 = 6;
 pub(crate) const INT64: i32 = 7;
+pub(crate) const BOOL: i32 = 9;
 
 #[derive(Default)]
 pub(crate) struct TensorProto<'a> {
@@ -151,6 +152,30 @@ impl TensorProto<'_> {
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
                 .collect()
+        };
+        if values.len() != self.count()? {
+            return Err(malformed(&format!(
+                "tensor {:?} holds {} values for shape {:?}",
+                self.name,
+                values.len(),
+                self.dims
+            )));
+        }
+        Ok(values)
+    }
+
+    pub(crate) fn bools(&self) -> Result<Vec<bool>> {
+        if self.data_type != BOOL {
+            return Err(Error::Value(format!(
+                "ONNX tensor {:?} is not a boolean tensor (data type {})",
+                self.name, self.data_type
+            )));
+        }
+        // One byte per element, or one int32_data entry.
+        let values: Vec<bool> = if self.raw.is_empty() {
+            self.int32s.iter().map(|v| *v != 0).collect()
+        } else {
+            self.raw.iter().map(|v| *v != 0).collect()
         };
         if values.len() != self.count()? {
             return Err(malformed(&format!(
@@ -513,6 +538,16 @@ mod tests {
         t.extend_from_slice(&1.0f32.to_le_bytes());
         t.extend_from_slice(&2.0f32.to_le_bytes());
         assert_eq!(parse_tensor(&t).unwrap().f32s().unwrap(), vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn typed_booleans() {
+        // dims [2], data_type BOOL, int32_data (field 5, packed).
+        let t = [0x08, 0x02, 0x10, 0x09, 0x2A, 0x02, 0x00, 0x01];
+        assert_eq!(parse_tensor(&t).unwrap().bools().unwrap(), [false, true]);
+        // One value short of the shape.
+        let t = [0x08, 0x02, 0x10, 0x09, 0x2A, 0x01, 0x00];
+        assert!(parse_tensor(&t).unwrap().bools().is_err());
     }
 
     #[test]
