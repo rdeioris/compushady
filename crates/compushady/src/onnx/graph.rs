@@ -31,6 +31,48 @@ pub(crate) struct Activation {
     pub max: Option<f32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Arithmetic {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+}
+
+/// One step on the value `v` a kernel is about to write.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Unary {
+    Clamp(Activation),
+    Sigmoid,
+    HardSigmoid {
+        alpha: f32,
+        beta: f32,
+    },
+    /// `v * sigmoid(v)`, called SiLU or Swish.
+    // Built by the fusion of that product, which is still to come.
+    #[cfg_attr(not(test), allow(dead_code))]
+    TimesSigmoid,
+    /// `v * hard_sigmoid(v)`: HardSwish with 1/6 and 0.5.
+    TimesHardSigmoid {
+        alpha: f32,
+        beta: f32,
+    },
+    LeakyRelu {
+        alpha: f32,
+    },
+    Tanh,
+    Sqrt,
+    Square,
+    Exp,
+    /// `v op value`, or `value op v` when `reversed`. The value is finite, the operator not Pow.
+    Scalar {
+        op: Arithmetic,
+        value: f32,
+        reversed: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Pool {
     pub kernel: [usize; 2],
@@ -50,7 +92,7 @@ pub(crate) enum Op {
         out_channels: usize,
         weights: Vec<f32>,
         bias: Vec<f32>,
-        act: Option<Activation>,
+        act: Vec<Unary>,
     },
     MaxPool(Pool),
     AveragePool {
@@ -64,10 +106,12 @@ pub(crate) enum Op {
         weights: Vec<f32>,
         bias: Vec<f32>,
     },
-    Add {
-        act: Option<Activation>,
+    /// Elementwise on two inputs that broadcast, then `act`.
+    Binary {
+        op: Arithmetic,
+        act: Vec<Unary>,
     },
-    Clamp(Activation),
+    Unary(Vec<Unary>),
     Concat {
         axis: i64,
     },
@@ -138,8 +182,19 @@ const SUPPORTED: &[&str] = &[
     "GlobalAveragePool",
     "Gemm",
     "Add",
+    "Sub",
+    "Mul",
+    "Div",
+    "Pow",
     "Relu",
     "Clip",
+    "Sigmoid",
+    "HardSigmoid",
+    "HardSwish",
+    "LeakyRelu",
+    "Tanh",
+    "Sqrt",
+    "Exp",
     "Concat",
     "Softmax",
     "BatchNormalization",
@@ -495,6 +550,15 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 .copied()
                 .filter(|_| !node.inputs[index].is_empty())
         };
+        // WGSL has no literal for a value that is not finite.
+        let finite = |name: &str, default: f32| {
+            let value = attrs.float(name, default)?;
+            if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(invalid(node, format!("{name} is {value}")))
+            }
+        };
         let (op, inputs) = match node.op_type {
             "Conv" => {
                 let weights_id = *all.get(1).ok_or_else(|| invalid(node, "no weights"))?;
@@ -533,7 +597,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                     out_channels,
                     weights,
                     bias,
-                    act: None,
+                    act: Vec::new(),
                 };
                 (op, first()?)
             }
@@ -602,14 +666,46 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                     first()?,
                 )
             }
-            "Add" => (Op::Add { act: None }, all.clone()),
-            "Relu" => (
-                Op::Clamp(Activation {
+            "Add" | "Sub" | "Mul" | "Div" | "Pow" => {
+                let op = match node.op_type {
+                    "Add" => Arithmetic::Add,
+                    "Sub" => Arithmetic::Sub,
+                    "Mul" => Arithmetic::Mul,
+                    "Div" => Arithmetic::Div,
+                    _ => Arithmetic::Pow,
+                };
+                let act = Vec::new();
+                (Op::Binary { op, act }, all.clone())
+            }
+            "Sigmoid" => (Op::Unary(vec![Unary::Sigmoid]), first()?),
+            "HardSigmoid" => {
+                let (alpha, beta) = (finite("alpha", 0.2)?, finite("beta", 0.5)?);
+                (
+                    Op::Unary(vec![Unary::HardSigmoid { alpha, beta }]),
+                    first()?,
+                )
+            }
+            "HardSwish" => {
+                let step = Unary::TimesHardSigmoid {
+                    alpha: 1.0 / 6.0,
+                    beta: 0.5,
+                };
+                (Op::Unary(vec![step]), first()?)
+            }
+            "LeakyRelu" => {
+                let alpha = finite("alpha", 0.01)?;
+                (Op::Unary(vec![Unary::LeakyRelu { alpha }]), first()?)
+            }
+            "Tanh" => (Op::Unary(vec![Unary::Tanh]), first()?),
+            "Sqrt" => (Op::Unary(vec![Unary::Sqrt]), first()?),
+            "Exp" => (Op::Unary(vec![Unary::Exp]), first()?),
+            "Relu" => {
+                let relu = Activation {
                     min: Some(0.0),
                     max: None,
-                }),
-                first()?,
-            ),
+                };
+                (Op::Unary(vec![Unary::Clamp(relu)]), first()?)
+            }
             "Clip" => {
                 // `unbounded` is the infinity that limits nothing. It becomes no bound, and what
                 // else is not finite is refused: WGSL has no literal for it.
@@ -631,13 +727,11 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                         _ => Ok(given),
                     }
                 };
-                (
-                    Op::Clamp(Activation {
-                        min: bound(1, "min", f32::NEG_INFINITY)?,
-                        max: bound(2, "max", f32::INFINITY)?,
-                    }),
-                    first()?,
-                )
+                let clip = Activation {
+                    min: bound(1, "min", f32::NEG_INFINITY)?,
+                    max: bound(2, "max", f32::INFINITY)?,
+                };
+                (Op::Unary(vec![Unary::Clamp(clip)]), first()?)
             }
             "Concat" => (
                 Op::Concat {
@@ -819,7 +913,7 @@ mod tests {
             ([3, 3], [2, 2], [1, 1], [1, 0, 1, 0], 1, 1)
         );
         assert_eq!(
-            (weights.len(), bias.as_slice(), act.is_none()),
+            (weights.len(), bias.as_slice(), act.is_empty()),
             (18, &[0.0f32][..], true)
         );
     }
@@ -969,6 +1063,16 @@ mod tests {
         assert!(matches!(lowered(&b), Err(Error::Value(_))));
     }
 
+    fn clamp_of(graph: &Graph) -> Activation {
+        let Op::Unary(steps) = &graph.nodes[0].op else {
+            panic!()
+        };
+        let [Unary::Clamp(activation)] = steps[..] else {
+            panic!("{steps:?}")
+        };
+        activation
+    }
+
     #[test]
     fn clip_bounds_come_from_attributes_or_inputs() {
         let mut old = ModelBuilder::new(7);
@@ -979,9 +1083,7 @@ mod tests {
             &["y"],
             &[Attr::Float("min", 0.0), Attr::Float("max", 6.0)],
         );
-        let Op::Clamp(a) = &lowered(&old).unwrap().nodes[0].op else {
-            panic!()
-        };
+        let a = clamp_of(&lowered(&old).unwrap());
         assert_eq!((a.min, a.max), (Some(0.0), Some(6.0)));
 
         let mut new = ModelBuilder::new(12);
@@ -989,9 +1091,7 @@ mod tests {
         new.floats("lo", &[], &[0.0]).floats("hi", &[1], &[6.0]);
         new.node("Clip", &["x", "lo", "hi"], &["y"], &[]);
         let graph = lowered(&new).unwrap();
-        let Op::Clamp(a) = &graph.nodes[0].op else {
-            panic!()
-        };
+        let a = clamp_of(&graph);
         assert_eq!(
             (a.min, a.max, graph.nodes[0].inputs.len()),
             (Some(0.0), Some(6.0), 1)
@@ -1016,9 +1116,7 @@ mod tests {
     fn an_infinite_clip_bound_is_no_bound() {
         for inputs in [false, true] {
             let graph = clip(f32::NEG_INFINITY, f32::INFINITY, inputs).unwrap();
-            let Op::Clamp(a) = &graph.nodes[0].op else {
-                panic!()
-            };
+            let a = clamp_of(&graph);
             assert_eq!((a.min, a.max), (None, None));
         }
     }
@@ -1523,5 +1621,61 @@ mod tests {
             &[Attr::Float("beta", 0.0)],
         );
         assert_eq!(gemm_bias(&lowered(&b).unwrap()), &[0.0, 0.0]);
+    }
+
+    fn unary(op: &str, attrs: &[Attr]) -> crate::Result<Vec<Unary>> {
+        let mut b = ModelBuilder::new(14);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        b.node(op, &["x"], &["y"], attrs);
+        let Op::Unary(steps) = lowered(&b)?.nodes.remove(0).op else {
+            panic!("{op}")
+        };
+        Ok(steps)
+    }
+
+    #[test]
+    fn activations_take_the_defaults_of_the_operators() {
+        for (op, step) in [
+            ("Sigmoid", Unary::Sigmoid),
+            (
+                "HardSigmoid",
+                Unary::HardSigmoid {
+                    alpha: 0.2,
+                    beta: 0.5,
+                },
+            ),
+            (
+                "HardSwish",
+                Unary::TimesHardSigmoid {
+                    alpha: 1.0 / 6.0,
+                    beta: 0.5,
+                },
+            ),
+            ("LeakyRelu", Unary::LeakyRelu { alpha: 0.01 }),
+            ("Tanh", Unary::Tanh),
+            ("Sqrt", Unary::Sqrt),
+            ("Exp", Unary::Exp),
+        ] {
+            assert_eq!(unary(op, &[]).unwrap(), [step], "{op}");
+        }
+    }
+
+    #[test]
+    fn an_activation_attribute_wgsl_cannot_write_is_an_error() {
+        for (op, name) in [
+            ("HardSigmoid", "alpha"),
+            ("HardSigmoid", "beta"),
+            ("LeakyRelu", "alpha"),
+        ] {
+            for value in [f32::NAN, f32::INFINITY] {
+                let Err(Error::Value(message)) = unary(op, &[Attr::Float(name, value)]) else {
+                    panic!("{op} {name} = {value} was accepted")
+                };
+                assert!(
+                    message.contains(&format!("{op}_y")) && message.contains(name),
+                    "{message}"
+                );
+            }
+        }
     }
 }

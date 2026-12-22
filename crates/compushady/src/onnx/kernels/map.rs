@@ -1,0 +1,198 @@
+//! One value per thread, each buffer read and written through a view: the elementwise operators
+//! with broadcasting, and the copies of Concat.
+
+use super::{Kernel, Operand, activation, constants, storage};
+use crate::onnx::graph::{Arithmetic, Graph, Node, Op, Unary, ValueId};
+use crate::onnx::view::{View, collapse};
+
+/// Values a row of the dispatch: one dimension holds at most 65535 groups.
+pub(crate) const ROW: usize = 65536;
+
+/// The groups of a dispatch of `count` threads in rows of `ROW`.
+pub(crate) fn groups(count: usize) -> [u32; 3] {
+    [
+        count.div_ceil(64).min(ROW / 64) as u32,
+        count.div_ceil(ROW) as u32,
+        1,
+    ]
+}
+
+/// The coordinates `c0`, `c1`, .. of thread `i` in an iteration of these sizes, last fastest.
+pub(crate) fn coordinates(dims: &[usize]) -> String {
+    let mut out = String::new();
+    for (axis, size) in dims.iter().enumerate() {
+        // A size of 0 gives no threads (the session refuses the dispatch), but must not divide
+        // by zero here.
+        let inner = dims[axis + 1..].iter().product::<usize>().max(1);
+        let mut expression = "i".to_string();
+        if inner != 1 {
+            expression += &format!(" / {inner}u");
+        }
+        // The first one cannot pass its size.
+        if axis != 0 {
+            expression = if inner == 1 {
+                format!("i % {size}u")
+            } else {
+                format!("({expression}) % {size}u")
+            };
+        }
+        out += &format!("    let c{axis} = {expression};\n");
+    }
+    out
+}
+
+/// The index `view` gives at the coordinates above. In u32 with wrap-around, as WGSL defines:
+/// a negative stride is its two's complement, and the sum comes out right.
+pub(crate) fn address(view: &View) -> String {
+    let mut terms: Vec<String> = Vec::new();
+    for (axis, stride) in view.strides.iter().enumerate() {
+        match stride {
+            0 => {}
+            1 => terms.push(format!("c{axis}")),
+            _ => terms.push(format!("c{axis} * {}u", *stride as u32)),
+        }
+    }
+    if view.offset != 0 {
+        terms.push(format!("{}u", view.offset as u32));
+    }
+    if terms.is_empty() {
+        return "0u".to_string();
+    }
+    terms.join(" + ")
+}
+
+pub(crate) struct Map<'a> {
+    pub label: String,
+    /// The sizes of the iteration: one thread each.
+    pub dims: &'a [usize],
+    /// Read as `a`, `b`, .. in `expression`.
+    pub reads: Vec<(ValueId, View)>,
+    pub functions: &'a str,
+    pub expression: &'a str,
+    pub act: &'a [Unary],
+    pub write: (ValueId, View),
+}
+
+pub(crate) fn map(map: Map) -> Kernel {
+    let count: usize = map.dims.iter().product();
+    let mut views: Vec<View> = map.reads.iter().map(|(_, view)| view.clone()).collect();
+    views.push(map.write.1);
+    let dims = collapse(map.dims, &mut views);
+    let names: Vec<String> = (0..map.reads.len())
+        .map(|index| format!("r{index}: array<f32>"))
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut values = String::new();
+    for (name, (index, view)) in ["a", "b"]
+        .iter()
+        .zip(views.iter().take(map.reads.len()).enumerate())
+    {
+        values += &format!("    let {name} = r{index}[{}];\n", address(view));
+    }
+    let source = format!(
+        "{header}{decl}{functions}
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+    let i = id.y * ROW + id.x;
+    if (id.x >= ROW || i >= N) {{ return; }}
+{coordinates}{values}    var acc = {expression};
+{act}    y[{target}] = acc;
+}}
+",
+        header = constants(&[("N", count), ("ROW", ROW)], &[]),
+        decl = storage(&names, "y"),
+        functions = map.functions,
+        coordinates = coordinates(&dims),
+        expression = map.expression,
+        act = activation("acc", "f32", map.act),
+        target = address(&views[map.reads.len()]),
+    );
+    Kernel {
+        label: map.label,
+        source,
+        reads: map
+            .reads
+            .iter()
+            .map(|(id, _)| Operand::Value(*id))
+            .collect(),
+        write: map.write.0,
+        groups: groups(count),
+    }
+}
+
+/// WGSL's `pow` is only defined for a base above zero.
+const POWER: &str = "fn power(a: f32, b: f32) -> f32 {
+    if (b == 0.0) { return 1.0; }
+    if (a == 0.0 && b > 0.0) { return 0.0; }
+    if (a >= 0.0 || b != floor(b)) { return pow(a, b); }
+    let size = pow(-a, b);
+    // Every float from 2^24 on is even.
+    if (abs(b) < 16777216.0 && (i32(b) & 1) != 0) { return -size; }
+    return size;
+}
+";
+
+pub(crate) fn binary(graph: &Graph, node: &Node) -> Kernel {
+    let Op::Binary { op, act } = &node.op else {
+        unreachable!()
+    };
+    let output = node.outputs[0];
+    let shape = graph.shape(output);
+    let (name, functions, expression) = match op {
+        Arithmetic::Add => ("Add", "", "a + b"),
+        Arithmetic::Sub => ("Sub", "", "a - b"),
+        Arithmetic::Mul => ("Mul", "", "a * b"),
+        Arithmetic::Div => ("Div", "", "a / b"),
+        Arithmetic::Pow => ("Pow", POWER, "power(a, b)"),
+    };
+    map(Map {
+        label: format!("{name} ({})", node.name),
+        dims: shape,
+        reads: node
+            .inputs
+            .iter()
+            .map(|id| (*id, View::broadcast(graph.shape(*id), shape)))
+            .collect(),
+        functions,
+        expression,
+        act,
+        write: (output, View::of(shape)),
+    })
+}
+
+pub(crate) fn unary(graph: &Graph, node: &Node) -> Kernel {
+    let Op::Unary(act) = &node.op else {
+        unreachable!()
+    };
+    let shape = graph.shape(node.outputs[0]);
+    map(Map {
+        label: format!("Unary ({})", node.name),
+        dims: shape,
+        reads: vec![(node.inputs[0], View::of(shape))],
+        functions: "",
+        expression: "a",
+        act,
+        write: (node.outputs[0], View::of(shape)),
+    })
+}
+
+/// One copy per input, each into its own part of the output.
+pub(crate) fn concat(graph: &Graph, node: &Node, axis: usize) -> Vec<Kernel> {
+    let output = node.outputs[0];
+    let mut target = View::of(graph.shape(output));
+    let mut kernels = Vec::new();
+    for (part, input) in node.inputs.iter().enumerate() {
+        let shape = graph.shape(*input);
+        kernels.push(map(Map {
+            label: format!("Concat part {part} ({})", node.name),
+            dims: shape,
+            reads: vec![(*input, View::of(shape))],
+            functions: "",
+            expression: "a",
+            act: &[],
+            write: (output, target.clone()),
+        }));
+        target.offset += shape[axis] as i64 * target.strides[axis];
+    }
+    kernels
+}

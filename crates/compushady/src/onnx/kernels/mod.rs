@@ -2,11 +2,11 @@
 //! the kernels are WGSL, so another emitter can replace it.
 
 mod conv;
-mod elementwise;
+pub(crate) mod map;
 mod matrix;
 mod pool;
 
-use crate::onnx::graph::{Activation, Graph, Node, Op, Pool, ValueId};
+use crate::onnx::graph::{Activation, Arithmetic, Graph, Node, Op, Pool, Unary, ValueId};
 use crate::{Error, Result};
 
 pub(crate) enum Operand {
@@ -41,23 +41,77 @@ pub(crate) fn constants(unsigned: &[(&str, usize)], signed: &[(&str, usize)]) ->
     out
 }
 
-/// Statements clamping `variable` (of WGSL type `ty`). The bounds must be finite (`lower` sees
-/// to it). They are written with the digits of a double: the short form of an f32 can lie above
-/// f32::MAX (3.4028235e38), which Tint, in the browser, refuses.
-pub(crate) fn activation(variable: &str, ty: &str, act: &Option<Activation>) -> String {
+/// `value` as a WGSL literal of type `ty`. It must be finite (`lower` and the shape pass see to
+/// it). Written with the digits of a double: the short form of an f32 can lie above f32::MAX
+/// (3.4028235e38), which Tint, in the browser, refuses.
+fn literal(ty: &str, value: f32) -> String {
+    format!("{ty}({:?})", f64::from(value))
+}
+
+/// Statements applying `act` to `variable`, of WGSL type `ty` (one f32 or a vector of them).
+pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
+    let v = variable;
+    let l = |value: f32| literal(ty, value);
     let mut out = String::new();
-    if let Some(Activation { min, max }) = act {
-        if let Some(min) = min {
-            out += &format!(
-                "    {variable} = max({variable}, {ty}({:?}));\n",
-                f64::from(*min)
-            );
-        }
-        if let Some(max) = max {
-            out += &format!(
-                "    {variable} = min({variable}, {ty}({:?}));\n",
-                f64::from(*max)
-            );
+    for step in act {
+        let hard = |alpha: f32, beta: f32| {
+            format!(
+                "clamp({v} * {} + {}, {}, {})",
+                l(alpha),
+                l(beta),
+                l(0.0),
+                l(1.0)
+            )
+        };
+        // exp overflows above 88: past -87 the result is 0 in any case.
+        let logistic = format!("({} + exp(-max({v}, {})))", l(1.0), l(-87.0));
+        let mut set = |expression: String| out += &format!("    {v} = {expression};\n");
+        match *step {
+            Unary::Clamp(Activation { min, max }) => {
+                if let Some(min) = min {
+                    set(format!("max({v}, {})", l(min)));
+                }
+                if let Some(max) = max {
+                    set(format!("min({v}, {})", l(max)));
+                }
+            }
+            Unary::Sigmoid => set(format!("{} / {logistic}", l(1.0))),
+            Unary::TimesSigmoid => set(format!("{v} / {logistic}")),
+            Unary::HardSigmoid { alpha, beta } => set(hard(alpha, beta)),
+            Unary::TimesHardSigmoid { alpha, beta } => set(format!("{v} * {}", hard(alpha, beta))),
+            Unary::LeakyRelu { alpha } => {
+                set(format!("select({v}, {v} * {}, {v} < {})", l(alpha), l(0.0)))
+            }
+            // WARP's tanh passes 1 (1.92 at 20). The other form cancels near 0, where tanh is good.
+            Unary::Tanh => set(format!(
+                "select(sign({v}) * ({} / ({} + exp({} * abs({v}))) - {}), tanh({v}), abs({v}) < {})",
+                l(2.0),
+                l(1.0),
+                l(-2.0),
+                l(1.0),
+                l(0.5)
+            )),
+            Unary::Sqrt => set(format!("sqrt({v})")),
+            Unary::Square => set(format!("{v} * {v}")),
+            Unary::Exp => set(format!("exp({v})")),
+            Unary::Scalar {
+                op,
+                value,
+                reversed,
+            } => {
+                let sign = match op {
+                    Arithmetic::Add => "+",
+                    Arithmetic::Sub => "-",
+                    Arithmetic::Mul => "*",
+                    Arithmetic::Div => "/",
+                    Arithmetic::Pow => unreachable!("the shape pass keeps Pow a Binary"),
+                };
+                set(if reversed {
+                    format!("{} {sign} {v}", l(value))
+                } else {
+                    format!("{v} {sign} {}", l(value))
+                });
+            }
         }
     }
     out
@@ -151,9 +205,14 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         Op::Conv { .. } => vec![conv::conv(graph, node)],
         Op::MaxPool(_) | Op::AveragePool { .. } => vec![pool::pool(graph, node)],
         Op::GlobalAveragePool => vec![pool::global_average(graph, node)],
-        Op::Add { .. } => vec![elementwise::add(graph, node)],
-        Op::Clamp(_) => vec![elementwise::clamp(graph, node)],
-        Op::Concat { .. } => elementwise::concat(graph, node),
+        Op::Binary { .. } => vec![map::binary(graph, node)],
+        Op::Unary(_) => vec![map::unary(graph, node)],
+        Op::Concat { axis } => {
+            let rank = graph.shape(node.outputs[0]).len() as i64;
+            let axis = usize::try_from(if *axis < 0 { axis + rank } else { *axis })
+                .expect("the shape pass checked the axis");
+            map::concat(graph, node, axis)
+        }
         Op::Gemm { .. } => vec![matrix::gemm(graph, node)],
         Op::Softmax { .. } => vec![matrix::softmax(graph, node)],
         Op::Reshape { .. }
@@ -214,14 +273,14 @@ pub(crate) mod tests {
             constants(&[("OC", 8)], &[("PT", 1)]),
             "const OC: u32 = 8u;\nconst PT: i32 = 1;\n"
         );
-        assert_eq!(activation("acc", "f32", &None), "");
+        assert_eq!(activation("acc", "f32", &[]), "");
         let relu6 = activation(
             "acc",
             "vec4<f32>",
-            &Some(Activation {
+            &[Unary::Clamp(Activation {
                 min: Some(0.0),
                 max: Some(6.0),
-            }),
+            })],
         );
         assert_eq!(
             relu6,
@@ -256,10 +315,10 @@ pub(crate) mod tests {
         let negative_zero = activation(
             "acc",
             "f32",
-            &Some(Activation {
+            &[Unary::Clamp(Activation {
                 min: Some(-0.0),
                 max: Some(f32::MAX),
-            }),
+            })],
         );
         assert_eq!(
             negative_zero,
@@ -420,8 +479,10 @@ pub(crate) mod tests {
         assert_eq!(kernels[0].reads.len(), 2);
         assert!(kernels[0].source.contains("max(acc, f32(0.0))"));
         assert!(
-            kernels[2].source.contains("const OFFSET: u32 = 0u;")
-                && kernels[3].source.contains("const OFFSET: u32 = 180000u;")
+            kernels[2].source.contains("y[c0] = acc;")
+                && kernels[3].source.contains("y[c0 + 180000u] = acc;"),
+            "{}",
+            kernels[3].source
         );
         assert_eq!(graph.values[kernels[3].write].name, "y");
     }
@@ -436,9 +497,7 @@ pub(crate) mod tests {
         validate(kernel);
         assert_eq!(kernel.groups, [2, 1, 1]);
         assert!(
-            kernel
-                .source
-                .contains("var acc = a[i];\n    y[OFFSET + i] = acc;"),
+            kernel.source.contains("var acc = a;\n    y[c0] = acc;"),
             "{}",
             kernel.source
         );
@@ -587,5 +646,120 @@ pub(crate) mod tests {
             .output("y", &[1, 1]);
         b.node("Flatten", &["x"], &["y"], &[]);
         assert!(kernels_of(&b).1.is_empty());
+    }
+
+    #[test]
+    fn a_broadcast_operand_is_read_through_its_own_strides() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 2, 3, 4])
+            .input("z", &[2, 1, 1])
+            .output("y", &[1, 2, 3, 4]);
+        b.node("Mul", &["x", "z"], &["y"], &[]);
+        let (_, kernels) = kernels_of(&b);
+        let [kernel] = &kernels[..] else { panic!() };
+        validate(kernel);
+        // Two channels of 12 values: z changes only with the channel.
+        assert!(
+            kernel.source.contains("let c0 = i / 12u;"),
+            "{}",
+            kernel.source
+        );
+        assert!(
+            kernel.source.contains("let a = r0[c0 * 12u + c1];"),
+            "{}",
+            kernel.source
+        );
+        assert!(
+            kernel.source.contains("let b = r1[c0];"),
+            "{}",
+            kernel.source
+        );
+    }
+
+    #[test]
+    fn a_scalar_constant_becomes_a_literal() {
+        for (inputs, text) in [
+            (["x", "two"], "acc = acc / f32(2.0);"),
+            (["two", "x"], "acc = f32(2.0) / acc;"),
+        ] {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 4])
+                .output("y", &[1, 4])
+                .floats("two", &[], &[2.0]);
+            b.node("Div", &inputs, &["y"], &[]);
+            let (_, kernels) = kernels_of(&b);
+            let [kernel] = &kernels[..] else { panic!() };
+            validate(kernel);
+            assert_eq!(kernel.reads.len(), 1);
+            assert!(kernel.source.contains(text), "{}", kernel.source);
+        }
+    }
+
+    #[test]
+    fn every_arithmetic_operator_is_valid() {
+        for op in ["Add", "Sub", "Mul", "Div", "Pow"] {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[2, 3]).input("z", &[3]).output("y", &[2, 3]);
+            b.node(op, &["x", "z"], &["y"], &[]);
+            let (_, kernels) = kernels_of(&b);
+            let [kernel] = &kernels[..] else { panic!() };
+            validate(kernel);
+            assert!(kernel.label.starts_with(op), "{}", kernel.label);
+        }
+    }
+
+    #[test]
+    fn every_unary_step_is_valid_for_one_value_and_for_four() {
+        let steps = [
+            Unary::Clamp(Activation {
+                min: Some(-1.0),
+                max: Some(f32::MAX),
+            }),
+            Unary::Sigmoid,
+            Unary::HardSigmoid {
+                alpha: 0.2,
+                beta: 0.5,
+            },
+            Unary::TimesSigmoid,
+            Unary::TimesHardSigmoid {
+                alpha: 1.0 / 6.0,
+                beta: 0.5,
+            },
+            Unary::LeakyRelu { alpha: 0.01 },
+            Unary::Tanh,
+            Unary::Sqrt,
+            Unary::Square,
+            Unary::Exp,
+            Unary::Scalar {
+                op: Arithmetic::Sub,
+                value: 1.5,
+                reversed: true,
+            },
+        ];
+        for ty in ["f32", "vec4<f32>"] {
+            let source = format!(
+                "@group(0) @binding(0) var<storage, read_write> y: array<{ty}>;\n@compute @workgroup_size(1)\nfn main() {{\n    var acc = y[0];\n{}    y[0] = acc;\n}}\n",
+                activation("acc", ty, &steps)
+            );
+            validate(&Kernel {
+                label: ty.into(),
+                source,
+                reads: vec![],
+                write: 0,
+                groups: [1; 3],
+            });
+        }
+    }
+
+    #[test]
+    fn a_tensor_of_no_elements_gives_no_groups() {
+        // The session refuses the dispatch; emitting it must not divide by the size.
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2, 1])
+            .output("y", &[2, 0])
+            .floats("none", &[0], &[]);
+        b.node("Add", &["x", "none"], &["y"], &[]);
+        let (_, kernels) = kernels_of(&b);
+        assert_eq!(kernels[0].groups[0], 0);
     }
 }

@@ -2,7 +2,7 @@
 //! each output its shape. Integer shape arithmetic is evaluated here and its nodes dropped.
 
 use crate::onnx::Dim;
-use crate::onnx::graph::{Data, Graph, Node, Op, Pool, ValueId};
+use crate::onnx::graph::{Arithmetic, Data, Graph, Node, Op, Pool, Unary, Value, ValueId};
 use crate::{Error, Result};
 
 /// `pad` is the padding of both sides together. The kernel must fit in the padded input.
@@ -130,6 +130,90 @@ fn pooled(node: &Node, pool: &Pool, shape: &[usize]) -> Result<Vec<usize>> {
     ])
 }
 
+/// The shape two tensors broadcast to.
+fn broadcast(node: &Node, a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
+    let rank = a.len().max(b.len());
+    let size = |shape: &[usize], axis: usize| {
+        (axis + shape.len())
+            .checked_sub(rank)
+            .map_or(1, |axis| shape[axis])
+    };
+    (0..rank)
+        .map(|axis| match (size(a, axis), size(b, axis)) {
+            (a, b) if a == b => Ok(a),
+            (1, other) | (other, 1) => Ok(other),
+            _ => Err(invalid(node, format!("{a:?} and {b:?} do not broadcast"))),
+        })
+        .collect()
+}
+
+/// A Binary with a constant of one element, as a step on the other operand.
+fn with_scalar(graph: &Graph, node: &Node, op: Arithmetic, shape: &[usize]) -> Option<Outcome> {
+    let single = |id: ValueId| match &graph.values[id].data {
+        Some(Data::F32(data)) if data.len() == 1 && data[0].is_finite() => Some(data[0]),
+        _ => None,
+    };
+    let (value, other, reversed) = match (single(node.inputs[0]), single(node.inputs[1])) {
+        (None, Some(value)) => (value, node.inputs[0], false),
+        (Some(value), None) => (value, node.inputs[1], true),
+        _ => return None,
+    };
+    // Both constant leaves nothing to step on; a constant of shape [1, 1, 1] can add
+    // dimensions.
+    if graph.values[other].data.is_some() || graph.shape(other) != shape {
+        return None;
+    }
+    let steps = match op {
+        Arithmetic::Pow if reversed => return None,
+        Arithmetic::Pow if value == 1.0 => vec![],
+        Arithmetic::Pow if value == 2.0 => vec![Unary::Square],
+        Arithmetic::Pow if value == 0.5 => vec![Unary::Sqrt],
+        Arithmetic::Pow => return None,
+        _ => vec![Unary::Scalar {
+            op,
+            value,
+            reversed,
+        }],
+    };
+    Some(Outcome::Becomes(
+        Op::Unary(steps),
+        vec![other],
+        shape.to_vec(),
+    ))
+}
+
+/// Since opset 12 the exponent of a Pow may be an integer. The kernels read floats, so a
+/// constant one is given to the node again as floats; the old value is left for its other
+/// readers.
+fn float_exponent(graph: &mut Graph, index: usize) {
+    let node = &graph.nodes[index];
+    let &[base, exponent] = &node.inputs[..] else {
+        return;
+    };
+    if !matches!(
+        node.op,
+        Op::Binary {
+            op: Arithmetic::Pow,
+            ..
+        }
+    ) || graph.values[base].data.is_some()
+    {
+        return;
+    }
+    let old = &graph.values[exponent];
+    let Some(Data::I64(data)) = &old.data else {
+        return;
+    };
+    let value = Value {
+        name: old.name.clone(),
+        declared: None,
+        shape: old.shape.clone(),
+        data: Some(Data::F32(data.iter().map(|v| *v as f32).collect())),
+    };
+    graph.nodes[index].inputs[1] = graph.values.len();
+    graph.values.push(value);
+}
+
 fn set_inputs(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<()> {
     for (name, _) in given {
         if !graph
@@ -201,6 +285,8 @@ fn set_inputs(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<()> {
 enum Outcome {
     Shape(Vec<usize>),
     Constant(Vec<usize>, Data),
+    /// The node is this operator on these inputs instead.
+    Becomes(Op, Vec<ValueId>, Vec<usize>),
 }
 
 /// The most values a folded list may have. Shapes need a few; without a limit, every node that
@@ -225,7 +311,7 @@ fn list(data: Vec<i64>) -> Outcome {
 
 fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
     let needed = match node.op {
-        Op::Add { .. } | Op::Gather { .. } | Op::Reshape { .. } => 2,
+        Op::Binary { .. } | Op::Gather { .. } | Op::Reshape { .. } => 2,
         _ => 1,
     };
     if node.inputs.len() < needed {
@@ -309,19 +395,12 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
             }
             vec![1, *rows]
         }
-        Op::Add { .. } => {
-            let other = shape_of(node.inputs[1])?;
-            if input != other {
-                return Err(unsupported(
-                    node,
-                    format!(
-                        "Add of {input:?} and {other:?} (broadcasting comes with the detection operators)"
-                    ),
-                ));
-            }
-            input.to_vec()
+        Op::Binary { op, .. } => {
+            let shape = broadcast(node, input, shape_of(node.inputs[1])?)?;
+            product(node, &shape)?;
+            return Ok(with_scalar(graph, node, *op, &shape).unwrap_or(Outcome::Shape(shape)));
         }
-        Op::Clamp(_) | Op::Identity | Op::BatchNormalization { .. } => input.to_vec(),
+        Op::Unary(_) | Op::Identity | Op::BatchNormalization { .. } => input.to_vec(),
         Op::Softmax { axis: a } => {
             if input.len() != 2 || input[0] != 1 || axis(node, *a, 2)? != 1 {
                 return Err(unsupported(
@@ -366,12 +445,6 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
                 shape[a] = shape[a]
                     .checked_add(other[a])
                     .ok_or_else(|| invalid(node, "the output is too large"))?;
-            }
-            if shape[..a].iter().any(|d| *d != 1) {
-                return Err(unsupported(
-                    node,
-                    format!("Concat on axis {a} of {shape:?} (an inner axis)"),
-                ));
             }
             shape
         }
@@ -467,18 +540,23 @@ fn node_outcome(graph: &Graph, node: &Node) -> Result<Outcome> {
 }
 
 /// Only graph inputs and the outputs of nodes get their buffers filled.
-fn reads_no_constant(graph: &Graph, node: &Node) -> Result<()> {
-    match node
-        .inputs
-        .iter()
-        .find(|id| graph.values[**id].data.is_some())
-    {
-        Some(id) => Err(unsupported(
+fn reads_floats(graph: &Graph, node: &Node) -> Result<()> {
+    // The session uploads a float constant for the kernels that read their operands as they are.
+    let takes_constants = matches!(node.op, Op::Binary { .. } | Op::Concat { .. });
+    for id in &node.inputs {
+        let value = &graph.values[*id];
+        let what = match value.data {
+            None => continue,
+            Some(Data::F32(_)) if takes_constants => continue,
+            Some(Data::I64(_) | Data::Bool(_)) if takes_constants => "integer constant",
+            Some(_) => "constant",
+        };
+        return Err(unsupported(
             node,
-            format!("the constant {:?} as data", graph.values[*id].name),
-        )),
-        None => Ok(()),
+            format!("the {what} {:?} as data", value.name),
+        ));
     }
+    Ok(())
 }
 
 fn check_outputs(graph: &Graph) -> Result<()> {
@@ -504,6 +582,7 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
     set_inputs(graph, given)?;
     let mut folded = Vec::new();
     for index in 0..graph.nodes.len() {
+        float_exponent(graph, index);
         let outcome = node_outcome(graph, &graph.nodes[index])?;
         // The target shape was read; the node only depends on its data input from here on.
         if matches!(graph.nodes[index].op, Op::Reshape { .. }) {
@@ -512,7 +591,13 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
         let output = graph.nodes[index].outputs[0];
         match outcome {
             Outcome::Shape(shape) => {
-                reads_no_constant(graph, &graph.nodes[index])?;
+                reads_floats(graph, &graph.nodes[index])?;
+                graph.values[output].shape = Some(shape);
+            }
+            Outcome::Becomes(op, inputs, shape) => {
+                graph.nodes[index].op = op;
+                graph.nodes[index].inputs = inputs;
+                reads_floats(graph, &graph.nodes[index])?;
                 graph.values[output].shape = Some(shape);
             }
             Outcome::Constant(shape, data) => {
@@ -532,7 +617,7 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
 mod tests {
     use super::*;
     use crate::Error;
-    use crate::onnx::graph::lower;
+    use crate::onnx::graph::{Arithmetic, Unary, lower};
     use crate::onnx::proto::parse_model;
     use crate::onnx::testing::{Attr, ModelBuilder};
 
@@ -848,27 +933,126 @@ mod tests {
     }
 
     #[test]
-    fn add_needs_equal_shapes() {
-        let mut b = ModelBuilder::new(12);
-        b.input("x", &[1, 2, 3, 3])
-            .input("z", &[1, 2, 1, 1])
-            .output("y", &[1, 2, 3, 3]);
-        b.node("Add", &["x", "z"], &["y"], &[]);
-        assert!(matches!(graph(&b, &[]), Err(Error::Unsupported(_))));
+    fn arithmetic_broadcasts_its_shapes() {
+        let added = |x: &[i64], z: &[i64]| {
+            let mut b = ModelBuilder::new(12);
+            b.input("x", x).input("z", z).output("y", &[-1]);
+            b.node("Add", &["x", "z"], &["y"], &[]);
+            graph(&b, &[]).map(|g| shape_of(&g, "y"))
+        };
+        assert_eq!(
+            added(&[1, 2, 3, 3], &[1, 2, 1, 1]).unwrap(),
+            vec![1, 2, 3, 3]
+        );
+        assert_eq!(added(&[3, 1], &[2, 1, 4]).unwrap(), vec![2, 3, 4]);
+        assert_eq!(added(&[], &[2]).unwrap(), vec![2]);
+        let Err(Error::Value(message)) = added(&[2, 3], &[3, 2]) else {
+            panic!()
+        };
+        assert!(message.contains("Add_y"), "{message}");
+    }
+
+    /// `op` of x, of shape [2, 2], and a constant, in this order or reversed: the one node.
+    fn with_constant(op: &str, dims: &[i64], data: &[f32], reversed: bool) -> Node {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2, 2]).output("y", &[-1]);
+        b.floats("c", dims, data);
+        let inputs = if reversed { ["c", "x"] } else { ["x", "c"] };
+        b.node(op, &inputs, &["y"], &[]);
+        graph(&b, &[]).unwrap().nodes.pop().unwrap()
+    }
+
+    #[test]
+    fn a_constant_of_one_element_is_a_step() {
+        for reversed in [false, true] {
+            let node = with_constant("Sub", &[1, 1], &[3.0], reversed);
+            let step = Unary::Scalar {
+                op: Arithmetic::Sub,
+                value: 3.0,
+                reversed,
+            };
+            assert_eq!(node.inputs.len(), 1);
+            assert!(matches!(node.op, Op::Unary(steps) if steps == [step]));
+        }
+        for (exponent, steps) in [
+            (1.0, &[][..]),
+            (2.0, &[Unary::Square]),
+            (0.5, &[Unary::Sqrt]),
+        ] {
+            let node = with_constant("Pow", &[], &[exponent], false);
+            assert!(matches!(node.op, Op::Unary(found) if found == steps));
+        }
+    }
+
+    #[test]
+    fn other_constants_stay_operands() {
+        for (op, dims, data, reversed) in [
+            // Several values, a shape that widens x, and values WGSL has no literal for.
+            ("Add", &[2i64][..], &[1.0f32, 2.0][..], false),
+            ("Add", &[1, 1, 1], &[1.0], false),
+            ("Mul", &[], &[f32::INFINITY], false),
+            ("Mul", &[], &[f32::NAN], true),
+            ("Pow", &[], &[3.0], false),
+            ("Pow", &[], &[2.0], true),
+        ] {
+            let node = with_constant(op, dims, data, reversed);
+            assert!(
+                matches!(node.op, Op::Binary { .. }) && node.inputs.len() == 2,
+                "{op} {dims:?} {data:?} {reversed}"
+            );
+        }
+        // Two constants leave nothing to apply a step to.
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1]).output("y", &[1]);
+        b.floats("one", &[], &[1.0]).floats("two", &[], &[2.0]);
+        b.node("Add", &["one", "two"], &["y"], &[]);
+        assert!(matches!(
+            graph(&b, &[]).unwrap().nodes[0].op,
+            Op::Binary { .. }
+        ));
+    }
+
+    #[test]
+    fn an_integer_exponent_becomes_floats() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2]).output("y", &[2]).output("z", &[2]);
+        b.ints("e", &[2], &[2, 3]).ints("two", &[], &[2]);
+        b.node("Pow", &["x", "e"], &["y"], &[]);
+        b.node("Pow", &["x", "two"], &["z"], &[]);
+        let g = graph(&b, &[]).unwrap();
+        let exponent = &g.values[g.nodes[0].inputs[1]];
+        assert_eq!(exponent.data, Some(Data::F32(vec![2.0, 3.0])));
+        assert_eq!(exponent.shape, Some(vec![2]));
+        assert!(matches!(&g.nodes[1].op, Op::Unary(steps) if steps[..] == [Unary::Square]));
+        // The integers are left as they were, for what else reads them.
+        let kept = g.values.iter().find(|v| v.name == "e").unwrap();
+        assert_eq!(kept.data, Some(Data::I64(vec![2, 3])));
+    }
+
+    #[test]
+    fn concat_joins_any_axis() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2, 3]).output("y", &[2, 6]);
+        b.node("Concat", &["x", "x"], &["y"], &[Attr::Int("axis", -1)]);
+        assert_eq!(shape_of(&graph(&b, &[]).unwrap(), "y"), vec![2, 6]);
     }
 
     #[test]
     fn a_node_that_stays_cannot_read_a_constant() {
-        for (op, inputs) in [
-            ("Concat", &["x", "c"][..]),
-            ("Add", &["x", "c"]),
-            ("Relu", &["c"]),
-        ] {
+        let read = |op: &str, inputs: &[&str]| {
             let mut b = ModelBuilder::new(12);
             b.input("x", &[1, 1, 1, 1]).output("y", &[1, 1, 1, 1]);
-            b.floats("c", &[1, 1, 1, 1], &[1.0]);
+            b.floats("c", &[1, 1, 1, 1], &[1.0])
+                .ints("i", &[1, 1, 1, 1], &[1])
+                .bools("t", &[1, 1, 1, 1], &[true]);
             b.node(op, inputs, &["y"], &[]);
-            unsupported_error(graph(&b, &[]), &format!("{op}_y"));
+            graph(&b, &[])
+        };
+        unsupported_error(read("Relu", &["c"]), "Relu_y");
+        unsupported_error(read("Relu", &["c"]), "the constant \"c\" as data");
+        for name in ["i", "t"] {
+            unsupported_error(read("Add", &["x", name]), "Add_y");
+            unsupported_error(read("Add", &["x", name]), "the integer constant");
         }
     }
 
@@ -896,6 +1080,7 @@ mod tests {
         for (op, inputs) in [
             ("Add", &["x"][..]),
             ("Add", &[]),
+            ("Pow", &["x"]),
             ("Concat", &[]),
             ("Gather", &["x"]),
             ("Reshape", &["x"]),

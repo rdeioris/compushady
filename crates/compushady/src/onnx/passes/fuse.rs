@@ -1,4 +1,5 @@
-//! BatchNormalization into the convolution before it, activations into Conv and Add.
+//! BatchNormalization into the convolution before it, steps on one value into the Conv, Binary
+//! or Unary that computes it.
 
 use crate::onnx::graph::{Graph, Op, ValueId};
 use crate::{Error, Result};
@@ -71,9 +72,9 @@ pub(crate) fn fuse(graph: &mut Graph) -> Result<()> {
                         weights,
                         bias,
                         out_channels,
-                        act: None,
+                        act,
                         ..
-                    } => {
+                    } if act.is_empty() => {
                         let per_output = weights.len() / *out_channels;
                         for (output, factor) in factors.iter().enumerate() {
                             weights[output * per_output..(output + 1) * per_output]
@@ -86,14 +87,11 @@ pub(crate) fn fuse(graph: &mut Graph) -> Result<()> {
                     _ => None,
                 }
             }
-            (Op::Clamp(activation), Some(source)) => {
-                let activation = *activation;
+            (Op::Unary(steps), Some(source)) => {
+                let steps = steps.clone();
                 match &mut graph.nodes[source].op {
-                    Op::Conv {
-                        act: act @ None, ..
-                    }
-                    | Op::Add { act: act @ None } => {
-                        *act = Some(activation);
+                    Op::Conv { act, .. } | Op::Binary { act, .. } | Op::Unary(act) => {
+                        act.extend(steps);
                         Some(source)
                     }
                     _ => None,
@@ -125,7 +123,7 @@ pub(crate) fn fuse(graph: &mut Graph) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::Error;
-    use crate::onnx::graph::{Activation, Graph, Op, lower};
+    use crate::onnx::graph::{Activation, Arithmetic, Graph, Op, Unary, lower};
     use crate::onnx::passes::prepare;
     use crate::onnx::proto::parse_model;
     use crate::onnx::testing::{Attr, ModelBuilder};
@@ -170,11 +168,11 @@ mod tests {
         assert_eq!(weights, &[1.0, 2.0]);
         assert_eq!(bias, &[1.0, 0.0]);
         assert_eq!(
-            *act,
-            Some(Activation {
+            act[..],
+            [Unary::Clamp(Activation {
                 min: Some(0.0),
                 max: None
-            })
+            })]
         );
         assert_eq!(graph.values[graph.nodes[0].outputs[0]].name, "y");
     }
@@ -190,11 +188,13 @@ mod tests {
         b.node("Clip", &["s"], &["y"], &[Attr::Float("max", 6.0)]);
         let (graph, _) = prepared(&b).unwrap();
         assert_eq!(graph.nodes.len(), 3);
-        assert!(matches!(&graph.nodes[0].op, Op::Conv { act: None, .. }));
-        assert!(matches!(&graph.nodes[1].op, Op::Clamp(_)));
-        assert!(
-            matches!(&graph.nodes[2].op, Op::Add { act: Some(Activation { min: None, max: Some(m) }) } if *m == 6.0)
-        );
+        assert!(matches!(&graph.nodes[0].op, Op::Conv { act, .. } if act.is_empty()));
+        assert!(matches!(&graph.nodes[1].op, Op::Unary(_)));
+        let six = Unary::Clamp(Activation {
+            min: None,
+            max: Some(6.0),
+        });
+        assert!(matches!(&graph.nodes[2].op, Op::Binary { act, .. } if act[..] == [six]));
     }
 
     #[test]
@@ -309,5 +309,50 @@ mod tests {
         let (graph, storage) = prepared(&b).unwrap();
         let id = |name: &str| graph.values.iter().position(|v| v.name == name).unwrap();
         assert_eq!(storage[id("y")], id("x"));
+    }
+
+    #[test]
+    fn a_chain_of_steps_joins_the_conv() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 1, 2, 2]).output("y", &[1, 1, 2, 2]);
+        b.floats("w", &[1, 1, 1, 1], &[1.0])
+            .floats("two", &[], &[2.0]);
+        b.node("Conv", &["x", "w"], &["c"], &[]);
+        b.node("Mul", &["c", "two"], &["m"], &[]);
+        b.node("Sigmoid", &["m"], &["y"], &[]);
+        let (graph, _) = prepared(&b).unwrap();
+        let [node] = &graph.nodes[..] else { panic!() };
+        let Op::Conv { act, .. } = &node.op else {
+            panic!()
+        };
+        let double = Unary::Scalar {
+            op: Arithmetic::Mul,
+            value: 2.0,
+            reversed: false,
+        };
+        assert_eq!(act[..], [double, Unary::Sigmoid]);
+    }
+
+    #[test]
+    fn steps_join_a_binary_and_an_earlier_unary() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4])
+            .output("y", &[1, 4])
+            .output("z", &[1, 4]);
+        b.node("Add", &["x", "x"], &["a"], &[]);
+        b.node("Relu", &["a"], &["r"], &[]);
+        b.node("Sqrt", &["r"], &["y"], &[]);
+        b.node("Exp", &["x"], &["e"], &[]);
+        b.node("Tanh", &["e"], &["z"], &[]);
+        let (graph, _) = prepared(&b).unwrap();
+        let [sum, exp] = &graph.nodes[..] else {
+            panic!()
+        };
+        assert!(
+            matches!(&sum.op, Op::Binary { act, .. } if act.len() == 2 && act[1] == Unary::Sqrt)
+        );
+        assert!(matches!(&exp.op, Op::Unary(act) if act[..] == [Unary::Exp, Unary::Tanh]));
+        assert_eq!(graph.values[sum.outputs[0]].name, "y");
+        assert_eq!(graph.values[exp.outputs[0]].name, "z");
     }
 }

@@ -117,11 +117,19 @@ impl Session {
             let size = buffer_bytes(graph.shape(root), limit, || {
                 format!("ONNX tensor {:?}", graph.values[root].name)
             })?;
-            let buffer = device.create_buffer(BufferDesc {
-                size,
-                stride: 4,
-                ..Default::default()
-            })?;
+            let buffer = match &graph.values[root].data {
+                Some(data) => {
+                    let graph::Data::F32(data) = data else {
+                        unreachable!("the shape pass lets kernels read floats only")
+                    };
+                    constant(device, data, size, 4)?
+                }
+                None => device.create_buffer(BufferDesc {
+                    size,
+                    stride: 4,
+                    ..Default::default()
+                })?,
+            };
             buffers.insert(root, buffer.clone());
             Ok(buffer)
         };

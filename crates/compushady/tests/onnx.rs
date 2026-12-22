@@ -559,3 +559,170 @@ fn a_model_that_only_reshapes_has_no_kernels() {
         clean(&device);
     }
 }
+
+/// `run` for a model with several inputs, given by name.
+fn run_with(
+    b: &ModelBuilder,
+    inputs: &[(&str, &[f32])],
+    output: &str,
+    check: impl Fn(&[f32], &[usize]),
+) {
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        for (name, values) in inputs {
+            upload(&device, session.input(name).unwrap().buffer(), values);
+        }
+        session.run().unwrap().wait().unwrap();
+        let out = session.output(output).unwrap();
+        let count: usize = out.shape().iter().product();
+        check(&floats(&device, out.buffer())[..count], out.shape());
+        clean(&device);
+    }
+}
+
+type Unary = fn(f32) -> f32;
+type Binary = fn(f32, f32) -> f32;
+
+#[test]
+fn arithmetic_broadcasts_both_ways() {
+    let (x, z) = (ramp(6, 0.1), ramp(8, 0.07));
+    let ops: [(&str, Binary); 4] = [
+        ("Add", |a, b| a + b),
+        ("Sub", |a, b| a - b),
+        ("Mul", |a, b| a * b),
+        ("Div", |a, b| a / b),
+    ];
+    for (op, f) in ops {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2, 3, 1])
+            .input("z", &[2, 1, 4])
+            .output("y", &[2, 3, 4]);
+        b.node(op, &["x", "z"], &["y"], &[]);
+        let expected: Vec<f32> = (0..24)
+            .map(|i| f(x[i / 12 * 3 + i / 4 % 3], z[i / 12 * 4 + i % 4]))
+            .collect();
+        run_with(&b, &[("x", &x), ("z", &z)], "y", |actual, shape| {
+            assert_eq!(shape, [2, 3, 4]);
+            close(actual, &expected);
+        });
+    }
+}
+
+#[test]
+fn powers_of_negative_numbers() {
+    let x = [-2.0, -2.0, -2.0, 0.0, 3.0, 0.0];
+    let e = [3.0, 2.0, 0.0, 2.0, -1.0, 0.0];
+    let mut b = ModelBuilder::new(15);
+    b.input("x", &[6]).input("e", &[6]).output("y", &[6]);
+    b.node("Pow", &["x", "e"], &["y"], &[]);
+    run_with(&b, &[("x", &x), ("e", &e)], "y", |actual, _| {
+        close(actual, &[-8.0, 4.0, 1.0, 0.0, 1.0 / 3.0, 1.0])
+    });
+}
+
+#[test]
+fn activations_far_from_zero() {
+    let x = [-1000.0, -20.0, -5.0, -0.4, 0.0, 0.6, 5.0, 90.0, 1000.0];
+    let ops: [(&str, Unary); 5] = [
+        ("Sigmoid", |v| 1.0 / (1.0 + (-v).exp())),
+        ("Tanh", f32::tanh),
+        ("HardSigmoid", |v| (0.2 * v + 0.5).clamp(0.0, 1.0)),
+        ("HardSwish", |v| v * (v / 6.0 + 0.5).clamp(0.0, 1.0)),
+        ("LeakyRelu", |v| if v < 0.0 { 0.01 * v } else { v }),
+    ];
+    for (op, f) in ops {
+        let mut b = ModelBuilder::new(14);
+        b.input("x", &[9]).output("y", &[9]);
+        b.node(op, &["x"], &["y"], &[]);
+        let expected: Vec<f32> = x.iter().map(|v| f(*v)).collect();
+        run(&b, Options::default, &x, "y", |actual, _| {
+            assert!(actual.iter().all(|v| v.is_finite()), "{op}: {actual:?}");
+            close(actual, &expected)
+        });
+    }
+}
+
+#[test]
+fn constants_are_read_as_operands() {
+    let x = ramp(12, 0.1);
+    let c = ramp(3, 0.3);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[2, 2, 3]).output("y", &[2, 3, 3]);
+    b.floats("c", &[3], &c)
+        .floats("row", &[2, 1, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    b.node("Mul", &["x", "c"], &["m"], &[]);
+    // Two readers of one constant, and a Concat on an inner axis.
+    b.node("Sub", &["row", "c"], &["r"], &[]);
+    b.node("Concat", &["m", "r"], &["y"], &[Attr::Int("axis", 1)]);
+    let mut expected = Vec::new();
+    for n in 0..2 {
+        expected.extend((0..6).map(|i| x[n * 6 + i] * c[i % 3]));
+        expected.extend((0..3).map(|i| (n * 3 + i + 1) as f32 - c[i]));
+    }
+    run(&b, Options::default, &x, "y", |actual, shape| {
+        assert_eq!(shape, [2, 3, 3]);
+        close(actual, &expected);
+    });
+}
+
+#[test]
+fn a_scalar_constant_on_either_side() {
+    let x = [-4.0, -1.0, 0.5, 2.0, 9.0];
+    let cases: [(&str, bool, Unary); 4] = [
+        ("Sub", false, |v| v - 2.0),
+        ("Sub", true, |v| 2.0 - v),
+        ("Div", true, |v| 2.0 / v),
+        ("Pow", false, |v| v * v),
+    ];
+    for (op, reversed, f) in cases {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[5])
+            .output("y", &[5])
+            .floats("two", &[], &[2.0]);
+        let inputs = if reversed { ["two", "x"] } else { ["x", "two"] };
+        b.node(op, &inputs, &["y"], &[]);
+        let expected: Vec<f32> = x.iter().map(|v| f(*v)).collect();
+        run(&b, Options::default, &x, "y", |actual, _| {
+            close(actual, &expected)
+        });
+    }
+    // A literal zero as divisor still compiles.
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[5])
+        .output("y", &[5])
+        .floats("zero", &[], &[0.0]);
+    b.node("Div", &["x", "zero"], &["y"], &[]);
+    run(&b, Options::default, &x, "y", |actual, _| {
+        for (a, v) in actual.iter().zip(x) {
+            assert_eq!(*a, v / 0.0);
+        }
+    });
+}
+
+#[test]
+fn steps_after_a_conv_run_in_its_kernel() {
+    let x = ramp(25, 0.1);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 1, 5, 5]).output("y", &[1, 6, 5, 5]);
+    b.floats("w", &[6, 1, 1, 1], &[1.0, -1.0, 0.5, 2.0, -0.5, 4.0])
+        .floats("one", &[], &[1.0]);
+    b.node("Conv", &["x", "w"], &["c"], &[]);
+    b.node("Sub", &["one", "c"], &["s"], &[]);
+    b.node("Tanh", &["s"], &["t"], &[]);
+    b.node("LeakyRelu", &["t"], &["l"], &[Attr::Float("alpha", 0.5)]);
+    b.node("Sigmoid", &["l"], &["y"], &[]);
+    let expected: Vec<f32> = [1.0, -1.0, 0.5, 2.0, -0.5, 4.0]
+        .iter()
+        .flat_map(|w| {
+            x.iter().map(move |v| {
+                let t = (1.0 - w * v).tanh();
+                let l = if t < 0.0 { 0.5 * t } else { t };
+                1.0 / (1.0 + (-l).exp())
+            })
+        })
+        .collect();
+    run(&b, Options::default, &x, "y", |actual, _| {
+        close(actual, &expected)
+    });
+}
