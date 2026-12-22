@@ -1540,3 +1540,18 @@ fn resize_linear() {
         close(actual, &expected);
     });
 }
+
+#[test]
+fn an_average_pool_of_a_large_window_keeps_its_precision() {
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 1, 1024, 1024]).output("y", &[1, 1, 1, 1]);
+    b.node(
+        "AveragePool",
+        &["x"],
+        &["y"],
+        &[Attr::Ints("kernel_shape", &[1024, 1024])],
+    );
+    run(&b, Options::default, &vec![0.1; PLANE], "y", |actual, _| {
+        close(actual, &[0.1])
+    });
+}

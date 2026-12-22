@@ -183,6 +183,31 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
         Op::GlobalAveragePool => Some(("a GlobalAveragePool plane", first[2] * first[3])),
         Op::MatMul => first.last().map(|k| ("the inner size of a MatMul", *k)),
         Op::Gemm { columns, .. } => Some(("the columns of a Gemm", *columns)),
+        // Saturating, here and below: the sizes are the file's.
+        Op::MaxPool(pool) => Some((
+            "a MaxPool kernel",
+            pool.kernel[0].saturating_mul(pool.kernel[1]),
+        )),
+        Op::AveragePool { pool, .. } => Some((
+            "an AveragePool kernel",
+            pool.kernel[0].saturating_mul(pool.kernel[1]),
+        )),
+        // The input channels of one group, at every position of the kernel.
+        Op::Conv {
+            transposed,
+            kernel,
+            group,
+            ..
+        } => Some((
+            if *transposed {
+                "the taps of a ConvTranspose"
+            } else {
+                "the taps of a Conv"
+            },
+            (first[1] / group)
+                .saturating_mul(kernel[0])
+                .saturating_mul(kernel[1]),
+        )),
         _ => None,
     };
     if let Some((what, count)) = walked.filter(|(_, count)| *count > MOST_WALKED) {
@@ -236,9 +261,9 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
         }
         _ => return Ok(()),
     };
+    // The kernel is within what one thread walks.
     for (what, numbers) in [
-        ("kernel", &kernel[..]),
-        ("strides", strides),
+        ("strides", &strides[..]),
         ("dilations", dilations),
         ("pads", pads),
     ] {
@@ -1216,6 +1241,68 @@ pub(crate) mod tests {
                 ),
                 Err(other) => panic!("{other}"),
                 Ok(_) => panic!("{n} {c} {w} was accepted"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_windows_of_pools_and_the_taps_of_convs_are_bounded() {
+        let emitted = |b: &ModelBuilder| {
+            let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+            prepare(&mut graph, &[]).unwrap();
+            emit(&graph, &graph.nodes[0]).map(|kernels| kernels.iter().for_each(validate))
+        };
+        let pool = |op: &str, [kh, kw]: [i64; 2]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 1, kh, kw]).output("y", &[1, 1, 1, 1]);
+            b.node(op, &["x"], &["y"], &[Attr::Ints("kernel_shape", &[kh, kw])]);
+            b
+        };
+        // Two groups: only the input channels of one are walked.
+        let conv = |op: &str, per_group: i64, [kh, kw]: [i64; 2]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 2 * per_group, kh, kw]).output("y", &[-1]);
+            let dims = match op {
+                "Conv" => [2, per_group, kh, kw],
+                _ => [2 * per_group, 1, kh, kw],
+            };
+            let weights = vec![0.0; dims.iter().product::<i64>() as usize];
+            b.floats("w", &dims, &weights);
+            b.node(op, &["x", "w"], &["y"], &[Attr::Int("group", 2)]);
+            b
+        };
+        // 2^20 values, and 2^20 + 1 = 17 * 61681.
+        let at = [1024, 1024];
+        let over = [17, 61681];
+        let cases = [
+            ("MaxPool", pool("MaxPool", at), pool("MaxPool", over)),
+            (
+                "AveragePool",
+                pool("AveragePool", at),
+                pool("AveragePool", over),
+            ),
+            (
+                "Conv",
+                conv("Conv", 16, [256, 256]),
+                conv("Conv", 17, [1, 61681]),
+            ),
+            (
+                "ConvTranspose",
+                conv("ConvTranspose", 16, [256, 256]),
+                conv("ConvTranspose", 17, [1, 61681]),
+            ),
+        ];
+        for (op, under, over) in cases {
+            emitted(&under).unwrap();
+            match emitted(&over) {
+                Err(Error::Unsupported(message)) => assert!(
+                    message.contains(&format!("{op}_y"))
+                        && message.contains("1048577")
+                        && message.contains("1048576"),
+                    "{message}"
+                ),
+                Err(other) => panic!("{op}: {other}"),
+                Ok(()) => panic!("{op} was accepted"),
             }
         }
     }

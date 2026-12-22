@@ -4,13 +4,21 @@ use super::{Kernel, Operand, constants, storage, sum};
 use crate::onnx::graph::{Graph, Node, Op};
 
 pub(crate) fn pool(graph: &Graph, node: &Node) -> Kernel {
-    let (pool, name, start, reduce, finish) = match &node.op {
+    // The loops over the taps of a window that are in the input, each giving a value `v`.
+    let open = "    for (var ky = 0; ky < KH; ky++) {
+        let iy = i32(id.y) * SH - PT + ky;
+        if (iy < 0 || iy >= IH) { continue; }
+        for (var kx = 0; kx < KW; kx++) {
+            let ix = i32(id.x) * SW - PL + kx;
+            if (ix < 0 || ix >= IW) { continue; }
+            let v = x[(c * u32(IH) + u32(iy)) * u32(IW) + u32(ix)];
+";
+    let close = "        }\n    }\n";
+    let (pool, name, body) = match &node.op {
         Op::MaxPool(pool) => (
             pool,
             "MaxPool",
-            "-3.4028234e38",
-            "acc = max(acc, v);",
-            String::new(),
+            format!("    var acc = -3.4028234e38;\n{open}            acc = max(acc, v);\n{close}"),
         ),
         Op::AveragePool {
             pool,
@@ -25,12 +33,12 @@ pub(crate) fn pool(graph: &Graph, node: &Node) -> Kernel {
             } else {
                 "max(count, 1.0)"
             };
+            let open = format!("{open}            count += 1.0;\n");
+            let total = sum(&open, "v", close);
             (
                 pool,
                 "AveragePool",
-                "0.0",
-                "acc += v;",
-                format!("    acc = acc / {divisor};\n"),
+                format!("    var count = 0.0;\n{total}    acc = acc / {divisor};\n"),
             )
         }
         _ => unreachable!(),
@@ -59,20 +67,7 @@ pub(crate) fn pool(graph: &Graph, node: &Node) -> Kernel {
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (id.x >= OW || id.y >= OH) {{ return; }}
     let c = id.z;
-    var acc = {start};
-    var count = 0.0;
-    for (var ky = 0; ky < KH; ky++) {{
-        let iy = i32(id.y) * SH - PT + ky;
-        if (iy < 0 || iy >= IH) {{ continue; }}
-        for (var kx = 0; kx < KW; kx++) {{
-            let ix = i32(id.x) * SW - PL + kx;
-            if (ix < 0 || ix >= IW) {{ continue; }}
-            let v = x[(c * u32(IH) + u32(iy)) * u32(IW) + u32(ix)];
-            {reduce}
-            count += 1.0;
-        }}
-    }}
-{finish}    y[(c * OH + id.y) * OW + id.x] = acc;
+{body}    y[(c * OH + id.y) * OW + id.x] = acc;
 }}
 ",
         decl = storage(&["x: array<f32>"], "y"),
