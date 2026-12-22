@@ -379,8 +379,10 @@ fn invalid(node: &NodeProto, what: impl std::fmt::Display) -> Error {
     ))
 }
 
-/// Refuses inputs and attributes that the operator, in the model's operator set, does not have:
-/// they would be honoured, or dropped, without a word. Only for the operators named here.
+/// Refuses more inputs than the operator, in the model's operator set, takes, and the attributes
+/// it does not have yet or no longer: they would be honoured, or dropped, without a word. An
+/// attribute that is not listed here is not refused, whatever the operator: exporters add
+/// harmless ones.
 fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
     let most = match node.op_type {
         "Slice" if opset < 10 => 1,
@@ -388,11 +390,16 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Split" | "Squeeze" | "Unsqueeze" if opset < 13 => 1,
         "Split" | "Squeeze" | "Unsqueeze" | "Expand" | "Gather" => 2,
         "Conv" | "ConvTranspose" | "Range" => 3,
-        "MatMul" => 2,
+        "Add" | "Sub" | "Mul" | "Div" | "Pow" | "MatMul" | "Reshape" => 2,
         "ReduceMean" if opset >= 18 => 2,
+        "Gemm" => 3,
+        "Clip" if opset >= 11 => 3,
+        "Dropout" if opset >= 12 => 3,
         "Resize" => 4,
-        "Transpose" | "Cast" | "ConstantOfShape" | "Softmax" | "ReduceMean" => 1,
-        _ => usize::MAX,
+        "BatchNormalization" => 5,
+        "Constant" => 0,
+        "Concat" => usize::MAX,
+        _ => 1,
     };
     if node.inputs.len() > most {
         return Err(invalid(
@@ -407,6 +414,7 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
     // Lists that became inputs, and attributes that came later.
     let absent: &[&str] = match node.op_type {
         "Slice" if opset >= 10 => &["starts", "ends", "axes"],
+        "Clip" if opset >= 11 => &["min", "max"],
         "Split" if opset >= 18 => &["split"],
         "Split" if opset >= 13 => &["split", "num_outputs"],
         "Split" => &["num_outputs"],
@@ -716,11 +724,31 @@ impl Values {
     }
 }
 
+/// The attribute that gives a Constant its value: it has exactly one.
+fn value_of<'n, 'a>(node: &'n NodeProto<'a>) -> Result<&'n AttributeProto<'a>> {
+    const VALUES: [&str; 8] = [
+        "value",
+        "sparse_value",
+        "value_float",
+        "value_floats",
+        "value_int",
+        "value_ints",
+        "value_string",
+        "value_strings",
+    ];
+    let given = || (node.attributes.iter()).filter(|a| VALUES.contains(&a.name));
+    match (given().next(), given().count()) {
+        (Some(attribute), 1) => Ok(attribute),
+        (_, count) => Err(invalid(node, format!("{count} values, needs one"))),
+    }
+}
+
 /// A Constant given as numbers, and not as a tensor: since operator set 12.
-fn listed_constant(node: &NodeProto, opset: i64) -> Result<Option<(Vec<usize>, Data)>> {
-    let [attribute] = &node.attributes[..] else {
-        return Ok(None);
-    };
+fn listed_constant(
+    node: &NodeProto,
+    attribute: &AttributeProto,
+    opset: i64,
+) -> Result<Option<(Vec<usize>, Data)>> {
     let (kind, shape, data) = match attribute.name {
         "value_float" => (AttributeType::Float, vec![], Data::F32(vec![attribute.f])),
         "value_floats" => (
@@ -893,19 +921,20 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
     }
     // Before the other nodes, whose attributes some constants are.
     for node in model.graph.nodes.iter().filter(|n| n.op_type == "Constant") {
-        if let Some((shape, data)) = listed_constant(node, opset)? {
+        check_form(node, opset)?;
+        let given = value_of(node)?;
+        if let Some((shape, data)) = listed_constant(node, given, opset)? {
             let id = table.id_of(node.outputs[0]);
             table.values[id].shape = Some(shape);
             table.values[id].data = Some(data);
             continue;
         }
         let value = Attrs(node).find("value", AttributeType::Tensor)?;
-        let value = value.ok_or_else(|| match node.attributes.first() {
-            Some(other) => Error::Unsupported(format!(
+        let value = value.ok_or_else(|| {
+            Error::Unsupported(format!(
                 "ONNX node {:?}: a Constant given by {} (only by a tensor or numbers)",
-                node.name, other.name
-            )),
-            None => invalid(node, "no value"),
+                node.name, given.name
+            ))
         })?;
         let tensor = value.t.as_ref();
         let tensor = tensor.ok_or_else(|| invalid(node, "value holds no tensor"))?;
@@ -1130,12 +1159,18 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 // else is not finite is refused: WGSL has no literal for it.
                 let bound = |index: usize, attribute: &str, unbounded: f32| {
                     let given = match optional(index) {
-                        Some(id) => Some(
-                            *values
-                                .floats(id, node, "a bound")?
-                                .first()
-                                .ok_or_else(|| invalid(node, "an empty bound"))?,
-                        ),
+                        Some(id) => {
+                            if let Some(Data::F32(data)) = &values.values[id].data
+                                && data.len() != 1
+                            {
+                                let count = data.len();
+                                return Err(invalid(
+                                    node,
+                                    format!("{attribute} of {count} values, not one"),
+                                ));
+                            }
+                            Some(values.floats(id, node, "a bound")?[0])
+                        }
                         None => attrs.find(attribute, AttributeType::Float)?.map(|a| a.f),
                     };
                     match given {
@@ -2836,6 +2871,110 @@ mod tests {
     }
 
     #[test]
+    fn a_constant_has_exactly_one_value() {
+        let constant = |attrs: &[Attr]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 4]).output("y", &[1, 4]);
+            b.node("Constant", &[], &["c"], attrs)
+                .node("Pow", &["x", "c"], &["y"], &[]);
+            lowered(&b)
+        };
+        let two = 2f32.to_le_bytes();
+        let tensor = || Attr::Tensor("value", &[], 1, &two);
+        let float = || Attr::Float("value_float", 3.0);
+        for attrs in [
+            [tensor(), float()],
+            [float(), tensor()],
+            [float(), Attr::Int("value_int", 3)],
+            [Attr::Str("value_string", "a"), tensor()],
+            [tensor(), tensor()],
+        ] {
+            value_error(constant(&attrs), &["Constant_c", "2 values"]);
+        }
+        // An attribute that gives no value is left alone, as on the other operators.
+        for value in [tensor(), float()] {
+            assert!(constant(&[Attr::Str("note", "a"), value]).is_ok());
+        }
+        value_error(constant(&[Attr::Str("note", "a")]), &["Constant_c"]);
+    }
+
+    #[test]
+    fn a_clip_has_the_form_of_its_operator_set() {
+        let of = |opset: i64, inputs: &[&str], attrs: &[Attr]| {
+            let mut b = ModelBuilder::new(opset);
+            b.input("x", &[1, 4]).output("y", &[1, 4]);
+            b.floats("one", &[1, 1], &[1.0])
+                .floats("two", &[2], &[1.0, 2.0])
+                .floats("none", &[0], &[]);
+            b.node("Clip", inputs, &["y"], attrs);
+            lowered(&b)
+        };
+        assert!(of(10, &["x"], &[Attr::Float("min", 0.0)]).is_ok());
+        value_error(of(10, &["x", "one"], &[]), &["Clip_y", "inputs"]);
+        assert!(of(11, &["x", "one", "one"], &[]).is_ok());
+        assert!(of(11, &["x", "", "one"], &[]).is_ok());
+        value_error(of(11, &["x", "", "one", ""], &[]), &["Clip_y", "inputs"]);
+        for name in ["min", "max"] {
+            value_error(
+                of(11, &["x"], &[Attr::Float(name, 0.0)]),
+                &["Clip_y", name, "operator set 11"],
+            );
+        }
+        for bound in ["two", "none"] {
+            value_error(of(11, &["x", bound], &[]), &["Clip_y", "min", "one"]);
+            value_error(of(11, &["x", "", bound], &[]), &["Clip_y", "max", "one"]);
+        }
+    }
+
+    #[test]
+    fn every_operator_but_concat_refuses_surplus_inputs() {
+        for op in SUPPORTED {
+            // More than any of them takes.
+            let result = with_inputs(19, op, 6, &[Attr::Int("axis", 0)]);
+            match *op {
+                "Concat" => assert!(result.is_ok()),
+                _ => value_error(result, &[&format!("{op}_y"), "inputs"]),
+            }
+        }
+        for (opset, op, most) in [
+            (13, "Relu", 1),
+            (13, "Sigmoid", 1),
+            (13, "HardSigmoid", 1),
+            (14, "HardSwish", 1),
+            (13, "LeakyRelu", 1),
+            (13, "Tanh", 1),
+            (13, "Sqrt", 1),
+            (13, "Exp", 1),
+            (13, "MaxPool", 1),
+            (13, "AveragePool", 1),
+            (13, "GlobalAveragePool", 1),
+            (13, "Flatten", 1),
+            (13, "Identity", 1),
+            (13, "Shape", 1),
+            (13, "Reshape", 2),
+            (11, "Dropout", 1),
+            (12, "Dropout", 2),
+        ] {
+            let kernel = [Attr::Ints("kernel_shape", &[1, 1])];
+            let attrs: &[Attr] = match op {
+                "MaxPool" | "AveragePool" => &kernel,
+                _ => &[],
+            };
+            assert!(with_inputs(opset, op, most, attrs).is_ok(), "{op} {opset}");
+            // The third of a Dropout is its training_mode.
+            let more = if (op, opset) == ("Dropout", 12) {
+                4
+            } else {
+                most + 1
+            };
+            value_error(
+                with_inputs(opset, op, more, attrs),
+                &[&format!("{op}_y"), "inputs"],
+            );
+        }
+    }
+
+    #[test]
     fn a_node_without_a_name_is_called_by_its_operator_and_output() {
         let of = |op: &str, inputs: &[&str], outputs: &[&str]| {
             let mut b = ModelBuilder::new(13);
@@ -2844,6 +2983,7 @@ mod tests {
             lowered(&b)
         };
         assert_eq!(of("Relu", &["x"], &["y"]).unwrap().nodes[0].name, "Relu:y");
+        value_error(of("Relu", &["x", "x"], &["y"]), &["\"Relu:y\""]);
         value_error(of("Constant", &[], &["y"]), &["\"Constant:y\""]);
         unsupported_error(of("Erf", &["x"], &["y"]), &["nodes Erf:y"]);
         // The first that is not omitted.
