@@ -91,7 +91,7 @@ fn walk(nodes: &mut [Option<Node>], links: &mut Links) -> Result<()> {
         }
         if matches!(node.op, Op::BatchNormalization { .. }) {
             return Err(Error::Unsupported(format!(
-                "ONNX node {:?}: BatchNormalization that does not follow a Conv",
+                "ONNX node {:?}: BatchNormalization that does not follow a Conv or ConvTranspose",
                 node.name
             )));
         }
@@ -140,7 +140,7 @@ fn normalize(source: &mut Node, node: &Node) -> Result<bool> {
         .any(|v| v.len() != *out_channels)
     {
         return Err(Error::Value(format!(
-            "ONNX node {:?}: BatchNormalization of {}, {}, {} and {} values (scale, bias, mean, variance) after a Conv of {out_channels} channels",
+            "ONNX node {:?}: BatchNormalization of {}, {}, {} and {} values (scale, bias, mean, variance) after a Conv or ConvTranspose of {out_channels} channels",
             node.name,
             scale.len(),
             beta.len(),

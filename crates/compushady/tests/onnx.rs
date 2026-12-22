@@ -933,6 +933,7 @@ fn products_with_sigmoids_that_are_and_are_not_silu() {
         ("squared", 1),
         ("constant", 1),
         ("other", 2),
+        ("hard", 1),
     ] {
         b.output(name, &[rows, 4]);
     }
@@ -949,6 +950,14 @@ fn products_with_sigmoids_that_are_and_are_not_silu() {
     // The other operand is not what the sigmoid read, and broadcasts it.
     b.node("Sigmoid", &["x"], &["o"], &[]);
     b.node("Mul", &["z", "o"], &["other"], &[]);
+    // HardSwish written out.
+    b.node(
+        "HardSigmoid",
+        &["x"],
+        &["h"],
+        &[Attr::Float("alpha", 1.0 / 6.0)],
+    );
+    b.node("Mul", &["x", "h"], &["hard"], &[]);
     let of_x = |f: &dyn Fn(usize) -> f32| (0..4).map(f).collect::<Vec<f32>>();
     let cases = [
         ("plain", of_x(&|i| silu(x[i]))),
@@ -960,12 +969,28 @@ fn products_with_sigmoids_that_are_and_are_not_silu() {
             "other",
             (0..8).map(|i| two_rows[i] * sigmoid(x[i % 4])).collect(),
         ),
+        ("hard", of_x(&|i| x[i] * (x[i] / 6.0 + 0.5).clamp(0.0, 1.0))),
     ];
     for (output, expected) in cases {
         run(&b, Options::default, &x, output, |actual, _| {
             close(actual, &expected)
         });
     }
+}
+
+#[test]
+fn a_product_with_the_sigmoid_of_another_input_is_not_silu() {
+    let (x, z) = ([-6.0f32, -0.5, 0.75, 3.0], [2.0f32, -1.0, 0.25, -3.0]);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 4])
+        .input("z", &[1, 4])
+        .output("y", &[1, 4]);
+    b.node("Sigmoid", &["z"], &["s"], &[]);
+    b.node("Mul", &["x", "s"], &["y"], &[]);
+    let expected: Vec<f32> = (0..4).map(|i| x[i] / (1.0 + (-z[i]).exp())).collect();
+    run_with(&b, &[("x", &x), ("z", &z)], "y", |actual, _| {
+        close(actual, &expected)
+    });
 }
 
 #[test]
@@ -1156,53 +1181,64 @@ fn output_that_no_input_reaches_is_the_bias() {
 
 #[test]
 fn batch_normalization_and_silu_after_a_transposed_conv() {
-    // More output channels than inputs, and other numbers for each.
-    let (x, w) = (ramp(3 * 4 * 5, 0.02), ramp(3 * 6 * 2 * 2, 0.01));
-    let c = ramp(6, 0.1);
-    let scale = [0.5, 1.0, 1.5, 2.0, -0.5, -1.0];
-    let beta = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6];
-    let mean = [-0.3, 0.2, -0.1, 0.4, -0.5, 0.6];
-    let variance = [0.25, 0.5, 1.0, 2.0, 4.0, 0.75];
-    let mut b = ModelBuilder::new(13);
-    b.input("x", &[1, 3, 4, 5]).output("y", &[1, 6, 8, 10]);
-    b.floats("w", &[3, 6, 2, 2], &w).floats("c", &[6], &c);
-    for (name, values) in [
-        ("scale", scale),
-        ("beta", beta),
-        ("mean", mean),
-        ("variance", variance),
-    ] {
-        b.floats(name, &[6], &values);
+    // More output channels than inputs, and other numbers for each; then with two groups.
+    for (group, in_channels) in [(1, 3), (2, 4)] {
+        let (x, w) = (
+            ramp(in_channels * 4 * 5, 0.02),
+            ramp(in_channels * 6 / group * 2 * 2, 0.01),
+        );
+        let c = ramp(6, 0.1);
+        let scale = [0.5, 1.0, 1.5, 2.0, -0.5, -1.0];
+        let beta = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6];
+        let mean = [-0.3, 0.2, -0.1, 0.4, -0.5, 0.6];
+        let variance = [0.25, 0.5, 1.0, 2.0, 4.0, 0.75];
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, in_channels as i64, 4, 5])
+            .output("y", &[1, 6, 8, 10]);
+        b.floats("w", &[in_channels as i64, 6 / group as i64, 2, 2], &w)
+            .floats("c", &[6], &c);
+        for (name, values) in [
+            ("scale", scale),
+            ("beta", beta),
+            ("mean", mean),
+            ("variance", variance),
+        ] {
+            b.floats(name, &[6], &values);
+        }
+        b.node(
+            "ConvTranspose",
+            &["x", "w", "c"],
+            &["t"],
+            &[
+                Attr::Int("group", group as i64),
+                Attr::Ints("strides", &[2, 2]),
+            ],
+        );
+        b.node(
+            "BatchNormalization",
+            &["t", "scale", "beta", "mean", "variance"],
+            &["n"],
+            &[],
+        );
+        b.node("Sigmoid", &["n"], &["s"], &[]);
+        b.node("Mul", &["n", "s"], &["y"], &[]);
+        let window = Window {
+            kernel: [2, 2],
+            strides: [2, 2],
+            dilations: [1, 1],
+            pads: [0; 4],
+        };
+        let mut expected =
+            reference_transposed(&x, [in_channels, 4, 5], &w, 6, window, group, [8, 10]);
+        add_bias(&mut expected, &c);
+        for (at, v) in expected.iter_mut().enumerate() {
+            let k = at / 80;
+            *v = silu((*v - mean[k]) * scale[k] / (variance[k] + 1e-5).sqrt() + beta[k]);
+        }
+        run(&b, Options::default, &x, "y", |actual, _| {
+            close(actual, &expected)
+        });
     }
-    b.node(
-        "ConvTranspose",
-        &["x", "w", "c"],
-        &["t"],
-        &[Attr::Ints("strides", &[2, 2])],
-    );
-    b.node(
-        "BatchNormalization",
-        &["t", "scale", "beta", "mean", "variance"],
-        &["n"],
-        &[],
-    );
-    b.node("Sigmoid", &["n"], &["s"], &[]);
-    b.node("Mul", &["n", "s"], &["y"], &[]);
-    let window = Window {
-        kernel: [2, 2],
-        strides: [2, 2],
-        dilations: [1, 1],
-        pads: [0; 4],
-    };
-    let mut expected = reference_transposed(&x, [3, 4, 5], &w, 6, window, 1, [8, 10]);
-    add_bias(&mut expected, &c);
-    for (at, v) in expected.iter_mut().enumerate() {
-        let k = at / 80;
-        *v = silu((*v - mean[k]) * scale[k] / (variance[k] + 1e-5).sqrt() + beta[k]);
-    }
-    run(&b, Options::default, &x, "y", |actual, _| {
-        close(actual, &expected)
-    });
 }
 
 /// The product of an `[m, k]` matrix and a `[k, n]` one.

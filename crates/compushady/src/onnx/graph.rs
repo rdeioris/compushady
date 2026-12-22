@@ -328,7 +328,7 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Slice" => 5,
         "Split" | "Squeeze" | "Unsqueeze" if opset < 13 => 1,
         "Split" | "Squeeze" | "Unsqueeze" | "Expand" | "Gather" => 2,
-        "Range" | "ConvTranspose" => 3,
+        "Conv" | "ConvTranspose" | "Range" => 3,
         "MatMul" => 2,
         "ReduceMean" if opset >= 18 => 2,
         "Transpose" | "Cast" | "ConstantOfShape" | "Softmax" | "ReduceMean" => 1,
@@ -342,6 +342,7 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
     }
     // Lists that became inputs, and attributes that came later.
     let absent: &[&str] = match node.op_type {
+        "Conv" => &["output_padding"],
         "Slice" if opset >= 10 => &["starts", "ends", "axes"],
         "Split" if opset >= 18 => &["split"],
         "Split" if opset >= 13 => &["split", "num_outputs"],
@@ -789,8 +790,9 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 let strides = pair(node, attrs.ints("strides")?, 1)?;
                 let dilations = pair(node, attrs.ints("dilations")?, 1)?;
                 let output_padding = match attrs.ints("output_padding")? {
-                    Some(given) if transposed => output_padding(node, given, strides, dilations)?,
-                    _ => [0; 2],
+                    // `check_form` refuses it on a Conv.
+                    Some(given) => output_padding(node, given, strides, dilations)?,
+                    None => [0; 2],
                 };
                 let op = Op::Conv {
                     transposed,
@@ -1113,7 +1115,6 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 let axis = attrs.int("axis", 0)?;
                 let sizes = attrs.ints("split")?;
                 let parts = outputs.len();
-                // Every output's node keeps the list: a long one would be copied many times.
                 if let Some(sizes) = sizes.filter(|sizes| sizes.len() != parts) {
                     return Err(invalid(
                         node,
@@ -2179,6 +2180,26 @@ mod tests {
             value_error(
                 with_inputs(opset, op, most + 1, attrs),
                 &[&format!("{op}_y"), "inputs"],
+            );
+        }
+    }
+
+    #[test]
+    fn a_conv_takes_three_inputs_and_no_output_padding() {
+        let of = |inputs: &[&str], attrs: &[Attr]| {
+            let mut b = ModelBuilder::new(12);
+            b.input("x", &[1, 1, 4, 4]).output("y", &[1, 1, 2, 2]);
+            b.floats("w", &[1, 1, 3, 3], &[1.0; 9])
+                .floats("c", &[1], &[0.0]);
+            b.node("Conv", inputs, &["y"], attrs);
+            lowered(&b)
+        };
+        assert!(of(&["x", "w", "c"], &[]).is_ok());
+        value_error(of(&["x", "w", "c", "c"], &[]), &["Conv_y", "inputs"]);
+        for padding in [[0i64, 0], [1, 1]] {
+            value_error(
+                of(&["x", "w"], &[Attr::Ints("output_padding", &padding)]),
+                &["Conv_y", "output_padding"],
             );
         }
     }

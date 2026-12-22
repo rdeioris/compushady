@@ -689,30 +689,31 @@ pub(crate) mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn a_transposed_conv_reaches_from_its_output() {
+        // 2^30 + 1 rows from 3 with a pad of 2^30: positions from the output pass i32::MAX,
+        // from the input they would not.
         let half = 1i64 << 30;
-        // One row and column out of a huge padded size: the positions start at the pad.
-        let of = |pad: i64| {
-            let mut b = ModelBuilder::new(12);
-            b.input("x", &[1, 1, 2, 2]).output("y", &[1, 1, 2, 2]);
-            b.floats("w", &[1, 1, 1, 1], &[1.0]);
-            b.node(
-                "ConvTranspose",
-                &["x", "w"],
-                &["y"],
-                &[
-                    Attr::Ints("strides", &[pad, 1]),
-                    Attr::Ints("pads", &[pad / 2, 0, pad / 2, 0]),
-                ],
-            );
-            let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
-            prepare(&mut graph, &[]).unwrap();
-            emit(&graph, &graph.nodes[0]).map(|kernels| kernels.iter().for_each(validate))
-        };
-        of(half).unwrap();
-        let Err(Error::Unsupported(message)) = of(4 * half) else {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 1, 3, 1]).output("y", &[1, 1, 1, 1]);
+        b.floats("w", &[1, 1, 1, 1], &[1.0]);
+        b.node(
+            "ConvTranspose",
+            &["x", "w"],
+            &["y"],
+            &[
+                Attr::Ints("strides", &[half, 1]),
+                Attr::Ints("pads", &[half, 0, 0, 0]),
+            ],
+        );
+        let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+        prepare(&mut graph, &[]).unwrap();
+        assert_eq!(graph.shape(graph.nodes[0].outputs[0])[2], (1 << 30) + 1);
+        let Err(Error::Unsupported(message)) = emit(&graph, &graph.nodes[0]) else {
             panic!("accepted")
         };
-        assert!(message.contains("ConvTranspose_y"), "{message}");
+        assert!(
+            message.contains("ConvTranspose_y") && message.contains("pads"),
+            "{message}"
+        );
     }
 
     #[cfg(target_pointer_width = "64")]
