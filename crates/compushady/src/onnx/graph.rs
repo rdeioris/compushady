@@ -1,0 +1,754 @@
+//! Our own form of a model: values and nodes with typed attributes.
+
+use std::collections::{BTreeMap, HashMap};
+
+use super::Dim;
+use super::proto::{self, AttributeProto, ModelProto, NodeProto};
+use crate::{Error, Result};
+
+pub(crate) type ValueId = usize;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Data {
+    F32(Vec<f32>),
+    I64(Vec<i64>),
+}
+
+pub(crate) struct Value {
+    pub name: String,
+    /// What the file says of a graph input (empty for every other value).
+    pub declared: Vec<Dim>,
+    /// Known for constants at once, for the rest after `passes::shapes`.
+    pub shape: Option<Vec<usize>>,
+    pub data: Option<Data>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Activation {
+    pub min: Option<f32>,
+    pub max: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Pool {
+    pub kernel: [usize; 2],
+    pub strides: [usize; 2],
+    /// top, left, bottom, right
+    pub pads: [usize; 4],
+    pub ceil: bool,
+}
+
+pub(crate) enum Op {
+    Conv {
+        kernel: [usize; 2],
+        strides: [usize; 2],
+        dilations: [usize; 2],
+        pads: [usize; 4],
+        group: usize,
+        out_channels: usize,
+        weights: Vec<f32>,
+        bias: Vec<f32>,
+        act: Option<Activation>,
+    },
+    MaxPool(Pool),
+    AveragePool {
+        pool: Pool,
+        count_include_pad: bool,
+    },
+    GlobalAveragePool,
+    Gemm {
+        rows: usize,
+        columns: usize,
+        weights: Vec<f32>,
+        bias: Vec<f32>,
+    },
+    Add {
+        act: Option<Activation>,
+    },
+    Clamp(Activation),
+    Concat {
+        axis: i64,
+    },
+    Softmax {
+        axis: i64,
+    },
+    BatchNormalization {
+        scale: Vec<f32>,
+        bias: Vec<f32>,
+        mean: Vec<f32>,
+        variance: Vec<f32>,
+        epsilon: f32,
+    },
+    Reshape,
+    Flatten {
+        axis: i64,
+    },
+    Identity,
+    Shape,
+    Gather {
+        axis: i64,
+    },
+    Unsqueeze {
+        axes: Vec<i64>,
+    },
+}
+
+pub(crate) struct Node {
+    pub name: String,
+    pub op: Op,
+    pub inputs: Vec<ValueId>,
+    pub outputs: Vec<ValueId>,
+}
+
+pub(crate) struct Graph {
+    pub values: Vec<Value>,
+    pub nodes: Vec<Node>,
+    pub inputs: Vec<ValueId>,
+    pub outputs: Vec<ValueId>,
+}
+
+impl Graph {
+    pub(crate) fn shape(&self, value: ValueId) -> &[usize] {
+        self.values[value]
+            .shape
+            .as_deref()
+            .expect("shapes are inferred before they are read")
+    }
+}
+
+const SUPPORTED: &[&str] = &[
+    "Conv",
+    "MaxPool",
+    "AveragePool",
+    "GlobalAveragePool",
+    "Gemm",
+    "Add",
+    "Relu",
+    "Clip",
+    "Concat",
+    "Softmax",
+    "BatchNormalization",
+    "Reshape",
+    "Flatten",
+    "Dropout",
+    "Identity",
+    "Shape",
+    "Gather",
+    "Unsqueeze",
+    "Constant",
+];
+
+struct Attrs<'a>(&'a [AttributeProto<'a>]);
+
+impl<'a> Attrs<'a> {
+    fn find(&self, name: &str) -> Option<&'a AttributeProto<'a>> {
+        self.0.iter().find(|a| a.name == name)
+    }
+    fn int(&self, name: &str, default: i64) -> i64 {
+        self.find(name).map_or(default, |a| a.i)
+    }
+    fn float(&self, name: &str, default: f32) -> f32 {
+        self.find(name).map_or(default, |a| a.f)
+    }
+    fn ints(&self, name: &str) -> Option<&'a [i64]> {
+        self.find(name).map(|a| a.ints.as_slice())
+    }
+}
+
+fn invalid(node: &NodeProto, what: impl std::fmt::Display) -> Error {
+    Error::Value(format!(
+        "ONNX node {:?} ({}): {what}",
+        node.name, node.op_type
+    ))
+}
+
+fn pair(node: &NodeProto, values: Option<&[i64]>, default: usize) -> Result<[usize; 2]> {
+    match values {
+        None => Ok([default; 2]),
+        Some([a, b]) if *a >= 0 && *b >= 0 => Ok([*a as usize, *b as usize]),
+        Some(other) => Err(invalid(
+            node,
+            format!("only 2D kernels, strides and dilations are supported, got {other:?}"),
+        )),
+    }
+}
+
+/// `auto_pad` is written by exporters as `NOTSET` (use `pads`); the others compute padding from the shapes.
+fn pads(node: &NodeProto, attrs: &Attrs) -> Result<[usize; 4]> {
+    if let Some(auto) = attrs.find("auto_pad").filter(|a| a.s != b"NOTSET") {
+        return Err(Error::Unsupported(format!(
+            "ONNX node {:?}: auto_pad {:?}",
+            node.name,
+            String::from_utf8_lossy(auto.s)
+        )));
+    }
+    match attrs.ints("pads") {
+        None => Ok([0; 4]),
+        Some([t, l, b, r]) if [t, l, b, r].iter().all(|p| **p >= 0) => {
+            Ok([*t as usize, *l as usize, *b as usize, *r as usize])
+        }
+        Some(other) => Err(invalid(node, format!("pads {other:?}"))),
+    }
+}
+
+fn pool(node: &NodeProto, attrs: &Attrs) -> Result<Pool> {
+    if attrs
+        .ints("dilations")
+        .is_some_and(|d| d.iter().any(|d| *d != 1))
+    {
+        return Err(Error::Unsupported(format!(
+            "ONNX node {:?}: pooling with dilations",
+            node.name
+        )));
+    }
+    let kernel = pair(
+        node,
+        Some(
+            attrs
+                .ints("kernel_shape")
+                .ok_or_else(|| invalid(node, "no kernel_shape"))?,
+        ),
+        1,
+    )?;
+    Ok(Pool {
+        kernel,
+        strides: pair(node, attrs.ints("strides"), 1)?,
+        pads: pads(node, attrs)?,
+        ceil: attrs.int("ceil_mode", 0) != 0,
+    })
+}
+
+/// The values of a graph under construction, by name.
+struct Values {
+    values: Vec<Value>,
+    ids: HashMap<String, ValueId>,
+}
+
+impl Values {
+    fn id_of(&mut self, name: &str) -> ValueId {
+        if let Some(id) = self.ids.get(name) {
+            return *id;
+        }
+        self.values.push(Value {
+            name: name.to_string(),
+            declared: Vec::new(),
+            shape: None,
+            data: None,
+        });
+        self.ids.insert(name.to_string(), self.values.len() - 1);
+        self.values.len() - 1
+    }
+
+    fn constant(&mut self, tensor: &proto::TensorProto, name: &str) -> Result<()> {
+        if tensor.external {
+            return Err(Error::Unsupported(format!(
+                "ONNX tensor {name:?}: weights in external data files"
+            )));
+        }
+        // Reading the data checks the dimensions, so they are known to fit when converted below.
+        let data = if tensor.data_type == proto::FLOAT {
+            Data::F32(tensor.f32s()?)
+        } else {
+            Data::I64(tensor.i64s()?)
+        };
+        let id = self.id_of(name);
+        self.values[id].shape = Some(tensor.dims.iter().map(|d| *d as usize).collect());
+        self.values[id].data = Some(data);
+        Ok(())
+    }
+
+    fn floats(&self, id: ValueId, node: &NodeProto, what: &str) -> Result<Vec<f32>> {
+        match &self.values[id].data {
+            Some(Data::F32(data)) => Ok(data.clone()),
+            _ => Err(Error::Unsupported(format!(
+                "ONNX node {:?} ({}): {what} that is not a constant",
+                node.name, node.op_type
+            ))),
+        }
+    }
+}
+
+/// A file integer that must be a positive count.
+fn positive(node: &NodeProto, value: i64, what: &str) -> Result<usize> {
+    usize::try_from(value)
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| invalid(node, format!("{what} is {value}")))
+}
+
+pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
+    let opset = model.opset;
+    if opset < 7 {
+        return Err(Error::Unsupported(format!(
+            "ONNX operator set {opset}: 7 is the oldest supported"
+        )));
+    }
+    let mut unsupported: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for node in &model.graph.nodes {
+        if !SUPPORTED.contains(&node.op_type)
+            || !(node.domain.is_empty() || node.domain == "ai.onnx")
+        {
+            unsupported.entry(node.op_type).or_default().push(node.name);
+        }
+    }
+    if unsupported.contains_key("NonMaxSuppression") {
+        return Err(Error::Unsupported(
+            "ONNX operator NonMaxSuppression: export the model without it and run that step on the CPU".into(),
+        ));
+    }
+    if !unsupported.is_empty() {
+        let list: Vec<String> = unsupported
+            .iter()
+            .map(|(op, nodes)| format!("{op} (opset {opset}; nodes {})", nodes.join(", ")))
+            .collect();
+        return Err(Error::Unsupported(format!(
+            "ONNX operators not supported: {}",
+            list.join("; ")
+        )));
+    }
+
+    let mut table = Values {
+        values: Vec::new(),
+        ids: HashMap::new(),
+    };
+    for tensor in &model.graph.initializers {
+        table.constant(tensor, tensor.name)?;
+    }
+    for node in model.graph.nodes.iter().filter(|n| n.op_type == "Constant") {
+        let tensor = Attrs(&node.attributes)
+            .find("value")
+            .and_then(|a| a.t.as_ref())
+            .ok_or_else(|| invalid(node, "only tensor constants are supported"))?;
+        let name = node
+            .outputs
+            .first()
+            .ok_or_else(|| invalid(node, "no output"))?;
+        table.constant(tensor, name)?;
+    }
+
+    let mut inputs = Vec::new();
+    for input in &model.graph.inputs {
+        let id = table.id_of(input.name);
+        if table.values[id].data.is_some() {
+            continue;
+        }
+        if input.elem_type != proto::FLOAT {
+            return Err(Error::Unsupported(format!(
+                "ONNX input {:?}: only 32-bit float inputs (element type {})",
+                input.name, input.elem_type
+            )));
+        }
+        table.values[id].declared = super::info(input).shape;
+        inputs.push(id);
+    }
+
+    let mut nodes = Vec::new();
+    for node in model.graph.nodes.iter().filter(|n| n.op_type != "Constant") {
+        let attrs = Attrs(&node.attributes);
+        let all: Vec<ValueId> = node.inputs.iter().map(|name| table.id_of(name)).collect();
+        let outputs: Vec<ValueId> = node
+            .outputs
+            .iter()
+            .filter(|name| !name.is_empty())
+            .map(|name| table.id_of(name))
+            .collect();
+        let Some(first_output) = outputs.first().copied() else {
+            return Err(invalid(node, "no output"));
+        };
+        let values = &table;
+        let first = || {
+            all.first()
+                .copied()
+                .map(|id| vec![id])
+                .ok_or_else(|| invalid(node, "no input"))
+        };
+        let (op, inputs) = match node.op_type {
+            "Conv" => {
+                let weights_id = *all.get(1).ok_or_else(|| invalid(node, "no weights"))?;
+                let weights = values.floats(weights_id, node, "weights")?;
+                let shape = values.values[weights_id].shape.clone().unwrap();
+                let [out_channels, _, kh, kw] = shape[..] else {
+                    return Err(invalid(
+                        node,
+                        format!("only 2D convolutions, weights are {shape:?}"),
+                    ));
+                };
+                let bias = match all.get(2) {
+                    Some(id) => values.floats(*id, node, "a bias")?,
+                    None => vec![0.0; out_channels],
+                };
+                let op = Op::Conv {
+                    kernel: [kh, kw],
+                    strides: pair(node, attrs.ints("strides"), 1)?,
+                    dilations: pair(node, attrs.ints("dilations"), 1)?,
+                    pads: pads(node, &attrs)?,
+                    group: positive(node, attrs.int("group", 1), "group")?,
+                    out_channels,
+                    weights,
+                    bias,
+                    act: None,
+                };
+                (op, first()?)
+            }
+            "MaxPool" => (Op::MaxPool(pool(node, &attrs)?), first()?),
+            "AveragePool" => (
+                Op::AveragePool {
+                    pool: pool(node, &attrs)?,
+                    count_include_pad: attrs.int("count_include_pad", 0) != 0,
+                },
+                first()?,
+            ),
+            "GlobalAveragePool" => (Op::GlobalAveragePool, first()?),
+            "Gemm" => {
+                if attrs.int("transA", 0) != 0 {
+                    return Err(Error::Unsupported(format!(
+                        "ONNX node {:?}: Gemm with transA",
+                        node.name
+                    )));
+                }
+                let weights_id = *all.get(1).ok_or_else(|| invalid(node, "no weights"))?;
+                let given = values.floats(weights_id, node, "weights")?;
+                let shape = values.values[weights_id].shape.clone().unwrap();
+                let [a, b] = shape[..] else {
+                    return Err(invalid(node, format!("weights are {shape:?}")));
+                };
+                let alpha = attrs.float("alpha", 1.0);
+                let transposed = attrs.int("transB", 0) != 0;
+                let (rows, columns) = if transposed { (a, b) } else { (b, a) };
+                let mut weights = vec![0.0; rows * columns];
+                for row in 0..rows {
+                    for column in 0..columns {
+                        let source = if transposed {
+                            row * columns + column
+                        } else {
+                            column * rows + row
+                        };
+                        weights[row * columns + column] = given[source] * alpha;
+                    }
+                }
+                let beta = attrs.float("beta", 1.0);
+                let bias = match all.get(2) {
+                    Some(id) => values
+                        .floats(*id, node, "a bias")?
+                        .iter()
+                        .map(|v| v * beta)
+                        .collect(),
+                    None => vec![0.0; rows],
+                };
+                (
+                    Op::Gemm {
+                        rows,
+                        columns,
+                        weights,
+                        bias,
+                    },
+                    first()?,
+                )
+            }
+            "Add" => (Op::Add { act: None }, all.clone()),
+            "Relu" => (
+                Op::Clamp(Activation {
+                    min: Some(0.0),
+                    max: None,
+                }),
+                first()?,
+            ),
+            "Clip" => {
+                let bound = |index: usize, attribute: &str| -> Result<Option<f32>> {
+                    match all.get(index).filter(|_| !node.inputs[index].is_empty()) {
+                        Some(id) => values
+                            .floats(*id, node, "a bound")?
+                            .first()
+                            .copied()
+                            .map(Some)
+                            .ok_or_else(|| invalid(node, "an empty bound")),
+                        None => Ok(attrs.find(attribute).map(|a| a.f)),
+                    }
+                };
+                (
+                    Op::Clamp(Activation {
+                        min: bound(1, "min")?,
+                        max: bound(2, "max")?,
+                    }),
+                    first()?,
+                )
+            }
+            "Concat" => (
+                Op::Concat {
+                    axis: attrs.int("axis", 1),
+                },
+                all.clone(),
+            ),
+            "Softmax" => (
+                Op::Softmax {
+                    axis: attrs.int("axis", if opset >= 13 { -1 } else { 1 }),
+                },
+                first()?,
+            ),
+            "BatchNormalization" => {
+                let get = |index: usize, what: &str| {
+                    values.floats(
+                        *all.get(index)
+                            .ok_or_else(|| invalid(node, format!("no {what}")))?,
+                        node,
+                        what,
+                    )
+                };
+                let op = Op::BatchNormalization {
+                    scale: get(1, "scale")?,
+                    bias: get(2, "bias")?,
+                    mean: get(3, "mean")?,
+                    variance: get(4, "variance")?,
+                    epsilon: attrs.float("epsilon", 1e-5),
+                };
+                (op, first()?)
+            }
+            "Reshape" => (Op::Reshape, all.clone()),
+            "Flatten" => (
+                Op::Flatten {
+                    axis: attrs.int("axis", 1),
+                },
+                first()?,
+            ),
+            "Dropout" | "Identity" => (Op::Identity, first()?),
+            "Shape" => (Op::Shape, first()?),
+            "Gather" => (
+                Op::Gather {
+                    axis: attrs.int("axis", 0),
+                },
+                all.clone(),
+            ),
+            "Unsqueeze" => match attrs.ints("axes") {
+                Some(axes) => (
+                    Op::Unsqueeze {
+                        axes: axes.to_vec(),
+                    },
+                    first()?,
+                ),
+                None => {
+                    let axes = match all.get(1).and_then(|id| values.values[*id].data.as_ref()) {
+                        Some(Data::I64(axes)) => axes.clone(),
+                        _ => {
+                            return Err(Error::Unsupported(format!(
+                                "ONNX node {:?}: Unsqueeze axes that are not a constant",
+                                node.name
+                            )));
+                        }
+                    };
+                    (Op::Unsqueeze { axes }, first()?)
+                }
+            },
+            other => unreachable!("{other} passed the supported check"),
+        };
+        // Dropout's second output (the mask) is never read by an inference graph.
+        nodes.push(Node {
+            name: node.name.to_string(),
+            op,
+            inputs,
+            outputs: vec![first_output],
+        });
+    }
+
+    let outputs = model
+        .graph
+        .outputs
+        .iter()
+        .map(|o| table.id_of(o.name))
+        .collect();
+    Ok(Graph {
+        values: table.values,
+        nodes,
+        inputs,
+        outputs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+    use crate::onnx::proto::parse_model;
+    use crate::onnx::testing::{Attr, ModelBuilder};
+
+    fn lowered(b: &ModelBuilder) -> crate::Result<Graph> {
+        lower(&parse_model(&b.build())?)
+    }
+
+    #[test]
+    fn conv_takes_its_weights_and_a_zero_bias() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 2, 4, 4]).output("y", &[1, 1, 2, 2]);
+        b.floats("w", &[1, 2, 3, 3], &[0.5; 18]);
+        b.node(
+            "Conv",
+            &["x", "w"],
+            &["y"],
+            &[
+                Attr::Ints("strides", &[2, 2]),
+                Attr::Ints("pads", &[1, 0, 1, 0]),
+            ],
+        );
+        let graph = lowered(&b).unwrap();
+        let node = &graph.nodes[0];
+        assert_eq!(node.inputs.len(), 1);
+        assert_eq!(graph.values[node.inputs[0]].name, "x");
+        let Op::Conv {
+            kernel,
+            strides,
+            dilations,
+            pads,
+            group,
+            out_channels,
+            weights,
+            bias,
+            act,
+        } = &node.op
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (*kernel, *strides, *dilations, *pads, *group, *out_channels),
+            ([3, 3], [2, 2], [1, 1], [1, 0, 1, 0], 1, 1)
+        );
+        assert_eq!(
+            (weights.len(), bias.as_slice(), act.is_none()),
+            (18, &[0.0f32][..], true)
+        );
+    }
+
+    fn conv_with(attr: Attr) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 1, 4, 4]).output("y", &[1, 1, 2, 2]);
+        b.floats("w", &[1, 1, 3, 3], &[0.5; 9]);
+        b.node("Conv", &["x", "w"], &["y"], &[attr]);
+        lowered(&b)
+    }
+
+    #[test]
+    fn auto_pad_notset_means_use_pads_and_the_rest_is_unsupported() {
+        assert!(conv_with(Attr::Str("auto_pad", "NOTSET")).is_ok());
+        let Err(Error::Unsupported(message)) = conv_with(Attr::Str("auto_pad", "SAME_UPPER"))
+        else {
+            panic!()
+        };
+        assert!(
+            message.contains("Conv_y") && message.contains("SAME_UPPER"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_negative_group_is_an_error_naming_the_node() {
+        let Err(Error::Value(message)) = conv_with(Attr::Int("group", -1)) else {
+            panic!()
+        };
+        assert!(message.contains("Conv_y"), "{message}");
+    }
+
+    #[test]
+    fn clip_bounds_come_from_attributes_or_inputs() {
+        let mut old = ModelBuilder::new(7);
+        old.input("x", &[1, 4]).output("y", &[1, 4]);
+        old.node(
+            "Clip",
+            &["x"],
+            &["y"],
+            &[Attr::Float("min", 0.0), Attr::Float("max", 6.0)],
+        );
+        let Op::Clamp(a) = &lowered(&old).unwrap().nodes[0].op else {
+            panic!()
+        };
+        assert_eq!((a.min, a.max), (Some(0.0), Some(6.0)));
+
+        let mut new = ModelBuilder::new(12);
+        new.input("x", &[1, 4]).output("y", &[1, 4]);
+        new.floats("lo", &[], &[0.0]).floats("hi", &[1], &[6.0]);
+        new.node("Clip", &["x", "lo", "hi"], &["y"], &[]);
+        let graph = lowered(&new).unwrap();
+        let Op::Clamp(a) = &graph.nodes[0].op else {
+            panic!()
+        };
+        assert_eq!(
+            (a.min, a.max, graph.nodes[0].inputs.len()),
+            (Some(0.0), Some(6.0), 1)
+        );
+    }
+
+    #[test]
+    fn gemm_weights_are_rows_by_columns() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 3]).output("y", &[1, 2]);
+        b.floats("w", &[3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+            .floats("c", &[2], &[10.0, 20.0]);
+        b.node(
+            "Gemm",
+            &["x", "w", "c"],
+            &["y"],
+            &[Attr::Float("alpha", 2.0)],
+        );
+        let Op::Gemm {
+            rows,
+            columns,
+            weights,
+            bias,
+        } = &lowered(&b).unwrap().nodes[0].op
+        else {
+            panic!()
+        };
+        // transB is 0: w is [columns][rows], transposed here, times alpha.
+        assert_eq!((*rows, *columns), (2, 3));
+        assert_eq!(weights, &[2.0, 6.0, 10.0, 4.0, 8.0, 12.0]);
+        assert_eq!(bias, &[10.0, 20.0]);
+    }
+
+    #[test]
+    fn every_unsupported_operator_is_listed() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        b.node("Erf", &["x"], &["a"], &[])
+            .node("Erf", &["a"], &["b"], &[])
+            .node("Einsum", &["b"], &["y"], &[]);
+        let Err(Error::Unsupported(message)) = lowered(&b) else {
+            panic!()
+        };
+        assert!(
+            message.contains("Erf (opset 12; nodes Erf_a, Erf_b)")
+                && message.contains("Einsum (opset 12; nodes Einsum_y)"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn suppression_says_to_export_without_it() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 4]).output("y", &[1, 4]);
+        b.node("NonMaxSuppression", &["x"], &["y"], &[]);
+        let Err(Error::Unsupported(message)) = lowered(&b) else {
+            panic!()
+        };
+        assert!(message.contains("export the model without"), "{message}");
+    }
+
+    #[test]
+    fn model_summary() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[-1, 4]).output("y", &[-1, 4]);
+        b.floats("w", &[4], &[0.0; 4]);
+        b.node("Relu", &["x"], &["a"], &[])
+            .node("Erf", &["a"], &["y"], &[]);
+        let model = crate::onnx::Model::load(&b.build()).unwrap();
+        assert_eq!(model.inputs().len(), 1);
+        assert_eq!(model.inputs()[0].name, "x");
+        assert_eq!(
+            model.inputs()[0].shape,
+            vec![
+                crate::onnx::Dim::Free("N".into()),
+                crate::onnx::Dim::Fixed(4)
+            ]
+        );
+        assert_eq!(
+            model.operators(),
+            &[("Erf".to_string(), 1), ("Relu".to_string(), 1)]
+        );
+    }
+}
