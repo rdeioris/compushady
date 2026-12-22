@@ -4,6 +4,7 @@ and the outputs onnxruntime computes for it on the CPU.
     python scripts/onnx_models.py third_party/onnx-models
 
 Needs numpy and onnxruntime. The tests read the directory from COMPUSHADY_ONNX_MODELS."""
+import glob
 import hashlib
 import os
 import sys
@@ -26,10 +27,23 @@ MODELS = {
     "yolox_nano": (YOLOX + "yolox_nano.onnx", (1, 3, 416, 416), 255.0),
 }
 SHA256 = {
+    "squeezenet1.1-7": "1eeff551a67ae8d565ca33b572fc4b66e3ef357b0eb2863bb9ff47a918cc4088",
+    "mobilenetv2-12": "c0c3f76d93fa3fd6580652a45618618a220fced18babf65774ed169de0432ad5",
+    "resnet50-v1-12": "3f03fdef724b22947eed826f1eef1dc5c34151bb4c37d634f1db89dfa2dd1526",
     "yolo11n": "634279b40c07c6391472c51ad45b81ebc48706a9a1fe72dd3396322acd0c053b",
     "yolo11n-seg": "0bc32bc92e985b881141ef9bd2216e2a746f70519d0d24da9fc85decc4428cf4",
     "yolox_nano": "c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d",
 }
+
+
+def verify(name, path):
+    with open(path, "rb") as file:
+        digest = hashlib.sha256(file.read()).hexdigest()
+    if digest != SHA256[name]:
+        raise SystemExit(
+            f"{path} is not the {name} the tests expect: SHA-256 {digest}, expected {SHA256[name]}. "
+            "Delete it and run this again."
+        )
 
 
 def download(name, url, model):
@@ -37,11 +51,7 @@ def download(name, url, model):
     part = model + ".part"
     print("downloading", name)
     urllib.request.urlretrieve(url, part)
-    if name in SHA256:
-        with open(part, "rb") as file:
-            digest = hashlib.sha256(file.read()).hexdigest()
-        if digest != SHA256[name]:
-            raise SystemExit(f"{part}: SHA-256 {digest}, expected {SHA256[name]}")
+    verify(name, part)
     os.replace(part, model)
 
 
@@ -49,7 +59,9 @@ def main(directory):
     os.makedirs(directory, exist_ok=True)
     for name, (url, shape, largest) in MODELS.items():
         model = os.path.join(directory, name + ".onnx")
-        if not os.path.exists(model):
+        if os.path.exists(model):
+            verify(name, model)
+        else:
             download(name, url, model)
         random = numpy.random.default_rng(0)
         data = random.standard_normal(shape) if largest is None else random.uniform(0, largest, shape)
@@ -59,6 +71,12 @@ def main(directory):
         data.tofile(os.path.join(directory, name + ".input.f32"))
         for index, output in enumerate(outputs):
             output.astype("<f4").tofile(os.path.join(directory, f"{name}.output{index}.f32"))
+        # Those of a model that had more outputs: the test counts the files.
+        prefix = os.path.join(directory, name + ".output")
+        for path in glob.glob(glob.escape(prefix) + "*.f32"):
+            index = path[len(prefix):-len(".f32")]
+            if index.isdecimal() and int(index) >= len(outputs):
+                os.remove(path)
         with open(os.path.join(directory, name + ".shape"), "w") as file:
             file.write(" ".join(str(d) for d in shape))
         print(name, "outputs", *(output.shape for output in outputs))

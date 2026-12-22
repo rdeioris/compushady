@@ -25,6 +25,20 @@ fn top(values: &[f32]) -> usize {
         .0
 }
 
+/// The shape of a detector's first output, and which of its elements are scores.
+type Scores = (&'static [usize], fn(usize) -> bool);
+
+fn scores_of(name: &str) -> Option<Scores> {
+    // YOLO11: 4 coordinates, 80 scores (and 32 mask coefficients) for each of 8400 boxes, the
+    // boxes last. YOLOX: 4 coordinates, the objectness and 80 scores, together for each box.
+    match name {
+        "yolo11n" => Some((&[1, 84, 8400], |i| (4..84).contains(&(i / 8400)))),
+        "yolo11n-seg" => Some((&[1, 116, 8400], |i| (4..84).contains(&(i / 8400)))),
+        "yolox_nano" => Some((&[1, 3549, 85], |i| i % 85 >= 4)),
+        _ => None,
+    }
+}
+
 fn check(name: &str, classifier: bool) {
     let Ok(directory) = std::env::var("COMPUSHADY_ONNX_MODELS") else {
         println!("skipped: COMPUSHADY_ONNX_MODELS is not set");
@@ -71,9 +85,23 @@ fn check(name: &str, classifier: bool) {
             name != "yolo11n" || unary <= 10,
             "{on}: {unary} Unary kernels, a fusion is missing: {labels:#?}"
         );
+        let references = (0..)
+            .take_while(|index| file(&format!(".output{index}.f32")).exists())
+            .count();
+        assert!(references > 0, "{on}: no reference file");
+        assert_eq!(
+            session.outputs().count(),
+            references,
+            "{on}: outputs of the session, reference files"
+        );
         for (index, (output_name, output)) in session.outputs().enumerate() {
             let expected = floats_of(&file(&format!(".output{index}.f32")));
             let on = format!("{on}, output {output_name}");
+            // f32::max ignores NaN, here and in the values computed.
+            assert!(
+                expected.iter().all(|v| v.is_finite()),
+                "{on}: a reference value that is not finite"
+            );
             // A short output would pass the comparison below, which stops at the shorter side.
             assert_eq!(
                 output.shape().iter().product::<usize>(),
@@ -91,31 +119,33 @@ fn check(name: &str, classifier: bool) {
                 expected.len(),
                 "{on}: the output buffer is too small"
             );
-            // f32::max ignores NaN.
             assert!(
                 actual.iter().all(|v| v.is_finite()),
                 "{on}: a value that is not finite"
             );
-            let worst = |range: std::ops::Range<usize>, scale: fn(f32) -> f32| {
-                actual[range.clone()]
+            let worst = |chosen: fn(usize) -> bool, scale: fn(f32) -> f32| {
+                actual
                     .iter()
-                    .zip(&expected[range])
-                    .map(|(a, e)| (a - e).abs() / scale(*e))
+                    .zip(&expected)
+                    .enumerate()
+                    .filter(|(i, _)| chosen(*i))
+                    .map(|(_, (a, e))| (a - e).abs() / scale(*e))
                     .fold(0.0, f32::max)
             };
-            let absolute = worst(0..expected.len(), |_| 1.0);
+            let absolute = worst(|_| true, |_| 1.0);
             // Box coordinates reach the size of the image, scores stay below 1.
-            let relative = worst(0..expected.len(), |e| e.abs().max(1.0));
+            let relative = worst(|_| true, |e| e.abs().max(1.0));
             println!("{on}: largest difference {absolute:e}, relative {relative:e}");
             // Rounding gives about 1e-5; a wrong kernel is off by far more.
             assert!(
                 relative <= 1e-3,
                 "{on}: largest relative difference {relative}"
             );
-            // YOLO11 gives 4 coordinates and 80 scores for each of 8400 boxes. On noise nearly
-            // all the scores are below 1e-3, where the check above takes any value for right.
-            if name.starts_with("yolo11") && index == 0 {
-                let relative = worst(4 * 8400..84 * 8400, |e| e.abs().max(1e-2));
+            // On noise many scores (nearly all those of YOLO11) are below 1e-3, where the check
+            // above takes any small value for right.
+            if let Some((shape, is_score)) = scores_of(name).filter(|_| index == 0) {
+                assert_eq!(output.shape(), shape, "{on}: where the scores are");
+                let relative = worst(is_score, |e| e.abs().max(1e-2));
                 println!("{on}: scores, largest difference relative to 0.01 {relative:e}");
                 assert!(
                     relative <= 1e-3,
