@@ -2451,6 +2451,47 @@ The feature turns on `naga`, which reads the kernels' WGSL. On D3D12 they then g
 Metal through SPIRV-Cross: with `default-features = false`, enable `dxc` (and `dxc-download`, unless
 you provide the DXC library) or `spirv-cross` beside the backend. Vulkan needs neither.
 
+### Textures in and out
+
+`TextureToTensor` writes a texture into a model's input and `TensorToTexture` writes an output into a
+texture. Each is one compute pass, recorded before or after the model, so a render target or a decoded
+video picture goes through a model without leaving the GPU:
+
+```rust,no_run
+# #[cfg(feature = "onnx")]
+# fn frame(device: &compushady::Device, session: &compushady::onnx::Session, camera: &compushady::Texture, screen: &compushady::Texture) -> compushady::Result<()> {
+use compushady::onnx::{Fit, TensorToTexture, TensorToTextureDesc, TextureToTensor, TextureToTensorDesc};
+
+// Made once.
+let fit = Fit::Letterbox { pad: 114.0 / 255.0, centered: true };
+let before = TextureToTensor::new(camera, session.input("images")?, TextureToTensorDesc { fit, ..Default::default() })?;
+let after = TensorToTexture::new(session.output("masks")?, screen, TensorToTextureDesc::default())?;
+
+// Every frame.
+let mut list = device.create_command_list()?;
+before.record(&mut list)?;
+session.record(&mut list)?;
+after.record(&mut list)?;
+device.submit(list)?.wait()?;
+# Ok(())
+# }
+# fn main() {}
+```
+
+- The input is `[1, 3, H, W]`. The picture is resized with four texels a pixel, as OpenCV's
+  `INTER_LINEAR`: stretched, or letterboxed with the filling around it (Ultralytics' YOLO models) or
+  after it (YOLOX). `to_texture` takes a point of the input, a box's corner say, back to the picture.
+- `mean`, `std` and `order` (RGB or BGR) are the model's. The values of a UNORM texture are 0 to 1: a
+  model that wants 0 to 255 has a `std` of 1/255. An sRGB texture gives the values stored in it, not
+  linear ones.
+- NV12 and P010 textures, what the video decoder gives, are converted to RGB: `yuv_full_range` is
+  `VideoInfo::full_range`, `yuv_matrix` is BT.709 unless set to BT.601 or BT.2020.
+- `set_texture` makes a pass read or write another texture of the same size and format from the next
+  `record` on.
+- `TensorToTexture` takes 1, 3 or 4 channels and a texture of the tensor's size that shaders can write
+  (`FormatCaps::storage`); `scale` and `offset` apply to each channel. An sRGB texture takes a UNORM
+  view of it, made with `mutable_format`.
+
 ### Timings
 
 `examples/onnx_bench.rs` times a model:

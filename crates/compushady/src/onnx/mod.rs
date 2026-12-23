@@ -50,6 +50,31 @@
 //! At most 4194304 values are computed on the CPU for one model. Every value made counts, so
 //! the copy of an initializer through a Reshape or a Transpose counts too.
 //!
+//! # Textures
+//!
+//! [`TextureToTensor`] writes a texture into a model's input: resized (stretched or letterboxed),
+//! normalised, in RGB or BGR order. It reads the formats of colours and the NV12 and P010 pictures
+//! of a video decoder. [`TensorToTexture`] writes an output of 1, 3 or 4 channels into a texture.
+//! Each is one compute pass, so a frame goes through a model in one command list:
+//!
+//! ```no_run
+//! # use compushady::*;
+//! # use compushady::onnx::*;
+//! # fn frame(device: &Device, session: &Session, camera: &Texture, screen: &Texture) -> Result<()> {
+//! let fit = Fit::Letterbox { pad: 114.0 / 255.0, centered: true };
+//! let before = TextureToTensor::new(camera, session.input("images")?, TextureToTensorDesc { fit, ..Default::default() })?;
+//! let after = TensorToTexture::new(session.output("masks")?, screen, TensorToTextureDesc::default())?;
+//! let mut list = device.create_command_list()?;
+//! before.record(&mut list)?;
+//! session.record(&mut list)?;
+//! after.record(&mut list)?;
+//! device.submit(list)?.wait()?;
+//! // A box corner at (x, y) of the input is at this pixel of the camera's picture:
+//! let corner = before.to_texture(320.0, 200.0);
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Limits
 //!
 //! - Conv, ConvTranspose and the pools are 2D and take a batch size of 1 only.

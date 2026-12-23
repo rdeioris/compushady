@@ -1,6 +1,6 @@
 # compushady::onnx — design
 
-Date: 2026-12-22. Status: approved design; steps 1 and 2 of the build order are implemented, the
+Date: 2026-12-22. Status: approved design; steps 1, 2 and 3 of the build order are implemented, the
 other steps are not.
 
 ## Goal
@@ -103,7 +103,9 @@ session.record(&mut command_list)?;             // or record into the caller's l
 Texture helpers, each one compute pass the caller records before or after the model:
 
 - `onnx::TextureToTensor`: a `Texture2D` into an input tensor, with resize (stretch or letterbox),
-  mean and standard deviation per channel, and channel order (RGB or BGR).
+  mean and standard deviation per channel, and channel order (RGB or BGR). NV12 and P010 pictures of
+  the video decoder are converted to RGB; sRGB textures give their stored values. It tells where the
+  picture is in the input, to take a detector's boxes back to it.
 - `onnx::TensorToTexture`: a 1-, 3- or 4-channel tensor into a `Texture2D`, with scale and offset.
 
 Python mirrors it: `Model(path_or_bytes)`, `Session(model, shapes={...}, device=None)`,
