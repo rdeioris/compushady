@@ -6,7 +6,8 @@ mod debug_common;
 
 use compushady::onnx::testing::ModelBuilder;
 use compushady::onnx::{
-    ChannelOrder, Fit, Model, Options, Session, TextureToTensor, TextureToTensorDesc, YuvMatrix,
+    ChannelOrder, Fit, Model, Options, Session, TensorToTexture, TensorToTextureDesc,
+    TextureToTensor, TextureToTensorDesc, YuvMatrix,
 };
 use compushady::*;
 use debug_common::*;
@@ -19,6 +20,26 @@ fn relu(device: &Device, [c, h, w]: [usize; 3]) -> Session {
     b.node("Relu", &["x"], &["y"], &[]);
     let model = Model::load(&b.build()).unwrap();
     Session::new(device, &model, Options::default()).unwrap()
+}
+
+fn fill(device: &Device, target: &Buffer, values: &[f32]) {
+    gpu_buffer(device, &bytes(values), 4)
+        .copy_to(target, &CopyRegion::default())
+        .unwrap();
+}
+
+fn read(device: &Device, texture: &Texture) -> Vec<u8> {
+    let l = texture.plane_layout(0, Plane::All).unwrap();
+    let back = device
+        .create_buffer(BufferDesc {
+            size: l.size,
+            heap_type: HeapType::Readback,
+            ..Default::default()
+        })
+        .unwrap();
+    texture.copy_to(&back, &CopyRegion::default()).unwrap();
+    back.readback2d(l.row_pitch, l.blocks_wide, l.blocks_high, l.block_size)
+        .unwrap()
 }
 
 fn floats(device: &Device, buffer: &Buffer) -> Vec<f32> {
@@ -473,6 +494,179 @@ fn refused_textures_to_tensors() {
                 },
             ),
             "pad",
+        );
+        clean(&device);
+    }
+}
+
+#[test]
+fn tensors_to_textures() {
+    let (w, h) = (11usize, 9usize);
+    for device in devices() {
+        for (format, channels) in [
+            (Format::R8_UNORM, 1),
+            (Format::R32_FLOAT, 1),
+            (Format::R8G8B8A8_UNORM, 1),
+            (Format::R8G8B8A8_UNORM, 3),
+            (Format::R8G8B8A8_UNORM, 4),
+            (Format::B8G8R8A8_UNORM, 3),
+            (Format::R32G32B32A32_FLOAT, 4),
+        ] {
+            if !device.format_caps(format).storage {
+                println!("skipped: {:?} cannot write {format:?}", device.backend());
+                continue;
+            }
+            for order in [ChannelOrder::Rgb, ChannelOrder::Bgr] {
+                let session = relu(&device, [channels, h, w]);
+                let tensor = session.input("x").unwrap();
+                let values: Vec<f32> = (0..channels * h * w)
+                    .map(|i| (i * 37 % 101) as f32 - 20.0)
+                    .collect();
+                fill(&device, tensor.buffer(), &values);
+                let desc = TensorToTextureDesc {
+                    order,
+                    scale: [0.02, 0.01, 0.015, 0.005],
+                    offset: [0.0, 0.1, 0.2, 0.3],
+                };
+                let t = device
+                    .create_texture(TextureDesc::d2(w as u32, h as u32, format))
+                    .unwrap();
+                let pass = TensorToTexture::new(tensor, &t, desc).unwrap();
+                submit(&device, |list| pass.record(list));
+                let value =
+                    |c: usize, i: usize| values[c * w * h + i] * desc.scale[c] + desc.offset[c];
+                let mut expected = Vec::new();
+                for i in 0..w * h {
+                    let mut p = match channels {
+                        1 => [value(0, i), value(0, i), value(0, i), 1.0],
+                        3 => [value(0, i), value(1, i), value(2, i), 1.0],
+                        _ => [value(0, i), value(1, i), value(2, i), value(3, i)],
+                    };
+                    if channels > 1 && order == ChannelOrder::Bgr {
+                        p.swap(0, 2);
+                    }
+                    if format == Format::B8G8R8A8_UNORM {
+                        p.swap(0, 2);
+                    }
+                    let one = matches!(format, Format::R8_UNORM | Format::R32_FLOAT);
+                    expected.extend(p[..if one { 1 } else { 4 }].iter().map(|v| f64::from(*v)));
+                }
+                let data = read(&device, &t);
+                let what = format!("{:?} {format:?} of {channels} {order:?}", device.backend());
+                if matches!(format, Format::R32_FLOAT | Format::R32G32B32A32_FLOAT) {
+                    let out: Vec<f32> = data
+                        .chunks(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    close(&out, &expected, 1e-5, &what);
+                } else {
+                    let out: Vec<f32> = data.iter().map(|v| f32::from(*v)).collect();
+                    let expected: Vec<f64> =
+                        expected.iter().map(|v| v.clamp(0.0, 1.0) * 255.0).collect();
+                    close(&out, &expected, 0.61, &what);
+                }
+            }
+        }
+        clean(&device);
+    }
+}
+
+/// A texture through a model into a texture in one command list, the target an sRGB texture
+/// written through its UNORM view.
+#[test]
+fn texture_to_model_to_texture() {
+    let data: Vec<u8> = noise(16, 16)
+        .chunks(4)
+        .flat_map(|p| [p[0], p[1], p[2], 255])
+        .collect();
+    for device in devices() {
+        let source = texture(&device, 16, 16, Format::R8G8B8A8_UNORM_SRGB, &data);
+        let session = relu(&device, [3, 16, 16]);
+        let before = TextureToTensor::new(
+            &source,
+            session.input("x").unwrap(),
+            TextureToTensorDesc::default(),
+        )
+        .unwrap();
+        let target = device
+            .create_texture(
+                TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM_SRGB).with_mutable_format(true),
+            )
+            .unwrap();
+        let view = target
+            .view(&ViewDesc::new().with_format(Format::R8G8B8A8_UNORM))
+            .unwrap();
+        let after = TensorToTexture::new(
+            session.output("y").unwrap(),
+            &view,
+            TensorToTextureDesc::default(),
+        )
+        .unwrap();
+        submit(&device, |list| {
+            before.record(list)?;
+            session.record(list)?;
+            after.record(list)
+        });
+        let out: Vec<f32> = read(&device, &target)
+            .iter()
+            .map(|v| f32::from(*v))
+            .collect();
+        let expected: Vec<f64> = data.iter().map(|v| f64::from(*v)).collect();
+        close(&out, &expected, 1.0, &format!("{:?}", device.backend()));
+        clean(&device);
+    }
+}
+
+#[test]
+fn refused_tensors_to_textures() {
+    for device in devices() {
+        let make = |desc: TextureDesc| device.create_texture(desc).unwrap();
+        let rgba = make(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM));
+        let (three, two) = (relu(&device, [3, 8, 8]), relu(&device, [2, 8, 8]));
+        let to =
+            |s: &Session, t: &Texture, desc| TensorToTexture::new(s.input("x").unwrap(), t, desc);
+        let d = TensorToTextureDesc::default();
+        unsupported(to(&two, &rgba, d), "1, 3 or 4");
+        value(
+            to(
+                &three,
+                &make(TextureDesc::d2(8, 4, Format::R8G8B8A8_UNORM)),
+                d,
+            ),
+            "8x4",
+        );
+        unsupported(
+            to(
+                &three,
+                &make(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM_SRGB)),
+                d,
+            ),
+            "SRGB",
+        );
+        if device.format_caps(Format::R32_FLOAT).storage {
+            value(
+                to(&three, &make(TextureDesc::d2(8, 8, Format::R32_FLOAT)), d),
+                "R32_FLOAT",
+            );
+        }
+        value(
+            to(
+                &three,
+                &rgba,
+                TensorToTextureDesc {
+                    scale: [f32::NAN; 4],
+                    ..d
+                },
+            ),
+            "scale",
+        );
+        value(
+            to(
+                &three,
+                &make(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM).with_no_storage(true)),
+                d,
+            ),
+            "storage",
         );
         clean(&device);
     }

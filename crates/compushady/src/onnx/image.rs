@@ -484,6 +484,165 @@ impl TextureToTensor {
     }
 }
 
+/// Options of a [`TensorToTexture`]. The default copies the values and takes the channels as
+/// red, green, blue.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TensorToTextureDesc {
+    pub order: ChannelOrder,
+    /// What the texture gets is `value * scale + offset`, in the order of the tensor's channels;
+    /// the last ones are not read for a tensor of fewer than 4. A UNORM format then clamps to 0
+    /// to 1.
+    pub scale: [f32; 4],
+    pub offset: [f32; 4],
+}
+
+impl Default for TensorToTextureDesc {
+    fn default() -> Self {
+        Self {
+            order: ChannelOrder::Rgb,
+            scale: [1.0; 4],
+            offset: [0.0; 4],
+        }
+    }
+}
+
+/// WGSL's name of a format a tensor is written to, and how many channels it has.
+fn storage_format(format: Format) -> Option<(&'static str, u32)> {
+    Some(match format {
+        Format::R8_UNORM => ("r8unorm", 1),
+        Format::R16_FLOAT => ("r16float", 1),
+        Format::R32_FLOAT => ("r32float", 1),
+        Format::R8G8B8A8_UNORM => ("rgba8unorm", 4),
+        Format::B8G8R8A8_UNORM => ("bgra8unorm", 4),
+        Format::R10G10B10A2_UNORM => ("rgb10a2unorm", 4),
+        Format::R16G16B16A16_FLOAT => ("rgba16float", 4),
+        Format::R32G32B32A32_FLOAT => ("rgba32float", 4),
+        _ => return None,
+    })
+}
+
+/// The shader of a [`TensorToTexture`]: one thread per pixel.
+fn to_texture(format: &str, channels: u32, [w, h]: [u32; 2], desc: &TensorToTextureDesc) -> String {
+    let value = |channel: usize| {
+        format!(
+            "x[{channel}u * W * H + at] * {} + {}",
+            literal("f32", desc.scale[channel]),
+            literal("f32", desc.offset[channel])
+        )
+    };
+    let (red, blue) = match desc.order {
+        ChannelOrder::Rgb => (0, 2),
+        ChannelOrder::Bgr => (2, 0),
+    };
+    let colour = match channels {
+        1 => format!("vec4<f32>(vec3<f32>({}), 1.0)", value(0)),
+        3 => format!(
+            "vec4<f32>({}, {}, {}, 1.0)",
+            value(red),
+            value(1),
+            value(blue)
+        ),
+        _ => format!(
+            "vec4<f32>({}, {}, {}, {})",
+            value(red),
+            value(1),
+            value(blue),
+            value(3)
+        ),
+    };
+    format!(
+        "{header}@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var picture: texture_storage_2d<{format}, write>;
+@compute @workgroup_size({GROUP}, {GROUP})
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+    if (id.x >= W || id.y >= H) {{ return; }}
+    let at = id.y * W + id.x;
+    textureStore(picture, id.xy, {colour});
+}}
+",
+        header = constants(&[("W", w as usize), ("H", h as usize)], &[]),
+    )
+}
+
+/// Writes a model's output into a texture of the same size.
+///
+/// The output is `[1, C, H, W]` or `[C, H, W]` with 1, 3 or 4 channels: grey, colours, colours
+/// and alpha. Without an alpha channel the texture's is 1. The texture is a 2D one of one slice
+/// and one sample that shaders can write ([`FormatCaps::storage`](crate::FormatCaps::storage)):
+/// `R8_UNORM`, `R16_FLOAT` and `R32_FLOAT` take one channel; `R8G8B8A8_UNORM`, `B8G8R8A8_UNORM`,
+/// `R10G10B10A2_UNORM`, `R16G16B16A16_FLOAT` and `R32G32B32A32_FLOAT` take any. For an sRGB
+/// texture give a UNORM view of it (made with
+/// [`TextureDesc::mutable_format`](crate::TextureDesc::mutable_format)).
+pub struct TensorToTexture {
+    compute: Compute,
+    groups: [u32; 2],
+    texture: TextureDesc,
+    device: Device,
+}
+
+impl TensorToTexture {
+    /// The pass from `tensor`, an output of a session, to `texture`, on the same device.
+    pub fn new(tensor: &Tensor, texture: &Texture, desc: TensorToTextureDesc) -> Result<Self> {
+        let picture = picture(texture, tensor.buffer().device())?;
+        let format = picture.format;
+        let Some((wgsl, takes)) = storage_format(format) else {
+            return Err(unsupported(format!(
+                "a tensor into a {} texture",
+                name(format)
+            )));
+        };
+        if !tensor.buffer().device().format_caps(format).storage {
+            return Err(unsupported(format!(
+                "writing {} textures on this device",
+                name(format)
+            )));
+        }
+        let [channels, height, width] = image_shape(tensor)?;
+        if ![1, 3, 4].contains(&channels) {
+            return Err(unsupported(format!(
+                "a tensor of {:?} into a texture: 1, 3 or 4 channels only",
+                tensor.shape()
+            )));
+        }
+        if channels > takes {
+            return Err(Error::Value(format!(
+                "a tensor of {channels} channels into a {} texture",
+                name(format)
+            )));
+        }
+        if (picture.width, picture.height) != (width, height) {
+            return Err(Error::Value(format!(
+                "a tensor of {width}x{height} into a texture of {}x{}",
+                picture.width, picture.height
+            )));
+        }
+        finite("scale", &desc.scale)?;
+        finite("offset", &desc.offset)?;
+        let groups = groups(tensor, width, height)?;
+        let source = to_texture(wgsl, channels, [width, height], &desc);
+        let compute = compute(source, tensor, &[tensor.buffer()], &[texture])?;
+        Ok(Self {
+            compute,
+            groups,
+            texture: picture,
+            device: tensor.buffer().device().clone(),
+        })
+    }
+
+    /// Writes another texture of the same size and format from the next [`record`](Self::record)
+    /// on.
+    pub fn set_texture(&self, texture: &Texture) -> Result<()> {
+        same_kind(&picture(texture, &self.device)?, &self.texture)?;
+        self.compute.bind_uav(0, texture)
+    }
+
+    /// Appends the pass to `list`, after [`Session::record`](super::Session::record).
+    pub fn record(&self, list: &mut CommandList) -> Result<()> {
+        let [x, y] = self.groups;
+        list.dispatch(&self.compute, x, y, 1, &[])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,5 +713,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shaders_of_tensors_into_textures() {
+        for format in [
+            Format::R8_UNORM,
+            Format::R16_FLOAT,
+            Format::R32_FLOAT,
+            Format::R8G8B8A8_UNORM,
+            Format::B8G8R8A8_UNORM,
+            Format::R10G10B10A2_UNORM,
+            Format::R16G16B16A16_FLOAT,
+            Format::R32G32B32A32_FLOAT,
+        ] {
+            let (name, _) = storage_format(format).unwrap();
+            for channels in [1, 3, 4] {
+                valid(to_texture(
+                    name,
+                    channels,
+                    [640, 480],
+                    &TensorToTextureDesc {
+                        offset: [-0.5; 4],
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        assert_eq!(storage_format(Format::R8G8B8A8_UNORM_SRGB), None);
     }
 }

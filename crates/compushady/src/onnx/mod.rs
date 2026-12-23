@@ -92,7 +92,10 @@ mod session;
 pub mod testing;
 mod view;
 
-pub use image::{ChannelOrder, Fit, Placement, TextureToTensor, TextureToTensorDesc, YuvMatrix};
+pub use image::{
+    ChannelOrder, Fit, Placement, TensorToTexture, TensorToTextureDesc, TextureToTensor,
+    TextureToTensorDesc, YuvMatrix,
+};
 pub use session::{Options, Session, Tensor};
 
 use crate::Result;
