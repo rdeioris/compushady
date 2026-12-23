@@ -995,7 +995,9 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             let mut shape = input[..a].to_vec();
             shape.extend_from_slice(shape_of(node.inputs[1])?);
             shape.extend_from_slice(&input[a + 1..]);
-            bounded(node, product(node, &shape)?, left)?;
+            // The indices are all resolved, also when they pick nothing.
+            let resolved = product(node, shape_of(node.inputs[1])?)?;
+            bounded(node, product(node, &shape)?.max(resolved), left)?;
             let at = indices
                 .iter()
                 .map(|index| {
@@ -1220,6 +1222,9 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
     for mut node in std::mem::take(&mut graph.nodes) {
         folded += float_exponent(graph, &mut node, &mut exponents, MOST_FOLDED - folded)?;
         let output = node.outputs[0];
+        // Asked before the outcome, which replaces the operator.
+        let resizes = matches!(node.op, Op::Resize { .. });
+        let gathers = matches!(node.op, Op::Gather { .. });
         let (shape, constant) = match node_outcome(graph, &node, MOST_FOLDED - folded)? {
             Outcome::Constant(shape, data) => (shape, Some(data)),
             Outcome::Becomes(op, inputs, shape) => {
@@ -1230,15 +1235,19 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
         };
         few_dimensions(shape.len(), || format!("ONNX node {:?}", node.name))?;
         let count = product(&node, &shape)?;
-        if let Op::Sample { rows, columns, .. } = &node.op {
-            folded += rows.low.len() + columns.low.len();
+        // The tables of H and W, made also for a Resize that turns out to change nothing.
+        if resizes {
+            folded += shape[2] + shape[3];
         }
         let constant = match constant {
             Some(data) => Some(data),
             None => fold_node(graph, &node, &shape, MOST_FOLDED - folded)?,
         };
         if let Some(data) = constant {
-            folded += count;
+            folded += match gathers {
+                true => count.max(graph.shape(node.inputs[1]).iter().product()),
+                false => count,
+            };
             graph.values[output].shape = Some(shape);
             graph.values[output].data = Some(data);
             computed.insert(output);
@@ -2823,5 +2832,69 @@ mod tests {
         b.floats("c", &[1; 33], &[1.0]);
         b.node("Add", &["x", "c"], &["y"], &[]);
         refused(graph(&b, &[]), "\"c\": 33 dimensions");
+    }
+
+    #[test]
+    fn parts_with_no_elements_cost_a_concat_nothing() {
+        const RUNS: usize = 1 << 20;
+        let values: Vec<f32> = (0..RUNS).map(|i| i as f32).collect();
+        let concat = |parts: &[&str]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1]).output("z", &[1]);
+            b.floats("c", &[RUNS as i64, 1], &values);
+            b.floats("e", &[RUNS as i64, 0], &[]);
+            b.node("Concat", parts, &["y"], &[Attr::Int("axis", 1)]);
+            b.node("Relu", &["x"], &["z"], &[]);
+            graph(&b, &[])
+        };
+        // By the runs times the parts this would be 10^11 steps, and the test would not end.
+        let mut parts = vec!["e"; 100_000];
+        parts[50_000] = "c";
+        let g = concat(&parts).unwrap();
+        assert_eq!(shape_of(&g, "y"), [RUNS, 1]);
+        assert!(matches!(constant(&g, "y"), Data::F32(data) if *data == values));
+        let g = concat(&["e", "e"]).unwrap();
+        assert_eq!(shape_of(&g, "y"), [RUNS, 0]);
+        assert!(matches!(constant(&g, "y"), Data::F32(data) if data.is_empty()));
+    }
+
+    #[test]
+    fn the_tables_of_every_resize_are_counted() {
+        // Each makes tables of 2^20 + 1 positions, and changes nothing.
+        let chain = |length: usize| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x0", &[1, 1, 1 << 20, 1]).output_of("y", 1, None);
+            b.floats("s", &[4], &[1.0; 4]);
+            for i in 0..length {
+                let next = if i + 1 == length {
+                    "y".to_string()
+                } else {
+                    format!("x{}", i + 1)
+                };
+                b.node("Resize", &[&format!("x{i}"), "", "s"], &[&next], &[]);
+            }
+            graph(&b, &[])
+        };
+        assert!(chain(3).is_ok());
+        unsupported_error(chain(4), "values computed on the CPU");
+    }
+
+    #[test]
+    fn the_indices_of_a_gather_of_nothing_are_counted() {
+        const INDICES: usize = 1 << 20;
+        let gathers = |count: usize| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1]).output("y", &[1]);
+            b.floats("d", &[5, 0], &[]);
+            b.ints("i", &[INDICES as i64], &vec![0; INDICES]);
+            for node in 0..count {
+                let out = format!("g{node}");
+                b.node("Gather", &["d", "i"], &[&out], &[Attr::Int("axis", 0)]);
+            }
+            b.node("Relu", &["x"], &["y"], &[]);
+            graph(&b, &[])
+        };
+        assert_eq!(shape_of(&gathers(4).unwrap(), "g3"), [INDICES, 0]);
+        unsupported_error(gathers(5), "values computed on the CPU");
     }
 }

@@ -48,7 +48,8 @@
 //! computed tensor.
 //!
 //! At most 4194304 values are computed on the CPU for one model. Every value made counts, so
-//! the copy of an initializer through a Reshape or a Transpose counts too.
+//! the copy of an initializer through a Reshape or a Transpose counts too, and so do the tables of
+//! the H and W positions of every Resize and the indices of a Gather, also when it picks nothing.
 //!
 //! # Textures
 //!
@@ -103,19 +104,20 @@
 //!
 //! - A tensor has at most 32 dimensions, and a model at most 16384 dispatches.
 //!
-//! # Files from elsewhere
-//!
-//! A broken or hostile file is an error, and reading it takes memory in proportion to its size (up
-//! to a few hundred times it). What nothing bounds is what a valid model asks of the GPU: a small
-//! file can want buffers up to the device's limits and dispatches of any length. Run models you do
-//! not trust in a process, and on a device, that you can afford to lose.
-//!
 //! The device's own limits, on the size of a buffer and of a dispatch, are checked when the
 //! session is built.
 //!
 //! The `onnx` feature turns on `naga`, which reads the kernels' WGSL. On D3D12 they then go
 //! through DXC and on Metal through SPIRV-Cross: with `default-features = false`, enable `dxc`
 //! or `spirv-cross` beside the backend. Vulkan needs neither.
+//!
+//! # Files from elsewhere
+//!
+//! A broken file is an error, and reading any file takes memory in proportion to its size (up to a
+//! few hundred times it) and a bounded amount of work on the CPU. What nothing bounds is what a
+//! valid model asks of the GPU: a small file can want buffers up to the device's limits and
+//! dispatches of any length. Run models you do not trust in a process, and on a device, that you
+//! can afford to lose.
 
 mod graph;
 mod image;

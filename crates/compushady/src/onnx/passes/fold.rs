@@ -239,7 +239,10 @@ fn joined(
             let mut parts = Vec::new();
             for (_, data) in inputs {
                 let Data::$kind(data) = data else { return None };
-                parts.push((data.len() / runs, data));
+                // One with no elements would cost a step for every run and give nothing.
+                if !data.is_empty() {
+                    parts.push((data.len() / runs, data));
+                }
             }
             let mut out = Vec::with_capacity(total);
             for run in 0..runs {

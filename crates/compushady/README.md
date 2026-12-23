@@ -2434,7 +2434,7 @@ Constant nodes. The main limits:
 - Conv, ConvTranspose and the pools are 2D, with a batch size of 1 and explicit pads;
 - what depends on constants and shapes alone is computed on the CPU when the session is built,
   at most 4194304 values for one model (copies of initializers through a Reshape or a Transpose
-  count);
+  count, and so do the position tables of a Resize and the indices of a Gather);
 - one thread of the GPU walks at most 1048576 values (a Softmax line, the taps of a convolution and
   the like), but nothing bounds the total work of one dispatch;
 - the weights that all nodes take together are at most 4 times the floats in the file's constants

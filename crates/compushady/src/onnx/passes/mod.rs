@@ -18,7 +18,7 @@ const MOST_KERNELS: usize = 1 << 14;
 pub(crate) fn prepare(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<Vec<ValueId>> {
     shapes::infer(graph, given)?;
     fuse::fuse(graph)?;
-    // As `kernels::emit` makes them.
+    // At most what `kernels::emit` makes: it has none for a part of a Concat with no elements.
     let kernels: usize = (graph.nodes.iter())
         .map(|node| match node.op {
             Op::Identity => 0,
