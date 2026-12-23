@@ -80,3 +80,29 @@ portable_test!(
         }
     }
 );
+
+portable_test!(
+    /// The largest floats, which naga writes with digits that browsers find too large.
+    async fn wgsl_with_the_largest_floats(device) {
+        if !device.capabilities().compute {
+            return;
+        }
+        const LIMITS: &str = r#"
+@group(0) @binding(0) var<storage, read_write> data: array<f32>;
+@compute @workgroup_size(1)
+fn main() {
+    var most = -3.4028234663852886e38;
+    most = max(most, data[0]);
+    data[0] = most;
+    data[1] = 3.4028234663852886e38;
+}
+"#;
+        let data = device.create_buffer(BufferDesc { size: 8, stride: 4, ..Default::default() }).unwrap();
+        let compute = device.create_compute(&shaders::wgsl(LIMITS, "main"), ComputeDesc { uav: &[&data], ..Default::default() }).unwrap();
+        compute.dispatch(1, 1, 1, &[]).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 8, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        data.copy_to(&rb, &CopyRegion::default()).unwrap();
+        assert_eq!(u32s(&read(&rb).await), [0, f32::MAX.to_bits()], "{:?}", device.backend());
+        assert!(device.debug_messages().is_empty(), "{:?}", device.backend());
+    }
+);

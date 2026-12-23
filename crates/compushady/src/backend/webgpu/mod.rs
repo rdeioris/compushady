@@ -1044,7 +1044,10 @@ fn to_wgsl(module: &naga::Module) -> Result<String> {
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
         .validate(module)
         .map_err(|e| Error::Value(format!("invalid shader: {}", e.emit_to_string(""))))?;
-    naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty()).map_err(|e| Error::Unsupported(format!("shader not expressible in WGSL: {e}")))
+    let code = naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty()).map_err(|e| Error::Unsupported(format!("shader not expressible in WGSL: {e}")))?;
+    // naga writes f32::MAX with the fewest digits that read back as it, which are above it:
+    // browsers refuse the literal. The same value in full.
+    Ok(code.replace("340282350000000000000000000000000000000f", "340282346638528859811704183484516925440f"))
 }
 
 fn shader_module(gpu: &Gpu, module: &naga::Module) -> Result<js::GpuShaderModule> {
