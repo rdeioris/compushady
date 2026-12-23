@@ -38,6 +38,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -175,13 +176,27 @@ def run_rust(chrome, driver, adapter, timeout, extra, backend):
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
     extensions_map = dict(http.server.SimpleHTTPRequestHandler.extensions_map, **{".wasm": "application/wasm", ".js": "text/javascript", ".mjs": "text/javascript"})
 
+    # Directories outside js/, by the first part of the path: the ONNX files of the tests.
+    mounts = {}
+
+    def translate_path(self, path):
+        name = path.split("?")[0].split("/")[1]
+        if name not in self.mounts:
+            return super().translate_path(path)
+        rest = super().translate_path(path[len(name) + 1:])
+        return self.mounts[name] + rest[len(self.directory):]
+
     def log_message(self, *args):
         pass
 
     def do_POST(self):
         """The result of a page opened with ?report=/report."""
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        self.server.report = json.loads(body.decode("utf-8"))
+        report = json.loads(body.decode("utf-8"))
+        # Requests may arrive out of order: the log only grows, and a title is the end.
+        last = self.server.report
+        if last is None or (not last["title"] and len(report["log"]) >= len(last["log"])):
+            self.server.report = report
         self.send_response(204)
         self.end_headers()
 
@@ -234,21 +249,23 @@ class WebDriver:
             self.proc.kill()
 
 
-def run_safari(port, server, backend, timeout):
+def run_safari(url, server, timeout):
     """The page in a Safari tab. Safari's WebDriver needs a setting the user has to change, so
     the page posts its result to the server instead."""
     if sys.platform != "darwin":
         sys.exit("Safari runs on macOS only")
     server.report = None
-    subprocess.check_call(["open", "-g", "-a", "Safari", "http://127.0.0.1:{}/test/index.html?backend={}&report=/report".format(port, backend)])
+    subprocess.check_call(["open", "-g", "-a", "Safari", url + "&report=/report"])
     deadline = time.time() + timeout
-    while server.report is None and time.time() < deadline:
+    while not (server.report and server.report["title"]) and time.time() < deadline:
         time.sleep(0.2)
     if server.report is None:
-        print("FAIL the test page did not finish in {}s".format(timeout))
+        print("FAIL the test page did not answer in {}s".format(timeout))
         return False
     print(server.report["browser"])
     print(server.report["log"], end="")
+    if not server.report["title"]:
+        print("FAIL the test page did not finish in {}s".format(timeout))
     return server.report["title"].startswith("PASS")
 
 
@@ -256,24 +273,25 @@ def firefox_capabilities(headless):
     return {"moz:firefoxOptions": {"args": ["-headless"] if headless else [], "prefs": {"webgl.force-enabled": True}}}
 
 
-def run_js(browser, chrome, driver, adapter, timeout, release, headless, backend, build):
+def run_js(browser, chrome, driver, adapter, timeout, release, headless, build, query):
     if build:
         cmd = ["node", "build.mjs"] + ([] if release else ["--debug"])
         print("building: " + " ".join(cmd), flush=True)
         if subprocess.call(cmd, cwd=os.path.join(ROOT, "js")) != 0:
             sys.exit("the npm package did not build")
     port = free_port()
+    url = "http://127.0.0.1:{}/test/index.html?{}".format(port, urllib.parse.urlencode(query))
     handler = functools.partial(QuietHandler, directory=os.path.join(ROOT, "js"))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     if browser == "safari":
         try:
-            return run_safari(port, server, backend, timeout)
+            return run_safari(url, server, timeout)
         finally:
             server.shutdown()
     web = WebDriver(driver, firefox_capabilities(headless) if browser == "firefox" else capabilities(chrome, adapter, headless))
     try:
-        web.command("POST", "/url", {"url": "http://127.0.0.1:{}/test/index.html?backend={}".format(port, backend)})
+        web.command("POST", "/url", {"url": url})
         # What the browser's WebGPU runs on, from its adapter's own info.
         adapter_info = web.script_async(
             "const done = arguments[arguments.length - 1];"
@@ -310,6 +328,9 @@ def main():
     parser.add_argument("--backend", choices=("webgpu", "webgl2"), default="webgpu", help="the browser API to test")
     parser.add_argument("--browser", choices=("chrome", "firefox", "safari"), default="chrome", help="js layer: the browser")
     parser.add_argument("--no-build", action="store_true", help="js layer: test the js/dist there is")
+    parser.add_argument("--onnx-models", metavar="DIR", help="js layer: also run the models scripts/onnx_models.py wrote there")
+    parser.add_argument("--onnx-cases", metavar="DIR", help="js layer: also run the cases scripts/onnx_conformance.py wrote there")
+    parser.add_argument("--filter", default="", help="js layer: only the tests with this in their name")
     parser.add_argument("extra", nargs="*", help="after --: arguments for wasm-bindgen-test-runner")
     args = parser.parse_args()
 
@@ -321,11 +342,17 @@ def main():
         chrome, driver = None, shutil.which("geckodriver")
         if args.browser == "firefox" and driver is None:
             sys.exit("geckodriver not found on the PATH")
+    query = {"backend": args.backend, "filter": args.filter}
+    for name, directory in (("onnx-models", args.onnx_models), ("onnx-cases", args.onnx_cases)):
+        if directory:
+            QuietHandler.mounts[name] = os.path.abspath(directory)
+            query[name.replace("-", "_")] = "/" + name
+    QuietHandler.mounts["onnx-cases-refused.txt"] = os.path.join(ROOT, "crates", "compushady", "tests", "onnx_refused.txt")
     results = []
     if args.layer in ("all", "rust"):
         results.append(("rust", run_rust(chrome, driver, args.adapter, args.timeout, args.extra, args.backend)))
     if args.layer in ("all", "js"):
-        results.append(("js", run_js(args.browser, chrome, driver, args.adapter, args.timeout, args.release, not args.headed, args.backend, not args.no_build)))
+        results.append(("js", run_js(args.browser, chrome, driver, args.adapter, args.timeout, args.release, not args.headed, not args.no_build, query)))
     for name, ok in results:
         print("{:5} {}".format(name, "ok" if ok else "FAILED"))
     sys.exit(0 if all(ok for _, ok in results) else 1)

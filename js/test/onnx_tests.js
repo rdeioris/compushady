@@ -205,3 +205,108 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects }) 
     await assertRejects(() => new TensorToTexture(output, new cs.Texture2D(3, 2, cs.R8G8B8A8_UNORM)), /2x2/);
   });
 }
+
+const get = async (url) => {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: ${response.status}`);
+  return response;
+};
+const values = async (url) => new Float32Array(await (await get(url)).arrayBuffer());
+const text = async (url) => (await get(url)).text();
+
+// The detectors' scores: most are below 1e-3, where a check relative to 1 takes anything small.
+const SCORES = {
+  'yolo11n': (i) => i >= 4 * 8400 && i < 84 * 8400,
+  'yolo11n-seg': (i) => i >= 4 * 8400 && i < 84 * 8400,
+  'yolox_nano': (i) => i % 85 >= 4,
+};
+const MODELS = ['squeezenet1.1-7', 'mobilenetv2-12', 'resnet50-v1-12', 'yolo11n', 'yolo11n-seg', 'yolox_nano'];
+
+/** The models of scripts/onnx_models.py, served at `base`, against onnxruntime's outputs. */
+export function addModelTests({ test, STORAGE, assert }, base, log) {
+  for (const name of MODELS) {
+    test(`onnx model ${name}`, STORAGE, async () => {
+      const file = (suffix) => `${base}/${name}${suffix}`;
+      const model = new Model(await (await get(file('.onnx'))).arrayBuffer());
+      const shape = (await text(file('.shape'))).trim().split(' ').map(Number);
+      const input = await values(file('.input.f32'));
+      const start = performance.now();
+      const session = new Session(model, { shapes: { [model.inputs[0].name]: shape } });
+      const built = performance.now();
+      const outputs = await session.runArrays({ [model.inputs[0].name]: input });
+      const ran = performance.now();
+      await session.runArrays({ [model.inputs[0].name]: input });
+      log(`     ${name}: session ${(built - start).toFixed(0)} ms, first run ${(ran - built).toFixed(0)} ms, second ${(performance.now() - ran).toFixed(1)} ms`);
+      let index = 0;
+      for (const output of session.outputs.keys()) {
+        const expected = await values(file(`.output${index}.f32`));
+        const actual = outputs[output];
+        assert(actual.length === expected.length, `${output}: ${actual.length} values instead of ${expected.length}`);
+        const isScore = index === 0 && SCORES[name];
+        for (let i = 0; i < expected.length; i++) {
+          const scale = Math.max(Math.abs(expected[i]), isScore && isScore(i) ? 1e-2 : 1);
+          if (!(Math.abs(actual[i] - expected[i]) <= 1e-3 * scale)) throw new Error(`${output}: value ${i} is ${actual[i]} instead of ${expected[i]}`);
+        }
+        index++;
+      }
+      session.free();
+      model.free();
+    });
+  }
+}
+
+/** The ONNX project's cases of scripts/onnx_conformance.py, served at `base`. */
+export function addConformanceTest({ test, STORAGE, assert }, base, log) {
+  test('onnx conformance', STORAGE, async () => {
+    const refused = new Map();
+    let message;
+    for (const line of (await text(`${base}-refused.txt`)).split(/\r?\n/).filter((l) => l)) {
+      if (line.startsWith(' ')) refused.set(line.trim(), message);
+      else message = line;
+    }
+    const [count, ...names] = (await text(`${base}/manifest.txt`)).trim().split('\n');
+    assert(names.length > 0 && names.length === Number(count), 'the manifest is cut');
+    const wrong = [];
+    let passed = 0;
+    for (const name of names) {
+      try {
+        await runCase(`${base}/${name}`);
+        if (refused.has(name)) wrong.push(`${name}: listed as refused, but it runs`);
+        else passed++;
+      } catch (e) {
+        if (!refused.has(name) || !e.message.includes(refused.get(name))) wrong.push(`${name}: ${e.message}`);
+      }
+    }
+    log(`     ${names.length} cases, ${passed} passed, ${names.length - passed - wrong.length} refused as listed`);
+    assert(!wrong.length, `${wrong.length} cases: ${wrong.join('\n')}`);
+  });
+}
+
+async function runCase(file) {
+  const model = new Model(await (await get(`${file}.onnx`)).arrayBuffer());
+  let session;
+  try {
+    session = new Session(model);
+  } finally {
+    model.free();
+  }
+  try {
+    const inputs = [...session.inputs.keys()];
+    const arrays = await Promise.all(inputs.map((_, index) => values(`${file}.input${index}.f32`)));
+    const outputs = await session.runArrays(Object.fromEntries(inputs.map((name, index) => [name, arrays[index]])));
+    // One line an output: its index, its name, its sizes.
+    const expected = (await text(`${file}.shapes`)).trimEnd().split('\n').map((line) => line.split(' ').slice(1).join(' '));
+    const shapes = [...session.outputs.values()].map((t) => [t.name, ...t.shape].join(' '));
+    if (shapes.join('\n') !== expected.join('\n')) throw new Error(`the outputs are ${shapes} instead of ${expected}`);
+    for (const [index, name] of [...session.outputs.keys()].entries()) {
+      const reference = await values(`${file}.output${index}.f32`);
+      const actual = outputs[name];
+      if (actual.length !== reference.length) throw new Error(`output ${index} has ${actual.length} values instead of ${reference.length}`);
+      // An overflow is not defined in a shader: values that are not finite are not compared.
+      const at = reference.findIndex((e, i) => Number.isFinite(e) && !(Math.abs(actual[i] - e) <= 1e-7 + 1e-3 * Math.abs(e)));
+      if (at >= 0) throw new Error(`output ${index}: value ${at} is ${actual[at]} instead of ${reference[at]}`);
+    }
+  } finally {
+    session.free();
+  }
+}

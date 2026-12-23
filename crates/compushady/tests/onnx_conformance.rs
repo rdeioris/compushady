@@ -7,179 +7,20 @@ use compushady::*;
 use debug_common::*;
 use std::path::Path;
 
-/// The cases we refuse, under a part of the message each must give.
-const REFUSED: &[(&str, &[&str])] = &[
-    (
-        "only 2D pools",
-        &[
-            "test_averagepool_1d_default",
-            "test_averagepool_1d_dilations_same_lower",
-            "test_averagepool_1d_dilations_same_upper",
-            "test_averagepool_3d_default",
-            "test_averagepool_3d_dilations_large_count_include_pad_is_0_ceil_mode_is_False",
-            "test_averagepool_3d_dilations_large_count_include_pad_is_0_ceil_mode_is_True",
-            "test_averagepool_3d_dilations_large_count_include_pad_is_1_ceil_mode_is_False",
-            "test_averagepool_3d_dilations_large_count_include_pad_is_1_ceil_mode_is_True",
-            "test_averagepool_3d_dilations_small",
-            "test_maxpool_1d_default",
-            "test_maxpool_3d_default",
-            "test_maxpool_3d_dilations",
-            "test_maxpool_3d_dilations_use_ref_impl",
-            "test_maxpool_3d_dilations_use_ref_impl_large",
-        ],
-    ),
-    (
-        "only 2D convolutions",
-        &["test_convtranspose_1d", "test_convtranspose_3d"],
-    ),
-    (
-        "pooling with dilations",
-        &[
-            "test_averagepool_2d_dilations",
-            "test_averagepool_2d_dilations_count_include_pad",
-            "test_averagepool_2d_dilations_valid",
-            "test_maxpool_2d_dilations",
-        ],
-    ),
-    (
-        "auto_pad",
-        &[
-            "test_averagepool_2d_precomputed_same_upper",
-            "test_averagepool_2d_same_lower",
-            "test_averagepool_2d_same_upper",
-            "test_conv_with_autopad_same",
-            "test_convtranspose_autopad_same",
-            "test_maxpool_2d_precomputed_same_upper",
-            "test_maxpool_2d_same_lower",
-            "test_maxpool_2d_same_upper",
-        ],
-    ),
-    (
-        "ConvTranspose with output_shape",
-        &[
-            "test_convtranspose_kernel_shape",
-            "test_convtranspose_output_shape",
-        ],
-    ),
-    ("batch size 3", &["test_convtranspose_group_2_image_3"]),
-    (
-        "BatchNormalization that does not follow a Conv or ConvTranspose",
-        &["test_batchnorm_epsilon", "test_batchnorm_example"],
-    ),
-    (
-        "BatchNormalization with training_mode 1",
-        &[
-            "test_batchnorm_epsilon_training_mode",
-            "test_batchnorm_example_training_mode",
-        ],
-    ),
-    (
-        "Dropout whose training_mode is not a constant false",
-        &[
-            "test_training_dropout",
-            "test_training_dropout_default",
-            "test_training_dropout_default_mask",
-            "test_training_dropout_mask",
-            "test_training_dropout_zero_ratio",
-            "test_training_dropout_zero_ratio_mask",
-        ],
-    ),
-    (
-        "Gemm with transA",
-        &[
-            "test_gemm_all_attributes",
-            "test_gemm_high_rank_transpose",
-            "test_gemm_transposeA",
-        ],
-    ),
-    (
-        "Gemm with a bias of [3, 4]",
-        &["test_gemm_default_matrix_bias"],
-    ),
-    (
-        "(only [N, K])",
-        &[
-            "test_gemm_linear_rank3_bias",
-            "test_gemm_linear_rank3_no_bias",
-            "test_gemm_linear_rank4_bias",
-            "test_gemm_linear_rank4_no_bias",
-            "test_gemm_linear_vector_bias",
-            "test_gemm_linear_vector_no_bias",
-        ],
-    ),
-    (
-        "Resize with mode cubic",
-        &[
-            "test_resize_downsample_scales_cubic",
-            "test_resize_downsample_scales_cubic_A_n0p5_exclude_outside",
-            "test_resize_downsample_scales_cubic_align_corners",
-            "test_resize_downsample_scales_cubic_antialias",
-            "test_resize_downsample_sizes_cubic",
-            "test_resize_downsample_sizes_cubic_antialias",
-            "test_resize_upsample_scales_cubic",
-            "test_resize_upsample_scales_cubic_A_n0p5_exclude_outside",
-            "test_resize_upsample_scales_cubic_align_corners",
-            "test_resize_upsample_scales_cubic_asymmetric",
-            "test_resize_upsample_sizes_cubic",
-        ],
-    ),
-    (
-        "Resize with antialias 1",
-        &[
-            "test_resize_downsample_scales_linear_antialias",
-            "test_resize_downsample_sizes_linear_antialias",
-        ],
-    ),
-    (
-        "Resize with keep_aspect_ratio_policy",
-        &[
-            "test_resize_downsample_sizes_nearest_not_larger",
-            "test_resize_downsample_sizes_nearest_not_smaller",
-            "test_resize_upsample_sizes_nearest_not_larger",
-            "test_resize_upsample_sizes_nearest_not_smaller",
-        ],
-    ),
-    (
-        "tf_crop_and_resize",
-        &[
-            "test_resize_tf_crop_and_resize",
-            "test_resize_tf_crop_and_resize_axes_2_3",
-            "test_resize_tf_crop_and_resize_axes_3_2",
-            "test_resize_tf_crop_and_resize_extrapolation_value",
-        ],
-    ),
-    (
-        "Gather of a tensor the model computes",
-        &[
-            "test_gather_0",
-            "test_gather_1",
-            "test_gather_2d_indices",
-            "test_gather_negative_indices",
-            "test_groupedmatmul_expanded",
-            "test_groupedmatmul_single_group_expanded",
-            "test_groupedmatmul_transB_expanded",
-            "test_groupedmatmul_transB_explicit_empty_bias_expanded",
-            "test_groupedmatmul_transB_nonzero_-1_expanded",
-            "test_groupedmatmul_transB_nonzero_2_expanded",
-            "test_groupedmatmul_transB_with_bias_expanded",
-            "test_groupedmatmul_with_bias_expanded",
-            "test_groupedmatmul_with_unused_group_expanded",
-            "test_groupedmatmul_without_bias_explicit_empty_input_expanded",
-            "test_rotary_embedding_with_interleaved_rotary_dim_expanded",
-            "test_rotary_embedding_with_rotary_dim_expanded",
-        ],
-    ),
-    (
-        "an output with no elements",
-        &[
-            "test_rotary_embedding_3d_input_expanded",
-            "test_rotary_embedding_expanded",
-            "test_rotary_embedding_interleaved_expanded",
-            "test_rotary_embedding_no_position_ids_expanded",
-            "test_rotary_embedding_no_position_ids_interleaved_expanded",
-        ],
-    ),
-];
+/// The cases we refuse, each with a part of the message it must give. The browser tests
+/// (js/test/onnx_tests.js) read the file too: a line that starts with a space is a case, under the
+/// line of its message.
+fn refused() -> Vec<(&'static str, &'static str)> {
+    let mut message = "";
+    let mut cases = Vec::new();
+    for line in include_str!("onnx_refused.txt").lines() {
+        match line.strip_prefix(' ') {
+            Some(case) => cases.push((case, message)),
+            None => message = line,
+        }
+    }
+    cases
+}
 
 fn values(path: &Path) -> Vec<f32> {
     std::fs::read(path)
@@ -313,7 +154,8 @@ fn conformance() {
     );
     // An entry of no case says nothing, and would hide that one was renamed.
     let mut stale = Vec::new();
-    for listed in REFUSED.iter().flat_map(|(_, cases)| *cases) {
+    let refused_cases = refused();
+    for (listed, _) in &refused_cases {
         if names.iter().all(|name| name != listed) {
             stale.push(format!(
                 "{listed}: listed as refused, but there is no such case"
@@ -327,9 +169,7 @@ fn conformance() {
         let mut wrong = Vec::new();
         let (mut passed, mut refused, mut skipped) = (0, 0, 0);
         for name in &names {
-            let listed = REFUSED
-                .iter()
-                .find(|(_, cases)| cases.contains(&name.as_str()));
+            let listed = refused_cases.iter().find(|(case, _)| case == name);
             match (run(&device, directory, name), listed) {
                 (Ran::Matched(values), None) => {
                     passed += 1;
@@ -341,7 +181,7 @@ fn conformance() {
                 (Ran::Wrong(what), Some(_)) => {
                     wrong.push(format!("{name}: listed as refused, but it runs: {what}"));
                 }
-                (Ran::Refused(Error::Unsupported(message)), Some((part, _)))
+                (Ran::Refused(Error::Unsupported(message)), Some((_, part)))
                     if message.contains(part) =>
                 {
                     refused += 1;

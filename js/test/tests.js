@@ -2,7 +2,7 @@
 import * as cs from '../compushady.js';
 import * as shaders from '../shaders/index.js';
 import * as wgslModule from '../shaders/wgsl.js';
-import { addTests } from './onnx_tests.js';
+import { addConformanceTest, addModelTests, addTests } from './onnx_tests.js';
 
 const tests = [];
 // `test(name, fn)`, or `test(name, STORAGE, fn)` for tests that need compute or storage buffers
@@ -1389,20 +1389,26 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = id.x + arra
   await assertRejects(() => view.copyTo(rb), /view/);
 });
 
-addTests({ test, STORAGE, assert, assertEqual, assertRejects });
+const tools = { test, STORAGE, assert, assertEqual, assertRejects };
+addTests(tools);
 
 let backend;
 
-/** Run every test on `options.backend` ('webgpu' or 'webgl2', default WebGPU). */
+/** Run every test on `options.backend` ('webgpu' or 'webgl2', default WebGPU). `onnxModels` and
+ * `onnxCases` are where the files of scripts/onnx_models.py and scripts/onnx_conformance.py are served. */
 export async function run(log, options = {}) {
   const started = performance.now();
   backend = options.backend;
+  if (options.onnxModels) addModelTests(tools, options.onnxModels, log);
+  if (options.onnxCases) addConformanceTest(tools, options.onnxCases, log);
   await cs.init({ backend });
   const device = cs.getCurrentDevice();
   log(`device: ${device.name} (${device.backend})`);
   let failed = 0;
   let skipped = 0;
-  for (const { name, fn, storage } of tests) {
+  const chosen = tests.filter(({ name }) => name.includes(options.filter ?? ''));
+  if (!chosen.length) throw new Error(`no test has ${options.filter} in its name`);
+  for (const { name, fn, storage } of chosen) {
     if (storage && !device.compute) {
       skipped++;
       continue;
@@ -1417,7 +1423,7 @@ export async function run(log, options = {}) {
       log(`FAIL ${name}: ${e.message || e}`);
     }
   }
-  const summary = `${tests.length - failed - skipped} passed, ${failed} failed, ${skipped} skipped in ${((performance.now() - started) / 1000).toFixed(2)}s`;
+  const summary = `${chosen.length - failed - skipped} passed, ${failed} failed, ${skipped} skipped in ${((performance.now() - started) / 1000).toFixed(2)}s`;
   log(summary);
   return { failed, summary };
 }

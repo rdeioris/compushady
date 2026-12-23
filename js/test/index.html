@@ -21,20 +21,26 @@
     span.className = line.startsWith('FAIL') ? 'fail' : line.startsWith('ok') ? 'ok' : '';
     span.textContent = line + '\n';
     out.appendChild(span);
+    send();
+  };
+  const query = new URLSearchParams(location.search);
+  // ?report=<path> posts the log there at each line, and the result with a title: scripts/test_web.py
+  // reads it that way from Safari.
+  const report = query.get('report');
+  const send = (title = '') => {
+    if (report) fetch(report, { method: 'POST', body: JSON.stringify({ title, log: out.textContent, browser: navigator.userAgent }) });
   };
   // ?backend=webgl2 runs the tests on WebGL2 (those needing compute or storage are skipped).
-  const backend = new URLSearchParams(location.search).get('backend') || undefined;
-  // ?report=<path> posts the result there: scripts/test_web.py reads it that way from Safari.
-  const report = new URLSearchParams(location.search).get('report');
+  const backend = query.get('backend') || undefined;
   const finish = (title) => {
     document.title = title;
-    if (report) fetch(report, { method: 'POST', body: JSON.stringify({ title, log: out.textContent, browser: navigator.userAgent }) });
+    send(title);
   };
   if (!navigator.gpu && backend !== 'webgl2') {
     log('FAIL this browser has no WebGPU');
     finish('FAIL');
   } else {
-    run(log, { backend }).then(({ failed, summary }) => finish((failed ? 'FAIL ' : 'PASS ') + summary),
+    run(log, { backend, onnxModels: query.get('onnx_models'), onnxCases: query.get('onnx_cases'), filter: query.get('filter') }).then(({ failed, summary }) => finish((failed ? 'FAIL ' : 'PASS ') + summary),
       (e) => { log(`FAIL ${e}\n${e.stack || ''}`); finish('FAIL'); });
   }
 </script>
