@@ -175,6 +175,62 @@ for (const frame of frames) {
   `device.hasReusableLists` is true. There are no labels on a `RecordedList`, and no
   `TlasInstances` (WebGPU has no ray tracing).
 
+## ONNX models
+
+`compushady/onnx` runs ONNX vision models (classification, detection, segmentation) on WebGPU, as
+Python's `compushady.onnx`: no other library, and the tensors are ordinary buffers of your device.
+
+```js
+import * as compushady from 'compushady';
+import { Model, Session } from 'compushady/onnx';
+
+await compushady.init();
+const file = await fetch('yolo11n.onnx');
+const model = new Model(await file.arrayBuffer());
+console.log(model.inputs);            // [{ name: 'images', elementType: 'float', shape: [1, 3, 640, 640] }]
+const session = new Session(model);   // { shapes: { images: [1, 3, 640, 640] } } when the file leaves them open
+model.free();                         // the session does not need it
+
+const { output0 } = await session.runArrays({ images: new Float32Array(3 * 640 * 640) }); // a Float32Array
+```
+
+From a picture, resized with its proportions and the rest grey, as YOLO models want:
+
+```js
+import { TextureToTensor } from 'compushady/onnx';
+
+// `image`: an ImageBitmap, a <video>, an <img>... of `width` x `height`
+const context = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
+context.drawImage(image, 0, 0);
+const picture = new compushady.Texture2D(width, height, compushady.R8G8B8A8_UNORM);
+const staging = new compushady.Buffer(picture.size, compushady.HEAP_UPLOAD);
+staging.upload2d(context.getImageData(0, 0, width, height).data, picture.rowPitch, width, height, 4);
+staging.copyTo(picture);
+
+const before = new TextureToTensor(picture, session.inputs.get('images'), { fit: 'letterbox', pad: 114 / 255 });
+const list = new compushady.CommandList();
+before.record(list);
+session.record(list);
+await list.submit();
+const output = session.outputs.get('output0'); // output.buffer: a Buffer of 32-bit floats, output.shape: its shape
+const [x, y] = before.texturePoint(320, 200);  // a point of the input in the picture's pixels
+```
+
+- `session.inputs` and `session.outputs` are Maps by name, in the model's order.
+- `session.run()` queues a run on what the input buffers hold and returns a `Fence`. Runs of one
+  session share its buffers; `runArrays` calls may overlap. When runs overlap, an error of the device
+  may reject only one of them.
+- `new Session` does its work before it returns (a tenth of a second or more for a large model): make
+  it in a Worker if the page must stay smooth. It throws for a model it cannot run, saying why, for
+  example with the list of the operators that are missing. Export detectors without
+  NonMaxSuppression. Batches of more than one image, half floats and integer (quantized) models are
+  not supported: the docs of the Rust module `compushady::onnx` list the operators and the limits.
+- `session.free()` gives the GPU memory of the weights back at once: the garbage collector does not
+  know how large they are.
+- `TextureToTensor` takes `mean`, `std` and `order: 'bgr'`; `TensorToTexture` writes an output of 1, 3
+  or 4 channels into a texture. There are no NV12 and P010 textures on WebGPU.
+- WebGL2 has no compute shaders: `new Session` throws there.
+
 ## Compute and copy queues
 
 Native compushady gives each device a compute queue and a copy queue that run next to the main

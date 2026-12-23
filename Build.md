@@ -80,7 +80,10 @@ Testing and its chromedriver into `third_party/chrome-for-testing/` the first ti
   The same tests are ordinary `cargo test --test portable` tests natively, on every backend
   (`COMPUSHADY_TEST_BACKEND` picks one). Write them with `portable_test!`: an async body over
   one device, with `readback_async` instead of `readback`.
-- `js`: the npm package's `js/test/index.html`, driven over WebDriver.
+- `js`: the npm package's `js/test/index.html`, driven over WebDriver. `--filter` picks tests by a part
+  of their name; `--onnx-models` and `--onnx-cases` add the models and the conformance cases that
+  `scripts/onnx_models.py` and `scripts/onnx_conformance.py` wrote (use `--release` with them: a debug
+  build is slow).
 
 ```sh
 python scripts/test_web.py --adapter swiftshader   # on the CPU: no GPU needed, slow
@@ -92,6 +95,10 @@ It needs the `wasm32-unknown-unknown` target, `cargo install wasm-bindgen-cli --
 wasm-bindgen version in Cargo.lock>`, Node.js (the js layer builds the package) and, outside
 Windows, `unzip`. The js layer prints the adapter the browser chose (`google / swiftshader` on
 the CPU).
+
+Safari suspends a page about 10 seconds after it is hidden, as it is while the Mac's screen is locked:
+run long tests there in parts (`--browser safari --layer js --onnx-models DIR --filter "onnx model"`,
+then `--onnx-cases DIR --filter "onnx conformance"` instead of the last two).
 
 ## DXC archives for the crate's `dxc-download` feature
 
