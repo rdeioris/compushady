@@ -2576,6 +2576,7 @@ compushady = { version = "1.0.0-alpha.5", default-features = false, features = [
 | `COMPUSHADY_D3D12_SDK` | folder with the [Agility SDK](#shader-execution-reordering-on-d3d12)'s `D3D12Core.dll` (and optionally WARP's `d3d10warp.dll`): every D3D12 device is created on that runtime (Shader Model 6.9) |
 | `COMPUSHADY_NO_HIT_OBJECTS` | `1` runs ray tracing libraries without the device's [hit objects](#hit-objects) |
 | `COMPUSHADY_VULKAN_NV_REORDER` | `1` prefers `VK_NV_ray_tracing_invocation_reorder` where Vulkan has the EXT extension too (tests) |
+| `COMPUSHADY_RADV_DMASHADERS` | `0` stops compushady from adding `dmashaders` to `RADV_PERFTEST` while it creates the Vulkan instance. It does that on Linux when an AMD card has no resizable BAR: RADV can otherwise leave shader code in system RAM, and those shaders run slower |
 | `COMPUSHADY_D3D12_WARP` | `1` makes D3D12 list only WARP, the software adapter (no GPU is probed or opened) |
 | `COMPUSHADY_CROSS_DEVICE_RELAY` | `1` makes every [wait for another GPU](#several-gpus-one-buffer) go through a thread of the CPU (tests) |
 | `COMPUSHADY_HTML_FLAT` | `1` makes the `html` page shader take its instances as flat varyings, `0` makes it load them from the buffer, on any device (by default flat on Adreno only); for measuring and testing either shader |

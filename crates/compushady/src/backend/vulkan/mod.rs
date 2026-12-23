@@ -9,6 +9,8 @@ mod compute;
 mod cross;
 mod format;
 mod heap;
+#[cfg(target_os = "linux")]
+mod radv;
 mod raytracing;
 mod render_pass;
 mod suballoc;
@@ -220,7 +222,12 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
         if shader_accesses {
             info = info.push_next(&mut layer_settings);
         }
+        // RADV reads its options in this call only: the variable is put back right after.
+        #[cfg(target_os = "linux")]
+        let radv = radv::shaders_in_vram();
         let instance = entry.create_instance(&info, None).map_err(|e| format!("unable to create vulkan instance: {e}"))?;
+        #[cfg(target_os = "linux")]
+        drop(radv);
         if debug && debug_utils {
             let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
             let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
