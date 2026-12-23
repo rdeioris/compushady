@@ -29,7 +29,11 @@ fn fill(device: &Device, target: &Buffer, values: &[f32]) {
 }
 
 fn read(device: &Device, texture: &Texture) -> Vec<u8> {
-    let l = texture.plane_layout(0, Plane::All).unwrap();
+    read_at(device, texture, 0, 0)
+}
+
+fn read_at(device: &Device, texture: &Texture, mip: u32, slice: u32) -> Vec<u8> {
+    let l = texture.plane_layout(mip, Plane::All).unwrap();
     let back = device
         .create_buffer(BufferDesc {
             size: l.size,
@@ -37,7 +41,12 @@ fn read(device: &Device, texture: &Texture) -> Vec<u8> {
             ..Default::default()
         })
         .unwrap();
-    texture.copy_to(&back, &CopyRegion::default()).unwrap();
+    let region = CopyRegion {
+        src_mip: mip,
+        src_slice: slice,
+        ..Default::default()
+    };
+    texture.copy_to(&back, &region).unwrap();
     back.readback2d(l.row_pitch, l.blocks_wide, l.blocks_high, l.block_size)
         .unwrap()
 }
@@ -50,7 +59,18 @@ fn floats(device: &Device, buffer: &Buffer) -> Vec<f32> {
 }
 
 fn write(device: &Device, texture: &Texture, plane: Plane, data: &[u8]) {
-    let l = texture.plane_layout(0, plane).unwrap();
+    let region = CopyRegion {
+        dst_plane: plane,
+        ..Default::default()
+    };
+    write_at(device, texture, &region, data);
+}
+
+/// Fills the mip, slice and plane that `region` names.
+fn write_at(device: &Device, texture: &Texture, region: &CopyRegion, data: &[u8]) {
+    let l = texture
+        .plane_layout(region.dst_mip, region.dst_plane)
+        .unwrap();
     let staging = device
         .create_buffer(BufferDesc {
             size: l.size,
@@ -67,15 +87,7 @@ fn write(device: &Device, texture: &Texture, plane: Plane, data: &[u8]) {
             l.block_size,
         )
         .unwrap();
-    staging
-        .copy_to(
-            texture,
-            &CopyRegion {
-                dst_plane: plane,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    staging.copy_to(texture, region).unwrap();
 }
 
 fn texture(device: &Device, w: u32, h: u32, format: Format, data: &[u8]) -> Texture {
@@ -245,9 +257,40 @@ fn letterbox() {
                 &format!("{:?} centered {centered}", device.backend()),
             );
             // The corners of the picture are the corners of the texture.
-            assert_eq!(pass.to_texture(0.0, top as f32), (0.0, 0.0));
-            assert_eq!(pass.to_texture(20.0, top as f32 + 10.0), (16.0, 8.0));
+            assert_eq!(pass.texture_point(0.0, top as f32), (0.0, 0.0));
+            assert_eq!(pass.texture_point(20.0, top as f32 + 10.0), (16.0, 8.0));
         }
+        // A portrait picture: the filling is at its sides.
+        let t = texture(&device, 8, 16, Format::R8G8B8A8_UNORM, &data);
+        let (out, pass) = convert(
+            &device,
+            &t,
+            [20, 20],
+            TextureToTensorDesc {
+                fit: Fit::Letterbox {
+                    pad,
+                    centered: true,
+                },
+                ..Default::default()
+            },
+        );
+        let p = pass.placement();
+        assert_eq!((p.x, p.y, p.width, p.height), (5, 0, 10, 20));
+        let texel =
+            |x: usize, y: usize| [0, 1, 2].map(|c| f64::from(data[(y * 8 + x) * 4 + c]) / 255.0);
+        let mut expected = vec![f64::from(pad); 3 * 400];
+        for (i, v) in resized(texel, [8, 16], [10, 20]).iter().enumerate() {
+            let (c, y, x) = (i / 200, i % 200 / 10, i % 10);
+            expected[(c * 20 + y) * 20 + x + 5] = *v;
+        }
+        close(
+            &out,
+            &expected,
+            1e-5,
+            &format!("{:?} portrait", device.backend()),
+        );
+        assert_eq!(pass.texture_point(5.0, 0.0), (0.0, 0.0));
+        assert_eq!(pass.texture_point(15.0, 20.0), (8.0, 16.0));
         clean(&device);
     }
 }
@@ -303,6 +346,37 @@ fn srgb_and_float_textures() {
     }
 }
 
+#[test]
+fn one_and_two_channel_textures() {
+    let data = noise(6, 6);
+    for device in devices() {
+        let stored = |i: usize| f64::from(data[i]) / 255.0;
+        // Grey: its one channel is all three.
+        let t = texture(&device, 6, 6, Format::R8_UNORM, &data[..36]);
+        let (out, _) = convert(&device, &t, [9, 4], TextureToTensorDesc::default());
+        close(
+            &out,
+            &resized(|x, y| [stored(y * 6 + x); 3], [6, 6], [9, 4]),
+            1e-5,
+            &format!("{:?} R8", device.backend()),
+        );
+        // Two channels are no grey: there is no blue.
+        let t = texture(&device, 6, 6, Format::R8G8_UNORM, &data[..72]);
+        let (out, _) = convert(&device, &t, [9, 4], TextureToTensorDesc::default());
+        let two = |x: usize, y: usize| {
+            let i = (y * 6 + x) * 2;
+            [stored(i), stored(i + 1), 0.0]
+        };
+        close(
+            &out,
+            &resized(two, [6, 6], [9, 4]),
+            1e-5,
+            &format!("{:?} RG8", device.backend()),
+        );
+        clean(&device);
+    }
+}
+
 /// The codes of a colour, the inverse of what the pass does: Y, Cb, Cr.
 fn codes(rgb: [f64; 3], (kr, kb): (f64, f64), full: bool, bits: u32) -> [u16; 3] {
     let step = f64::from(1u32 << (bits - 8));
@@ -332,8 +406,13 @@ fn video_pictures() {
         [0.0, 0.0, 0.0],
         [0.2, 0.5, 0.7],
     ];
-    // One colour for each block of 2x2 pixels, one row of blocks.
-    let (w, h) = (2 * colours.len(), 2);
+    // One colour for each block of 2x2 pixels, two rows of blocks: the second has the colours in
+    // another order, so that no block is as the one above it.
+    let (w, h) = (2 * colours.len(), 4);
+    let blocks: Vec<[f64; 3]> = (0..2 * colours.len())
+        .map(|i| colours[(i + i / colours.len() * 2) % colours.len()])
+        .collect();
+    let block = |pixel: usize| pixel / w / 2 * colours.len() + pixel % w / 2;
     for device in devices() {
         for (format, bits) in [(Format::NV12, 8), (Format::P010, 10)] {
             let caps = device.format_caps(format);
@@ -348,8 +427,8 @@ fn video_pictures() {
             ] {
                 for full in [false, true] {
                     let pixels: Vec<[u16; 3]> =
-                        colours.iter().map(|c| codes(*c, k, full, bits)).collect();
-                    let luma: Vec<u16> = (0..w * h).map(|i| pixels[i % w / 2][0]).collect();
+                        blocks.iter().map(|c| codes(*c, k, full, bits)).collect();
+                    let luma: Vec<u16> = (0..w * h).map(|i| pixels[block(i)][0]).collect();
                     let chroma: Vec<u16> = pixels.iter().flat_map(|p| [p[1], p[2]]).collect();
                     let pack = |v: &[u16]| {
                         if bits == 8 {
@@ -370,7 +449,7 @@ fn video_pictures() {
                     };
                     let (out, _) = convert(&device, &t, [w, h], desc);
                     let expected: Vec<f64> = (0..3 * w * h)
-                        .map(|i| colours[i % w / 2][i / (w * h)])
+                        .map(|i| blocks[block(i % (w * h))][i / (w * h)])
                         .collect();
                     // The codes are rounded: about one of them, twice for the chroma.
                     close(
@@ -407,6 +486,127 @@ fn another_texture() {
         );
         let other = texture(&device, 8, 4, Format::R8G8B8A8_UNORM, &a[..128]);
         assert!(matches!(pass.set_texture(&other), Err(Error::Value(m)) if m.contains("8x8")));
+        // A video picture is two textures to bind: both change.
+        let caps = device.format_caps(Format::NV12);
+        if caps.sampled && caps.copy {
+            let video = |rgb: [f64; 3]| {
+                let [y, u, v] = codes(rgb, (0.2126, 0.0722), false, 8).map(|v| v as u8);
+                let t = device
+                    .create_texture(TextureDesc::d2(8, 8, Format::NV12))
+                    .unwrap();
+                write(&device, &t, Plane::Y, &[y; 64]);
+                write(&device, &t, Plane::Uv, &[u, v].repeat(16));
+                t
+            };
+            let (first, second) = ([1.0, 0.0, 0.0], [0.2, 0.5, 0.7]);
+            let pass =
+                TextureToTensor::new(&video(first), input, TextureToTensorDesc::default()).unwrap();
+            pass.set_texture(&video(second)).unwrap();
+            submit(&device, |list| pass.record(list));
+            let expected: Vec<f64> = (0..192).map(|i| second[i / 64]).collect();
+            close(
+                &floats(&device, input.buffer())[..192],
+                &expected,
+                2.5 / 255.0,
+                "the second video picture",
+            );
+        } else {
+            println!("skipped: {:?} has no NV12", device.backend());
+        }
+        clean(&device);
+    }
+}
+
+#[test]
+fn another_target() {
+    for device in devices() {
+        let session = relu(&device, [3, 8, 8]);
+        let tensor = session.input("x").unwrap();
+        fill(&device, tensor.buffer(), &[0.2; 192]);
+        let make = |h| {
+            device
+                .create_texture(TextureDesc::d2(8, h, Format::R8G8B8A8_UNORM))
+                .unwrap()
+        };
+        let (a, b) = (make(8), make(8));
+        for t in [&a, &b] {
+            write(&device, t, Plane::All, &[0; 256]);
+        }
+        let pass = TensorToTexture::new(tensor, &a, TensorToTextureDesc::default()).unwrap();
+        // What is recorded keeps the texture it was recorded with.
+        submit(&device, |list| {
+            pass.record(list)?;
+            pass.set_texture(&b)?;
+            pass.record(list)
+        });
+        let expected = [51, 51, 51, 255].repeat(64);
+        assert_eq!(read(&device, &a), expected, "{:?} first", device.backend());
+        assert_eq!(read(&device, &b), expected, "{:?} second", device.backend());
+        value(pass.set_texture(&make(4)), "8x8");
+        clean(&device);
+    }
+}
+
+/// A mip read, and a mip of a slice written, each through a view of it.
+#[test]
+fn views_of_mips_and_slices() {
+    let desc = TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM).with_mips(2);
+    let small = noise(8, 8);
+    for device in devices() {
+        let backend = device.backend();
+        let source = device.create_texture(desc).unwrap();
+        write(&device, &source, Plane::All, &[255; 16 * 16 * 4]);
+        let region = CopyRegion {
+            dst_mip: 1,
+            ..Default::default()
+        };
+        write_at(&device, &source, &region, &small);
+        let mip = source.view(&ViewDesc::new().with_mips(1..2)).unwrap();
+        let (out, pass) = convert(&device, &mip, [5, 11], TextureToTensorDesc::default());
+        let texel =
+            |x: usize, y: usize| [0, 1, 2].map(|c| f64::from(small[(y * 8 + x) * 4 + c]) / 255.0);
+        close(
+            &out,
+            &resized(texel, [8, 8], [5, 11]),
+            1e-5,
+            &format!("{backend:?} mip 1"),
+        );
+        // In the pixels of the mip, not of the texture.
+        assert_eq!(pass.texture_point(5.0, 11.0), (8.0, 8.0));
+
+        let target = device.create_texture(desc.with_slices(2)).unwrap();
+        let parts = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        let before = |mip: u32, slice: u32| {
+            vec![(10 + 20 * slice + mip) as u8; if mip == 0 { 16 * 16 * 4 } else { 8 * 8 * 4 }]
+        };
+        for (mip, slice) in parts {
+            let region = CopyRegion {
+                dst_mip: mip,
+                dst_slice: slice,
+                ..Default::default()
+            };
+            write_at(&device, &target, &region, &before(mip, slice));
+        }
+        let session = relu(&device, [1, 8, 8]);
+        let tensor = session.input("x").unwrap();
+        fill(&device, tensor.buffer(), &[0.6; 64]);
+        let view = target
+            .view(&ViewDesc::new().with_mips(1..2).with_slices(1..2))
+            .unwrap();
+        let pass = TensorToTexture::new(tensor, &view, TensorToTextureDesc::default()).unwrap();
+        submit(&device, |list| pass.record(list));
+        for (mip, slice) in parts {
+            let expected = if (mip, slice) == (1, 1) {
+                [153, 153, 153, 255].repeat(64)
+            } else {
+                before(mip, slice)
+            };
+            assert_eq!(
+                read_at(&device, &target, mip, slice),
+                expected,
+                "{backend:?} mip {mip} slice {slice}"
+            );
+        }
         clean(&device);
     }
 }
@@ -425,6 +625,15 @@ fn unsupported<T>(r: Result<T>, part: &str) {
         "{part}: {:?}",
         r.err()
     );
+}
+
+/// One slice, but as an array: what a shader's `texture_2d` cannot be bound to.
+fn array_view(device: &Device) -> Texture {
+    device
+        .create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM).with_slices(2))
+        .unwrap()
+        .view(&ViewDesc::new().with_slices(1..2).with_array(true))
+        .unwrap()
 }
 
 #[test]
@@ -451,10 +660,13 @@ fn refused_textures_to_tensors() {
             .create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM))
             .unwrap();
         value(from(&foreign, d), "different devices");
-        value(
-            from(&make(TextureDesc::d2(8, 8, Format::R32_UINT)), d),
-            "R32_UINT",
-        );
+        for format in [Format::R32_UINT, Format::D32_FLOAT] {
+            unsupported(
+                from(&make(TextureDesc::d2(8, 8, format)), d),
+                format.name().unwrap(),
+            );
+        }
+        value(from(&array_view(&device), d), "with_array");
         value(
             from(
                 &make(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM).with_slices(2)),
@@ -627,6 +839,7 @@ fn refused_tensors_to_textures() {
             |s: &Session, t: &Texture, desc| TensorToTexture::new(s.input("x").unwrap(), t, desc);
         let d = TensorToTextureDesc::default();
         unsupported(to(&two, &rgba, d), "1, 3 or 4");
+        value(to(&three, &array_view(&device), d), "with_array");
         value(
             to(
                 &three,

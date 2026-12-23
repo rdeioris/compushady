@@ -2465,6 +2465,7 @@ use compushady::onnx::{Fit, TensorToTexture, TensorToTextureDesc, TextureToTenso
 // Made once.
 let fit = Fit::Letterbox { pad: 114.0 / 255.0, centered: true };
 let before = TextureToTensor::new(camera, session.input("images")?, TextureToTensorDesc { fit, ..Default::default() })?;
+// "masks" is an output of 1, 3 or 4 channels, `screen` a texture of its size.
 let after = TensorToTexture::new(session.output("masks")?, screen, TensorToTextureDesc::default())?;
 
 // Every frame.
@@ -2478,9 +2479,11 @@ device.submit(list)?.wait()?;
 # fn main() {}
 ```
 
-- The input is `[1, 3, H, W]`. The picture is resized with four texels a pixel, as OpenCV's
-  `INTER_LINEAR`: stretched, or letterboxed with the filling around it (Ultralytics' YOLO models) or
-  after it (YOLOX). `to_texture` takes a point of the input, a box's corner say, back to the picture.
+- The input is `[1, 3, H, W]` or `[3, H, W]`. The texture is a 2D one of one slice and one sample, of a
+  format read as floats, or NV12 or P010. A one-channel picture is grey; a two-channel one has no blue.
+- The picture is resized with four texels a pixel, as OpenCV's `INTER_LINEAR`: stretched, or
+  letterboxed with the filling around it (Ultralytics' YOLO models) or after it (YOLOX).
+  `texture_point` takes a point of the input, a box's corner say, back to the picture.
 - `mean`, `std` and `order` (RGB or BGR) are the model's. The values of a UNORM texture are 0 to 1: a
   model that wants 0 to 255 has a `std` of 1/255. An sRGB texture gives the values stored in it, not
   linear ones.
@@ -2488,9 +2491,13 @@ device.submit(list)?.wait()?;
   `VideoInfo::full_range`, `yuv_matrix` is BT.709 unless set to BT.601 or BT.2020.
 - `set_texture` makes a pass read or write another texture of the same size and format from the next
   `record` on.
-- `TensorToTexture` takes 1, 3 or 4 channels and a texture of the tensor's size that shaders can write
-  (`FormatCaps::storage`); `scale` and `offset` apply to each channel. An sRGB texture takes a UNORM
-  view of it, made with `mutable_format`.
+- `TensorToTexture` takes a texture of the tensor's size. `R8_UNORM`, `R16_FLOAT` and `R32_FLOAT` take
+  1 channel; `R8G8B8A8_UNORM`, `B8G8R8A8_UNORM`, `R10G10B10A2_UNORM`, `R16G16B16A16_FLOAT` and
+  `R32G32B32A32_FLOAT` take 1, 3 or 4. The device must be able to write the format
+  (`FormatCaps::storage`). `scale` and `offset` apply to each channel.
+- An sRGB texture cannot be written: make the texture UNORM with `mutable_format`, write it, and show
+  it through an sRGB view. Writing a UNORM view of an sRGB texture made with `mutable_format` works
+  too, but not on WebGPU.
 
 ### Timings
 

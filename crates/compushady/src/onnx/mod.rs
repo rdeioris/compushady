@@ -63,6 +63,7 @@
 //! # fn frame(device: &Device, session: &Session, camera: &Texture, screen: &Texture) -> Result<()> {
 //! let fit = Fit::Letterbox { pad: 114.0 / 255.0, centered: true };
 //! let before = TextureToTensor::new(camera, session.input("images")?, TextureToTensorDesc { fit, ..Default::default() })?;
+//! // "masks" is an output of 1, 3 or 4 channels, `screen` a texture of its size.
 //! let after = TensorToTexture::new(session.output("masks")?, screen, TensorToTextureDesc::default())?;
 //! let mut list = device.create_command_list()?;
 //! before.record(&mut list)?;
@@ -70,7 +71,7 @@
 //! after.record(&mut list)?;
 //! device.submit(list)?.wait()?;
 //! // A box corner at (x, y) of the input is at this pixel of the camera's picture:
-//! let corner = before.to_texture(320.0, 200.0);
+//! let corner = before.texture_point(320.0, 200.0);
 //! # Ok(())
 //! # }
 //! ```

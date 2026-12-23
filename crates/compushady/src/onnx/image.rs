@@ -15,18 +15,21 @@ const GROUP: u32 = 8;
 /// OpenCV's `INTER_LINEAR` is and most detectors were trained with: no filter widens when the
 /// picture gets smaller.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum Fit {
     /// The whole input, whatever becomes of the picture's proportions.
     Stretch,
     /// As large as the proportions allow, the rest filled with `pad` (a value as the texture
     /// gives it, before `mean` and `std`: YOLO models take 114/255). `centered` splits the
     /// filling between both sides, as Ultralytics' YOLO models want; otherwise the picture
-    /// starts at the top left, as YOLOX wants.
+    /// starts at the top left, as for YOLOX (which rounds the resized size down; this rounds to
+    /// the nearest).
     Letterbox { pad: f32, centered: bool },
 }
 
 /// The order of a tensor's colour channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum ChannelOrder {
     #[default]
     Rgb,
@@ -35,6 +38,7 @@ pub enum ChannelOrder {
 
 /// How a video's luma and chroma were made from its colours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum YuvMatrix {
     /// Standard definition video, and most webcams.
     Bt601,
@@ -154,6 +158,17 @@ fn picture(texture: &Texture, device: &Device) -> Result<TextureDesc> {
             "a model's picture is one slice: give a view of it (ViewDesc::with_slices)".into(),
         ));
     }
+    // Of one slice too, such a view is a 2D array to Vulkan, Metal and WebGPU, and the shaders
+    // declare a 2D texture.
+    if texture
+        .backend_impl()
+        .view_of()
+        .is_some_and(|(_, view)| view.array)
+    {
+        return Err(Error::Value(
+            "a model's picture is not an array view: leave ViewDesc::with_array out".into(),
+        ));
+    }
     Ok(desc)
 }
 
@@ -233,6 +248,23 @@ fn encode(c: vec3<f32>) -> vec3<f32> {
 }
 ";
 
+/// Whether a format's only colour channel is red.
+fn one_channel(format: Format) -> bool {
+    matches!(
+        format,
+        Format::R8_UNORM
+            | Format::R8_SNORM
+            | Format::R16_UNORM
+            | Format::R16_SNORM
+            | Format::R16_FLOAT
+            | Format::R32_FLOAT
+            | Format::BC4_UNORM
+            | Format::BC4_SNORM
+            | Format::EAC_R11_UNORM
+            | Format::EAC_R11_SNORM
+    )
+}
+
 /// The bindings of the picture and `texel`, its colour at a position.
 fn texel(format: Format, desc: &TextureToTensorDesc) -> String {
     if !format.is_planar() {
@@ -241,11 +273,12 @@ fn texel(format: Format, desc: &TextureToTensorDesc) -> String {
         } else {
             ("", "c")
         };
+        let channels = if one_channel(format) { "rrr" } else { "rgb" };
         return format!(
             "@group(0) @binding(0) var picture: texture_2d<f32>;
 {function}
 fn texel(x: u32, y: u32) -> vec3<f32> {{
-    let c = textureLoad(picture, vec2<u32>(x, y), 0).rgb;
+    let c = textureLoad(picture, vec2<u32>(x, y), 0).{channels};
     return {encoded};
 }}
 "
@@ -372,9 +405,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 ///
 /// The input is `[1, 3, H, W]` or `[3, H, W]`. The texture is a 2D one of any format a shader
 /// reads as floats, or a decoded video picture (NV12, P010), of one slice and one sample; its
-/// alpha is not read. The values are those stored: an sRGB format's are not made linear, as no
-/// model wants them so. A view of a smaller mip is a texture too: for a picture several times
-/// larger than the input it avoids the aliasing of a bilinear resize.
+/// alpha is not read. A one-channel picture is grey; a two-channel one has no blue. The values
+/// are those stored: an sRGB format's are not made linear, as no model wants them so. A view of
+/// a smaller mip is a texture too: for a picture several times larger than the input it avoids
+/// the aliasing of a bilinear resize.
+///
+/// Of a video picture give the NV12 or P010 texture itself, not a view of it. Its chroma, of half
+/// the size, is the nearest sample, not a blend.
 pub struct TextureToTensor {
     compute: Compute,
     groups: [u32; 2],
@@ -389,8 +426,8 @@ impl TextureToTensor {
         let picture = picture(texture, tensor.buffer().device())?;
         let format = picture.format;
         if format.is_depth() || format.is_integer() {
-            return Err(Error::Value(format!(
-                "{} textures are not read as colours",
+            return Err(unsupported(format!(
+                "a {} texture into a tensor",
                 name(format)
             )));
         }
@@ -453,7 +490,8 @@ impl TextureToTensor {
     }
 
     /// Reads another texture of the same size and format from the next [`record`](Self::record)
-    /// on: the next picture of a video decoder, say.
+    /// on: the next picture of a video decoder, say. Not while another thread records this pass:
+    /// a video picture is two binds, and the pass could get one of each picture.
     pub fn set_texture(&self, texture: &Texture) -> Result<()> {
         same_kind(&picture(texture, &self.device)?, &self.texture)?;
         for (slot, plane) in planes(texture, self.texture.format)?.iter().enumerate() {
@@ -468,8 +506,9 @@ impl TextureToTensor {
     }
 
     /// The point of the texture, in its pixels, that is at `(x, y)` in the input: what the
-    /// corners of a detector's boxes need. Points of the filling are outside the texture.
-    pub fn to_texture(&self, x: f32, y: f32) -> (f32, f32) {
+    /// corners of a detector's boxes need. Points of the filling are outside the texture. For a
+    /// view of a mip the point is in that mip's pixels.
+    pub fn texture_point(&self, x: f32, y: f32) -> (f32, f32) {
         let p = self.placement;
         (
             (x - p.x as f32) * self.texture.width as f32 / p.width as f32,
@@ -570,9 +609,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 /// and alpha. Without an alpha channel the texture's is 1. The texture is a 2D one of one slice
 /// and one sample that shaders can write ([`FormatCaps::storage`](crate::FormatCaps::storage)):
 /// `R8_UNORM`, `R16_FLOAT` and `R32_FLOAT` take one channel; `R8G8B8A8_UNORM`, `B8G8R8A8_UNORM`,
-/// `R10G10B10A2_UNORM`, `R16G16B16A16_FLOAT` and `R32G32B32A32_FLOAT` take any. For an sRGB
-/// texture give a UNORM view of it (made with
-/// [`TextureDesc::mutable_format`](crate::TextureDesc::mutable_format)).
+/// `R10G10B10A2_UNORM`, `R16G16B16A16_FLOAT` and `R32G32B32A32_FLOAT` take any.
+///
+/// An sRGB texture cannot be written: make the texture UNORM with
+/// [`TextureDesc::mutable_format`](crate::TextureDesc::mutable_format), write it, and show it
+/// through an sRGB view. Writing a UNORM view of an sRGB texture made with `mutable_format` works
+/// too, but not on WebGPU.
 pub struct TensorToTexture {
     compute: Compute,
     groups: [u32; 2],
@@ -690,6 +732,8 @@ mod tests {
             },
         ];
         for format in [
+            Format::R8_UNORM,
+            Format::R8G8_UNORM,
             Format::R8G8B8A8_UNORM,
             Format::R8G8B8A8_UNORM_SRGB,
             Format::R16G16B16A16_FLOAT,
@@ -710,6 +754,7 @@ mod tests {
                     let source = valid(to_tensor(format, [1920, 1080], [640, 640], place, &desc));
                     assert_eq!(source.contains("encode(c)"), format.is_srgb());
                     assert_eq!(source.contains("chroma"), format.is_planar());
+                    assert_eq!(source.contains(".rrr"), format == Format::R8_UNORM);
                 }
             }
         }
