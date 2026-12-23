@@ -97,7 +97,10 @@ fn main() {
     data[1] = 3.4028234663852886e38;
 }
 "#;
+        let staging = device.create_buffer(BufferDesc { size: 8, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        staging.upload(&[0; 8], 0).unwrap();
         let data = device.create_buffer(BufferDesc { size: 8, stride: 4, ..Default::default() }).unwrap();
+        staging.copy_to(&data, &CopyRegion::default()).unwrap();
         let compute = device.create_compute(&shaders::wgsl(LIMITS, "main"), ComputeDesc { uav: &[&data], ..Default::default() }).unwrap();
         compute.dispatch(1, 1, 1, &[]).unwrap();
         let rb = device.create_buffer(BufferDesc { size: 8, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
