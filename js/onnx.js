@@ -119,13 +119,13 @@ export class Session {
       if (!(array instanceof Float32Array)) throw new TypeError(`the input ${name} takes a Float32Array`);
       if (array.length !== count) throw new RangeError(`the input ${name} is [${shape}], ${count} values, not ${array.length}`);
     }
+    const list = new CommandList(this.device);
     const staging = [];
     const buffer = (tensor, heap) => {
       staging.push(new Buffer(tensor.buffer.size, heap, 0, 0, this.device));
       return staging[staging.length - 1];
     };
     try {
-      const list = new CommandList(this.device);
       for (const tensor of this.inputs.values()) {
         const upload = buffer(tensor, HEAP_UPLOAD);
         upload.upload(arrays[tensor.name]);
@@ -146,6 +146,8 @@ export class Session {
       }));
     } finally {
       for (const b of staging) b.handle.free();
+      // A list that was not submitted holds them too.
+      list.handle.free();
     }
   }
   /** Give the pipelines, the weights and the buffers between the model's nodes back now, not when

@@ -88,7 +88,13 @@ impl OnnxSession {
 impl OnnxSession {
     #[wasm_bindgen(constructor)]
     pub fn new(device: &Device, model: &OnnxModel, shapes: &OnnxShapes) -> Result<OnnxSession, JsValue> {
-        let inner = onnx::Session::new(&device.inner, &model.inner, shapes.options.clone()).map_err(js_err)?;
+        let inner = onnx::Session::new(&device.inner, &model.inner, shapes.options.clone());
+        // The weights were uploaded without a fence: with one after them the upload buffers go when
+        // the copies end, not at the first submission after that. Also when the session failed.
+        if let Ok(fence) = device.inner.create_command_list().and_then(|list| device.inner.submit(list)) {
+            Fence::new(fence, &device.inner);
+        }
+        let inner = inner.map_err(js_err)?;
         Ok(OnnxSession { inner, device: device.inner.clone() })
     }
 
@@ -115,7 +121,7 @@ impl OnnxSession {
     }
 
     pub fn run(&self) -> Result<Fence, JsValue> {
-        Ok(Fence { inner: self.inner.run().map_err(js_err)?, device: self.device.clone() })
+        Ok(Fence::new(self.inner.run().map_err(js_err)?, &self.device))
     }
 }
 

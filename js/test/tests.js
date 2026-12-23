@@ -30,6 +30,28 @@ async function assertRejects(fn, pattern) {
   throw new Error('expected an error');
 }
 
+/** Calls `fn(live)`, where `live()` is how many of the GPUBuffers made since are not destroyed. */
+async function countBuffers(fn) {
+  const { createBuffer } = GPUDevice.prototype;
+  const { destroy } = GPUBuffer.prototype;
+  const live = new Set();
+  GPUDevice.prototype.createBuffer = function (...args) {
+    const buffer = createBuffer.apply(this, args);
+    live.add(buffer);
+    return buffer;
+  };
+  GPUBuffer.prototype.destroy = function () {
+    live.delete(this);
+    return destroy.call(this);
+  };
+  try {
+    await fn(() => live.size);
+  } finally {
+    GPUDevice.prototype.createBuffer = createBuffer;
+    GPUBuffer.prototype.destroy = destroy;
+  }
+}
+
 const u32 = (bytes) => new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
 const f32 = (bytes) => new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
 
@@ -1328,6 +1350,73 @@ test('queues: compute writes, main reads (aliased on WebGPU)', STORAGE, async ()
   assertEqual(u32(await rb.readback(4)), [n + 3]);
 });
 
+// The page has GPUBuffer only with WebGPU, which STORAGE stands for.
+test('finished work frees its buffers', STORAGE, () => countBuffers(async (live) => {
+  const device = cs.getCurrentDevice();
+  const copy = (list) => {
+    const buffers = [new cs.Buffer(16), new cs.Buffer(16)];
+    list.copy(...buffers);
+    return () => buffers.forEach((b) => b.handle.free());
+  };
+  // Awaited: gone when the promise resolves.
+  let list = new cs.CommandList();
+  let free = copy(list);
+  await list.submit();
+  assert(live() === 2, `${live()} buffers before free`);
+  free();
+  assert(live() === 0, `${live()} buffers after submit and free`);
+  // Freed while the work runs, which nobody awaits, and with the fence still held.
+  list = new cs.CommandList();
+  free = copy(list);
+  const fence = device.queue('main').submit(list);
+  free();
+  await device.waitIdle();
+  assert(live() === 0, `${live()} buffers after work not awaited`);
+  assert(fence.done, 'done');
+  // A recorded list keeps what it uses, its submissions do not.
+  list = new cs.CommandList({ reusable: true });
+  free = copy(list);
+  const recorded = list.finish();
+  await Promise.all([recorded.submit(), recorded.submit()]);
+  free();
+  assert(live() === 2, `${live()} buffers in a recorded list`);
+  recorded.handle.free();
+  assert(live() === 0, `${live()} buffers after the recorded list`);
+}));
+
+test('a finished fence still answers', STORAGE, async () => {
+  const [device, other] = [await cs.requestDevice(), await cs.requestDevice()];
+  const submit = () => new cs.Buffer(16, { device }).copyToSubmit(new cs.Buffer(16, { device }));
+  const [awaited, left] = [submit(), submit()];
+  await awaited;
+  await device.waitIdle();
+  for (const fence of [awaited, left]) {
+    assert(fence.done, 'done');
+    await fence;
+    device.queue('copy').wait(fence);
+    await assertRejects(() => other.queue('main').wait(fence), /another device's fence/);
+  }
+  // An error of the device rejects the next wait, once the browser reports it: Chrome tells the GPU
+  // process of the texture with the submission after it.
+  new cs.Texture2D(1 << 20, 1, cs.R8G8B8A8_UNORM, { device });
+  submit();
+  let reported = null;
+  for (const end = performance.now() + 10000; !reported && performance.now() < end;) {
+    await new Promise((resolve) => setTimeout(resolve));
+    await awaited.wait().catch((e) => { reported = e; });
+  }
+  assert(reported && !(reported instanceof cs.DeviceLost), `an error of the device: ${reported}`);
+  await awaited;
+  // And a loss every wait.
+  device._debugLose('test hook');
+  for (const fence of [awaited, left]) {
+    let error = null;
+    try { await fence.wait(); } catch (e) { error = e; }
+    assert(error instanceof cs.DeviceLost && error.reason === 'test hook', `wait: ${error}`);
+    assert(fence.done, 'done on a lost device');
+  }
+});
+
 test('dynamic offsets', STORAGE, async () => {
   const device = cs.getCurrentDevice();
   assert(device.hasDynamicConstantBuffers, 'dynamic constant buffers');
@@ -1389,7 +1478,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = id.x + arra
   await assertRejects(() => view.copyTo(rb), /view/);
 });
 
-const tools = { test, STORAGE, assert, assertEqual, assertRejects };
+const tools = { test, STORAGE, assert, assertEqual, assertRejects, countBuffers };
 addTests(tools);
 
 let backend;

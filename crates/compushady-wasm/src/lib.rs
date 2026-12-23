@@ -9,7 +9,11 @@
 
 mod onnx;
 
-use std::future::Future;
+use std::cell::RefCell;
+use std::future::{Future, IntoFuture, poll_fn};
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::Poll;
 
 use compushady as cs;
 use js_sys::{Promise, Uint8Array};
@@ -21,7 +25,7 @@ fn js_error(s: &str) -> JsValue {
 
 thread_local! {
     /// `DeviceLost` of js/compushady.js (registered at `init`).
-    static DEVICE_LOST: std::cell::RefCell<Option<js_sys::Function>> = const { std::cell::RefCell::new(None) };
+    static DEVICE_LOST: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
 }
 
 /// Register the `DeviceLost` class that lost-device errors are built from.
@@ -222,7 +226,7 @@ impl Device {
         // WebGPU has one queue, which every queue aliases: an empty main list completes after
         // everything submitted before it.
         let fence = self.inner.submit(self.inner.create_command_list().map_err(js_err)?).map_err(js_err)?;
-        Ok(promise(&self.inner, async move { fence.await.map(|_| JsValue::UNDEFINED) }))
+        Ok(Fence::new(fence, &self.inner).wait())
     }
 
     /// Compute lists run concurrently with the main queue (always false in browsers).
@@ -816,7 +820,7 @@ impl Resource {
     #[wasm_bindgen(js_name = copyToSubmit)]
     pub fn copy_to_submit(&self, dst: &Resource, region: &[f64]) -> Result<Fence, JsValue> {
         let inner = self.inner.copy_to_submit(&dst.inner, &copy_region(region)?).map_err(js_err)?;
-        Ok(Fence { inner, device: self.device.clone() })
+        Ok(Fence::new(inner, &self.device))
     }
 
     /// Samples per pixel (1 unless the texture was created multisampled).
@@ -835,7 +839,7 @@ impl Resource {
     #[wasm_bindgen(js_name = resolveToSubmit)]
     pub fn resolve_to_submit(&self, dst: &Resource) -> Result<Fence, JsValue> {
         let inner = self.inner.resolve_to_submit(&dst.inner).map_err(js_err)?;
-        Ok(Fence { inner, device: self.device.clone() })
+        Ok(Fence::new(inner, &self.device))
     }
 }
 
@@ -920,7 +924,7 @@ impl Compute {
     #[wasm_bindgen(js_name = dispatchSubmit)]
     pub fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence, JsValue> {
         let inner = self.inner.dispatch_submit(x, y, z, push).map_err(js_err)?;
-        Ok(Fence { inner, device: self.device.clone() })
+        Ok(Fence::new(inner, &self.device))
     }
 
     #[wasm_bindgen(js_name = dispatchIndirect)]
@@ -931,7 +935,7 @@ impl Compute {
     #[wasm_bindgen(js_name = dispatchIndirectSubmit)]
     pub fn dispatch_indirect_submit(&self, args: &Resource, offset: f64, push: &[u8]) -> Result<Fence, JsValue> {
         let inner = self.inner.dispatch_indirect_submit(&args.inner, offset_u64(offset)?, push).map_err(js_err)?;
-        Ok(Fence { inner, device: self.device.clone() })
+        Ok(Fence::new(inner, &self.device))
     }
 
     #[wasm_bindgen(js_name = bindCbv)]
@@ -969,7 +973,7 @@ impl Rasterizer {
     #[wasm_bindgen(js_name = drawSubmit)]
     pub fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Fence, JsValue> {
         let inner = self.inner.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push).map_err(js_err)?;
-        Ok(Fence { inner, device: self.device.clone() })
+        Ok(Fence::new(inner, &self.device))
     }
 
     /// Queue an indexed draw (`format`: 0 = u16, 1 = u32; `offset` in bytes).
@@ -983,7 +987,7 @@ impl Rasterizer {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_indexed_submit(&self, index_buffer: &Resource, offset: f64, format: u32, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<Fence, JsValue> {
         let inner = self.inner.draw_indexed_submit(&index_buffer.inner, offset_u64(offset)?, index_format(format)?, indices, instances, first_index, base_vertex, first_instance, push).map_err(js_err)?;
-        Ok(Fence { inner, device: self.device.clone() })
+        Ok(Fence::new(inner, &self.device))
     }
 
     /// Queue a clear of the render targets to `color` (r, g, b, a) and of the depth target to 1.
@@ -994,7 +998,7 @@ impl Rasterizer {
     #[wasm_bindgen(js_name = clearSubmit)]
     pub fn clear_submit(&self, color: &[f32]) -> Result<Fence, JsValue> {
         let inner = self.inner.clear_submit(rgba(color)).map_err(js_err)?;
-        Ok(Fence { inner, device: self.device.clone() })
+        Ok(Fence::new(inner, &self.device))
     }
 
     #[wasm_bindgen(js_name = bindCbv)]
@@ -1179,7 +1183,7 @@ impl CommandList {
     pub fn submit(&mut self) -> Result<Fence, JsValue> {
         let list = self.inner.take().ok_or_else(|| js_error("the command list was already submitted or finished"))?;
         let inner = self.device.submit(list).map_err(js_err)?;
-        Ok(Fence { inner, device: self.device.clone() })
+        Ok(Fence::new(inner, &self.device))
     }
 
     /// Close a list from `Device.createReusableCommandList` for reuse (it cannot be used
@@ -1216,7 +1220,7 @@ impl Queue {
     pub fn submit(&self, list: &mut CommandList) -> Result<Fence, JsValue> {
         let taken = list.inner.take().ok_or_else(|| js_error("the command list was already submitted or finished"))?;
         let inner = self.inner.submit(taken).map_err(js_err)?;
-        Ok(Fence { inner, device: self.device.clone() })
+        Ok(Fence::new(inner, &self.device))
     }
 
     /// Submit a recorded list recorded for this queue's kind (an error otherwise, and it stays
@@ -1224,13 +1228,23 @@ impl Queue {
     #[wasm_bindgen(js_name = submitRecorded)]
     pub fn submit_recorded(&self, list: &RecordedList) -> Result<Fence, JsValue> {
         let inner = self.inner.submit_recorded(&list.inner).map_err(js_err)?;
-        Ok(Fence { inner, device: self.device.clone() })
+        Ok(Fence::new(inner, &self.device))
     }
 
     /// Make later submissions on this queue wait for `fence` (a no-op in browsers, where every
     /// queue is the same one).
     pub fn wait(&self, fence: &Fence) -> Result<(), JsValue> {
-        self.inner.wait(&fence.inner).map_err(js_err)
+        match &*fence.work.borrow() {
+            Some(work) => self.inner.wait(work).map_err(js_err),
+            // The answers of the core for work already done.
+            None => {
+                self.device.poll_lost().map_err(js_err)?;
+                if !self.device.same(&fence.device) {
+                    return Err(js_err(cs::Error::Unsupported(format!("waiting for another device's fence on the {} backend", self.device.backend().name()))));
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Nanoseconds per tick of timestamps written on this queue (0 where it can't write them).
@@ -1253,28 +1267,67 @@ impl RecordedList {
     /// Submit the list once more; the fence completes with this submission's work.
     pub fn submit(&self) -> Result<Fence, JsValue> {
         let inner = self.device.submit_recorded(&self.inner).map_err(js_err)?;
-        Ok(Fence { inner, device: self.device.clone() })
+        Ok(Fence::new(inner, &self.device))
     }
 }
 
 /// Completion of queued GPU work.
+///
+/// A core fence keeps what its work uses for as long as it lives, and this object lives until the
+/// garbage collector runs: so it lets go of the core fence as soon as the work has completed,
+/// whether anyone waits for it or not.
 #[wasm_bindgen]
 pub struct Fence {
-    inner: cs::Fence,
+    /// `None` once the work has completed. A fence that failed stays, with its error.
+    work: Rc<RefCell<Option<cs::Fence>>>,
     device: cs::Device,
+}
+
+impl Fence {
+    /// Every `Fence` is made here.
+    fn new(fence: cs::Fence, device: &cs::Device) -> Fence {
+        let fence = Fence { work: Rc::new(RefCell::new(Some(fence))), device: device.clone() };
+        let completed = fence.completed();
+        wasm_bindgen_futures::spawn_local(async move {
+            // An error stays in the fence, for who waits.
+            let _ = completed.await;
+        });
+        fence
+    }
+
+    /// Resolves when the work has completed, after letting go of what it used, and of what earlier
+    /// work without a fence (`copyTo`, `dispatch`) used. No copy of the core fence is held between
+    /// polls: the first task to see the end frees everything.
+    fn completed(&self) -> impl Future<Output = cs::Result<()>> + 'static {
+        let (work, device) = (self.work.clone(), self.device.clone());
+        poll_fn(move |cx| {
+            let Some(fence) = work.borrow().clone() else { return Poll::Ready(Ok(())) };
+            let result = Pin::new(&mut fence.into_future()).poll(cx);
+            if let Poll::Ready(Ok(())) = result {
+                work.take();
+                device.free_finished();
+            }
+            result
+        })
+    }
 }
 
 #[wasm_bindgen]
 impl Fence {
     #[wasm_bindgen(getter)]
     pub fn done(&self) -> bool {
-        self.inner.is_done()
+        self.work.borrow().as_ref().is_none_or(|fence| fence.is_done())
     }
 
-    /// Resolves when the work has completed.
+    /// Resolves when the work has completed: what only it kept is freed by then.
     pub fn wait(&self) -> Promise {
-        let fence = self.inner.clone();
-        promise(&self.device, async move { fence.await.map(|_| JsValue::UNDEFINED) })
+        let (completed, device) = (self.completed(), self.device.clone());
+        promise(&self.device, async move {
+            completed.await?;
+            // Work that completed before the device was lost: the wait still says so.
+            device.poll_lost()?;
+            Ok(JsValue::UNDEFINED)
+        })
     }
 }
 

@@ -158,7 +158,7 @@ impl Parked {
 
     /// Free the objects of the work that has completed. They are dropped outside the lock, and
     /// the callers hold no device lock: a resource's drop takes the device state lock.
-    fn sweep(&self) {
+    pub(crate) fn sweep(&self) {
         let done: Vec<_> = {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if entries.is_empty() {

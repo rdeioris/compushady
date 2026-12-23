@@ -11,6 +11,13 @@ const twoOutputs = () => onnxFile({
   outputs: [['twice', [2, 3]], ['10', [2, 3]]],
   constants: [floats('two', [], [2])],
 });
+/** y = relu(a + w), with weights in buffers of their own. */
+const weighted = () => onnxFile({
+  nodes: [node('Add', ['a', 'w'], ['sum']), node('Relu', ['sum'], ['y'])],
+  inputs: [['a', [2, 3]]],
+  outputs: [['y', [2, 3]]],
+  constants: [floats('w', [2, 3], [1, 1, 1, 1, 1, 1])],
+});
 const pictureFile = (shape) => onnxFile({ nodes: [node('Relu', ['image'], ['out'])], inputs: [['image', shape]], outputs: [['out', shape]] });
 const f32 = (bytes) => new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
 const A = Float32Array.of(1, 2, 3, 4, 5, 6);
@@ -44,7 +51,7 @@ async function texels(texture) {
   return readback.readback2d(texture.rowPitch, texture.width, texture.height, 4);
 }
 
-export function addTests({ test, STORAGE, assert, assertEqual, assertRejects }) {
+export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, countBuffers }) {
   const same = (a, b, what) => assert(JSON.stringify(a) === JSON.stringify(b), `${what}: ${JSON.stringify(a)} instead of ${JSON.stringify(b)}`);
   const close = (a, b, tolerance = 1e-6) => assert(a.length === b.length && b.every((v, i) => Math.abs(a[i] - v) <= tolerance), `expected ${b}, got ${a}`);
 
@@ -153,6 +160,52 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects }) 
     close(await read(session.outputs.get('twice').buffer), [22, 44, 66, 28, 50, 72]);
     await assertRejects(() => session.run());
   });
+
+  test('onnx: free gives the memory back', STORAGE, () => countBuffers(async (live) => {
+    const model = new Model(weighted());
+    // What is left of a freed session: the buffers of its inputs and outputs, until they go too.
+    const left = (session, what) => {
+      const tensors = [...session.inputs.values(), ...session.outputs.values()];
+      assert(live() === tensors.length, `${what}: ${live()} buffers instead of ${tensors.length}`);
+      for (const { buffer } of tensors) buffer.handle.free();
+      assert(live() === 0, `${what}: ${live()} buffers without the tensors`);
+    };
+    let session = new Session(model);
+    await session.run();
+    session.free();
+    left(session, 'after a run');
+    session = new Session(model);
+    const fence = session.run();
+    session.free();
+    assert(live() > 2, 'the run needs its buffers');
+    await cs.getCurrentDevice().waitIdle();
+    left(session, 'after a run not awaited');
+    assert(fence.done, 'done');
+    session = new Session(model);
+    await session.runArrays({ a: A });
+    session.free();
+    left(session, 'after runArrays');
+    // The uploads of the weights end without a run.
+    session = new Session(model);
+    session.free();
+    await cs.getCurrentDevice().waitIdle();
+    left(session, 'without a run');
+  }));
+
+  test('onnx: runArrays frees its buffers', STORAGE, () => countBuffers(async (live) => {
+    const session = new Session(new Model(twoOutputs()), SHAPES);
+    const run = () => session.runArrays({ a: A, b: B });
+    await run();
+    const once = live();
+    for (let i = 0; i < 4; i++) await run();
+    assert(live() === once, `${live()} buffers after 5 runs, ${once} after 1`);
+    await Promise.all([run(), run(), run()]);
+    assert(live() === once, `${live()} buffers after 3 runs at once, ${once} after 1`);
+    // An error before the submit: the copies already recorded keep nothing.
+    session.record = () => { throw new Error('not recorded'); };
+    await assertRejects(run, /not recorded/);
+    assert(live() === once, `${live()} buffers after an error, ${once} before`);
+  }));
 
   test('onnx: a texture through a model', STORAGE, async () => {
     const session = new Session(new Model(pictureFile([1, 3, 2, 2])));

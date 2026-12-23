@@ -344,6 +344,13 @@ impl Device {
         self.lost.observe(r)
     }
 
+    /// Free what dropped fences left for work that has completed since, as the next submission
+    /// does (the WASM crate, when work completes). Not to be called with the device state locked.
+    #[doc(hidden)]
+    pub fn free_finished(&self) {
+        self.waits.parked.sweep();
+    }
+
     /// What this device can do with `format` (spec §5): all false for unknown formats.
     pub fn format_caps(&self, format: Format) -> FormatCaps {
         if format.name().is_none() {
@@ -363,8 +370,9 @@ impl Device {
         *self.caps.lock().unwrap_or_else(|e| e.into_inner()).entry(format).or_insert(caps)
     }
 
-    /// Both handles are the same device.
-    pub(crate) fn same(&self, other: &Device) -> bool {
+    /// Both handles are the same device (public for the WASM crate).
+    #[doc(hidden)]
+    pub fn same(&self, other: &Device) -> bool {
         Arc::ptr_eq(&self.state, &other.state)
     }
 
