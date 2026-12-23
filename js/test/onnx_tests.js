@@ -64,6 +64,10 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
       same(model.operators, [{ name: 'Add', opset: 13, count: 1 }, { name: 'Mul', opset: 13, count: 1 }, { name: 'Relu', opset: 13, count: 1 }], 'operators');
       model.free();
     }
+    // The bytes of a view, which starts and ends inside its buffer.
+    const padded = new Uint8Array(file.length + 13).fill(0xff);
+    padded.set(file, 5);
+    same(new Model(padded.subarray(5, 5 + file.length)).inputs.map((i) => i.name), ['a', 'b'], 'inputs of a subarray');
   });
 
   test('onnx: wrong files and arguments', async () => {
@@ -86,7 +90,9 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
 
   test('onnx: shapes', STORAGE, async () => {
     const model = new Model(twoOutputs());
-    await assertRejects(() => new Session(model), /batch/);
+    await assertRejects(() => new Session(model), /batch.*\{ shapes \}` in JavaScript/);
+    same(new Session(model, { shapes: new Map([['b', [1, 3]]]) }).inputs.get('b').shape, [1, 3], 'shape from a Map');
+    await assertRejects(() => new Session(model, { shapes: new Map([['c', [1]]]) }), /c/);
     await assertRejects(() => new Session(model, { shapes: { b: [1, 3], c: [1] } }), /c/);
     for (const size of [-1, 1.5, NaN, 2 ** 32]) await assertRejects(() => new Session(model, { shapes: { b: [size, 3] } }), /integer/);
   });
@@ -134,6 +140,8 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     const outputs = await second;
     same(Object.keys(outputs).sort(), ['10', 'twice'], 'outputs');
     close(outputs['10'], [10, 20, 30, 10, 20, 30]);
+    const part = Float32Array.of(-1, ...A, -1).subarray(1, 7);
+    close((await session.runArrays({ a: part, b: B })).twice, [22, 44, 66, 28, 50, 72]);
     await assertRejects(() => session.runArrays({ a: A }), /inputs are a, b/);
     await assertRejects(() => session.runArrays({ a: A, c: B }), /inputs are a, b/);
     await assertRejects(() => session.runArrays({ a: A, b: [1, 2, 3] }), /Float32Array/);
@@ -158,7 +166,33 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     session.free();
     await fence;
     close(await read(session.outputs.get('twice').buffer), [22, 44, 66, 28, 50, 72]);
-    await assertRejects(() => session.run());
+    session.free();
+    model.free();
+    for (const use of [() => session.run(), () => session.record(new cs.CommandList()), () => session.kernelLabels]) {
+      await assertRejects(use, /^the session was freed$/);
+    }
+    for (const use of [() => model.inputs, () => model.outputs, () => model.operators, () => new Session(model, SHAPES)]) {
+      await assertRejects(use, /^the model was freed$/);
+    }
+    let error = null;
+    await session.runArrays({ a: A, b: B }).catch((e) => { error = e; });
+    assert(error?.message === 'the session was freed', `runArrays: ${error}`);
+  });
+
+  test('onnx: texture passes of a freed session', STORAGE, async () => {
+    const session = new Session(new Model(pictureFile([1, 3, 1, 1])));
+    const [input, output] = [session.inputs.get('image'), session.outputs.get('out')];
+    const source = picture(1, 1, [[51, 102, 153, 255]]);
+    const before = new TextureToTensor(source, input);
+    const after = new TensorToTexture(output, new cs.Texture2D(1, 1, cs.R8G8B8A8_UNORM));
+    session.free();
+    const list = new cs.CommandList();
+    before.record(list);
+    after.record(list);
+    await list.submit();
+    close(await read(input.buffer), [0.2, 0.4, 0.6], 1e-4);
+    await assertRejects(() => new TextureToTensor(source, input), /^the session was freed$/);
+    await assertRejects(() => new TensorToTexture(output, source), /^the session was freed$/);
   });
 
   test('onnx: free gives the memory back', STORAGE, () => countBuffers(async (live) => {
@@ -244,6 +278,8 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     close((await read(input.buffer)).slice(0, 16), [0.5, 0.5, 0.5, 0.5, 1, 1, 1, 1, 1, 1, 1, 1, 0.5, 0.5, 0.5, 0.5]);
     const top = new TextureToTensor(picture(2, 1, [[0, 0, 0, 0], [0, 0, 0, 0]]), input, { fit: 'letterbox', centered: false });
     same(top.placement, { x: 0, y: 0, width: 4, height: 2 }, 'placement at the top');
+    const unset = new TextureToTensor(picture(2, 1, [[0, 0, 0, 0], [0, 0, 0, 0]]), input, { fit: 'letterbox', pad: null });
+    same(unset.placement, { x: 0, y: 1, width: 4, height: 2 }, 'placement with a null pad');
   });
 
   test('onnx: wrong arguments of the texture passes', STORAGE, async () => {
@@ -252,6 +288,9 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     const texture = picture(2, 2, [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]);
     await assertRejects(() => new TextureToTensor(texture, input, { fit: 'crop' }), /stretch, letterbox/);
     await assertRejects(() => new TextureToTensor(texture, input, { order: 'rgba' }), /rgb, bgr/);
+    for (const pad of ['0.5', NaN, Infinity, [0.5]]) {
+      await assertRejects(() => new TextureToTensor(texture, input, { fit: 'letterbox', pad }), /pad is a finite number/);
+    }
     await assertRejects(() => new TextureToTensor(texture, input, { std: [1, 1] }), /3 values, not 2/);
     await assertRejects(() => new TensorToTexture(output, texture, { scale: [1] }), /4 values, not 1/);
     await assertRejects(() => new TextureToTensor(input.buffer, input), /buffer/);

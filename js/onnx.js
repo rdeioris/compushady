@@ -21,6 +21,12 @@ function choice(names, value, what) {
   return index;
 }
 
+/** The wasm object of a `Model` or a `Session`, which `free` takes away. */
+function live(owner, what) {
+  if (!owner.handle) throw new Error(`the ${what} was freed`);
+  return owner.handle;
+}
+
 const valueInfos = (values) => values.map(([name, elementType, shape]) => ({ name, elementType, shape }));
 
 /** A parsed `.onnx` file, from its bytes (an `ArrayBuffer` or a view of one). It belongs to no
@@ -38,19 +44,21 @@ export class Model {
    * `elementType` is ONNX's name of it (`'float'`). `shape` has a string (its name in the file, or
    * `'?'`) for a dimension the model leaves open, and is null when the file gives none. */
   get inputs() {
-    return valueInfos(this.handle.values(false));
+    return valueInfos(live(this, 'model').values(false));
   }
   get outputs() {
-    return valueInfos(this.handle.values(true));
+    return valueInfos(live(this, 'model').values(true));
   }
   /** The operators the model uses, supported or not: an array of `{name, opset, count}`. */
   get operators() {
-    return this.handle.operators().map(([name, opset, count]) => ({ name, opset, count }));
+    return live(this, 'model').operators().map(([name, opset, count]) => ({ name, opset, count }));
   }
-  /** Give the memory back now, not when the garbage collector runs. Sessions made from the model
-   * keep working. */
+  /** Give the memory back now, not when the garbage collector runs, for the next models: the memory
+   * of the WebAssembly module never shrinks, and loading takes about twice the file's size of it.
+   * Sessions made from the model keep working. The model cannot be used afterwards. */
   free() {
-    this.handle.free();
+    this.handle?.free();
+    this.handle = null;
   }
 }
 
@@ -64,8 +72,14 @@ export class Tensor {
     this.buffer = Object.create(Buffer.prototype);
     this.buffer.device = session.device;
     this.buffer.handle = session.handle.buffer(isOutput, index);
-    this._at = [session.handle, isOutput, index];
+    this._at = [session, isOutput, index];
   }
+}
+
+/** The tensor as the texture passes take it. */
+function placeOf(tensor) {
+  const [session, isOutput, index] = tensor._at;
+  return [live(session, 'session'), isOutput, index];
 }
 
 function tensors(session, isOutput) {
@@ -74,19 +88,21 @@ function tensors(session, isOutput) {
 }
 
 /** `model` compiled for a device. `options.shapes` gives the inputs whose dimensions the model
- * leaves open a shape: `{ images: [1, 3, 640, 640] }`; `options.device` is the current one unless
- * given. `inputs` and `outputs` are Maps of `Tensor` by name, in the model's order.
+ * leaves open a shape: `{ images: [1, 3, 640, 640] }`, or a Map; `options.device` is the current one
+ * unless given. `inputs` and `outputs` are Maps of `Tensor` by name, in the model's order.
  *
  * It throws for a model that cannot run, naming every operator that is missing. What only the
  * browser finds (no memory left for a buffer, say) rejects the first `await` of a run. */
 export class Session {
   constructor(model, options = {}) {
     if (!(model instanceof Model)) throw new TypeError('a Session takes a Model: new Session(new Model(bytes))');
+    const source = live(model, 'model');
     this.device = options.device || getCurrentDevice();
+    const given = options.shapes ?? {};
     const shapes = new native.OnnxShapes();
     try {
-      for (const [name, sizes] of Object.entries(options.shapes ?? {})) shapes.add(name, Float64Array.from(sizes));
-      this.handle = new native.OnnxSession(this.device.handle, model.handle, shapes);
+      for (const [name, sizes] of given instanceof Map ? given : Object.entries(given)) shapes.add(name, Float64Array.from(sizes));
+      this.handle = new native.OnnxSession(this.device.handle, source, shapes);
     } finally {
       shapes.free();
     }
@@ -95,20 +111,21 @@ export class Session {
   }
   /** One label for each dispatch, in order: the operator and the node's name. */
   get kernelLabels() {
-    return this.handle.kernelLabels();
+    return live(this, 'session').kernelLabels();
   }
   /** Append the model's dispatches to `list`, between the caller's own passes. */
   record(list) {
-    this.handle.record(list.handle);
+    live(this, 'session').record(list.handle);
   }
   /** Queue a run of the model on what the input buffers hold. Returns a `Fence` (await it for
    * completion). A later copy or `readback` sees the results without waiting. */
   run() {
-    return new Fence(this.handle.run());
+    return new Fence(live(this, 'session').run());
   }
   /** Run the model on a `Float32Array` for each input, by name, and resolve to an object with a new
    * `Float32Array` for each output. The arrays are read before this returns, and calls may overlap. */
   async runArrays(arrays) {
+    live(this, 'session');
     const names = Object.keys(arrays);
     if (names.length !== this.inputs.size || !names.every((name) => this.inputs.has(name))) {
       throw new TypeError(`the inputs are ${[...this.inputs.keys()].join(', ')}, not ${names.join(', ')}`);
@@ -154,7 +171,8 @@ export class Session {
    * the garbage collector runs. Runs already queued complete, and the buffers of `inputs` and
    * `outputs` stay. The session cannot be used afterwards. */
   free() {
-    this.handle.free();
+    this.handle?.free();
+    this.handle = null;
   }
 }
 
@@ -168,7 +186,9 @@ export class Session {
 export class TextureToTensor {
   constructor(texture, tensor, { fit = 'stretch', pad = 0, centered = true, order = 'rgb', mean = [0, 0, 0], std = [1, 1, 1] } = {}) {
     const letterbox = choice(FITS, fit, 'fit') === 1;
-    this.handle = new native.OnnxTextureToTensor(texture.handle, ...tensor._at, letterbox ? pad : undefined, centered,
+    pad ??= 0;
+    if (!Number.isFinite(pad)) throw new TypeError(`pad is a finite number, not ${typeof pad === 'number' ? pad : JSON.stringify(pad)}`);
+    this.handle = new native.OnnxTextureToTensor(texture.handle, ...placeOf(tensor), letterbox ? pad : undefined, centered,
       choice(ORDERS, order, 'order'), Float32Array.from(mean), Float32Array.from(std));
   }
   /** Read another texture of the same size and format from now on (a video's next frame). */
@@ -196,7 +216,7 @@ export class TextureToTensor {
  * `order` (`'rgb'` or `'bgr'`). */
 export class TensorToTexture {
   constructor(tensor, texture, { order = 'rgb', scale = [1, 1, 1, 1], offset = [0, 0, 0, 0] } = {}) {
-    this.handle = new native.OnnxTensorToTexture(...tensor._at, texture.handle, choice(ORDERS, order, 'order'),
+    this.handle = new native.OnnxTensorToTexture(...placeOf(tensor), texture.handle, choice(ORDERS, order, 'order'),
       Float32Array.from(scale), Float32Array.from(offset));
   }
   /** Write another texture of the same size and format from now on. */
