@@ -13,7 +13,9 @@ use std::path::Path;
 fn refused() -> Vec<(&'static str, &'static str)> {
     let mut message = "";
     let mut cases = Vec::new();
-    for line in include_str!("onnx_refused.txt").lines() {
+    let lines = include_str!("onnx_refused.txt").lines();
+    // A blank line would be an empty message, which every message contains.
+    for line in lines.filter(|line| !line.is_empty()) {
         match line.strip_prefix(' ') {
             Some(case) => cases.push((case, message)),
             None => message = line,

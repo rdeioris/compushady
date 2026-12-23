@@ -178,6 +178,8 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
 
     # Directories outside js/, by the first part of the path: the ONNX files of the tests.
     mounts = {}
+    # Each request has its own thread.
+    report_lock = threading.Lock()
 
     def translate_path(self, path):
         name = path.split("?")[0].split("/")[1]
@@ -194,9 +196,10 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         report = json.loads(body.decode("utf-8"))
         # Requests may arrive out of order: the log only grows, and a title is the end.
-        last = self.server.report
-        if last is None or (not last["title"] and len(report["log"]) >= len(last["log"])):
-            self.server.report = report
+        with self.report_lock:
+            last = self.server.report
+            if last is None or (not last["title"] and len(report["log"]) >= len(last["log"])):
+                self.server.report = report
         self.send_response(204)
         self.end_headers()
 

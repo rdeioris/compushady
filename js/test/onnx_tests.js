@@ -220,7 +220,10 @@ const SCORES = {
   'yolo11n-seg': (i) => i >= 4 * 8400 && i < 84 * 8400,
   'yolox_nano': (i) => i % 85 >= 4,
 };
-const MODELS = ['squeezenet1.1-7', 'mobilenetv2-12', 'resnet50-v1-12', 'yolo11n', 'yolo11n-seg', 'yolox_nano'];
+const CLASSIFIERS = ['squeezenet1.1-7', 'mobilenetv2-12', 'resnet50-v1-12'];
+const MODELS = [...CLASSIFIERS, 'yolo11n', 'yolo11n-seg', 'yolox_nano'];
+/** The index of the largest value, the last of equal ones, as in onnx_models.rs. */
+const top = (array) => array.reduce((best, v, i) => (v >= array[best] ? i : best), 0);
 
 /** The models of scripts/onnx_models.py, served at `base`, against onnxruntime's outputs. */
 export function addModelTests({ test, STORAGE, assert }, base, log) {
@@ -237,16 +240,25 @@ export function addModelTests({ test, STORAGE, assert }, base, log) {
       const ran = performance.now();
       await session.runArrays({ [model.inputs[0].name]: input });
       log(`     ${name}: session ${(built - start).toFixed(0)} ms, first run ${(ran - built).toFixed(0)} ms, second ${(performance.now() - ran).toFixed(1)} ms`);
+      // As many outputs as reference files: the file one past the last must not be there.
+      const count = session.outputs.size;
+      assert(count > 0, 'the session has no output');
+      const beyond = await fetch(file(`.output${count}.f32`));
+      await beyond.arrayBuffer();
+      assert(beyond.status === 404, `the session has ${count} outputs, and there are more reference files`);
       let index = 0;
       for (const output of session.outputs.keys()) {
         const expected = await values(file(`.output${index}.f32`));
         const actual = outputs[output];
+        // An infinite reference would make its own tolerance infinite.
+        assert(expected.every(Number.isFinite), `${output}: a reference value that is not finite`);
         assert(actual.length === expected.length, `${output}: ${actual.length} values instead of ${expected.length}`);
         const isScore = index === 0 && SCORES[name];
         for (let i = 0; i < expected.length; i++) {
           const scale = Math.max(Math.abs(expected[i]), isScore && isScore(i) ? 1e-2 : 1);
           if (!(Math.abs(actual[i] - expected[i]) <= 1e-3 * scale)) throw new Error(`${output}: value ${i} is ${actual[i]} instead of ${expected[i]}`);
         }
+        if (CLASSIFIERS.includes(name)) assert(top(actual) === top(expected), `${output}: the top class is ${top(actual)} instead of ${top(expected)}`);
         index++;
       }
       session.free();
@@ -267,46 +279,63 @@ export function addConformanceTest({ test, STORAGE, assert }, base, log) {
     const [count, ...names] = (await text(`${base}/manifest.txt`)).trim().split('\n');
     assert(names.length > 0 && names.length === Number(count), 'the manifest is cut');
     const wrong = [];
+    // An entry of no case says nothing, and would hide that one was renamed.
+    const cases = new Set(names);
+    for (const name of refused.keys()) {
+      if (!cases.has(name)) wrong.push(`${name}: listed as refused, but there is no such case`);
+    }
     let passed = 0;
+    let refusals = 0;
     for (const name of names) {
+      const listed = refused.has(name);
+      let session;
       try {
-        await runCase(`${base}/${name}`);
-        if (refused.has(name)) wrong.push(`${name}: listed as refused, but it runs`);
+        const bytes = await (await get(`${base}/${name}.onnx`)).arrayBuffer();
+        // Only what loading the model or making the session throws is a refusal.
+        try {
+          session = load(bytes);
+        } catch (e) {
+          if (listed && e.message.includes(refused.get(name))) refusals++;
+          else wrong.push(`${name}: ${e.message}`);
+          continue;
+        }
+        await runCase(`${base}/${name}`, session);
+        if (listed) wrong.push(`${name}: listed as refused, but it runs`);
         else passed++;
       } catch (e) {
-        if (!refused.has(name) || !e.message.includes(refused.get(name))) wrong.push(`${name}: ${e.message}`);
+        wrong.push(`${name}: ${listed && session ? 'listed as refused, but it runs: ' : ''}${e.message}`);
+      } finally {
+        session?.free();
       }
     }
-    log(`     ${names.length} cases, ${passed} passed, ${names.length - passed - wrong.length} refused as listed`);
+    log(`     ${names.length} cases, ${passed} passed, ${refusals} refused as listed`);
     assert(!wrong.length, `${wrong.length} cases: ${wrong.join('\n')}`);
   });
 }
 
-async function runCase(file) {
-  const model = new Model(await (await get(`${file}.onnx`)).arrayBuffer());
-  let session;
+function load(bytes) {
+  const model = new Model(bytes);
   try {
-    session = new Session(model);
+    return new Session(model);
   } finally {
     model.free();
   }
-  try {
-    const inputs = [...session.inputs.keys()];
-    const arrays = await Promise.all(inputs.map((_, index) => values(`${file}.input${index}.f32`)));
-    const outputs = await session.runArrays(Object.fromEntries(inputs.map((name, index) => [name, arrays[index]])));
-    // One line an output: its index, its name, its sizes.
-    const expected = (await text(`${file}.shapes`)).trimEnd().split('\n').map((line) => line.split(' ').slice(1).join(' '));
-    const shapes = [...session.outputs.values()].map((t) => [t.name, ...t.shape].join(' '));
-    if (shapes.join('\n') !== expected.join('\n')) throw new Error(`the outputs are ${shapes} instead of ${expected}`);
-    for (const [index, name] of [...session.outputs.keys()].entries()) {
-      const reference = await values(`${file}.output${index}.f32`);
-      const actual = outputs[name];
-      if (actual.length !== reference.length) throw new Error(`output ${index} has ${actual.length} values instead of ${reference.length}`);
-      // An overflow is not defined in a shader: values that are not finite are not compared.
-      const at = reference.findIndex((e, i) => Number.isFinite(e) && !(Math.abs(actual[i] - e) <= 1e-7 + 1e-3 * Math.abs(e)));
-      if (at >= 0) throw new Error(`output ${index}: value ${at} is ${actual[at]} instead of ${reference[at]}`);
-    }
-  } finally {
-    session.free();
+}
+
+async function runCase(file, session) {
+  const inputs = [...session.inputs.keys()];
+  const arrays = await Promise.all(inputs.map((_, index) => values(`${file}.input${index}.f32`)));
+  const outputs = await session.runArrays(Object.fromEntries(inputs.map((name, index) => [name, arrays[index]])));
+  // One line an output: its index, its name, its sizes.
+  const expected = (await text(`${file}.shapes`)).trimEnd().split('\n').map((line) => line.split(' ').slice(1).join(' '));
+  const shapes = [...session.outputs.values()].map((t) => [t.name, ...t.shape].join(' '));
+  if (shapes.join('\n') !== expected.join('\n')) throw new Error(`the outputs are ${shapes} instead of ${expected}`);
+  for (const [index, name] of [...session.outputs.keys()].entries()) {
+    const reference = await values(`${file}.output${index}.f32`);
+    const actual = outputs[name];
+    if (actual.length !== reference.length) throw new Error(`output ${index} has ${actual.length} values instead of ${reference.length}`);
+    // An overflow is not defined in a shader: values that are not finite are not compared.
+    const at = reference.findIndex((e, i) => Number.isFinite(e) && !(Math.abs(actual[i] - e) <= 1e-7 + 1e-3 * Math.abs(e)));
+    if (at >= 0) throw new Error(`output ${index}: value ${at} is ${actual[at]} instead of ${reference[at]}`);
   }
 }
