@@ -14,6 +14,10 @@
       "types": "./formats.d.ts",
       "default": "./formats.js"
     },
+    "./onnx": {
+      "types": "./onnx.d.ts",
+      "default": "./onnx.js"
+    },
     "./shaders": {
       "types": "./shaders/index.d.ts",
       "default": "./shaders/index.js"
@@ -37,6 +41,8 @@
     "compushady.d.ts",
     "formats.js",
     "formats.d.ts",
+    "onnx.js",
+    "onnx.d.ts",
     "shaders/*.js",
     "shaders/*.d.ts",
     "dist/compushady_wasm.js",

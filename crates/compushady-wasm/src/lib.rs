@@ -7,6 +7,8 @@
 //! promises, and `dispatch`/`copyTo` only queue work (the queue runs it in order, so a later
 //! `readback` sees the results).
 
+mod onnx;
+
 use std::future::Future;
 
 use compushady as cs;

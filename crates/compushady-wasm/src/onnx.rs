@@ -1,0 +1,197 @@
+//! ONNX vision models: what js/onnx.js wraps (`compushady::onnx`).
+
+use compushady as cs;
+use compushady::onnx;
+use wasm_bindgen::prelude::*;
+
+use crate::{CommandList, Device, Fence, Resource, js_err, js_error, uint};
+
+fn dims(sizes: &[usize]) -> Vec<f64> {
+    sizes.iter().map(|size| *size as f64).collect()
+}
+
+/// A parsed `.onnx` file (js/onnx.js wraps it).
+#[wasm_bindgen]
+pub struct OnnxModel {
+    inner: onnx::Model,
+}
+
+#[wasm_bindgen]
+impl OnnxModel {
+    #[wasm_bindgen(constructor)]
+    pub fn new(bytes: &[u8]) -> Result<OnnxModel, JsValue> {
+        Ok(OnnxModel { inner: onnx::Model::load(bytes).map_err(js_err)? })
+    }
+
+    /// The inputs, or the outputs: an array of `[name, element type, shape]`, where the shape is
+    /// null, or an array with a number for a fixed dimension and a string for a free one.
+    pub fn values(&self, outputs: bool) -> js_sys::Array {
+        let values = if outputs { self.inner.outputs() } else { self.inner.inputs() };
+        values
+            .iter()
+            .map(|info| {
+                let shape = info.shape.as_ref().map_or(JsValue::NULL, |shape| {
+                    let sizes = shape.iter().map(|dim| match dim {
+                        onnx::Dim::Fixed(size) => JsValue::from(*size as f64),
+                        onnx::Dim::Free(name) => JsValue::from(name),
+                    });
+                    sizes.collect::<js_sys::Array>().into()
+                });
+                js_sys::Array::of3(&info.name.clone().into(), &info.element_type.to_string().into(), &shape)
+            })
+            .collect()
+    }
+
+    /// An array of `[name, opset, count]`.
+    pub fn operators(&self) -> js_sys::Array {
+        let operators = self.inner.operators().iter();
+        operators.map(|o| js_sys::Array::of3(&o.name.clone().into(), &(o.opset as f64).into(), &(o.count as f64).into())).collect()
+    }
+}
+
+/// The shapes given to the inputs of a session, by name.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct OnnxShapes {
+    options: onnx::Options,
+}
+
+#[wasm_bindgen]
+impl OnnxShapes {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> OnnxShapes {
+        OnnxShapes::default()
+    }
+
+    pub fn add(&mut self, input: &str, sizes: &[f64]) -> Result<(), JsValue> {
+        let sizes = sizes.iter().map(|size| uint(*size, "a dimension").map(|size| size as usize)).collect::<Result<Vec<_>, _>>()?;
+        self.options = std::mem::take(&mut self.options).shape(input, sizes);
+        Ok(())
+    }
+}
+
+/// A model compiled for a device.
+#[wasm_bindgen]
+pub struct OnnxSession {
+    inner: onnx::Session,
+    device: cs::Device,
+}
+
+impl OnnxSession {
+    fn tensor(&self, output: bool, index: usize) -> Result<&onnx::Tensor, JsValue> {
+        let tensor = if output { self.inner.outputs().nth(index) } else { self.inner.inputs().nth(index) };
+        tensor.map(|(_, tensor)| tensor).ok_or_else(|| js_error("no such tensor"))
+    }
+}
+
+#[wasm_bindgen]
+impl OnnxSession {
+    #[wasm_bindgen(constructor)]
+    pub fn new(device: &Device, model: &OnnxModel, shapes: &OnnxShapes) -> Result<OnnxSession, JsValue> {
+        let inner = onnx::Session::new(&device.inner, &model.inner, shapes.options.clone()).map_err(js_err)?;
+        Ok(OnnxSession { inner, device: device.inner.clone() })
+    }
+
+    /// The names of the inputs, or of the outputs.
+    pub fn names(&self, outputs: bool) -> Vec<String> {
+        if outputs { self.inner.outputs().map(|(name, _)| name.to_string()).collect() } else { self.inner.inputs().map(|(name, _)| name.to_string()).collect() }
+    }
+
+    pub fn shape(&self, output: bool, index: usize) -> Result<Vec<f64>, JsValue> {
+        Ok(dims(self.tensor(output, index)?.shape()))
+    }
+
+    pub fn buffer(&self, output: bool, index: usize) -> Result<Resource, JsValue> {
+        Ok(Resource { inner: self.tensor(output, index)?.buffer().clone(), device: self.device.clone() })
+    }
+
+    #[wasm_bindgen(js_name = kernelLabels)]
+    pub fn kernel_labels(&self) -> Vec<String> {
+        self.inner.kernel_labels().into_iter().map(str::to_string).collect()
+    }
+
+    pub fn record(&self, list: &mut CommandList) -> Result<(), JsValue> {
+        self.inner.record(list.list()?).map_err(js_err)
+    }
+
+    pub fn run(&self) -> Result<Fence, JsValue> {
+        Ok(Fence { inner: self.inner.run().map_err(js_err)?, device: self.device.clone() })
+    }
+}
+
+fn onnx_order(order: u32) -> onnx::ChannelOrder {
+    if order == 1 { onnx::ChannelOrder::Bgr } else { onnx::ChannelOrder::Rgb }
+}
+
+fn array_of<const N: usize>(values: &[f32], what: &str) -> Result<[f32; N], JsValue> {
+    values.try_into().map_err(|_| js_error(&format!("{what} has {N} values, not {}", values.len())))
+}
+
+/// A texture into an input of a session.
+#[wasm_bindgen]
+pub struct OnnxTextureToTensor {
+    inner: onnx::TextureToTensor,
+}
+
+#[wasm_bindgen]
+impl OnnxTextureToTensor {
+    /// `pad`: missing to stretch. `order`: 0 RGB, 1 BGR.
+    #[wasm_bindgen(constructor)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(texture: &Resource, session: &OnnxSession, output: bool, index: usize, pad: Option<f32>, centered: bool, order: u32, mean: &[f32], std: &[f32]) -> Result<OnnxTextureToTensor, JsValue> {
+        let desc = onnx::TextureToTensorDesc {
+            fit: pad.map_or(onnx::Fit::Stretch, |pad| onnx::Fit::Letterbox { pad, centered }),
+            order: onnx_order(order),
+            mean: array_of(mean, "mean")?,
+            std: array_of(std, "std")?,
+            ..Default::default()
+        };
+        Ok(OnnxTextureToTensor { inner: onnx::TextureToTensor::new(&texture.inner, session.tensor(output, index)?, desc).map_err(js_err)? })
+    }
+
+    #[wasm_bindgen(js_name = setTexture)]
+    pub fn set_texture(&self, texture: &Resource) -> Result<(), JsValue> {
+        self.inner.set_texture(&texture.inner).map_err(js_err)
+    }
+
+    /// x, y, width, height.
+    pub fn placement(&self) -> Vec<u32> {
+        let p = self.inner.placement();
+        vec![p.x, p.y, p.width, p.height]
+    }
+
+    #[wasm_bindgen(js_name = texturePoint)]
+    pub fn texture_point(&self, x: f32, y: f32) -> Vec<f32> {
+        let (x, y) = self.inner.texture_point(x, y);
+        vec![x, y]
+    }
+
+    pub fn record(&self, list: &mut CommandList) -> Result<(), JsValue> {
+        self.inner.record(list.list()?).map_err(js_err)
+    }
+}
+
+/// An output of a session into a texture.
+#[wasm_bindgen]
+pub struct OnnxTensorToTexture {
+    inner: onnx::TensorToTexture,
+}
+
+#[wasm_bindgen]
+impl OnnxTensorToTexture {
+    /// `order`: 0 RGB, 1 BGR.
+    #[wasm_bindgen(constructor)]
+    pub fn new(session: &OnnxSession, output: bool, index: usize, texture: &Resource, order: u32, scale: &[f32], offset: &[f32]) -> Result<OnnxTensorToTexture, JsValue> {
+        let desc = onnx::TensorToTextureDesc { order: onnx_order(order), scale: array_of(scale, "scale")?, offset: array_of(offset, "offset")? };
+        Ok(OnnxTensorToTexture { inner: onnx::TensorToTexture::new(session.tensor(output, index)?, &texture.inner, desc).map_err(js_err)? })
+    }
+
+    #[wasm_bindgen(js_name = setTexture)]
+    pub fn set_texture(&self, texture: &Resource) -> Result<(), JsValue> {
+        self.inner.set_texture(&texture.inner).map_err(js_err)
+    }
+
+    pub fn record(&self, list: &mut CommandList) -> Result<(), JsValue> {
+        self.inner.record(list.list()?).map_err(js_err)
+    }
+}

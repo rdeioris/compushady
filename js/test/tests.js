@@ -2,6 +2,7 @@
 import * as cs from '../compushady.js';
 import * as shaders from '../shaders/index.js';
 import * as wgslModule from '../shaders/wgsl.js';
+import { addTests } from './onnx_tests.js';
 
 const tests = [];
 // `test(name, fn)`, or `test(name, STORAGE, fn)` for tests that need compute or storage buffers
@@ -1387,6 +1388,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = id.x + arra
   await assertRejects(() => b.view({ offset: 4, size: 16 }), /offset|align/);
   await assertRejects(() => view.copyTo(rb), /view/);
 });
+
+addTests({ test, STORAGE, assert, assertEqual, assertRejects });
 
 let backend;
 
