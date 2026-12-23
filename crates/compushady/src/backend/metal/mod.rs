@@ -456,6 +456,11 @@ impl Gpu {
         drop(self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, cb, cb_done));
     }
 
+    /// Release the free scratch chunks whose lists are done: their bytes.
+    pub(crate) fn trim_scratch(&self) -> u64 {
+        self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).trim(cb_done).1
+    }
+
     /// A patch chunk of `size` bytes: a free one whose list is done, else a new tracked,
     /// shared-storage buffer, labelled for captures.
     pub(crate) fn take_patch(&self, size: u64) -> Result<raytracing::Buffer> {
@@ -1122,6 +1127,9 @@ impl DeviceImpl for MetalDevice {
     }
     fn compact_blases(&self, blases: &[&Arc<dyn ResourceImpl>]) -> Result<Vec<Arc<dyn ResourceImpl>>> {
         raytracing::MetalAccel::compact(&self.gpu, blases)
+    }
+    fn trim_scratch(&self) -> Result<u64> {
+        Ok(self.gpu.trim_scratch())
     }
     fn create_tlas(&self, desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         if !self.gpu.device.supportsRaytracing() {

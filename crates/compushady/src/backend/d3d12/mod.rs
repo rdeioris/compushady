@@ -1037,6 +1037,11 @@ impl Logical {
         drop(dropped);
     }
 
+    /// Release the free scratch chunks whose lists are done: their bytes.
+    pub(crate) fn trim_scratch(&self) -> u64 {
+        self.queues.iter().map(|q| q.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).trim(|&v| q.value_done(v)).1).sum()
+    }
+
     /// A patch chunk of `size` bytes for a list of queue `q`: a free one whose list is done, else
     /// a new Default buffer in COMMON, labelled for captures and DRED.
     pub(crate) fn take_patch(&self, q: QueueIndex, size: u64) -> Result<ID3D12Resource> {
@@ -1704,6 +1709,9 @@ impl DeviceImpl for D3d12Device {
     }
     fn compact_blases(&self, blases: &[&Arc<dyn ResourceImpl>]) -> Result<Vec<Arc<dyn ResourceImpl>>> {
         raytracing::D3d12AccelerationStructure::compact(&self.logical()?, blases)
+    }
+    fn trim_scratch(&self) -> Result<u64> {
+        Ok(self.logical()?.trim_scratch())
     }
     fn create_tlas(&self, desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;

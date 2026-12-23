@@ -383,6 +383,29 @@ fn compacted_blases() {
     }
 }
 
+/// The scratch of finished builds is released once, and builds go on after it.
+#[test]
+fn trimmed_scratch() {
+    for device in rt_devices() {
+        let name = format!("{:?}", device.backend());
+        assert_eq!(device.trim_scratch().unwrap(), 0, "{name}: nothing built yet");
+        let v = stack(&device);
+        for _ in 0..2 {
+            let blas = device.create_blas_with(&BlasDesc { geometry: &[stack_desc(true)], flags: AccelFlags::default() }).unwrap();
+            blas.build(&[stack_geometry(&v)], BuildMode::Build).unwrap();
+            device.wait_idle().unwrap();
+            assert!(device.trim_scratch().unwrap() > 0, "{name}: a build leaves scratch");
+            assert_eq!(device.trim_scratch().unwrap(), 0, "{name}: released once");
+            let tlas = device.create_tlas_with(&TlasDesc { max_instances: 1, flags: AccelFlags::default() }).unwrap();
+            tlas.build(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)]).unwrap();
+            assert_close(&trace(&device, &tlas, &[[0.25, 0.25]], "RAY_FLAG_NONE", false)[0][..1], &[6.0], &name);
+            device.wait_idle().unwrap();
+            device.trim_scratch().unwrap();
+        }
+        clean(&device);
+    }
+}
+
 /// Four triangles stacked at y = 4, 3, 2, 1 (primitives 0 to 3), each covering x = z = 0.25.
 fn stack(device: &Device) -> Buffer {
     let mut v = Vec::new();

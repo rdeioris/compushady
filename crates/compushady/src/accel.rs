@@ -1360,6 +1360,15 @@ impl Device {
             .collect())
     }
 
+    /// Release the scratch memory of acceleration structure builds that no running list uses, and
+    /// return its bytes. A device keeps up to 256 MiB of it for later builds: worth releasing once
+    /// a scene is built, after [`Device::wait_idle`] (this waits for nothing). Later builds take
+    /// what they need again.
+    pub fn trim_scratch(&self) -> Result<u64> {
+        self.alive()?;
+        self.observe(self.inner.trim_scratch())
+    }
+
     /// A BLAS exported by the other copy sharing this device ([`Blas::export_native`]), built
     /// there: put it in TLASes of this copy. Building or updating it here is refused.
     ///

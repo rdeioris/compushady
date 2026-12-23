@@ -2796,6 +2796,19 @@ impl Logical {
         }
     }
 
+    /// Destroy the free scratch chunks whose lists are done: their bytes.
+    pub(crate) fn trim_scratch(&self) -> u64 {
+        let mut bytes = 0;
+        for q in 0..self.queues.len() {
+            let (chunks, n) = self.queue(q).scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).trim(|&v| self.value_done(q, v));
+            for c in chunks {
+                unsafe { c.handles.destroy(self) };
+            }
+            bytes += n;
+        }
+        bytes
+    }
+
     /// Queue `q`'s timeline value (`u64::MAX` without timeline semaphores).
     pub fn completed(&self, q: QueueIndex) -> u64 {
         self.queues.get(q).map_or(0, |queue| queue.completed(&self.device))
@@ -3903,6 +3916,9 @@ impl DeviceImpl for VulkanDevice {
     }
     fn compact_blases(&self, blases: &[&Arc<dyn ResourceImpl>]) -> Result<Vec<Arc<dyn ResourceImpl>>> {
         raytracing::VulkanAccelerationStructure::compact(&self.logical()?, blases)
+    }
+    fn trim_scratch(&self) -> Result<u64> {
+        Ok(self.logical()?.trim_scratch())
     }
     fn create_tlas(&self, desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;

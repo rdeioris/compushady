@@ -322,6 +322,10 @@ pub trait DeviceImpl: Send + Sync {
     fn compact_blases(&self, _blases: &[&Arc<dyn ResourceImpl>]) -> Result<Vec<Arc<dyn ResourceImpl>>> {
         Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
     }
+    /// Release the build scratch no running list uses: its bytes.
+    fn trim_scratch(&self) -> Result<u64> {
+        Ok(0)
+    }
     /// Write the driver's pipeline cache (`BackendOptions::pipeline_cache`) to its file now,
     /// where it holds more than the file does. Whether it wrote one.
     fn save_pipeline_cache(&self) -> bool {

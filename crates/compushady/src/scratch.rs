@@ -132,6 +132,14 @@ impl<C, T: Clone> Pool<C, T> {
         dropped
     }
 
+    /// The done chunks and their bytes, for the caller to release; the others stay.
+    pub(crate) fn trim(&mut self, done: impl Fn(&T) -> bool) -> (Vec<C>, u64) {
+        let (free, busy): (Vec<_>, Vec<_>) = self.free.drain(..).partition(|(_, _, t)| done(t));
+        self.free = busy;
+        let bytes = free.iter().map(|f| f.0).sum();
+        (free.into_iter().map(|f| f.1).collect(), bytes)
+    }
+
     /// Every chunk (device teardown, once the GPU is idle).
     pub(crate) fn drain(&mut self) -> Vec<C> {
         self.free.drain(..).map(|f| f.1).collect()
@@ -296,6 +304,18 @@ mod tests {
         // chunks still in use are never dropped
         let mut p: Pool<u32, u64> = Pool::new();
         assert!(p.give_back((0..20).map(|i| (CHUNK, i)).collect(), 1, |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_trim_releases_the_done_chunks() {
+        let mut p: Pool<&str, u64> = Pool::new();
+        p.give_back(vec![(1024, "a"), (2048, "b")], 1, |_| false);
+        p.give_back(vec![(4096, "c")], 2, |_| false);
+        p.give_back(vec![(512, "d")], NEVER, |_| false);
+        assert_eq!(p.trim(|&t| t <= 1), (vec!["a", "b"], 3072));
+        assert_eq!(p.trim(|&t| t <= 1), (vec![], 0));
+        assert_eq!(p.take(4096, |&t| t <= 2), Some("c"), "the busy ones stay");
+        assert_eq!(p.drain(), vec!["d"]);
     }
 
     #[test]
