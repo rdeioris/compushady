@@ -1419,6 +1419,30 @@ class _Handle(object):
             self._as_parameter_ = None
 
 
+# ctypes takes a str, bytes, an int and any _Handle for a c_void_p argument, whatever object the
+# function wants, and the library then reads wild memory. What a caller of the package hands over
+# as an object to pass on goes through one of the two functions below; the methods that take the
+# `handle` of a public object (dispatch, copy, draws) do not pay for a check.
+
+
+def _handle_arg(cls, handle):
+    """``handle`` if it is a ``cls``, an object standing for one (with ``_as_parameter_``) or None
+    (which the library refuses itself)."""
+    if handle is None or isinstance(handle, cls) or (not isinstance(handle, _Handle) and hasattr(handle, "_as_parameter_")):
+        return handle
+    raise TypeError("expected a {0}, not {1}".format(cls.__name__, type(handle).__name__))
+
+
+def _device_arg(device):
+    """``device`` if it is a ``Device`` or an object standing for one: with ``_as_parameter_``, or
+    with any of the methods the constructors call."""
+    if isinstance(device, Device):
+        return device
+    if not isinstance(device, _Handle) and (hasattr(device, "_as_parameter_") or any(hasattr(device, name) for name in _DEVICE_METHODS)):
+        return device
+    raise TypeError("a device is a compushady Device (get_discovered_devices, open_device), not {0}".format(type(device).__name__))
+
+
 # The `sparse` argument and field of the create functions: bits.
 _RESOURCE_SPARSE, _RESOURCE_SHARED, _RESOURCE_SUBSAMPLED = 1, 2, 4
 _SAMPLER_SUBSAMPLED = 1
@@ -2511,12 +2535,12 @@ class Device(_Handle):
     def submit(self, command_list):
         """Submit a ``CommandList`` to the queue of its kind: returns a ``Fence``. The list cannot
         be used afterwards."""
-        return Fence(_create(_lib.compushady_device_submit, self, command_list))
+        return Fence(_create(_lib.compushady_device_submit, self, _command_list_arg(command_list)))
 
     def submit_recorded(self, recorded):
         """Submit a ``RecordedList`` once more, to the queue of its kind: returns this
         submission's ``Fence``."""
-        return Fence(_create(_lib.compushady_device_submit_recorded, self, recorded))
+        return Fence(_create(_lib.compushady_device_submit_recorded, self, _recorded_list_arg(recorded)))
 
     def queue(self, kind):
         """The device's ``Queue`` of ``kind`` (a ``QueueKind``)."""
@@ -3206,7 +3230,7 @@ class Queue(_Labelled):
     def submit(self, command_list):
         """Submit a ``CommandList`` created for this queue's kind (ValueError otherwise; the
         list cannot be used afterwards either way): returns a ``Fence``."""
-        return Fence(_create(_lib.compushady_queue_submit, self, _native_handle(command_list)))
+        return Fence(_create(_lib.compushady_queue_submit, self, _command_list_arg(_native_handle(command_list))))
 
     async def submit_async(self, command_list):
         """``submit`` as an asyncio coroutine."""
@@ -3215,7 +3239,7 @@ class Queue(_Labelled):
     def submit_recorded(self, recorded):
         """Submit a ``RecordedList`` recorded for this queue's kind (ValueError otherwise, and it
         stays usable): returns this submission's ``Fence``."""
-        return Fence(_create(_lib.compushady_queue_submit_recorded, self, _native_handle(recorded)))
+        return Fence(_create(_lib.compushady_queue_submit_recorded, self, _recorded_list_arg(_native_handle(recorded))))
 
     def wait(self, fence):
         """Make later work on this queue wait on the GPU for ``fence``; the CPU does not wait.
@@ -3225,17 +3249,17 @@ class Queue(_Labelled):
         NotImplementedError): later lists and blocking calls wait; always needed on a
         ``create_cross_device_buffer`` before this device reads what the other wrote, or writes
         what the other still reads or writes."""
-        _check(_lib.compushady_queue_wait(self, fence))
+        _check(_lib.compushady_queue_wait(self, _fence_arg(fence)))
 
     def wait_shared(self, timeline, value):
         """Make the work submitted to this queue from now on wait on the GPU until the
         ``SharedTimeline`` reaches ``value`` (what another device or API signals)."""
-        _check(_lib.compushady_queue_wait_shared(self, timeline, value))
+        _check(_lib.compushady_queue_wait_shared(self, _timeline_arg(timeline), value))
 
     def signal_shared(self, timeline, value):
         """Set the ``SharedTimeline`` to ``value`` on the GPU once the work submitted to this
         queue so far is done."""
-        _check(_lib.compushady_queue_signal_shared(self, timeline, value))
+        _check(_lib.compushady_queue_signal_shared(self, _timeline_arg(timeline), value))
 
     @property
     def timestamp_period_ns(self):
@@ -3396,10 +3420,10 @@ class CommandList(_Handle):
         _check(_lib.compushady_command_list_marker(self, name.encode("utf8")))
 
     def write_timestamp(self, queries, index):
-        _check(_lib.compushady_command_list_write_timestamp(self, queries, index))
+        _check(_lib.compushady_command_list_write_timestamp(self, _timestamps_arg(queries), index))
 
     def resolve_timestamps(self, queries, start, stop, buffer, offset=0):
-        _check(_lib.compushady_command_list_resolve_timestamps(self, queries, start, stop, buffer, offset))
+        _check(_lib.compushady_command_list_resolve_timestamps(self, _timestamps_arg(queries), start, stop, buffer, offset))
 
     def dispatch(self, compute, x, y, z, push=None):
         ptr, length, keep = _readable(push)
@@ -3583,13 +3607,13 @@ class CommandList(_Handle):
         _check(_lib.compushady_command_list_generate_mips(self, texture))
 
     def begin_query(self, queries, index):
-        _check(_lib.compushady_command_list_begin_query(self, queries, index))
+        _check(_lib.compushady_command_list_begin_query(self, _queries_arg(queries), index))
 
     def end_query(self, queries, index):
-        _check(_lib.compushady_command_list_end_query(self, queries, index))
+        _check(_lib.compushady_command_list_end_query(self, _queries_arg(queries), index))
 
     def resolve_queries(self, queries, start, stop, buffer, offset=0):
-        _check(_lib.compushady_command_list_resolve_queries(self, queries, start, stop, buffer, offset))
+        _check(_lib.compushady_command_list_resolve_queries(self, _queries_arg(queries), start, stop, buffer, offset))
 
     def set_vertex_buffer(self, slot, buffer, offset=0):
         _check(_lib.compushady_command_list_set_vertex_buffer(self, slot, buffer, offset))
@@ -3684,6 +3708,18 @@ class Fence(_Handle):
         import asyncio
 
         return asyncio.get_event_loop().run_in_executor(None, self.wait).__await__()
+
+
+# _handle_arg by class, so that the methods using them do not name one: _HANDLE_MAKERS below would
+# take them for methods that make a handle.
+_timestamps_arg = functools.partial(_handle_arg, Timestamps)
+_queries_arg = functools.partial(_handle_arg, Queries)
+_command_list_arg = functools.partial(_handle_arg, CommandList)
+_recorded_list_arg = functools.partial(_handle_arg, RecordedList)
+_timeline_arg = functools.partial(_handle_arg, SharedTimeline)
+_fence_arg = functools.partial(_handle_arg, Fence)
+# What makes an object that is not a Device stand for one (_device_arg).
+_DEVICE_METHODS = [name for name in vars(Device) if name.startswith(("create_", "adopt_", "import_")) or name in ("sample_counts", "format_caps")]
 
 
 async def _completed():

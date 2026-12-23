@@ -24,7 +24,7 @@ import os
 import threading
 from operator import index as _index
 
-from compushady import HEAP_READBACK, HEAP_UPLOAD, Buffer, CommandList, _numpy, get_current_device
+from compushady import HEAP_READBACK, HEAP_UPLOAD, Buffer, CommandList, _device_or_current, _numpy
 from compushady._native import Fence, Resource, _check, _create, _cstr, _Handle, _lib, _out, _sig, _u32, _u64, _usize, _vp
 
 if not hasattr(_lib, "compushady_onnx_model_load"):
@@ -223,7 +223,7 @@ class Session(object):
         if not isinstance(model, Model):
             # The library takes a pointer: ctypes would pass a str, bytes or an int as one.
             raise TypeError("model is a Model, not {0}: Session(Model(path))".format(type(model).__name__))
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         shapes = dict(shapes or {})
         native = (_Shape * len(shapes))()
         for item, (name, sizes) in zip(native, shapes.items()):

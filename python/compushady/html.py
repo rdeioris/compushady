@@ -128,9 +128,9 @@ class HtmlView(_Handle):
     _free = _lib.compushady_html_free
 
     def __init__(self, width, height, scale=1.0, atlas_size=0, device=None):
-        from compushady import get_current_device
+        from compushady import _device_or_current
 
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         handle = _vp()
         desc = _HtmlDesc(width, height, scale, atlas_size)
         _check(_lib.compushady_html_create(self.device, ctypes.byref(desc), ctypes.byref(handle)))

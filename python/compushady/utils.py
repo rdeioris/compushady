@@ -193,9 +193,9 @@ def load_texture(path, format=None, device=None):
     of a cubemap are slices, 6 per cube); ``format`` may then only be the file's format or its
     sRGB / UNORM twin."""
     _need_image()
-    from compushady import get_current_device
+    from compushady import _device_or_current
 
-    device = device if device else get_current_device()
+    device = _device_or_current(device)
     return _texture(device, _create(_lib.compushady_utils_load_texture, device, _path(path), format or 0))
 
 
@@ -282,9 +282,9 @@ class TextureFile(object):
     def to_texture(self, format=None, device=None):
         """A new Texture1D, Texture2D or Texture3D with every mip and layer of the file (cube
         faces are slices); ``format`` may be the file's format or its sRGB / UNORM twin."""
-        from compushady import get_current_device
+        from compushady import _device_or_current
 
-        device = device if device else get_current_device()
+        device = _device_or_current(device)
         return _texture(device, _create(_lib.compushady_utils_load_texture_from, device, self._handle, format or 0))
 
 
@@ -706,10 +706,10 @@ class App(object):
         """``color_space``: None, "srgb", "scrgb" or "hdr10", and ``present_mode``: None,
         "vsync", "immediate" or "mailbox", and ``frame_latency`` (None, or 1 to 16 for
         ``Window.wait_frame``), as ``compushady.Swapchain``."""
-        from compushady import get_current_device
+        from compushady import _device_or_current
         from compushady._native import _color_space, _frame_latency, _present_mode
 
-        device = device if device else get_current_device()
+        device = _device_or_current(device)
         desc = _WindowDesc(title.encode("utf8"), width, height, int(resizable), int(visible), format, num_buffers, int(close_on_request), _color_space(color_space))
         wid = _u64()
         _check(_lib.compushady_utils_app_create_window3(self._handle, device, ctypes.byref(desc), _present_mode(present_mode), _frame_latency(frame_latency), ctypes.byref(wid)))

@@ -251,7 +251,7 @@ def open_device(luid=None, index=None):
 def use_device(device):
     """Make ``device`` (from ``open_device``) the current device."""
     global _current_device
-    _current_device = device
+    _current_device = None if device is None else _device_arg(device)
 
 
 def set_current_device(index):
@@ -266,6 +266,11 @@ def get_current_device():
     return _current_device
 
 
+def _device_or_current(device):
+    """What a ``device`` argument means: None is the current one, TypeError for no device."""
+    return get_current_device() if device is None else _device_arg(device)
+
+
 FormatCaps = collections.namedtuple(
     "FormatCaps", ["sampled", "filterable", "storage", "storage_read_write", "render", "blend", "depth", "copy"]
 )
@@ -278,14 +283,14 @@ def get_sample_counts(format, device=None):
     """The sample counts a ``Texture2D`` of ``format`` can have on ``device`` (default: the
     current one): 1 and those of 2, 4 and 8 it can be drawn into with (``[1]`` when it cannot be
     multisampled, empty for a format the device lacks)."""
-    device = device if device else get_current_device()
+    device = _device_or_current(device)
     return device.sample_counts(format)
 
 
 def get_format_caps(format, device=None):
     """What ``format`` can do on ``device`` (default: the current one); every field False for
     unknown or unsupported formats."""
-    device = device if device else get_current_device()
+    device = _device_or_current(device)
     return FormatCaps(**device.format_caps(format))
 
 
@@ -667,7 +672,7 @@ def import_shared_texture(shared, device=None):
     mips): the same pixels, no copy. As ``Buffer.import_shared`` for the rest."""
     if not isinstance(shared, SharedMemory):
         raise TypeError("expected a SharedMemory, not {0}".format(type(shared).__name__))
-    device = device if device else get_current_device()
+    device = _device_or_current(device)
     cls = {1: Texture1D, 2: Texture2D, 3: Texture3D}.get(shared.dimension)
     if cls is None:
         raise ValueError("the shared memory holds a buffer, not a texture")
@@ -701,7 +706,7 @@ def create_cross_device_buffer(size, devices, stride=0, format=0):
     shaders that read it many times. Acceleration structures are not built from these buffers."""
     from compushady._native import create_cross_device_buffer as create
 
-    devices = list(devices)
+    devices = [_device_arg(device) for device in devices]
     buffers = []
     for device, handle in zip(devices, create(devices, size, stride, format)):
         buffer = Buffer.__new__(Buffer)
@@ -728,7 +733,7 @@ class Buffer(Resource):
     ):
         """``shared``: the buffer's memory can be exported (``export_shared``, ``device_memory()``):
         HEAP_DEFAULT only, not sparse or in a heap, on a device with ``has_shared_memory``."""
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.heap = heap
         self.shared = bool(shared)
         self.handle = self.device.create_buffer(
@@ -752,7 +757,7 @@ class Buffer(Resource):
         if not isinstance(shared, SharedMemory):
             raise TypeError("expected a SharedMemory, not {0}".format(type(shared).__name__))
         self = cls.__new__(cls)
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.heap = None
         self.shared = True
         self.handle = self.device.import_buffer(shared, shared.resource_size if size is None else size, stride, format)
@@ -793,7 +798,7 @@ class Buffer(Resource):
         """A Buffer exported by another copy of compushady sharing `device` (see Device.adopt).
         `owner` is kept referenced: pass the exporting object so it outlives this one."""
         self = cls.__new__(cls)
-        self.device = device
+        self.device = _device_arg(device)
         self.heap = None
         self.shared = False
         self.handle = device.adopt_buffer(native, size, heap_type, stride, format, owner)
@@ -920,7 +925,7 @@ class Texture1D(Resource):
         mutable_format=False,
         shared=False,
     ):
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.heap = heap
         if mips == 0:
             mips = width.bit_length()
@@ -970,7 +975,7 @@ class Texture2D(Resource):
         False: one mip and one sample, drawn into and read as an SRV through a
         ``Sampler(subsampled=True)``, never copied, read back, presented or bound as a UAV
         (NotImplementedError without ``device.has_density_map``)."""
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.heap = heap
         if mips == 0:
             mips = max(width, height).bit_length()
@@ -1018,7 +1023,7 @@ class Texture2D(Resource):
         if mips == 0:
             mips = max(width, height).bit_length()
         self = cls.__new__(cls)
-        self.device = device
+        self.device = _device_arg(device)
         self.heap = None
         self.format = format
         self.handle = device.adopt_texture(native, _native._TextureDesc(2, width, height, 1, slices, mips, format, 0, 1 if mutable_format else 0), owner)
@@ -1061,7 +1066,7 @@ class Texture3D(Resource):
         mutable_format=False,
         shared=False,
     ):
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.heap = heap
         if mips == 0:
             mips = max(width, height, depth).bit_length()
@@ -1105,7 +1110,7 @@ class VideoEncoder(object):
     Raises NotImplementedError where there is no encoder."""
 
     def __init__(self, width, height, bitrate=8000000, fps=30, gop=60, device=None):
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.width = width
         self.height = height
         self.handle = self.device.create_video_encoder(width, height, fps, bitrate, gop)
@@ -1148,7 +1153,7 @@ class VideoDecoder(object):
     decoder."""
 
     def __init__(self, width, height, max_references=16, device=None, codec="h264", bits=8):
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.width = width
         self.height = height
         self.codec = codec
@@ -1192,7 +1197,7 @@ class Swapchain:
         ``frame_latency``: 1 to 16, how many presented frames may still be on their way to the
         display when ``wait_frame`` returns (None: no frame pacing, and no ``wait_frame``).
         NotImplementedError without ``device.has_frame_pacing``."""
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.handle = self.device.create_swapchain(
             window_handle, format, num_buffers, width, height, color_space, present_mode, frame_latency
         )
@@ -1319,7 +1324,7 @@ class Sampler(_Labelled):
         sampler reads textures created with ``subsampled=True`` and only those: both filters
         alike, ``filter_mip`` point, clamp or border addressing, no anisotropy, no comparison
         (NotImplementedError without ``device.has_density_map``)."""
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.handle = self.device.create_sampler2(
             address_mode_u,
             address_mode_v,
@@ -1338,7 +1343,7 @@ class Sampler(_Labelled):
 
 class Heap(_Labelled):
     def __init__(self, heap_type, size, device=None):
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.handle = self.device.create_heap(heap_type, size)
 
     @property
@@ -1470,7 +1475,7 @@ class DescriptorHeap(_Labelled):
     (add a new entry and remove the old one to swap without stalling)."""
 
     def __init__(self, resources=65536, samplers=256, device=None):
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.handle = self.device.create_descriptor_heap(resources, samplers)
 
     def add_cbv(self, resource):
@@ -1544,7 +1549,7 @@ class Compute(_NamedBind):
         ``0..len(dynamic_cbv)``, read at the offsets ``CommandList.set_dynamic_offsets`` sets
         (``device.has_dynamic_constant_buffers``; not with ``heap``)."""
         cbv, srv, uav, samplers, self._names = _resolve_bindings([shader], bindings, cbv, srv, uav, samplers)
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.handle = self.device.create_compute(
             shader,
             cbv=[resource.handle for resource in cbv],
@@ -1599,7 +1604,7 @@ class Compute(_NamedBind):
         self.handle.bind_uav(index, uav.handle)
 
 
-from compushady._native import Device  # noqa: E402,F401  (Device.adopt)
+from compushady._native import Device, _device_arg  # noqa: E402,F401  (Device.adopt)
 from compushady._native import SharedMemory, SHARED_HANDLE_OPAQUE_FD, SHARED_HANDLE_OPAQUE_WIN32, SHARED_HANDLE_D3D12_RESOURCE, SHARED_HANDLE_D3D11_TEXTURE  # noqa: E402,F401
 from compushady._native import SharedFence, SharedTimeline, SHARED_FENCE_OPAQUE_FD, SHARED_FENCE_OPAQUE_WIN32, SHARED_FENCE_D3D12_FENCE, SHARED_FENCE_METAL_EVENT, SHARED_HANDLE_IOSURFACE  # noqa: E402,F401
 from compushady._native import DisplayInfo  # noqa: E402,F401  (Swapchain.display_info)
@@ -1768,7 +1773,7 @@ class ShadingRateImage(Texture2D):
     def __init__(self, target_width, target_height, device=None):
         from compushady.formats import R8_UINT
 
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.heap = None
         self.format = R8_UINT
         self.handle = self.device.create_shading_rate_image(target_width, target_height)
@@ -1799,7 +1804,7 @@ class DensityMap(Texture2D):
     (each eye its own centre); a map of one layer gives them to every view."""
 
     def __init__(self, width, height, device=None, slices=1):
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.heap = None
         self.format = DENSITY_MAP_FORMAT
         self.handle = self.device.create_density_map(width, height, slices)
@@ -1817,7 +1822,7 @@ class DensityMap(Texture2D):
         of the image, one per view of a multiview pass. NotImplementedError without
         ``device.has_density_map``."""
         self = cls.__new__(cls)
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.heap = None
         self.format = DENSITY_MAP_FORMAT
         self.handle = self.device.adopt_density_map(image, width, height, owner, slices)
@@ -1943,7 +1948,7 @@ class Rasterizer(_NamedBind):
         self.is_tessellation = bool(hs)
         stages = [amplification, ms, ps] if ms else ([vs, hs, ds, ps] if hs else [vs, ps])
         cbv, srv, uav, samplers, self._names = _resolve_bindings([s for s in stages if s], bindings, cbv, srv, uav, samplers)
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         if ms:
             if vertex_buffers:
                 raise ValueError("a mesh pipeline takes no vertex buffers")
@@ -2264,7 +2269,7 @@ class Clusters:
     ``NotImplementedError`` without ``Device.has_cluster_acceleration``."""
 
     def __init__(self, count, max_vertices, max_triangles, max_geometry=0, vertex_format=VERTEX_F32X3, prefer=PREFER_FAST_TRACE, device=None):
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.handle = self.device.create_clusters(count, max_vertices, max_triangles, max_geometry, vertex_format, prefer)
         self.count = count
 
@@ -2293,7 +2298,7 @@ class Micromap:
     micromaps=...)``."""
 
     def __init__(self, usage, device=None):
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.handle = self.device.create_micromap(usage)
 
     @property
@@ -2328,7 +2333,7 @@ class BLAS(_Labelled):
         buffer, index_offset, index_format (INDEX_U16 / INDEX_U32), base_triangle): triangle
         ``t`` uses micromap triangle ``indices[t] + base_triangle`` or a ``MICROMAP_FULLY_*``
         index. The BLAS keeps them alive."""
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         if descs is not None:
             if micromaps is not None:
                 native = [None if m is None else (m[0].handle, m[1].handle) + tuple(m[2:]) for m in micromaps]
@@ -2378,7 +2383,7 @@ class BLAS(_Labelled):
         is never built here. ``owner`` stays referenced: it must keep the BLAS alive.
         Vulkan, D3D12 and Metal."""
         self = cls.__new__(cls)
-        self.device = device
+        self.device = _device_arg(device)
         self.handle = device.adopt_blas(native, owner)
         return self
 
@@ -2414,7 +2419,7 @@ class TLAS(Resource):
     ``instances`` is a BLAS, or a list of BLAS / TLASInstance."""
 
     def __init__(self, instances=None, max_instances=None, device=None, prefer=PREFER_FAST_TRACE, allow_update=False):
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         instances = self._instances(instances)
         if max_instances is None:
             max_instances = max(len(instances), 1)
@@ -2455,7 +2460,7 @@ class TLAS(Resource):
         the exporter's builds submitted before it. ``owner`` stays referenced: it must keep the
         TLAS and its BLASes alive. Vulkan, D3D12 and Metal."""
         self = cls.__new__(cls)
-        self.device = device
+        self.device = _device_arg(device)
         self.tlas = device.adopt_tlas(native, max_instances, owner)
         self.handle = self.tlas.resource()
         return self
@@ -2475,7 +2480,7 @@ class TlasInstances:
     them."""
 
     def __init__(self, max_instances, device=None):
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.handle = self.device.create_tlas_instances(max_instances)
 
     @property
@@ -2533,7 +2538,7 @@ class RayTracer(_NamedBind):
         dynamic_cbv=None,
     ):
         cbv, srv, uav, samplers, self._names = _resolve_bindings([shader], bindings, cbv, srv, uav, samplers)
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         groups = []
         for g in hit_groups:
             if isinstance(g, HitGroup):
@@ -2608,7 +2613,7 @@ class CommandList:
     each queue wait for the others where they use the same resources."""
 
     def __init__(self, device=None, reusable=False, kind=QueueKind.MAIN):
-        self.device = device if device else get_current_device()
+        self.device = _device_or_current(device)
         self.kind = QueueKind(kind)
         self.handle = self.device.create_command_list(reusable, self.kind)
 
