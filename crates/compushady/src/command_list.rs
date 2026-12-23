@@ -2667,6 +2667,7 @@ impl CommandList {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }
         blas.state.check_not_adopted("BLAS")?;
+        blas.state.check_not_compacted()?;
         if blas.clusters.is_some() {
             return Err(Error::Value("a BLAS of clusters is built by build_cluster_blas".into()));
         }

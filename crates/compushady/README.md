@@ -1043,6 +1043,11 @@ device.submit(list)?.wait()?;
   TLASes without tracking it: no per-BLAS barrier, wait or bookkeeping at submit, which matters for
   scenes of thousands of BLASes. Each TLAS keeps the BLASes it references alive (and the ones it
   referenced before a rebuild until that rebuild is done), so dropping a frozen `Blas` is safe.
+* Creating a BLAS reserves the worst case for its geometry. `Device::compact_blases` copies built
+  BLASes created with `AccelFlags::compact` into the memory they really take, often half or less:
+  build, compact many in one call (it waits for the GPU twice, whatever their number), then use the
+  copies and drop the originals. A copy traces the same and is never built again, so `compact`
+  excludes `allow_update`. Both take memory during the call: compact a large scene in parts.
 * Moving instances (`TlasInstances::write_range` with the same BLASes and flags) keeps the TLAS's
   BLAS set: a submit that refits the TLAS does no work per BLAS.
 * Geometry is opaque unless `GeometryFlags::opaque` is false; instance flags override it. The

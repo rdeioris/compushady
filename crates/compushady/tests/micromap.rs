@@ -68,7 +68,8 @@ fn origins() -> Vec<[f32; 2]> {
     (0..TRIANGLES).map(|k| [2.0 * k as f32 + 0.25, 0.25]).collect()
 }
 
-fn build(device: &Device, micromap: Option<(&Micromap, &Buffer)>, vertices: &Buffer) -> (Blas, Tlas) {
+/// With `compact`, the TLAS references the compacted copy, and the original is gone.
+fn build(device: &Device, micromap: Option<(&Micromap, &Buffer)>, vertices: &Buffer, compact: bool) -> (Blas, Tlas) {
     let desc = GeometryDesc::Triangles {
         vertex_format: VertexFormat::F32x3,
         max_vertices: 3 * TRIANGLES,
@@ -76,17 +77,22 @@ fn build(device: &Device, micromap: Option<(&Micromap, &Buffer)>, vertices: &Buf
         max_indices: 0,
         flags: GeometryFlags { opaque: false, no_duplicate_any_hit: false },
     };
-    let blas_desc = BlasDesc { geometry: &[desc], flags: AccelFlags::default() };
-    let blas = match micromap {
+    let blas_desc = BlasDesc { geometry: &[desc], flags: AccelFlags { compact, ..Default::default() } };
+    let mut blas = match micromap {
         Some((m, indices)) => device
             .create_blas_with_micromaps(&blas_desc, &[Some(BlasMicromap { micromap: m, indices, index_offset: 0, index_format: IndexFormat::U32, base_triangle: 0 })])
             .unwrap(),
         None => device.create_blas_with(&blas_desc).unwrap(),
     };
     let tlas = device.create_tlas_with(&TlasDesc { max_instances: 1, flags: AccelFlags::default() }).unwrap();
-    let mut list = device.create_command_list().unwrap();
     let geometry = BlasGeometry::Triangles { vertices, vertex_offset: 0, vertex_stride: 12, vertex_count: 3 * TRIANGLES, indices: None, index_offset: 0, index_count: 0 };
+    let mut list = device.create_command_list().unwrap();
     list.build_blas(&blas, &[geometry], BuildMode::Build).unwrap();
+    if compact {
+        device.submit(list).unwrap();
+        blas = device.compact_blases(&[&blas]).unwrap().remove(0);
+        list = device.create_command_list().unwrap();
+    }
     list.build_tlas(&tlas, &[TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)], BuildMode::Build).unwrap();
     device.submit(list).unwrap().wait().unwrap();
     (blas, tlas)
@@ -105,7 +111,7 @@ fn special_indices_and_states() {
         tested += 1;
         let vertices = triangles(&device);
         // Without a micromap every triangle is a non-opaque candidate the shader never commits.
-        let (_b, tlas) = build(&device, None, &vertices);
+        let (_b, tlas) = build(&device, None, &vertices, false);
         for (k, r) in trace(&device, &tlas, &origins()).iter().enumerate() {
             assert_eq!(*r, [-1.0, -1.0, 1.0], "triangle {k} without a micromap");
         }
@@ -126,14 +132,15 @@ fn special_indices_and_states() {
         device.submit(list).unwrap().wait().unwrap();
 
         let indices = gpu_buffer(&device, &bytes(&[0u32, 1, MICROMAP_FULLY_OPAQUE, MICROMAP_FULLY_TRANSPARENT, MICROMAP_FULLY_UNKNOWN_TRANSPARENT, 2]), 0);
-        let (_b, tlas) = build(&device, Some((&micromap, &indices)), &vertices);
+        let scenes = [false, true].map(|compact| build(&device, Some((&micromap, &indices)), &vertices, compact));
         // The BLAS keeps the micromap alive.
         drop(micromap);
-        let got = trace(&device, &tlas, &origins());
         let want = [[9.5, 0.0, 0.0], [-1.0, -1.0, 0.0], [9.5, 2.0, 0.0], [-1.0, -1.0, 0.0], [-1.0, -1.0, 1.0], [9.5, 5.0, 0.0]];
-        for (k, (g, w)) in got.iter().zip(want).enumerate() {
-            assert_eq!(g[1..], w[1..], "triangle {k}: {g:?}");
-            assert!((g[0] - w[0]).abs() < 1e-5, "triangle {k}: {g:?}");
+        for ((_b, tlas), what) in scenes.iter().zip(["as built", "compacted"]) {
+            for (k, (g, w)) in trace(&device, tlas, &origins()).iter().zip(want).enumerate() {
+                assert_eq!(g[1..], w[1..], "triangle {k}, {what}: {g:?}");
+                assert!((g[0] - w[0]).abs() < 1e-5, "triangle {k}, {what}: {g:?}");
+            }
         }
         clean(&device);
     }
@@ -339,7 +346,7 @@ fn pipeline_any_hit() {
         list.build_micromap(&micromap, &data, 0, &records, 0).unwrap();
         device.submit(list).unwrap().wait().unwrap();
         let indices = gpu_buffer(&device, &bytes(&[0u32, 1, MICROMAP_FULLY_OPAQUE, MICROMAP_FULLY_TRANSPARENT, MICROMAP_FULLY_UNKNOWN_TRANSPARENT, 2]), 0);
-        let (_b, tlas) = build(&device, Some((&micromap, &indices)), &vertices);
+        let (_b, tlas) = build(&device, Some((&micromap, &indices)), &vertices, false);
         let o = gpu_buffer(&device, &bytes(&origins()), 8);
         let out = device.create_buffer(BufferDesc { size: 16 * TRIANGLES as u64, stride: 16, ..Default::default() }).unwrap();
         let rt = device

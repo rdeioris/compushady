@@ -1702,6 +1702,9 @@ impl DeviceImpl for D3d12Device {
         }
         Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_blas_with_micromaps(logical, desc, micromaps)?))
     }
+    fn compact_blases(&self, blases: &[&Arc<dyn ResourceImpl>]) -> Result<Vec<Arc<dyn ResourceImpl>>> {
+        raytracing::D3d12AccelerationStructure::compact(&self.logical()?, blases)
+    }
     fn create_tlas(&self, desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;
         if !logical.raytracing {

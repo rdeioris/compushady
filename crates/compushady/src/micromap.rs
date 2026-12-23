@@ -179,6 +179,9 @@ impl Device {
     pub fn create_blas_with_micromaps(&self, desc: &BlasDesc<'_>, micromaps: &[Option<BlasMicromap<'_>>]) -> Result<Blas> {
         self.alive()?;
         check_blas_desc(desc.geometry)?;
+        if desc.flags.compact && desc.flags.allow_update {
+            return Err(Error::Value("a BLAS to compact allows no updates".into()));
+        }
         if !self.capabilities().opacity_micromap {
             return Err(Error::Unsupported("opacity micromaps on this device".into()));
         }

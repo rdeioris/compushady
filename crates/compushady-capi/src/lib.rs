@@ -2924,7 +2924,7 @@ fn accel_flags(prefer: u32, allow_update: u32) -> Result<cs::AccelFlags, i32> {
     if allow_update > 1 {
         return Err(bad("allow_update must be 0 or 1"));
     }
-    Ok(cs::AccelFlags { prefer, allow_update: allow_update != 0, frozen: false })
+    Ok(cs::AccelFlags { prefer, allow_update: allow_update != 0, ..Default::default() })
 }
 
 fn build_mode(mode: u32) -> Result<cs::BuildMode, i32> {

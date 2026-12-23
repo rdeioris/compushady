@@ -802,6 +802,9 @@ impl DeviceImpl for FakeDevice {
     fn create_blas(&self, _desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(self.accel(256))
     }
+    fn compact_blases(&self, blases: &[&Arc<dyn ResourceImpl>]) -> Result<Vec<Arc<dyn ResourceImpl>>> {
+        Ok(blases.iter().map(|_| self.accel(128)).collect())
+    }
     fn create_tlas(&self, _desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(self.accel(512))
     }

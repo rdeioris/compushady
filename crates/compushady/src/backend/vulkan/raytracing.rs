@@ -238,6 +238,9 @@ pub(crate) fn build_flags(flags: AccelFlags) -> vk::BuildAccelerationStructureFl
     if flags.allow_update {
         out |= vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE;
     }
+    if flags.compact {
+        out |= vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION;
+    }
     out
 }
 
@@ -346,6 +349,7 @@ pub struct VulkanAccelerationStructure {
 }
 
 /// A BLAS geometry's micromap: what its builds link (`link_micromaps`).
+#[derive(Clone)]
 struct MicromapBinding {
     micromap: vk::MicromapEXT,
     /// The micromap object, alive as long as the BLAS that references it.
@@ -616,6 +620,64 @@ impl VulkanAccelerationStructure {
             flags: desc.flags,
             micromaps,
         })
+    }
+
+    /// Copies of `blases` in their compacted sizes (`DeviceImpl::compact_blases`).
+    pub fn compact(logical: &Arc<Logical>, blases: &[&Arc<dyn ResourceImpl>]) -> Result<Vec<Arc<dyn ResourceImpl>>> {
+        let accel = logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
+        let sources = blases
+            .iter()
+            .map(|b| b.as_any().downcast_ref::<Self>().ok_or_else(|| Error::Value("expected a vulkan BLAS".into())))
+            .collect::<Result<Vec<_>>>()?;
+        let handles: Vec<_> = sources.iter().map(|s| s.handle).collect();
+        let barrier = |d: &ash::Device, cmd, to: vk::PipelineStageFlags| {
+            let memory = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
+                .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR)];
+            unsafe { d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR, to, vk::DependencyFlags::empty(), &memory, &[], &[]) };
+        };
+        let ty = vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+        let create = vk::QueryPoolCreateInfo::default().query_type(ty).query_count(handles.len() as u32);
+        let pool = unsafe { logical.device.create_query_pool(&create, None) }.map_err(vkerr)?;
+        let mut sizes = vec![0u64; handles.len()];
+        let queried = logical
+            .submit(|d, cmd| {
+                barrier(d, cmd, vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR);
+                unsafe {
+                    d.cmd_reset_query_pool(cmd, pool, 0, handles.len() as u32);
+                    accel.cmd_write_acceleration_structures_properties(cmd, &handles, ty, pool, 0);
+                }
+            })
+            .and_then(|_| unsafe { logical.device.get_query_pool_results(pool, 0, &mut sizes, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.map_err(vkerr));
+        unsafe { logical.device.destroy_query_pool(pool, None) };
+        queried?;
+        let mut copies = Vec::with_capacity(sources.len());
+        for (s, &size) in sources.iter().zip(&sizes) {
+            // (A driver that has no size to give: the original's.)
+            let size = if size == 0 { s.info.size } else { size };
+            let (handle, address, storage) = Self::create(logical, vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, size)?;
+            copies.push(Self {
+                logical: logical.clone(),
+                handle,
+                address,
+                storage_buffer: storage.buffer,
+                _storage: Some(storage),
+                info: info(size),
+                tlas: None,
+                scratch: [0, 0],
+                descs: s.descs.clone(),
+                flags: s.flags,
+                micromaps: s.micromaps.clone(),
+            });
+        }
+        logical.submit(|d, cmd| {
+            for (s, c) in sources.iter().zip(&copies) {
+                let copy = vk::CopyAccelerationStructureInfoKHR::default().src(s.handle).dst(c.handle).mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
+                unsafe { accel.cmd_copy_acceleration_structure(cmd, &copy) };
+            }
+            barrier(d, cmd, vk::PipelineStageFlags::ALL_COMMANDS);
+        })?;
+        Ok(copies.into_iter().map(|c| Arc::new(c) as Arc<dyn ResourceImpl>).collect())
     }
 
     /// The build (or in-place update) of this BLAS from `geometry` (checked against its

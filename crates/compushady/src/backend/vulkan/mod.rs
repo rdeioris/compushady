@@ -3894,6 +3894,9 @@ impl DeviceImpl for VulkanDevice {
         }
         Ok(Arc::new(raytracing::VulkanAccelerationStructure::new_blas(logical, desc)?))
     }
+    fn compact_blases(&self, blases: &[&Arc<dyn ResourceImpl>]) -> Result<Vec<Arc<dyn ResourceImpl>>> {
+        raytracing::VulkanAccelerationStructure::compact(&self.logical()?, blases)
+    }
     fn create_tlas(&self, desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;
         if !logical.raytracing {

@@ -1080,7 +1080,7 @@ fn target_subresources(view: &Arc<dyn ResourceImpl>, views: u32, plane: u32) -> 
 }
 
 /// A UAV barrier on `resource`, or on every UAV access (`None`).
-fn uav_barrier(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
+pub(crate) fn uav_barrier(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,

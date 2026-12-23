@@ -27,6 +27,10 @@ pub struct AccelFlags {
     /// its last build, and those it referenced before until the submission that rebuilt it is
     /// done). Thousands of such BLASes then cost a submit nothing. Ignored on a TLAS.
     pub frozen: bool,
+    /// A BLAS that [`Device::compact_blases`] can copy into the memory its triangles really take
+    /// (creation reserves the worst case). It allows no updates (no `allow_update`). Ignored on a
+    /// TLAS.
+    pub compact: bool,
 }
 
 /// Vertex positions of BLAS triangles. `F16x4` and `Snorm16x4`: the fourth component is ignored.
@@ -193,22 +197,32 @@ pub(crate) struct AccelState {
     /// Adopted from another copy of the crate ([`Device::adopt_blas`], [`Device::adopt_tlas`]):
     /// that copy builds it, so builds and updates here are refused.
     pub(crate) adopted: bool,
+    /// A compacted copy ([`Device::compact_blases`]): it has no room for another build.
+    pub(crate) compacted: bool,
 }
 
 impl AccelState {
     pub(crate) fn new(kind: AccelKind, flags: AccelFlags) -> Self {
-        Self { kind, flags, submitted: Mutex::new(None), adopted: false }
+        Self { kind, flags, submitted: Mutex::new(None), adopted: false, compacted: false }
     }
 
     /// The state of a structure adopted already built (by its exporter).
     fn adopted(kind: AccelKind, built: Built) -> Self {
-        Self { kind, flags: AccelFlags::default(), submitted: Mutex::new(Some(built)), adopted: true }
+        Self { kind, flags: AccelFlags::default(), submitted: Mutex::new(Some(built)), adopted: true, compacted: false }
     }
 
     /// Refuse a build or update of an adopted structure (`what`: "BLAS" or "TLAS").
     pub(crate) fn check_not_adopted(&self, what: &str) -> Result<()> {
         if self.adopted {
             return Err(Error::Value(format!("an adopted {what} is built by the copy of compushady that exported it, not here")));
+        }
+        Ok(())
+    }
+
+    /// Refuse a build of a compacted copy.
+    pub(crate) fn check_not_compacted(&self) -> Result<()> {
+        if self.compacted {
+            return Err(Error::Value("a compacted BLAS has no room for another build: create another".into()));
         }
         Ok(())
     }
@@ -885,7 +899,8 @@ impl Blas {
     }
 
     /// Bytes of GPU memory the BLAS takes: the room reserved at creation for any build of its
-    /// geometry descriptions (BLASes are not compacted), the same before and after builds.
+    /// geometry descriptions, the same before and after builds; for a copy
+    /// [`Device::compact_blases`] made, what its geometry takes.
     pub fn size(&self) -> u64 {
         self.inner.info().size
     }
@@ -1288,11 +1303,61 @@ impl Device {
         if desc.flags.frozen && desc.flags.allow_update {
             return Err(Error::Value("a frozen BLAS allows no updates".into()));
         }
+        if desc.flags.compact && desc.flags.allow_update {
+            return Err(Error::Value("a BLAS to compact allows no updates".into()));
+        }
         if !self.capabilities().raytracing {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }
         let inner = self.observe(self.inner.create_blas(desc))?;
         Ok(Blas::new(self, inner, desc, Arc::new([])))
+    }
+
+    /// Copies of `blases` (built, created with `AccelFlags::compact`) in the memory their geometry
+    /// takes, often half or less of what creation reserved: use them in place of the originals and
+    /// drop those. A copy traces the same, keeps its original's description and micromaps, and is
+    /// never built again. Waits for the GPU (the builds, then the copies), twice whatever their
+    /// number: compact many in one call. While it runs, both the originals and the copies take
+    /// memory: with little to spare, build and compact a scene in parts.
+    pub fn compact_blases(&self, blases: &[&Blas]) -> Result<Vec<Blas>> {
+        self.alive()?;
+        let mut builds = Vec::with_capacity(blases.len());
+        for (k, b) in blases.iter().enumerate() {
+            if !self.same(&b.device) {
+                return Err(Error::Value(format!("BLAS {k} must come from this device")));
+            }
+            b.state.check_not_adopted("BLAS")?;
+            if b.state.compacted {
+                return Err(Error::Value(format!("BLAS {k} is compacted already")));
+            }
+            if !b.state.flags.compact {
+                return Err(Error::Value(format!("BLAS {k} was not created with AccelFlags::compact")));
+            }
+            builds.push(b.state.submitted().ok_or_else(|| Error::Value(format!("BLAS {k} is not built")))?);
+        }
+        if blases.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.wait_idle()?;
+        let inners: Vec<&Arc<dyn ResourceImpl>> = blases.iter().map(|b| &b.inner).collect();
+        let copies = self.observe(self.inner.compact_blases(&inners))?;
+        // (Done: the copies start with no use to wait for, the frozen ones settled.)
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (b, copy) in blases.iter().zip(&copies) {
+            if b.state.flags.frozen {
+                state.settle(crate::resource_key(copy));
+            }
+        }
+        drop(state);
+        Ok(blases
+            .iter()
+            .zip(copies)
+            .zip(builds)
+            .map(|((b, inner), built)| {
+                let accel = AccelState { compacted: true, submitted: Mutex::new(Some(built)), ..AccelState::new(AccelKind::Blas(b.descs().to_vec()), b.state.flags) };
+                Blas { _tracked: self.track(&inner), inner, device: self.clone(), state: Arc::new(accel), micromaps: b.micromaps.clone(), clusters: None }
+            })
+            .collect())
     }
 
     /// A BLAS exported by the other copy sharing this device ([`Blas::export_native`]), built

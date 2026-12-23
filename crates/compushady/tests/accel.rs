@@ -302,7 +302,7 @@ fn description_flags() {
         let v = gpu_buffer(&device, &bytes(&[0.0f32, 0.5, 0.0, 1.0, 0.5, 0.0, 0.0, 0.5, 1.0]), 0);
         let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3, index_format: None, max_indices: 0, flags: GeometryFlags { opaque: false, no_duplicate_any_hit: true } };
         let geometry = BlasGeometry::Triangles { vertices: &v, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 };
-        let accel = AccelFlags { prefer: BuildPreference::FastBuild, allow_update: true, frozen: false };
+        let accel = AccelFlags { prefer: BuildPreference::FastBuild, allow_update: true, ..Default::default() };
         let (_b, tlas) = scene_with(&device, desc, geometry, InstanceFlags::default(), accel);
         let r = trace(&device, &tlas, &[[0.25, 0.25]], "RAY_FLAG_NONE", false)[0];
         assert_close(&[r[0], r[1], r[2], r[4], r[5]], &[9.5, 0.0, 5.0, 0.25, 0.25], &format!("{:?}: fast build, updatable, no duplicate any-hit", device.backend()));
@@ -325,6 +325,60 @@ fn blas_size() {
         let big = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3 * 4096, index_format: None, max_indices: 0, flags: GeometryFlags::default() };
         let big = device.create_blas_with(&BlasDesc { geometry: &[big], flags: AccelFlags::default() }).unwrap();
         assert!(big.size() > before, "{name}: 4096 triangles take more than 4 ({} vs {before})", big.size());
+        clean(&device);
+    }
+}
+
+/// Compacted copies are no larger, trace as their originals (which can go), and are neither built
+/// nor compacted again.
+#[test]
+fn compacted_blases() {
+    for device in rt_devices() {
+        let name = format!("{:?}", device.backend());
+        // A grid of 32 x 32 cells at y = height.
+        let grid = |height: f32| -> Vec<f32> {
+            let mut v = Vec::new();
+            for (x, z) in (0..32).flat_map(|x| (0..32).map(move |z| (x as f32, z as f32))) {
+                v.extend_from_slice(&[x, height, z, x + 1.0, height, z, x, height, z + 1.0, x + 1.0, height, z, x + 1.0, height, z + 1.0, x, height, z + 1.0]);
+            }
+            v
+        };
+        let n = 32 * 32 * 6;
+        let (low, high) = (gpu_buffer(&device, &bytes(&grid(1.0)), 0), gpu_buffer(&device, &bytes(&grid(3.0)), 0));
+        let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: n, index_format: None, max_indices: 0, flags: GeometryFlags::default() };
+        let geometry = |v| [BlasGeometry::Triangles { vertices: v, vertex_offset: 0, vertex_stride: 12, vertex_count: n, indices: None, index_offset: 0, index_count: 0 }];
+        for frozen in [false, true] {
+            let flags = AccelFlags { compact: true, frozen, ..Default::default() };
+            let create = || device.create_blas_with(&BlasDesc { geometry: &[desc], flags }).unwrap();
+            let (a, b) = (create(), create());
+            assert!(matches!(device.compact_blases(&[&a]), Err(Error::Value(_))), "{name}: not built");
+            let mut list = device.create_command_list().unwrap();
+            list.build_blas(&a, &geometry(&low), BuildMode::Build).unwrap();
+            list.build_blas(&b, &geometry(&high), BuildMode::Build).unwrap();
+            device.submit(list).unwrap();
+            let copies = device.compact_blases(&[&a, &b]).unwrap();
+            println!("{name}: {} bytes, {} compacted", a.size(), copies[0].size());
+            assert!(copies.iter().all(|c| c.size() > 0 && c.size() <= a.size()), "{name}: {} to {}", a.size(), copies[0].size());
+            assert!(matches!(device.compact_blases(&[&copies[0]]), Err(Error::Value(_))), "{name}: compacted twice");
+            assert!(matches!(copies[0].build(&geometry(&low), BuildMode::Build), Err(Error::Value(_))), "{name}: built again");
+            drop((a, b));
+            let tlas = device.create_tlas_with(&TlasDesc { max_instances: 2, flags: AccelFlags::default() }).unwrap();
+            let mut shifted = TlasInstance::IDENTITY;
+            shifted[0][3] = 100.0;
+            tlas.build(&[TlasInstance::new(&copies[0], TlasInstance::IDENTITY, 5), TlasInstance::new(&copies[1], shifted, 6)]).unwrap();
+            drop(copies);
+            let r = trace(&device, &tlas, &[[0.25, 0.25], [31.25, 31.25], [100.25, 0.25], [50.0, 0.0]], "RAY_FLAG_NONE", false);
+            let last = (32 * 32 * 2 - 2) as f32;
+            for (r, want) in r.iter().zip([[9.0, 0.0, 5.0], [9.0, last, 5.0], [7.0, 0.0, 6.0], [-1.0, -1.0, -1.0]]) {
+                assert_close(&r[..3], &want, &format!("{name}: frozen {frozen}"));
+            }
+        }
+        let both = AccelFlags { compact: true, allow_update: true, ..Default::default() };
+        assert!(matches!(device.create_blas_with(&BlasDesc { geometry: &[desc], flags: both }), Err(Error::Value(_))), "{name}: compact and updatable");
+        let plain = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: AccelFlags::default() }).unwrap();
+        plain.build(&geometry(&low), BuildMode::Build).unwrap();
+        assert!(matches!(device.compact_blases(&[&plain]), Err(Error::Value(_))), "{name}: created without the flag");
+        assert!(device.compact_blases(&[]).unwrap().is_empty());
         clean(&device);
     }
 }

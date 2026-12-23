@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use super::resource::D3d12Resource;
+use super::resource::{D3d12Resource, transition};
+use super::command_list::uav_barrier;
 use super::{Logical, hr, set_name};
 use crate::backend::{BlasGeometryImpl, BlasMicromapImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl, TlasInstancesImpl};
 use crate::types::{BufferDesc, HeapType};
@@ -73,6 +74,7 @@ struct OmmTrianglesDesc {
 const _: () = assert!(std::mem::size_of::<OmmTrianglesDesc>() <= std::mem::size_of::<D3D12_RAYTRACING_GEOMETRY_DESC_0>());
 
 /// A BLAS geometry's micromap: what its builds (and its sizing) link.
+#[derive(Clone)]
 struct MicromapBinding {
     /// The micromap, alive as long as the BLAS that references it.
     _keep: Arc<dyn ResourceImpl>,
@@ -235,6 +237,9 @@ pub(crate) fn build_flags(flags: AccelFlags) -> D3D12_RAYTRACING_ACCELERATION_ST
     };
     if flags.allow_update {
         out |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+    }
+    if flags.compact {
+        out |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
     }
     out
 }
@@ -467,6 +472,63 @@ impl D3d12AccelerationStructure {
             micromaps,
             micromap: None,
         })
+    }
+
+    /// Copies of `blases` in their compacted sizes (`DeviceImpl::compact_blases`).
+    pub fn compact(logical: &Arc<Logical>, blases: &[&Arc<dyn ResourceImpl>]) -> Result<Vec<Arc<dyn ResourceImpl>>> {
+        let sources = blases
+            .iter()
+            .map(|b| b.as_any().downcast_ref::<Self>().ok_or_else(|| Error::Value("expected a d3d12 BLAS".into())))
+            .collect::<Result<Vec<_>>>()?;
+        let addresses: Vec<u64> = sources.iter().map(|s| s.gpu_address()).collect();
+        let bytes = 8 * addresses.len() as u64;
+        let sizes = buffer(logical, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?;
+        let readback = buffer(logical, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        logical.submit(|list| {
+            let info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: unsafe { sizes.GetGPUVirtualAddress() },
+                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+            };
+            unsafe {
+                list.ResourceBarrier(&[uav_barrier(None), transition(&sizes, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list4(list)?.EmitRaytracingAccelerationStructurePostbuildInfo(&info, &addresses);
+                list.ResourceBarrier(&[transition(&sizes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&readback, 0, &sizes, 0, bytes);
+            }
+            Ok(())
+        })?;
+        let mut compacted = vec![0u64; addresses.len()];
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut mapped)).map_err(hr("unable to map the compacted sizes"))?;
+            std::ptr::copy_nonoverlapping(mapped as *const u64, compacted.as_mut_ptr(), addresses.len());
+            readback.Unmap(0, None);
+        }
+        let mut copies = Vec::with_capacity(sources.len());
+        for (s, &size) in sources.iter().zip(&compacted) {
+            // (A driver that has no size to give: the original's.)
+            let size = if size == 0 { s.info.size } else { size };
+            copies.push(Self {
+                logical: logical.clone(),
+                result: buffer(logical, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?,
+                info: info(size),
+                tlas: None,
+                scratch: [0, 0],
+                descs: s.descs.clone(),
+                flags: s.flags,
+                micromaps: s.micromaps.clone(),
+                micromap: None,
+            });
+        }
+        logical.submit(|list| {
+            let list4 = list4(list)?;
+            for (&s, c) in addresses.iter().zip(&copies) {
+                unsafe { list4.CopyRaytracingAccelerationStructure(c.gpu_address(), s, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT) };
+            }
+            unsafe { list.ResourceBarrier(&[uav_barrier(None)]) };
+            Ok(())
+        })?;
+        Ok(copies.into_iter().map(|c| Arc::new(c) as Arc<dyn ResourceImpl>).collect())
     }
 
     /// An opacity micromap array with room for `usage`, not built yet (`record_build_micromap`).

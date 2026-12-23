@@ -820,6 +820,11 @@ impl DeviceState {
         });
     }
 
+    /// The frozen BLAS `key` is done already (a compacted copy, waited for).
+    pub(crate) fn settle(&mut self, key: ResourceKey) {
+        self.settled.insert(key);
+    }
+
     /// `key` is a frozen BLAS whose build is done (as of the last `promote_frozen`): uses of it
     /// need no barrier, no wait and no record.
     pub(crate) fn is_settled(&self, key: ResourceKey) -> bool {

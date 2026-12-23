@@ -396,6 +396,43 @@ impl MetalAccel {
         Ok(Self { gpu, accel, info: info(size), tlas: None, scratch, descs: desc.geometry.to_vec(), flags: desc.flags })
     }
 
+    /// Copies of `blases` in their compacted sizes (`DeviceImpl::compact_blases`).
+    pub fn compact(gpu: &Arc<Gpu>, blases: &[&Arc<dyn ResourceImpl>]) -> Result<Vec<Arc<dyn ResourceImpl>>> {
+        let sources = blases
+            .iter()
+            .map(|b| b.as_any().downcast_ref::<Self>().ok_or_else(|| Error::Value("expected a metal BLAS".into())))
+            .collect::<Result<Vec<_>>>()?;
+        let encoder = |cb: &ProtocolObject<dyn MTLCommandBuffer>| cb.accelerationStructureCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal acceleration structure encoder".into()));
+        let sizes = gpu
+            .device
+            .newBufferWithLength_options(4 * sources.len().max(1), MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| Error::Backend("unable to create the compacted sizes' buffer".into()))?;
+        gpu.submit(|cb| {
+            let enc = encoder(cb)?;
+            for (k, s) in sources.iter().enumerate() {
+                enc.writeCompactedAccelerationStructureSize_toBuffer_offset(&s.accel, &sizes, 4 * k);
+            }
+            enc.endEncoding();
+            Ok(())
+        })?;
+        let mut copies = Vec::with_capacity(sources.len());
+        for (k, s) in sources.iter().enumerate() {
+            let size = unsafe { sizes.contents().cast::<u32>().add(k).read() } as usize;
+            let accel = new_accel(gpu, if size == 0 { s.accel.size() } else { size })?;
+            let size = accel.size() as u64;
+            copies.push(Self { gpu: gpu.clone(), accel, info: info(size), tlas: None, scratch: [0, 0], descs: s.descs.clone(), flags: s.flags });
+        }
+        gpu.submit(|cb| {
+            let enc = encoder(cb)?;
+            for (s, c) in sources.iter().zip(&copies) {
+                enc.copyAndCompactAccelerationStructure_toAccelerationStructure(&s.accel, &c.accel);
+            }
+            enc.endEncoding();
+            Ok(())
+        })?;
+        Ok(copies.into_iter().map(|c| Arc::new(c) as Arc<dyn ResourceImpl>).collect())
+    }
+
     /// A TLAS with room for `desc.max_instances`, built empty (valid to bind before its first build).
     pub fn new_tlas(gpu: Arc<Gpu>, desc: &TlasDesc) -> Result<Self> {
         let max_instances = desc.max_instances;

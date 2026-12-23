@@ -1120,6 +1120,9 @@ impl DeviceImpl for MetalDevice {
         }
         Ok(Arc::new(raytracing::MetalAccel::new_blas(self.gpu.clone(), desc)?))
     }
+    fn compact_blases(&self, blases: &[&Arc<dyn ResourceImpl>]) -> Result<Vec<Arc<dyn ResourceImpl>>> {
+        raytracing::MetalAccel::compact(&self.gpu, blases)
+    }
     fn create_tlas(&self, desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         if !self.gpu.device.supportsRaytracing() {
             return Err(Error::Unsupported(format!("ray tracing on {}", self.info.name)));
