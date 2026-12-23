@@ -1,6 +1,6 @@
 # compushady::onnx — design
 
-Date: 2026-12-22. Status: approved design; steps 1, 2 and 3 of the build order are implemented, the
+Date: 2026-12-22. Status: approved design; steps 1 to 4 of the build order are implemented, the
 other steps are not.
 
 ## Goal

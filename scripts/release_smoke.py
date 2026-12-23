@@ -39,7 +39,8 @@ def run_backend():
     if values != expected:
         sys.exit("wrong results: {0}".format(values))
     html = run_html()
-    print("  {0}: {1} OK, {2}".format(compushady.get_backend().name, device.name, html))
+    onnx = run_onnx()
+    print("  {0}: {1} OK, {2}, {3}".format(compushady.get_backend().name, device.name, html, onnx))
 
 
 def run_html():
@@ -60,6 +61,33 @@ def run_html():
     if inside != b"\xff\x00\x00\xff" or outside != b"\x00\x00\xff\xff":
         sys.exit("wrong HTML pixels: {0!r} {1!r}".format(inside, outside))
     return "HTML OK"
+
+
+# y = Relu(x), of 4 floats, as an ONNX file.
+RELU = (
+    b"\x08\x08\x3a\x30"  # IR version 8; the graph, of 48 bytes
+    b"\x0a\x0c\x0a\x01x\x12\x01y\x22\x04Relu"
+    b"\x5a\x0f\x0a\x01x\x12\x0a\x0a\x08\x08\x01\x12\x04\x0a\x02\x08\x04"
+    b"\x62\x0f\x0a\x01y\x12\x0a\x0a\x08\x08\x01\x12\x04\x0a\x02\x08\x04"
+    b"\x42\x02\x10\x0d"  # operator set 13
+)
+
+
+def run_onnx():
+    """A model of one operator; an ImportError here is a failure."""
+    from compushady import Buffer, HEAP_READBACK, HEAP_UPLOAD
+    from compushady.onnx import Model, Session
+
+    session = Session(Model(RELU))
+    upload, readback = Buffer(16, HEAP_UPLOAD), Buffer(16, HEAP_READBACK)
+    upload.upload(struct.pack("4f", -1, 2, -3, 4))
+    upload.copy_to(session.inputs["x"].buffer)
+    session.run().wait()
+    session.outputs["y"].buffer.copy_to(readback)
+    values = struct.unpack("4f", readback.readback())
+    if values != (0, 2, 0, 4):
+        sys.exit("wrong ONNX results: {0}".format(values))
+    return "ONNX OK"
 
 
 def installed_version():

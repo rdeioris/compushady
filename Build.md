@@ -35,8 +35,8 @@ Note: you will get errors about llvm-strip and clang-strip (they need to be exec
 ## Releasing (local machines, no CI)
 
 `scripts/release.py` builds the wheels from a git commit on four machines and smoke tests them, one
-wheel per machine. The native library has HTML pages (the `html` feature of `compushady-capi`,
-on by default), so every build host needs Rust 1.96:
+wheel per machine. The native library has HTML pages and ONNX models (the `html` and `onnx` features of
+`compushady-capi`, on by default); the first needs Rust 1.96 on every build host:
 
 * Windows: this machine (`py -3.6` builds, so old-Python builds keep working)
 * Linux x86_64: over ssh, native library built in the manylinux Docker image, checked with

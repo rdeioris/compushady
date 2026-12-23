@@ -61,6 +61,8 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
   buffers are arrays with no copy.
 * **HTML and CSS pages** drawn into textures by the GPU, for HUDs and panels
   ([compushady.html](#compushadyhtml)).
+* **ONNX vision models** (classification, detection, segmentation) on compute shaders, from textures
+  or numpy arrays ([compushady.onnx](#compushadyonnx)).
 * **GPU memory sharing:** shared buffers and textures export their memory as an OS handle, for
   another device or API; [CUDA frameworks](#sharing-gpu-memory-cuda-and-other-devices)
   (CuPy, PyTorch, Numba) see a shared buffer as a CUDA array, with no copy and no CUDA toolkit,
@@ -2534,7 +2536,52 @@ while running:
   [html.rs](https://github.com/rdeioris/compushady/blob/main/crates/compushady-capi/src/html.rs).
 
 In a source checkout, `cargo build --release -p compushady-capi` (Rust 1.96) builds the library with
-it; `--no-default-features` builds it without (about 18 MB smaller).
+it; `--no-default-features` builds it without (about 18 MB smaller), and without `compushady.onnx`.
+
+### compushady.onnx
+
+ONNX vision models (classification, detection, segmentation) on the GPU, through compute shaders: no
+vendor library, and the tensors are ordinary buffers of your device.
+
+```python
+import numpy
+from compushady.onnx import Model, Session
+
+model = Model("yolo11n.onnx")       # a path, or the file's bytes
+print(model.inputs)                 # [ValueInfo(name='images', element_type='float', shape=(1, 3, 640, 640))]
+session = Session(model)            # shapes={"images": (1, 3, 640, 640)} when the file leaves them open
+
+outputs = session.run_numpy({"images": numpy.zeros((1, 3, 640, 640), "float32")})
+boxes = outputs["output0"]          # a new float32 array
+```
+
+With no copy through the CPU, a texture in and the output's buffer to your next pass:
+
+```python
+from compushady import CommandList
+from compushady.onnx import TextureToTensor
+
+# resized with its proportions, the rest grey, as YOLO models want
+before = TextureToTensor(camera, session.inputs["images"], fit="letterbox", pad=114 / 255)
+commands = CommandList()
+before.record(commands)
+session.record(commands)
+commands.submit().wait()
+session.outputs["output0"].buffer   # a Buffer of 32-bit floats, .shape is its shape
+x, y = before.texture_point(320, 200)   # a point of the input in the pixels of the camera's picture
+```
+
+* `session.run()` runs the model on what the input buffers hold and returns a `Fence`.
+* `Session` raises NotImplementedError for a model it cannot run, with the list of the operators that
+  are missing. Batches of more than one image, half floats and integer (quantized) models are not
+  supported: the docs of the Rust module `compushady::onnx` (Cargo feature `onnx`) list the operators
+  and the limits.
+* `TextureToTensor` also takes the NV12 and P010 textures of the video decoder, `mean`, `std` and
+  `order="bgr"`; `TensorToTexture` writes an output of 1, 3 or 4 channels into a texture.
+* A broken file is a ValueError. A valid file you do not trust can still ask for very large buffers and
+  for GPU work long enough to lose the device.
+* From C: `compushady_onnx_*` in
+  [onnx.rs](https://github.com/rdeioris/compushady/blob/main/crates/compushady-capi/src/onnx.rs).
 
 ## Rust
 

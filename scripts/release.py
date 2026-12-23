@@ -12,8 +12,8 @@ Wheels are built from a git commit (not the working tree):
     python scripts/release.py publish --pypi testpypi|pypi
     python scripts/release.py publish --crate [--dry-run]
 
-Every wheel's native library has HTML pages (compushady.html: the html feature of
-compushady-capi, on by default), so every build host needs Rust 1.96.
+Every wheel's native library has HTML pages (compushady.html) and ONNX models (compushady.onnx): the
+html and onnx features of compushady-capi, on by default. HTML needs Rust 1.96 on every build host.
 
 Wheels land in dist/release/<version>/. The hosts come from scripts/release.local.json
 (gitignored; see DEFAULT_CONFIG for the keys). Publishing uses your own credentials:
