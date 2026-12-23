@@ -105,10 +105,17 @@ fn walk(nodes: &mut [Option<Node>], links: &mut Links) -> Result<()> {
     Ok(())
 }
 
+/// The most steps one kernel applies to a value: each is a statement of its shader, and drivers
+/// take very long over a shader of thousands.
+const MOST_STEPS: usize = 64;
+
 /// Makes `source` compute what `node` does with its output, if it can.
 fn join(source: &mut Node, node: &Node) -> Result<bool> {
     match (&node.op, &mut source.op) {
         (Op::Unary(steps), Op::Conv { act, .. } | Op::Binary { act, .. } | Op::Unary(act)) => {
+            if act.len() + steps.len() > MOST_STEPS {
+                return Ok(false);
+            }
             act.extend(steps);
             Ok(true)
         }
@@ -548,5 +555,37 @@ mod tests {
         let (graph, _) = prepared(&b).unwrap();
         let [node] = &graph.nodes[..] else { panic!() };
         assert!(matches!(&node.op, Op::Conv { act, .. } if act.len() == 1));
+    }
+
+    #[test]
+    fn a_kernel_takes_a_limited_number_of_steps() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x0", &[4]).output("x130", &[4]);
+        for i in 0..130 {
+            b.node("Exp", &[&format!("x{i}")], &[&format!("x{}", i + 1)], &[]);
+        }
+        let (graph, _) = prepared(&b).unwrap();
+        let steps: Vec<usize> = (graph.nodes.iter())
+            .map(|node| match &node.op {
+                Op::Unary(steps) => steps.len(),
+                _ => panic!("not a Unary"),
+            })
+            .collect();
+        assert_eq!(steps, [64, 64, 2]);
+    }
+
+    #[test]
+    fn a_model_of_very_many_dispatches_is_unsupported() {
+        let concat = |parts: usize| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1]).output("y", &[1]);
+            b.node("Concat", &vec!["x"; parts], &["y"], &[Attr::Int("axis", 0)]);
+            prepared(&b)
+        };
+        assert!(concat(1 << 14).is_ok());
+        let Err(Error::Unsupported(message)) = concat((1 << 14) + 1) else {
+            panic!("accepted")
+        };
+        assert!(message.contains("16385 dispatches"), "{message}");
     }
 }

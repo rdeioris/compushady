@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use crate::onnx::Dim;
 use crate::onnx::graph::{
     Arithmetic, Coordinates, Data, Graph, Interpolation, Node, Op, Pool, Taps, Unary, Value,
-    ValueId,
+    ValueId, few_dimensions,
 };
 use crate::onnx::passes::{fold, resize};
 use crate::onnx::view::View;
@@ -735,6 +735,7 @@ fn set_inputs(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<()> {
                 shape
             }
         };
+        few_dimensions(shape.len(), || format!("ONNX input {:?}", value.name))?;
         if count(&shape).is_none() {
             return Err(Error::Value(format!(
                 "ONNX input {:?}: {shape:?} is too large",
@@ -1227,6 +1228,7 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
             }
             Outcome::Shape(shape) => (shape, None),
         };
+        few_dimensions(shape.len(), || format!("ONNX node {:?}", node.name))?;
         let count = product(&node, &shape)?;
         if let Op::Sample { rows, columns, .. } = &node.op {
             folded += rows.low.len() + columns.low.len();
@@ -2791,5 +2793,35 @@ mod tests {
         let g = graph(&b, &[]).unwrap();
         let sizes = ["a", "b", "c", "d", "e", "f"].map(|name| shape_of(&g, name)[0]);
         assert_eq!(sizes, [1, 5, 4, 2, 3, 3]);
+    }
+
+    #[test]
+    fn a_tensor_of_very_many_dimensions_is_unsupported() {
+        let refused = |result: crate::Result<Graph>, part: &str| match result {
+            Err(Error::Unsupported(message)) => assert!(message.contains(part), "{message}"),
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("accepted, expected an error about {part}"),
+        };
+        let relu = |rank: usize| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &vec![1; rank]).output("y", &[1]);
+            b.node("Relu", &["x"], &["y"], &[]);
+            graph(&b, &[])
+        };
+        assert_eq!(shape_of(&relu(32).unwrap(), "y").len(), 32);
+        refused(relu(33), "\"x\": 33 dimensions");
+
+        // Computed from a constant.
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1]).output("y", &[1]);
+        b.ints("shape", &[33], &[1; 33]);
+        b.node("Reshape", &["x", "shape"], &["y"], &[]);
+        refused(graph(&b, &[]), "\"Reshape_y\": 33 dimensions");
+
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1]).output("y", &[1]);
+        b.floats("c", &[1; 33], &[1.0]);
+        b.node("Add", &["x", "c"], &["y"], &[]);
+        refused(graph(&b, &[]), "\"c\": 33 dimensions");
     }
 }

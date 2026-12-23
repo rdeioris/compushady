@@ -681,6 +681,7 @@ impl Values {
     }
 
     fn constant(&mut self, tensor: &proto::TensorProto, name: &str) -> Result<()> {
+        few_dimensions(tensor.dims.len(), || format!("ONNX tensor {name:?}"))?;
         // Known to fit when converted below: reading the data checks the dimensions.
         let data = data_of(tensor, name)?;
         let id = self.id_of(name);
@@ -791,13 +792,28 @@ fn only_floats(value: &proto::ValueInfoProto, what: &str) -> Error {
     ))
 }
 
-/// The name of one part of a Split. A long name is cut: repeated for each of very many outputs
-/// it would fill the memory.
-fn part_name(name: &str, part: usize) -> String {
+/// The most dimensions a tensor may have. Every value of the graph has its shape, so without a
+/// limit a small file of many nodes on one tensor of very many dimensions fills the memory.
+const MOST_DIMENSIONS: usize = 32;
+
+/// Refuses a shape of more than `MOST_DIMENSIONS`; `what` names the tensor.
+pub(crate) fn few_dimensions(rank: usize, what: impl FnOnce() -> String) -> Result<()> {
+    if rank > MOST_DIMENSIONS {
+        return Err(Error::Unsupported(format!(
+            "{}: {rank} dimensions, at most {MOST_DIMENSIONS} are supported",
+            what()
+        )));
+    }
+    Ok(())
+}
+
+/// The name a node goes by after lowering. A long one is cut: repeated for each part of a Split
+/// or a Concat of very many it would fill the memory.
+fn short_name(name: &str) -> String {
     const LONGEST: usize = 200;
     let short: String = name.chars().take(LONGEST).collect();
     let cut = if short.len() < name.len() { "..." } else { "" };
-    format!("{short}{cut} part {part}")
+    format!("{short}{cut}")
 }
 
 /// A file integer that must be a positive count.
@@ -1389,7 +1405,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                         continue;
                     }
                     nodes.push(Node {
-                        name: part_name(&node.name, part),
+                        name: format!("{} part {part}", short_name(&node.name)),
                         op: Op::Split {
                             axis,
                             part,
@@ -1409,7 +1425,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         // The others (Dropout's mask, MaxPool's indices) are not computed: a node that reads one
         // is refused by the shape pass, as it has no shape.
         nodes.push(Node {
-            name: node.name.to_string(),
+            name: short_name(&node.name),
             op,
             inputs,
             outputs: vec![outputs[0]],
@@ -3004,5 +3020,18 @@ mod tests {
             assert!(node.name.starts_with("Split_\u{e9}"));
             assert!(node.name.ends_with(&format!(" part {part}")));
         }
+    }
+
+    #[test]
+    fn a_long_node_name_is_cut() {
+        let long = "n".repeat(1000);
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1]).output(&long, &[1]);
+        b.node("Relu", &["x"], &[&long], &[]);
+        let graph = lowered(&b).unwrap();
+        assert_eq!(graph.nodes[0].name.len(), 203);
+        assert!(graph.nodes[0].name.ends_with("n..."));
+        // The value keeps its own: it is what the caller asks for.
+        assert_eq!(graph.values[graph.outputs[0]].name, long);
     }
 }

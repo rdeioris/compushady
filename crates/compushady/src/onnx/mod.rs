@@ -101,6 +101,15 @@
 //!   ConvTranspose, the inner size of a MatMul, the columns of a Gemm. Nothing bounds the total
 //!   work of one dispatch: a large enough model can still make the driver reset the device.
 //!
+//! - A tensor has at most 32 dimensions, and a model at most 16384 dispatches.
+//!
+//! # Files from elsewhere
+//!
+//! A broken or hostile file is an error, and reading it takes memory in proportion to its size (up
+//! to a few hundred times it). What nothing bounds is what a valid model asks of the GPU: a small
+//! file can want buffers up to the device's limits and dispatches of any length. Run models you do
+//! not trust in a process, and on a device, that you can afford to lose.
+//!
 //! The device's own limits, on the size of a buffer and of a dispatch, are checked when the
 //! session is built.
 //!

@@ -1,6 +1,7 @@
 //! The protobuf wire format, and the ONNX messages we read (onnx.proto3 field numbers).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use crate::{Error, Result};
 
@@ -453,8 +454,8 @@ pub(crate) struct GraphProto<'a> {
 pub(crate) struct ModelProto<'a> {
     /// The version of the default (`""` or `ai.onnx`) operator set.
     pub opset: i64,
-    /// The versions of the other operator domains.
-    domains: Vec<(&'a str, i64)>,
+    /// The versions of the other operator domains, the first one given of each.
+    domains: HashMap<&'a str, i64>,
     pub graph: GraphProto<'a>,
 }
 
@@ -465,10 +466,10 @@ impl ModelProto<'_> {
         if is_default(node.domain) {
             return (node.op_type.to_string(), self.opset);
         }
-        let version = self.domains.iter().find(|(d, _)| *d == node.domain);
+        let version = self.domains.get(node.domain);
         (
             format!("{}.{}", node.domain, node.op_type),
-            version.map_or(0, |(_, version)| *version),
+            version.copied().unwrap_or(0),
         )
     }
 }
@@ -480,7 +481,7 @@ pub(crate) fn is_default(domain: &str) -> bool {
 
 pub(crate) fn parse_model(data: &[u8]) -> Result<ModelProto<'_>> {
     let mut opset = 0;
-    let mut domains = Vec::new();
+    let mut domains = HashMap::new();
     let mut graph = None;
     let mut reader = Reader::new(data);
     while let Some((number, field)) = reader.next()? {
@@ -512,7 +513,7 @@ pub(crate) fn parse_model(data: &[u8]) -> Result<ModelProto<'_>> {
                 if is_default(domain) {
                     opset = version;
                 } else {
-                    domains.push((domain, version));
+                    domains.entry(domain).or_insert(version);
                 }
             }
             _ => {}
@@ -675,5 +676,20 @@ mod tests {
         let bytes = b.build();
         let model = parse_model(&bytes).unwrap();
         assert!(model.graph.initializers[0].f32s().is_err());
+    }
+
+    #[test]
+    fn the_version_of_a_domain_is_the_first_one_given() {
+        let mut b = crate::onnx::testing::ModelBuilder::new(13);
+        b.domain_version("a", 2).domain_version("b", 3);
+        b.domain_version("a", 4);
+        b.node_in("a", "Q", &[], &["y"], &[]);
+        b.node_in("c", "Q", &[], &["z"], &[]);
+        let bytes = b.build();
+        let model = parse_model(&bytes).unwrap();
+        let operators: Vec<_> = (model.graph.nodes.iter())
+            .map(|node| model.operator(node))
+            .collect();
+        assert_eq!(operators, [("a.Q".to_string(), 2), ("c.Q".to_string(), 0)]);
     }
 }
