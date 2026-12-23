@@ -23,6 +23,10 @@ try:
     import compushady.html  # noqa: F401
 except ImportError:
     pass
+try:
+    import compushady.onnx  # noqa: F401
+except ImportError:
+    pass
 import compushady.utils  # noqa: F401
 
 
@@ -92,7 +96,7 @@ class GilTest(unittest.TestCase):
 
     def test_every_listed_name_is_a_function(self):
         for short in _native._HOLD_GIL | _native._RELEASE_GIL:
-            if short.startswith(("html_", "utils_")):
+            if short.startswith(("html_", "onnx_", "utils_")):
                 continue  # not in every build
             self.assertIsNotNone(declared(short), short)
 
@@ -143,6 +147,11 @@ class GilTest(unittest.TestCase):
             "html_draw",
             "html_render_to",
             "html_set_inner_html",
+            "onnx_model_load",
+            "onnx_session_create",
+            "onnx_session_free",
+            "onnx_texture_to_tensor_create",
+            "onnx_tensor_to_texture_create",
             "utils_mp4_write_frame",
             "utils_mp4_finish",
             "utils_load_image",
@@ -152,6 +161,12 @@ class GilTest(unittest.TestCase):
         ):
             if declared(short) is not None:
                 self.assertFalse(holds_gil(declared(short)), short)
+
+    def test_onnx_records_hold(self):
+        if declared("onnx_session_run") is None:
+            self.skipTest("a library without ONNX models")
+        for short in ("onnx_session_run", "onnx_session_record", "onnx_texture_to_tensor_record", "onnx_texture_to_tensor_set_texture"):
+            self.assertTrue(holds_gil(declared(short)), short)
 
     def test_html_edits_hold(self):
         if declared("html_set_text") is None:
