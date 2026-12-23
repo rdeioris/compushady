@@ -102,7 +102,7 @@
 //!   ConvTranspose, the inner size of a MatMul, the columns of a Gemm. Nothing bounds the total
 //!   work of one dispatch: a large enough model can still make the driver reset the device.
 //!
-//! - A tensor has at most 32 dimensions, and a model at most 16384 dispatches.
+//! - A tensor has at most 32 dimensions, and a model at most 4096 dispatches.
 //!
 //! The device's own limits, on the size of a buffer and of a dispatch, are checked when the
 //! session is built.
@@ -113,11 +113,12 @@
 //!
 //! # Files from elsewhere
 //!
-//! A broken file is an error, and reading any file takes memory in proportion to its size (up to a
-//! few hundred times it) and a bounded amount of work on the CPU. What nothing bounds is what a
-//! valid model asks of the GPU: a small file can want buffers up to the device's limits and
-//! dispatches of any length. Run models you do not trust in a process, and on a device, that you
-//! can afford to lose.
+//! A broken file is an error, and reading any file ([`Model::load`]) takes memory in proportion to
+//! its size (up to a few hundred times it) and a bounded amount of work on the CPU. Creating a
+//! session asks for much more: it makes a pipeline and a few buffers for each dispatch, so that
+//! even a small valid file can take minutes and gigabytes of memory. Such a file can also want
+//! buffers up to the device's limits, and dispatches long enough to lose the device. Run models you
+//! do not trust in a process, and on a device, that you can afford to lose.
 
 mod graph;
 mod image;

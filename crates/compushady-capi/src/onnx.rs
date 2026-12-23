@@ -5,6 +5,10 @@
 //! - The arrays given out, and the strings in them, belong to the model or the session and live
 //!   as long as it does. Resources and fences given out are the caller's to free.
 //! - Models and sessions can be used from any thread. The runs of one session share its buffers.
+//! - A NUL in a name of the file is given out as a space: an input with such a name cannot be
+//!   given a shape.
+//! - The layouts of the structs may grow until version 1.0.0: declare them as the version you load
+//!   has them.
 
 use super::*;
 use cs::onnx::{ChannelOrder, Dim, Fit, Model, Options, Session, Tensor, TensorToTexture, TensorToTextureDesc, TextureToTensor, TextureToTensorDesc, ValueInfo, YuvMatrix};
@@ -171,6 +175,13 @@ unsafe impl Sync for CompushadyOnnxModel {}
 unsafe impl Send for CompushadyOnnxSession {}
 unsafe impl Sync for CompushadyOnnxSession {}
 
+// The lines above would also hide a `Model` or a `Session` that stopped being one of the two.
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<Model>();
+    send_sync::<Session>();
+};
+
 pub struct CompushadyOnnxTextureToTensor(TextureToTensor);
 pub struct CompushadyOnnxTensorToTexture(TensorToTexture);
 
@@ -301,6 +312,10 @@ pub unsafe extern "C" fn compushady_onnx_session_record(session: *const Compusha
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_onnx_session_run(session: *const CompushadyOnnxSession, fence: *mut *mut CompushadyFence) -> i32 {
     guard(|| {
+        // Before the run: an error means that nothing was submitted.
+        if fence.is_null() {
+            return Err(value_error("NULL output pointer".into()));
+        }
         let f = unsafe { obj(session)? }.session.run().check()?;
         unsafe { out(fence, CompushadyFence(f)) }
     })
@@ -343,7 +358,9 @@ pub unsafe extern "C" fn compushady_onnx_texture_to_tensor_free(object: *mut Com
     unsafe { free(object) }
 }
 
-/// Reads another texture of the same size and format from now on.
+/// Reads another texture of the same size and format from the next record on. Not while another
+/// thread records this pass: a video picture is two binds, and the pass could get one of each
+/// picture.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_onnx_texture_to_tensor_set_texture(object: *const CompushadyOnnxTextureToTensor, texture: *const CompushadyResource) -> i32 {
     guard(|| unsafe { obj(object)?.0.set_texture(&obj(texture)?.0).check() })
@@ -447,6 +464,43 @@ mod tests {
 
         assert_eq!(unsafe { compushady_onnx_model_values(model, 2, &mut values, &mut count) }, COMPUSHADY_ERROR_VALUE);
         unsafe { compushady_onnx_model_free(model) };
+    }
+
+    #[test]
+    fn a_nul_in_a_name_is_given_out_as_a_space() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x\0in", &[3]).output("y\0out", &[3]);
+        b.node("Re\0lu", &["x\0in"], &["y\0out"], &[]);
+        let bytes = b.build();
+        let mut model = ptr::null_mut();
+        assert_eq!(unsafe { compushady_onnx_model_load(bytes.as_ptr(), bytes.len(), &mut model) }, COMPUSHADY_OK);
+        for (kind, name) in [(COMPUSHADY_ONNX_INPUT, "x in"), (COMPUSHADY_ONNX_OUTPUT, "y out")] {
+            let (mut values, mut count) = (ptr::null(), 0);
+            assert_eq!(unsafe { compushady_onnx_model_values(model, kind, &mut values, &mut count) }, COMPUSHADY_OK);
+            assert_eq!((count, unsafe { text((*values).name) }), (1, name));
+        }
+        let (mut operators, mut count) = (ptr::null(), 0);
+        assert_eq!(unsafe { compushady_onnx_model_operators(model, &mut operators, &mut count) }, COMPUSHADY_OK);
+        assert_eq!((count, unsafe { text((*operators).name) }), (1, "Re lu"));
+        unsafe { compushady_onnx_model_free(model) };
+    }
+
+    #[test]
+    fn null_output_pointers_are_errors() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[3]).output("y", &[3]).node("Relu", &["x"], &["y"], &[]);
+        let bytes = b.build();
+        assert_eq!(unsafe { compushady_onnx_model_load(bytes.as_ptr(), bytes.len(), ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        let mut model = ptr::null_mut();
+        assert_eq!(unsafe { compushady_onnx_model_load(bytes.as_ptr(), bytes.len(), &mut model) }, COMPUSHADY_OK);
+        let (mut values, mut operators, mut count) = (ptr::null(), ptr::null(), 0);
+        unsafe {
+            assert_eq!(compushady_onnx_model_values(model, COMPUSHADY_ONNX_INPUT, ptr::null_mut(), &mut count), COMPUSHADY_ERROR_VALUE);
+            assert_eq!(compushady_onnx_model_values(model, COMPUSHADY_ONNX_INPUT, &mut values, ptr::null_mut()), COMPUSHADY_ERROR_VALUE);
+            assert_eq!(compushady_onnx_model_operators(model, ptr::null_mut(), &mut count), COMPUSHADY_ERROR_VALUE);
+            assert_eq!(compushady_onnx_model_operators(model, &mut operators, ptr::null_mut()), COMPUSHADY_ERROR_VALUE);
+            compushady_onnx_model_free(model);
+        }
     }
 
     #[test]

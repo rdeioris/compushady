@@ -2439,7 +2439,7 @@ Constant nodes. The main limits:
   the like), but nothing bounds the total work of one dispatch;
 - the weights that all nodes take together are at most 4 times the floats in the file's constants
   and 4194304 more: only a model that shares one constant among very many nodes needs more;
-- a tensor has at most 32 dimensions, and a model at most 16384 dispatches;
+- a tensor has at most 32 dimensions, and a model at most 4096 dispatches;
 - where a Resize keeps a size with a scale other than 1, we resample as the ONNX definition says,
   and onnxruntime returns the input.
 

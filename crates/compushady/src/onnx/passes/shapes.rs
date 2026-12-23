@@ -716,7 +716,7 @@ fn set_inputs(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<()> {
             None => {
                 let declared = value.declared.as_ref().ok_or_else(|| {
                     Error::Value(format!(
-                        "ONNX input {:?}: the file has no shape for it, give its shape in Options",
+                        "ONNX input {:?}: the file has no shape for it, give its shape (`Options::shape`, `shapes=` in Python)",
                         value.name
                     ))
                 })?;
@@ -726,7 +726,7 @@ fn set_inputs(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<()> {
                         Dim::Fixed(size) => shape.push(*size),
                         Dim::Free(free) => {
                             return Err(Error::Value(format!(
-                                "ONNX input {:?}: dimension {index} ({free}) is free, give its shape in Options",
+                                "ONNX input {:?}: dimension {index} ({free}) is free, give its shape (`Options::shape`, `shapes=` in Python)",
                                 value.name
                             )));
                         }
@@ -1371,7 +1371,8 @@ mod tests {
         let g = graph(&b, &[("x", &[1, 4, 2])]).unwrap();
         assert_eq!(shape_of(&g, "y"), vec![1, 4, 2]);
         value_error(graph(&b, &[]), "\"x\"");
-        value_error(graph(&b, &[]), "give its shape in Options");
+        let how = "give its shape (`Options::shape`, `shapes=` in Python)";
+        value_error(graph(&b, &[]), how);
         value_error(graph(&b, &[("x", &[1, 0])]), "\"x\"");
         // A shape of no dimensions is a scalar, whose rank is known.
         let mut b = ModelBuilder::new(12);

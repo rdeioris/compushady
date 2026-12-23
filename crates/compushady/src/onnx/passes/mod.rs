@@ -10,7 +10,7 @@ use crate::{Error, Result};
 
 /// The most dispatches of one model. Each has a pipeline, which takes far more memory than the
 /// few bytes of a file that ask for one.
-const MOST_KERNELS: usize = 1 << 14;
+const MOST_KERNELS: usize = 1 << 12;
 
 /// Runs the passes. Returns, for every value, the value whose buffer it uses: itself, or the
 /// input of the Identity nodes it comes through (they move no data; after the shape pass, those
@@ -18,7 +18,7 @@ const MOST_KERNELS: usize = 1 << 14;
 pub(crate) fn prepare(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<Vec<ValueId>> {
     shapes::infer(graph, given)?;
     fuse::fuse(graph)?;
-    // At most what `kernels::emit` makes: it has none for a part of a Concat with no elements.
+    // At least what `kernels::emit` makes: it has none for a part of a Concat with no elements.
     let kernels: usize = (graph.nodes.iter())
         .map(|node| match node.op {
             Op::Identity => 0,

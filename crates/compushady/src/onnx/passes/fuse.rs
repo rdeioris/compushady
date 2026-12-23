@@ -582,10 +582,10 @@ mod tests {
             b.node("Concat", &vec!["x"; parts], &["y"], &[Attr::Int("axis", 0)]);
             prepared(&b)
         };
-        assert!(concat(1 << 14).is_ok());
-        let Err(Error::Unsupported(message)) = concat((1 << 14) + 1) else {
+        assert!(concat(1 << 12).is_ok());
+        let Err(Error::Unsupported(message)) = concat((1 << 12) + 1) else {
             panic!("accepted")
         };
-        assert!(message.contains("16385 dispatches"), "{message}");
+        assert!(message.contains("4097 dispatches"), "{message}");
     }
 }
