@@ -2567,19 +2567,20 @@ commands = CommandList()
 before.record(commands)
 session.record(commands)
 commands.submit().wait()
-session.outputs["output0"].buffer   # a Buffer of 32-bit floats, .shape is its shape
+output = session.outputs["output0"]    # output.buffer: a Buffer of 32-bit floats, output.shape: its shape
 x, y = before.texture_point(320, 200)   # a point of the input in the pixels of the camera's picture
 ```
 
 * `session.run()` runs the model on what the input buffers hold and returns a `Fence`.
-* `Session` raises NotImplementedError for a model it cannot run, with the list of the operators that
-  are missing. Batches of more than one image, half floats and integer (quantized) models are not
-  supported: the docs of the Rust module `compushady::onnx` (Cargo feature `onnx`) list the operators
-  and the limits.
+* `Session` raises NotImplementedError for a model it cannot run; the message says why, for example
+  the list of the operators that are missing. Export detectors without NonMaxSuppression. Batches of
+  more than one image, half floats and integer (quantized) models are not supported: the docs of the
+  Rust module `compushady::onnx` (Cargo feature `onnx`) list the operators and the limits.
 * `TextureToTensor` also takes the NV12 and P010 textures of the video decoder, `mean`, `std` and
   `order="bgr"`; `TensorToTexture` writes an output of 1, 3 or 4 channels into a texture.
-* A broken file is a ValueError. A valid file you do not trust can still ask for very large buffers and
-  for GPU work long enough to lose the device.
+* A broken file is a ValueError. A valid file you do not trust can still ask for a lot: a session makes
+  a pipeline and a few buffers for each dispatch, so that even a small file can take minutes and
+  gigabytes of memory, besides very large buffers and GPU work long enough to lose the device.
 * From C: `compushady_onnx_*` in
   [onnx.rs](https://github.com/rdeioris/compushady/blob/main/crates/compushady-capi/src/onnx.rs).
 

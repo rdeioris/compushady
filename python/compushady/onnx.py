@@ -213,7 +213,11 @@ class Session(object):
 
     ``inputs`` and ``outputs`` are ordered dicts of ``Tensor`` by name. Raises
     NotImplementedError for a model that cannot run, naming every operator that is missing, and
-    ValueError for a broken file or a wrong shape."""
+    ValueError for a broken file or a wrong shape.
+
+    ``run_numpy`` may be called from several threads, one runs at a time, but ``run()`` and a
+    submitted ``record()`` use the same buffers without waiting for it or for each other, so two
+    runs of one session must not overlap."""
 
     def __init__(self, model, shapes=None, device=None):
         if not isinstance(model, Model):

@@ -2,7 +2,8 @@
 
 Runs outside the source tree, against whatever `import compushady` finds. Checks that the
 native library and the bundled DXC load, then runs a compute dispatch on every backend given
-on the command line (default: the platform default) and draws an HTML page on each.
+on the command line (default: the platform default), draws an HTML page and runs an ONNX model of
+one operator on each.
 Python 3.6 compatible, no numpy.
 
     python release_smoke.py [backend ...]

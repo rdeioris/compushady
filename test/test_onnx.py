@@ -8,9 +8,9 @@ import weakref
 
 import compushady
 import compushady.config
-from compushady import HEAP_READBACK, HEAP_UPLOAD, Buffer, CommandList, Compute, Device, Texture2D
-from compushady._native import Backend
-from compushady.formats import R8G8B8A8_UNORM, R32G32B32A32_FLOAT
+from compushady import HEAP_READBACK, HEAP_UPLOAD, PLANE_UV, PLANE_Y, Buffer, CommandList, Compute, Device, QueueKind, Texture2D
+from compushady._native import Backend, _lib
+from compushady.formats import NV12, R8G8B8A8_UNORM, R32G32B32A32_FLOAT
 from compushady.shaders import wgsl
 
 try:
@@ -82,14 +82,22 @@ def picture_file(op="Relu", shape=(1, 3, 2, 4)):
     return onnx_file([node(op, ["image"], ["out"])], [("image", shape)], [("out", shape)])
 
 
+def another_device():
+    """The current device opened again: another Device object, on the same GPU."""
+    current = compushady.get_current_device()
+    if current.luid:
+        return compushady.open_device(luid=current.luid)
+    return compushady.open_device(index=[d.name for d in compushady.get_discovered_devices()].index(current.name))
+
+
 def write(buffer, values):
-    upload = Buffer(len(values) * 4, HEAP_UPLOAD)
+    upload = Buffer(len(values) * 4, HEAP_UPLOAD, device=buffer.device)
     upload.upload(struct.pack("<{0}f".format(len(values)), *values))
     upload.copy_to(buffer)
 
 
 def read(buffer):
-    readback = Buffer(buffer.size, HEAP_READBACK)
+    readback = Buffer(buffer.size, HEAP_READBACK, device=buffer.device)
     buffer.copy_to(readback)
     return list(struct.unpack("<{0}f".format(buffer.size // 4), readback.readback()))
 
@@ -194,8 +202,9 @@ class SessionTests(unittest.TestCase):
             self.assertRaises(ValueError, Session, model, shapes)
 
     def test_only_a_model_makes_a_session(self):
-        # None first: the others were taken as the pointer to a model.
-        for wrong in (None, "model.onnx", two_outputs(), 1):
+        # None first: the others were taken as the pointer to a model. The last two are native
+        # objects too, of another kind.
+        for wrong in (None, "model.onnx", two_outputs(), 1, self.session()._handle, compushady.get_current_device()):
             with self.assertRaises(TypeError) as raised:
                 Session(wrong)
             self.assertIn("Session(Model(path))", str(raised.exception))
@@ -220,6 +229,37 @@ class SessionTests(unittest.TestCase):
     def test_too_many_dimensions(self):
         content = onnx_file([node("Relu", ["x"], ["y"])], [("x", (1,) * 33)], [("y", (1,))])
         self.assertRaises(NotImplementedError, Session, Model(content))
+
+    def test_an_error_of_run_means_that_nothing_ran(self):
+        session = self.session()
+        write(session.inputs["a"].buffer, self.A)
+        write(session.inputs["b"].buffer, self.B)
+        session.run().wait()
+        write(session.inputs["b"].buffer, [0.0] * 3)
+        self.assertNotEqual(_lib.compushady_onnx_session_run(session._handle, None), 0)
+        self.assertEqual(read(session.outputs["sum"].buffer), [11.0, 22.0, 33.0, 14.0, 25.0, 36.0])
+
+    def test_a_session_dropped_while_it_runs(self):
+        # A device of its own, for the reason that SharedFenceTests in test_shared gives.
+        device = another_device()
+        session = Session(Model(two_outputs()), {"b": (1, 3)}, device=device)
+        write(session.inputs["a"].buffer, self.A)
+        write(session.inputs["b"].buffer, self.B)
+        total, handle = session.outputs["sum"].buffer, weakref.ref(session._handle)
+        gate = device.create_shared_fence() if device.has_shared_fences else None
+        if gate:  # the run cannot start before the session is gone
+            device.queue(QueueKind.MAIN).wait_shared(gate, 1)
+        try:
+            fence = session.run()
+            del session
+            self.assertIsNone(handle())
+            if gate:
+                self.assertFalse(fence.done)
+        finally:
+            if gate:
+                gate.signal(1)
+        fence.wait()
+        self.assertEqual(read(total), [11.0, 22.0, 33.0, 14.0, 25.0, 36.0])
 
     def test_a_dropped_session_is_freed_at_once(self):
         session = self.session()
@@ -305,6 +345,14 @@ class NumpyTests(unittest.TestCase):
             numpy.testing.assert_array_equal(outputs["sum"], a + b)
             numpy.testing.assert_array_equal(outputs["twice"], 2 * (a + b))
 
+    def test_a_device_that_is_not_the_current_one(self):
+        current, device = compushady.get_current_device(), another_device()
+        self.assertIsNot(device, current)
+        session = Session(Model(two_outputs()), {"b": (1, 3)}, device=device)
+        a, b = numpy.full((2, 3), 2, "float32"), numpy.ones((1, 3), "float32")
+        numpy.testing.assert_array_equal(session.run_numpy({"a": a, "b": b})["twice"], numpy.full((2, 3), 6))
+        self.assertIs(compushady.get_current_device(), current)
+
     def test_wrong_inputs(self):
         a, b = numpy.zeros((2, 3), "float32"), numpy.zeros((1, 3), "float32")
         for inputs in ({"a": a}, {"a": a, "b": b, "c": b}, {"a": a, "b": b[0]}, {"a": a.astype("uint8"), "b": b}):
@@ -370,6 +418,47 @@ class TextureTests(unittest.TestCase):
             self.assertEqual(read(session.inputs["image"].buffer)[:16], first + [0.5] * 12)
         centred = TextureToTensor(red, session.inputs["image"], fit="letterbox")
         self.assertEqual(centred.placement, Placement(0, 1, 4, 1))
+
+    def test_a_tensor_into_the_next_texture(self):
+        session = Session(Model(picture_file()))
+        first, second = (Texture2D(4, 2, R32G32B32A32_FLOAT) for _ in range(2))
+        helper = TensorToTexture(session.outputs["out"], first)
+        for texture, value in ((first, 1.0), (second, 2.0)):
+            write(session.inputs["image"].buffer, [value] * 24)
+            helper.set_texture(texture)
+            commands = CommandList()
+            session.record(commands)
+            helper.record(commands)
+            commands.submit().wait()
+        for texture, value in ((first, 1.0), (second, 2.0)):
+            readback = Buffer(texture.size, HEAP_READBACK)
+            texture.copy_to(readback)
+            self.assertEqual(struct.unpack("<4f", readback.readback()[:16]), (value, value, value, 1.0))
+        self.assertRaises(ValueError, helper.set_texture, Texture2D(2, 2, R32G32B32A32_FLOAT))
+
+    def test_video_pictures(self):
+        caps = compushady.get_format_caps(NV12)
+        if not caps.sampled or not caps.copy:
+            self.skipTest("the device has no NV12 textures")
+        # One colour, whose red is another for each matrix and range.
+        y, cb, cr = 120, 90, 160
+        picture = Texture2D(4, 2, NV12)
+        for plane, codes in ((PLANE_Y, [y] * 8), (PLANE_UV, [cb, cr] * 2)):
+            upload = Buffer(picture.plane_layout(plane=plane).size, HEAP_UPLOAD)
+            upload.upload2d(bytes(bytearray(codes)), texture=picture, plane=plane)
+            upload.copy_to(picture, dst_plane=plane)
+        image = Session(Model(picture_file())).inputs["image"]
+        for matrix, kr, kb in (("bt601", 0.299, 0.114), ("bt709", 0.2126, 0.0722), ("bt2020", 0.2627, 0.0593)):
+            for full in (False, True):
+                black, luma, chroma = (0, 255.0, 255.0) if full else (16, 219.0, 224.0)
+                light, blue, red = (y - black) / luma, 2 * (1 - kb) * (cb - 128) / chroma, 2 * (1 - kr) * (cr - 128) / chroma
+                green = -(kb * blue + kr * red) / (1 - kr - kb)
+                commands = CommandList()
+                TextureToTensor(picture, image, yuv_matrix=matrix, yuv_full_range=full).record(commands)
+                commands.submit().wait()
+                with self.subTest(matrix=matrix, full=full):
+                    for value, expected in zip(read(image.buffer)[::8], (light + red, light + green, light + blue)):
+                        self.assertAlmostEqual(value, expected, delta=2e-3)
 
     def test_wrong_arguments(self):
         texture = self.picture(4, 2, lambda x, y: (0, 0, 0, 0))

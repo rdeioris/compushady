@@ -48,8 +48,8 @@ wheel per machine. The native library has HTML pages and ONNX models (the `html`
 
 `compushady-capi` (a default workspace member) needs Rust 1.96 because of HTML pages, so a plain
 `cargo build` at the workspace root does too; `cargo build -p compushady` alone needs 1.88;
-`cargo build -p compushady-capi --no-default-features` builds the library without HTML pages (it
-still declares 1.96: use `--ignore-rust-version` with an older Rust).
+`cargo build -p compushady-capi --no-default-features` builds the library without HTML pages and
+without ONNX models (it still declares 1.96: use `--ignore-rust-version` with an older Rust).
 
 Put the hosts in `scripts/release.local.json` (gitignored, keys in `DEFAULT_CONFIG`), then:
 
