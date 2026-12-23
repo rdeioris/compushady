@@ -16,12 +16,14 @@ name = "compushady_native"
 crate-type = ["cdylib"]
 
 [features]
-default = ["html"]
+default = ["html", "onnx"]
 # Gamepads on Linux: they need libudev (headers to build, libudev.so.1 to run). Windows and macOS always have them.
 gamepad = ["compushady/utils-gamepad"]
 # HTML pages (compushady::html, compushady_html_* in src/html.rs), in every build of the library:
 # the Python wheels and Android. --no-default-features leaves them out (Blitz is about 18 MB).
 html = ["compushady/html"]
+# ONNX models (compushady::onnx, compushady_onnx_* in src/onnx.rs), in every build too. It adds no dependency.
+onnx = ["compushady/onnx"]
 
 [dependencies]
 compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "kms", "naga", "dxc", "spirv-cross"] }
