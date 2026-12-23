@@ -955,6 +955,18 @@ fn as_web(r: &dyn ResourceImpl) -> Result<&WebGpuResource> {
     r.as_any().downcast_ref::<WebGpuResource>().ok_or_else(|| Error::Value("Expected a WebGPU Resource object".into()))
 }
 
+/// `r` as a UAV: a buffer, or a texture that shaders can write.
+fn as_uav(r: &dyn ResourceImpl) -> Result<&WebGpuResource> {
+    let r = as_web(r)?;
+    match &r.kind {
+        Kind::Texture { usage, .. } if usage & texture_usage::STORAGE_BINDING == 0 => {
+            let format = r.info.texture.map_or_else(String::new, |t| format_name(t.format).to_string());
+            Err(Error::Unsupported(format!("this {format} texture cannot be bound as storage on WebGPU (nor can any view of an sRGB texture)")))
+        }
+        _ => Ok(r),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Bindings and pipelines
 
@@ -1102,6 +1114,9 @@ impl Bindings {
             desc.srv.iter().map(checked).collect::<Result<_>>()?,
             desc.uav.iter().map(checked).collect::<Result<_>>()?,
         ];
+        for r in desc.uav.iter().flatten() {
+            as_uav(r.as_ref())?;
+        }
         let sampler_filtering = desc.samplers.iter().flatten().any(|s| s.as_any().downcast_ref::<WebGpuSampler>().is_some_and(|s| s.filtering));
 
         let mut slots: Vec<Vec<Slot>> = (0..4).map(|_| Vec::new()).collect();
@@ -1221,7 +1236,7 @@ impl Bindings {
         if class == BindingClass::Sampler {
             return Err(Error::Value("samplers cannot be rebound".into()));
         }
-        as_web(resource.as_ref())?;
+        if class == BindingClass::Uav { as_uav(resource.as_ref())? } else { as_web(resource.as_ref())? };
         let mut resources = self.resources.lock().unwrap();
         let list = &mut resources[group_of(class)];
         if index as usize >= list.len() {

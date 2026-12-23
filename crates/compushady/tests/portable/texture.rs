@@ -37,3 +37,33 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         assert_eq!(texel(&rows, 16, 15, 15), [15, 15, 255, 255], "{:?}", device.backend());
     }
 );
+
+portable_test!(
+    /// WebGPU has no storage in sRGB textures, nor in their UNORM views: an error at the bind, not
+    /// a validation message after the dispatch.
+    async fn a_texture_without_storage_is_not_a_uav(device) {
+        if device.backend() != BackendKind::WebGpu {
+            return;
+        }
+        const FILL: &str = r#"
+@group(0) @binding(0) var image: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(1)
+fn main() { textureStore(image, vec2<i32>(0, 0), vec4<f32>(1.0)); }
+"#;
+        let shader = shaders::wgsl(FILL, "main");
+        let srgb = device.create_texture(TextureDesc::d2(4, 4, Format::R8G8B8A8_UNORM_SRGB).with_mutable_format(true)).unwrap();
+        let unorm = srgb.view(&ViewDesc::new().with_format(Format::R8G8B8A8_UNORM)).unwrap();
+        for texture in [&srgb, &unorm] {
+            match device.create_compute(&shader, ComputeDesc { uav: &[texture], ..Default::default() }) {
+                Err(Error::Unsupported(message)) => assert!(message.contains("bound as storage"), "{message}"),
+                other => panic!("expected it to be unsupported, got {:?}", other.err()),
+            }
+        }
+        let good = device.create_texture(TextureDesc::d2(4, 4, Format::R8G8B8A8_UNORM)).unwrap();
+        let compute = device.create_compute(&shader, ComputeDesc { uav: &[&good], ..Default::default() }).unwrap();
+        assert!(matches!(compute.bind_uav(0, &unorm), Err(Error::Unsupported(_))));
+        compute.dispatch(1, 1, 1, &[]).unwrap();
+        assert_eq!(texel(&read_texture(&device, &good).await, 4, 0, 0), [255; 4]);
+        assert!(device.debug_messages().is_empty());
+    }
+);
