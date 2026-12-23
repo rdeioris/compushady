@@ -791,6 +791,8 @@ pub(crate) struct Logical {
     /// The memory blocks of acceleration structure, micromap, scratch, TLAS instance and
     /// shader binding table buffers (`raytracing::RawBuffer`).
     pub(crate) buffer_blocks: Mutex<suballoc::Suballocator<BlockMemory>>,
+    /// The blocks of the BLASes to be compacted (`AccelFlags::compact`), before they are.
+    pub(crate) compact_blocks: Mutex<suballoc::Suballocator<BlockMemory>>,
 }
 
 /// A block of `Logical::buffer_blocks`: its memory and, for host-visible types, its mapping.
@@ -2272,6 +2274,8 @@ impl VulkanDevice {
                     cap.map_or(device_limits.max_memory_allocation_count, |c| c.min(device_limits.max_memory_allocation_count))
                 },
                 buffer_blocks: Mutex::new(suballoc::Suballocator::new()),
+                // 256 MiB of the usual blocks, as the scratch pool keeps.
+                compact_blocks: Mutex::new(suballoc::Suballocator::keeping(4)),
             })
         }
     }
@@ -2796,7 +2800,8 @@ impl Logical {
         }
     }
 
-    /// Destroy the free scratch chunks whose lists are done: their bytes.
+    /// Destroy the free scratch chunks whose lists are done, and the empty blocks kept for BLASes
+    /// to be compacted: their bytes.
     pub(crate) fn trim_scratch(&self) -> u64 {
         let mut bytes = 0;
         for q in 0..self.queues.len() {
@@ -2804,6 +2809,10 @@ impl Logical {
             for c in chunks {
                 unsafe { c.handles.destroy(self) };
             }
+            bytes += n;
+        }
+        for (b, n) in self.compact_blocks.lock().unwrap_or_else(|e| e.into_inner()).trim() {
+            unsafe { self.free_memory(b.memory) };
             bytes += n;
         }
         bytes
@@ -3012,9 +3021,10 @@ impl Logical {
         (heap / 16).clamp(1 << 20, 64 << 20)
     }
 
-    /// Give a `buffer_blocks` range back, freeing its block once empty.
-    pub(crate) fn free_block_range(&self, a: &suballoc::Allocation) {
-        let empty = self.buffer_blocks.lock().unwrap_or_else(|e| e.into_inner()).free(a);
+    /// Give a range of `blocks` (`buffer_blocks` or `compact_blocks`) back, freeing its block once
+    /// empty.
+    pub(crate) fn free_block_range(&self, blocks: &Mutex<suballoc::Suballocator<BlockMemory>>, a: &suballoc::Allocation) {
+        let empty = blocks.lock().unwrap_or_else(|e| e.into_inner()).free(a);
         if let Some(b) = empty {
             unsafe { self.free_memory(b.memory) };
         }
@@ -3291,7 +3301,8 @@ impl Drop for Logical {
                 self.device.free_memory(*memory, None);
             }
             // The kept empty blocks (`suballoc`), and blocks of buffers still alive (leaked).
-            for b in self.buffer_blocks.get_mut().unwrap_or_else(|e| e.into_inner()).drain() {
+            let blocks = self.buffer_blocks.get_mut().unwrap_or_else(|e| e.into_inner()).drain();
+            for b in blocks.into_iter().chain(self.compact_blocks.get_mut().unwrap_or_else(|e| e.into_inner()).drain()) {
                 self.device.free_memory(b.memory, None);
             }
             if self.pipeline_cache != vk::PipelineCache::null() {

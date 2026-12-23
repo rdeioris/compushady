@@ -20,6 +20,8 @@ use crate::{AccelFlags, BlasDesc, MicromapFormat, MicromapUsage, BuildMode, Buil
 pub(crate) enum BufferMemory {
     /// A range of a `Logical::buffer_blocks` block.
     Block(super::suballoc::Allocation),
+    /// A range of a `Logical::compact_blocks` block.
+    ToCompact(super::suballoc::Allocation),
     /// Memory of its own: the driver requires a dedicated allocation for the buffer.
     Dedicated(vk::DeviceMemory),
 }
@@ -42,7 +44,7 @@ unsafe impl Sync for RawBuffer {}
 /// Memory for `buffer` (of requirements `req`) of type `index`: a range of a block, or its own
 /// when `dedicated`. Returns the memory, its offset and the mapping of that offset (null when
 /// not host-visible).
-fn place(logical: &Logical, buffer: vk::Buffer, req: vk::MemoryRequirements, index: u32, dedicated: bool, host_visible: bool) -> std::result::Result<(BufferMemory, vk::DeviceMemory, u64, *mut u8), vk::Result> {
+fn place(logical: &Logical, buffer: vk::Buffer, req: vk::MemoryRequirements, index: u32, dedicated: bool, host_visible: bool, to_compact: bool) -> std::result::Result<(BufferMemory, vk::DeviceMemory, u64, *mut u8), vk::Result> {
     let d = &logical.device;
     let new_memory = |size: u64, dedicated: Option<vk::Buffer>| -> std::result::Result<super::BlockMemory, vk::Result> {
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
@@ -74,12 +76,19 @@ fn place(logical: &Logical, buffer: vk::Buffer, req: vk::MemoryRequirements, ind
     // buffer asks.
     let align = req.alignment.max(256).next_power_of_two();
     let block_size = logical.block_size(index);
-    let (a, b) = logical.buffer_blocks.lock().unwrap_or_else(|e| e.into_inner()).alloc(index, req.size, align, block_size, |size| new_memory(size, None))?;
-    Ok((BufferMemory::Block(a), b.memory, a.offset, ptr(&b, a.offset)))
+    let blocks = if to_compact { &logical.compact_blocks } else { &logical.buffer_blocks };
+    let (a, b) = blocks.lock().unwrap_or_else(|e| e.into_inner()).alloc(index, req.size, align, block_size, |size| new_memory(size, None))?;
+    let memory = if to_compact { BufferMemory::ToCompact(a) } else { BufferMemory::Block(a) };
+    Ok((memory, b.memory, a.offset, ptr(&b, a.offset)))
 }
 
 impl RawBuffer {
     pub fn new(logical: &Arc<Logical>, size: u64, usage: vk::BufferUsageFlags, host_visible: bool) -> Result<Self> {
+        Self::placed(logical, size, usage, host_visible, false)
+    }
+
+    /// `new`, in `Logical::compact_blocks` when `to_compact`.
+    fn placed(logical: &Arc<Logical>, size: u64, usage: vk::BufferUsageFlags, host_visible: bool, to_compact: bool) -> Result<Self> {
         let d = &logical.device;
         // Shared across the queue families in use (spec 2026-12-02-async-queues §6.2).
         let info = super::sharing(vk::BufferCreateInfo::default(), logical.concurrent()).size(size.max(256)).usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
@@ -94,7 +103,7 @@ impl RawBuffer {
         let types = logical.memory_types(req.memory_type_bits, if host_visible { HeapType::Upload } else { HeapType::Default });
         let mut placed = Err(Error::Backend("no compatible vulkan memory type".into()));
         for index in types {
-            placed = place(logical, buffer, req, index, dedicated, host_visible).map_err(|e| {
+            placed = place(logical, buffer, req, index, dedicated, host_visible, to_compact).map_err(|e| {
                 let live = logical.live_allocations();
                 Error::Backend(format!("unable to allocate acceleration structure memory ({} bytes, {live} of {} allocations in use): {e}", req.size, logical.max_allocations))
             });
@@ -129,7 +138,8 @@ impl Drop for RawBuffer {
 /// Give a buffer's memory back (its buffer destroyed).
 fn release(logical: &Logical, memory: &BufferMemory) {
     match memory {
-        BufferMemory::Block(a) => logical.free_block_range(a),
+        BufferMemory::Block(a) => logical.free_block_range(&logical.buffer_blocks, a),
+        BufferMemory::ToCompact(a) => logical.free_block_range(&logical.compact_blocks, a),
         BufferMemory::Dedicated(m) => unsafe { logical.free_memory(*m) },
     }
 }
@@ -521,9 +531,9 @@ unsafe impl Send for VulkanAccelerationStructure {}
 unsafe impl Sync for VulkanAccelerationStructure {}
 
 impl VulkanAccelerationStructure {
-    fn create(logical: &Arc<Logical>, ty: vk::AccelerationStructureTypeKHR, size: u64) -> Result<(vk::AccelerationStructureKHR, u64, RawBuffer)> {
+    fn create(logical: &Arc<Logical>, ty: vk::AccelerationStructureTypeKHR, size: u64, to_compact: bool) -> Result<(vk::AccelerationStructureKHR, u64, RawBuffer)> {
         let accel = logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
-        let storage = RawBuffer::new(logical, size, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false)?;
+        let storage = RawBuffer::placed(logical, size, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false, to_compact)?;
         let info = vk::AccelerationStructureCreateInfoKHR::default().buffer(storage.buffer).size(size).ty(ty);
         let handle = unsafe { accel.create_acceleration_structure(&info, None) }.map_err(vkerr)?;
         let address = unsafe { accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle)) };
@@ -606,7 +616,7 @@ impl VulkanAccelerationStructure {
         if sizes.acceleration_structure_size == 0 {
             return Err(Error::Value("invalid BLAS geometry".into()));
         }
-        let (handle, address, storage) = Self::create(&logical, vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, sizes.acceleration_structure_size)?;
+        let (handle, address, storage) = Self::create(&logical, vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, sizes.acceleration_structure_size, desc.flags.compact)?;
         Ok(Self {
             logical,
             handle,
@@ -655,7 +665,7 @@ impl VulkanAccelerationStructure {
         for (s, &size) in sources.iter().zip(&sizes) {
             // (A driver that has no size to give: the original's.)
             let size = if size == 0 { s.info.size } else { size };
-            let (handle, address, storage) = Self::create(logical, vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, size)?;
+            let (handle, address, storage) = Self::create(logical, vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, size, false)?;
             copies.push(Self {
                 logical: logical.clone(),
                 handle,
@@ -717,7 +727,7 @@ impl VulkanAccelerationStructure {
             .geometries(&geometry);
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
         unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &build, &[max], &mut sizes) };
-        let (handle, address, storage) = Self::create(&logical, vk::AccelerationStructureTypeKHR::TOP_LEVEL, sizes.acceleration_structure_size)?;
+        let (handle, address, storage) = Self::create(&logical, vk::AccelerationStructureTypeKHR::TOP_LEVEL, sizes.acceleration_structure_size, false)?;
         Ok(Self {
             logical,
             handle,

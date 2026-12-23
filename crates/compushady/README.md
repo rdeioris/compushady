@@ -1048,8 +1048,10 @@ device.submit(list)?.wait()?;
   build, compact many in one call (it waits for the GPU twice, whatever their number), then use the
   copies and drop the originals. A copy traces the same and is never built again, so `compact`
   excludes `allow_update`. Both take memory during the call: compact a large scene in parts.
-* A device keeps up to 256 MiB of build scratch memory for later builds. Once a scene is built,
-  `Device::trim_scratch` (after `wait_idle`) releases it; later builds take what they need again.
+* A device keeps up to 256 MiB of build scratch memory for later builds and, on Vulkan, as much of
+  the memory of dropped `compact` originals for the next part. Once a scene is built,
+  `Device::trim_scratch` (after `wait_idle`) releases both; later builds take what they need again.
+  Do it before creating what the frames use, which can then have that memory.
 * Moving instances (`TlasInstances::write_range` with the same BLASes and flags) keeps the TLAS's
   BLAS set: a submit that refits the TLAS does no work per BLAS.
 * Geometry is opaque unless `GeometryFlags::opaque` is false; instance flags override it. The

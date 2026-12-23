@@ -1361,9 +1361,10 @@ impl Device {
     }
 
     /// Release the scratch memory of acceleration structure builds that no running list uses, and
-    /// return its bytes. A device keeps up to 256 MiB of it for later builds: worth releasing once
-    /// a scene is built, after [`Device::wait_idle`] (this waits for nothing). Later builds take
-    /// what they need again.
+    /// return its bytes. A device keeps up to 256 MiB of it for later builds and, on Vulkan, as much
+    /// of the memory of dropped [`AccelFlags::compact`] BLASes: worth releasing once a scene is
+    /// built, after [`Device::wait_idle`] (this waits for nothing), and before creating what the
+    /// frames use. Later builds take what they need again.
     pub fn trim_scratch(&self) -> Result<u64> {
         self.alive()?;
         self.observe(self.inner.trim_scratch())

@@ -7,6 +7,11 @@
 //! ranges sorted by offset, merging neighbours on free, and goes back to the driver once empty
 //! (but one empty block of the usual size per type stays, so a buffer made and dropped every
 //! frame, as a TLAS build's instances, doesn't allocate and free a block every frame).
+//!
+//! BLASes that are to be compacted have an allocator of their own that keeps a few empty blocks
+//! (`Suballocator::keeping`): they live until they are copied, and in the blocks of what stays
+//! they would leave holes. The kept blocks serve the scene's next part, until
+//! `Device::trim_scratch`.
 
 use std::collections::HashMap;
 
@@ -74,11 +79,18 @@ pub(crate) struct Allocation {
 pub(crate) struct Suballocator<M> {
     pools: HashMap<u32, Vec<Block<M>>>,
     next_id: u64,
+    /// Empty blocks of the usual size that stay, per type.
+    keep: usize,
 }
 
 impl<M: Copy> Suballocator<M> {
     pub fn new() -> Self {
-        Self { pools: HashMap::new(), next_id: 0 }
+        Self::keeping(1)
+    }
+
+    /// One that keeps up to `keep` empty blocks per type, until `trim`.
+    pub fn keeping(keep: usize) -> Self {
+        Self { pools: HashMap::new(), next_id: 0, keep }
     }
 
     /// `size` bytes aligned to `align` (a power of two) in a block of memory type `type_index`.
@@ -114,7 +126,7 @@ impl<M: Copy> Suballocator<M> {
     }
 
     /// Give `a` back. Returns the memory of its block when the block is now empty (removed:
-    /// the caller frees it), unless it is the type's only empty block of the usual size (kept).
+    /// the caller frees it), unless it is one of the `keep` empty blocks of the usual size that stay.
     pub fn free(&mut self, a: &Allocation) -> Option<M> {
         let blocks = self.pools.get_mut(&a.type_index)?;
         let i = blocks.iter().position(|b| b.id == a.block)?;
@@ -122,11 +134,21 @@ impl<M: Copy> Suballocator<M> {
         if blocks[i].used > 0 {
             return None;
         }
-        let spare = blocks.iter().any(|b| b.used == 0 && b.standard && b.id != a.block);
-        if blocks[i].standard && !spare {
+        let empty = blocks.iter().filter(|b| b.used == 0 && b.standard).count();
+        if blocks[i].standard && empty <= self.keep {
             return None;
         }
         Some(blocks.swap_remove(i).memory)
+    }
+
+    /// The empty blocks, removed: their memory, for the caller to free, and its bytes.
+    pub fn trim(&mut self) -> Vec<(M, u64)> {
+        let mut out = Vec::new();
+        for blocks in self.pools.values_mut() {
+            // An empty block is one free range.
+            out.extend(blocks.extract_if(.., |b| b.used == 0).map(|b| (b.memory, b.free[0].1)));
+        }
+        out
     }
 
     /// Every block's memory, removed (the device is going away).
@@ -290,6 +312,30 @@ mod tests {
             f.release(s.free(&a));
         }
         assert_eq!(f.next, 1, "one block made in all");
+    }
+
+    #[test]
+    fn kept_blocks_serve_the_next_part() {
+        // Parts of a scene, each made and dropped: the same blocks, until they are trimmed.
+        let mut s = Suballocator::keeping(3);
+        let mut f = Fake::new();
+        for _ in 0..5 {
+            let part: Vec<_> = (0..4).map(|_| s.alloc(0, 1000, 4, 1000, |n| f.block(n)).unwrap().0).collect();
+            for a in &part {
+                f.release(s.free(a));
+            }
+            assert_eq!(f.live.len(), 3, "three stay");
+        }
+        let used = s.alloc(0, 10, 4, 1000, |n| f.block(n)).unwrap().0;
+        let trimmed = s.trim();
+        assert_eq!(trimmed.iter().map(|t| t.1).collect::<Vec<_>>(), [1000, 1000]);
+        for (m, _) in trimmed {
+            f.release(Some(m));
+        }
+        assert_eq!((f.live.len(), s.blocks()), (1, 1), "the used block stays");
+        assert_eq!(s.free(&used), None);
+        assert_eq!(s.trim().len(), 1);
+        assert!(s.trim().is_empty());
     }
 
     #[test]
