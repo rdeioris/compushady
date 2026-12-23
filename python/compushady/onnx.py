@@ -22,6 +22,7 @@ import collections
 import ctypes
 import os
 import threading
+from operator import index as _index
 
 from compushady import HEAP_READBACK, HEAP_UPLOAD, Buffer, CommandList, _numpy, get_current_device
 from compushady._native import Fence, Resource, _check, _create, _cstr, _Handle, _lib, _out, _sig, _u32, _u64, _usize, _vp
@@ -195,6 +196,7 @@ class Tensor(object):
         buffer.heap = None
         buffer.shared = False
         buffer.handle = Resource(_create(_lib.compushady_onnx_session_buffer, session._handle, kind, index))
+        buffer.handle._device = session.device
         self.buffer = buffer
 
     def __repr__(self):
@@ -214,11 +216,19 @@ class Session(object):
     ValueError for a broken file or a wrong shape."""
 
     def __init__(self, model, shapes=None, device=None):
+        if not isinstance(model, Model):
+            # The library takes a pointer: ctypes would pass a str, bytes or an int as one.
+            raise TypeError("model is a Model, not {0}: Session(Model(path))".format(type(model).__name__))
         self.device = device if device else get_current_device()
         shapes = dict(shapes or {})
         native = (_Shape * len(shapes))()
         for item, (name, sizes) in zip(native, shapes.items()):
-            sizes = [int(size) for size in sizes]
+            if not isinstance(name, str):
+                raise TypeError("input names are str, not {0}".format(type(name).__name__))
+            try:
+                sizes = [_index(size) for size in sizes]
+            except TypeError:
+                raise TypeError("the shape of {0!r} is of integers, not {1!r}".format(name, sizes)) from None
             if any(size < 0 or size >> 64 for size in sizes):
                 raise ValueError("the shape of {0!r} is {1}".format(name, sizes))
             data = name.encode("utf8")
@@ -226,6 +236,8 @@ class Session(object):
                 raise ValueError("ONNX model has no input {0!r}".format(name))
             item.input, item.sizes, item.rank = data, (_u64 * len(sizes))(*sizes), len(sizes)
         self._handle = _SessionHandle(_create(_lib.compushady_onnx_session_create, self.device, model, native, len(shapes)))
+        # As _keeps_device does for compushady's own: a handle is freed before its device.
+        self._handle._device = self.device
         self.inputs = self._tensors(_INPUT)
         self.outputs = self._tensors(_OUTPUT)
         self._lock = threading.Lock()
@@ -250,7 +262,9 @@ class Session(object):
     def run(self):
         """Run the model on what the input buffers hold. Returns a ``Fence`` (``wait()``,
         ``done``, ``await``): the outputs are complete when it is."""
-        return Fence(_create(_lib.compushady_onnx_session_run, self._handle))
+        fence = Fence(_create(_lib.compushady_onnx_session_run, self._handle))
+        fence._device = self._handle._device
+        return fence
 
     def run_numpy(self, inputs):
         """Run the model on numpy arrays, one for each input by name, and return a dict of new
@@ -326,6 +340,7 @@ class TextureToTensor(_Handle):
         session, kind, index = tensor._at
         create = _lib.compushady_onnx_texture_to_tensor_create
         _Handle.__init__(self, _create(create, texture.handle, session, kind, index, ctypes.byref(desc)))
+        self._device = session._device
 
     def set_texture(self, texture):
         """Read another texture of the same size and format from now on (a video's next frame)."""
@@ -362,6 +377,7 @@ class TensorToTexture(_Handle):
         session, kind, index = tensor._at
         create = _lib.compushady_onnx_tensor_to_texture_create
         _Handle.__init__(self, _create(create, session, kind, index, texture.handle, ctypes.byref(desc)))
+        self._device = session._device
 
     def set_texture(self, texture):
         """Write another texture of the same size and format from now on."""

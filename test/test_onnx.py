@@ -8,7 +8,8 @@ import weakref
 
 import compushady
 import compushady.config
-from compushady import HEAP_READBACK, HEAP_UPLOAD, Buffer, CommandList, Compute, Texture2D
+from compushady import HEAP_READBACK, HEAP_UPLOAD, Buffer, CommandList, Compute, Device, Texture2D
+from compushady._native import Backend
 from compushady.formats import R8G8B8A8_UNORM, R32G32B32A32_FLOAT
 from compushady.shaders import wgsl
 
@@ -192,6 +193,30 @@ class SessionTests(unittest.TestCase):
         for shapes in ({"b": (1, 4)}, {"b": (0, 3)}, {"b": (-1, 3)}, {"b": (1 << 64, 3)}, {"b": (1, 3), "c": (1,)}, {"b\0": (1, 3)}):
             self.assertRaises(ValueError, Session, model, shapes)
 
+    def test_only_a_model_makes_a_session(self):
+        # None first: the others were taken as the pointer to a model.
+        for wrong in (None, "model.onnx", two_outputs(), 1):
+            with self.assertRaises(TypeError) as raised:
+                Session(wrong)
+            self.assertIn("Session(Model(path))", str(raised.exception))
+
+    def test_sizes_are_integers(self):
+        model = Model(two_outputs())
+        for sizes in ((1.5, 3), (1.0, 3), "13", 3):
+            with self.assertRaises(TypeError) as raised:
+                Session(model, {"b": sizes})
+            self.assertIn("'b'", str(raised.exception))
+
+    @unittest.skipIf(numpy is None, "numpy is not installed")
+    def test_sizes_from_numpy(self):
+        session = Session(Model(two_outputs()), {"b": numpy.array([1, 3], "int32")})
+        self.assertEqual(session.inputs["b"].shape, (1, 3))
+
+    def test_input_names_are_str(self):
+        with self.assertRaises(TypeError) as raised:
+            Session(Model(two_outputs()), {b"b": (1, 3)})
+        self.assertIn("str", str(raised.exception))
+
     def test_too_many_dimensions(self):
         content = onnx_file([node("Relu", ["x"], ["y"])], [("x", (1,) * 33)], [("y", (1,))])
         self.assertRaises(NotImplementedError, Session, Model(content))
@@ -208,6 +233,59 @@ class SessionTests(unittest.TestCase):
             self.assertIsNone(handle())
         finally:
             gc.enable()
+
+
+@unittest.skipIf(Model is None, "the native library was built without ONNX models")
+class AdoptedLifetimeTests(unittest.TestCase):
+    def setUp(self):
+        from test_native import unsupported_reason
+
+        reason = unsupported_reason()
+        if reason:
+            self.skipTest(reason)
+
+    def test_objects_outlive_the_adopted_device(self):
+        """As the test of this name in test_native: each native object of a session, when it is
+        the last to hold an adopted device, is freed before the device's owner goes."""
+        backend = Backend(compushady.get_current_device().backend)
+        backend.enable_debug()
+        exporter = backend.get_discovered_devices()[0]
+        del backend
+        for kept in ("session", "buffer", "fence", "texture to tensor", "tensor to texture"):
+            with self.subTest(kept=kept):
+                self.keep_one(exporter, kept)
+
+    def keep_one(self, exporter, kept):
+        handles = []
+        closed = []
+
+        class Owner(object):
+            def __init__(self, device):
+                self.device = device
+
+            def __del__(self):
+                closed.append([h() is not None for h in handles])
+
+        device = Device.adopt(exporter.export_native(), owner=Owner(exporter))
+        session = Session(Model(picture_file()), device=device)
+        texture = Texture2D(4, 2, R8G8B8A8_UNORM, device=device)
+        fence = session.run()
+        fence.wait()
+        objects = {
+            "session": session._handle,
+            "buffer": session.outputs["out"].buffer.handle,
+            "fence": fence,
+            "texture to tensor": TextureToTensor(texture, session.inputs["image"]),
+            "tensor to texture": TensorToTexture(session.outputs["out"], texture),
+        }
+        last = objects[kept]
+        handles.append(weakref.ref(last))
+        del device, session, texture, fence, objects
+        gc.collect()
+        self.assertEqual(closed, [])
+        del last
+        gc.collect()
+        self.assertEqual(closed, [[False]])
 
 
 @unittest.skipIf(Model is None, "the native library was built without ONNX models")
