@@ -96,9 +96,21 @@ wasm-bindgen version in Cargo.lock>`, Node.js (the js layer builds the package) 
 Windows, `unzip`. The js layer prints the adapter the browser chose (`google / swiftshader` on
 the CPU).
 
+The ONNX files come from two scripts, which take the directory to write. The first downloads the models
+and needs `numpy` and `onnxruntime`; the second needs `numpy` and `onnx` (1.24.0 was used):
+
+```sh
+python scripts/onnx_models.py third_party/onnx-models
+python scripts/onnx_conformance.py third_party/onnx-cases
+```
+
 Safari suspends a page about 10 seconds after it is hidden, as it is while the Mac's screen is locked:
-run long tests there in parts (`--browser safari --layer js --onnx-models DIR --filter "onnx model"`,
-then `--onnx-cases DIR --filter "onnx conformance"` instead of the last two).
+run long tests there in parts:
+
+```sh
+python scripts/test_web.py --browser safari --layer js --release --onnx-models third_party/onnx-models --filter "onnx model"
+python scripts/test_web.py --browser safari --layer js --release --onnx-cases third_party/onnx-cases --filter "onnx conformance"
+```
 
 ## DXC archives for the crate's `dxc-download` feature
 

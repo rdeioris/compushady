@@ -199,7 +199,8 @@ From a picture, resized with its proportions and the rest grey, as YOLO models w
 ```js
 import { TextureToTensor } from 'compushady/onnx';
 
-// `image`: an ImageBitmap, a <video>, an <img>... of `width` x `height`
+// `image`: an ImageBitmap, a <video>, an <img>... of `width` x `height`: `videoWidth` x `videoHeight`
+// of a <video>, `naturalWidth` x `naturalHeight` of an <img>
 const context = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
 context.drawImage(image, 0, 0);
 const picture = new compushady.Texture2D(width, height, compushady.R8G8B8A8_UNORM);
@@ -213,22 +214,37 @@ before.record(list);
 session.record(list);
 await list.submit();
 const output = session.outputs.get('output0'); // output.buffer: a Buffer of 32-bit floats, output.shape: its shape
+
+const readback = new compushady.Buffer(output.buffer.size, compushady.HEAP_READBACK);
+output.buffer.copyTo(readback);
+const values = new Float32Array((await readback.readback()).buffer); // output.shape says how to read them
 const [x, y] = before.texturePoint(320, 200);  // a point of the input in the picture's pixels
 ```
 
 - `session.inputs` and `session.outputs` are Maps by name, in the model's order.
 - `session.run()` queues a run on what the input buffers hold and returns a `Fence`. Runs of one
-  session share its buffers; `runArrays` calls may overlap. When runs overlap, an error of the device
-  may reject only one of them.
-- `new Session` does its work before it returns (a tenth of a second or more for a large model): make
-  it in a Worker if the page must stay smooth. It throws for a model it cannot run, saying why, for
-  example with the list of the operators that are missing. Export detectors without
-  NonMaxSuppression. Batches of more than one image, half floats and integer (quantized) models are
-  not supported: the docs of the Rust module `compushady::onnx` list the operators and the limits.
-- `session.free()` gives the GPU memory of the weights back at once: the garbage collector does not
-  know how large they are.
-- `TextureToTensor` takes `mean`, `std` and `order: 'bgr'`; `TensorToTexture` writes an output of 1, 3
-  or 4 channels into a texture. There are no NV12 and P010 textures on WebGPU.
+  session share its buffers: each run overwrites the outputs of the one before, and `runArrays` the
+  inputs too. `runArrays` calls may overlap: each copies its arrays in and out with its own run.
+- When runs overlap, an error of the device rejects the promise that sees it first, not always the one
+  of the run that caused it. After one, do not trust the other results in flight.
+- `new Session` does its work before it returns (a tenth of a second or more for a large model): use a
+  Worker if the page must stay smooth. `init`, the model, the session and its runs are then all in the
+  Worker: a session cannot be posted to another thread.
+- `new Session` throws for a model it cannot run, saying why, for example with the list of the operators
+  that are missing. What only the browser finds, such as no memory for a buffer, rejects the first
+  `await` instead.
+- Export detectors without NonMaxSuppression. Batches of more than one image, half floats and integer
+  (quantized) models are not supported: the docs of the
+  [Rust module](https://github.com/rdeioris/compushady/blob/main/crates/compushady/src/onnx/mod.rs)
+  list the operators and the limits.
+- `session.free()` gives the GPU memory of the weights and of the buffers between the nodes back at
+  once, or as soon as the runs already queued end: the garbage collector does not know how large they
+  are. The buffers of `inputs` and `outputs` stay as long as you use them.
+- Load models you do not trust in a Worker, which you can terminate: a hostile file can use a lot of
+  memory, and the page does not get it back otherwise.
+- `TextureToTensor` takes `mean`, `std` and `order: 'bgr'`. `new TensorToTexture(tensor, texture)` writes
+  an output of 1, 3 or 4 channels into a texture with the output's width and height. There are no NV12
+  and P010 textures on WebGPU.
 - WebGL2 has no compute shaders: `new Session` throws there.
 
 ## Compute and copy queues
