@@ -67,7 +67,7 @@ pub(crate) fn constants(unsigned: &[(&str, usize)], signed: &[(&str, usize)]) ->
 /// `value` as a WGSL literal of type `ty`. It must be finite (`lower` and the shape pass see to
 /// it). Written with the digits of a double: the short form of an f32 can lie above f32::MAX
 /// (3.4028235e38), which Tint, in the browser, refuses.
-fn literal(ty: &str, value: f32) -> String {
+pub(crate) fn literal(ty: &str, value: f32) -> String {
     format!("{ty}({:?})", f64::from(value))
 }
 

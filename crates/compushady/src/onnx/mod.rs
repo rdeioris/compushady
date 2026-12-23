@@ -83,6 +83,7 @@
 //! or `spirv-cross` beside the backend. Vulkan needs neither.
 
 mod graph;
+mod image;
 mod kernels;
 mod passes;
 mod proto;
@@ -91,6 +92,7 @@ mod session;
 pub mod testing;
 mod view;
 
+pub use image::{ChannelOrder, Fit, Placement, TextureToTensor, TextureToTensorDesc, YuvMatrix};
 pub use session::{Options, Session, Tensor};
 
 use crate::Result;
