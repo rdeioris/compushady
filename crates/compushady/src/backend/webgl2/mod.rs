@@ -813,6 +813,20 @@ fn element_twin(gpu: &Gpu, b: &GlBuffer) -> Result<WebGlBuffer> {
 }
 
 impl ResourceImpl for WebGl2Resource {
+    fn copy_image_bitmap(&self, bitmap: &JsValue, width: u32, height: u32) -> Result<()> {
+        let t = self.r.texture()?;
+        let gl = &self.gpu().gl;
+        let bitmap: &web_sys::ImageBitmap = bitmap.dyn_ref().ok_or_else(|| Error::Value("not an ImageBitmap".into()))?;
+        let texture = t.texture.as_ref().ok_or_else(|| Error::Unsupported("copies into multisampled textures on WebGL2".into()))?;
+        let (w, h, format, ty) = (width as i32, height as i32, t.fmt.transfer, t.fmt.ty);
+        gl.bind_texture(t.target, Some(texture));
+        let result = match t.target {
+            Gl::TEXTURE_2D => gl.tex_sub_image_2d_with_i32_and_i32_and_u32_and_type_and_image_bitmap(t.target, 0, 0, 0, w, h, format, ty, bitmap),
+            _ => gl.tex_sub_image_3d_with_image_bitmap(t.target, 0, 0, 0, 0, w, h, 1, format, ty, bitmap),
+        };
+        gl.bind_texture(t.target, None);
+        result.map_err(js_err)
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }

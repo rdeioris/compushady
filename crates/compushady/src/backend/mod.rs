@@ -219,6 +219,11 @@ pub trait DeviceImpl: Send + Sync {
     fn js_device(&self) -> Option<wasm_bindgen::JsValue> {
         None
     }
+    /// A `GPUTexture` of `js_device` that stays its owner's (WebGPU only).
+    #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
+    fn adopt_js_texture(&self, _texture: &wasm_bindgen::JsValue) -> crate::Result<Arc<dyn ResourceImpl>> {
+        Err(crate::Error::Unsupported("adopting a GPUTexture on this backend".into()))
+    }
     fn backend(&self) -> BackendKind;
     fn info(&self) -> &DeviceInfo;
     fn capabilities(&self) -> Capabilities;
@@ -1313,6 +1318,12 @@ pub fn read_vec<R: ResourceImpl + ?Sized>(resource: &R, offset: u64, len: usize)
 pub trait ResourceImpl: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
     fn info(&self) -> &ResourceInfo;
+    /// `bitmap` (an open `ImageBitmap` of `width` x `height`, checked to fit) over mip 0 of
+    /// slice 0 of this 2D colour texture.
+    #[cfg(all(any(feature = "webgpu-wgsl", feature = "webgl2"), target_arch = "wasm32"))]
+    fn copy_image_bitmap(&self, _bitmap: &wasm_bindgen::JsValue, _width: u32, _height: u32) -> crate::Result<()> {
+        Err(crate::Error::Unsupported("ImageBitmap copies on this backend".into()))
+    }
     /// This resource's native handles (spec §3.2). The core refuses views, sparse resources and
     /// acceleration structures before calling it.
     fn export_native(&self) -> Result<crate::NativeResource> {

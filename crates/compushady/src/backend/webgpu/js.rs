@@ -88,6 +88,8 @@ extern "C" {
     pub fn submit(this: &GpuQueue, buffers: &Array) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch, js_name = writeBuffer)]
     pub fn write_buffer(this: &GpuQueue, buffer: &GpuBuffer, offset: f64, data: &[u8]) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch, js_name = copyExternalImageToTexture)]
+    pub fn copy_external_image_to_texture(this: &GpuQueue, source: &Object, destination: &Object, size: &Array) -> Result<(), JsValue>;
     #[wasm_bindgen(method, js_name = onSubmittedWorkDone)]
     pub fn on_submitted_work_done(this: &GpuQueue) -> Promise;
 

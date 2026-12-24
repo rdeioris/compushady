@@ -136,3 +136,28 @@ portable_test!(
         assert_eq!(texel(&rows, 64, 0, 0), [0, 0, 0, 255], "corner");
     }
 );
+
+// A page's ImageBitmap over part of a texture, and on WebGPU into a page's own GPUTexture.
+#[cfg(target_arch = "wasm32")]
+portable_test!(
+    async fn image_bitmaps_copy_into_textures(device) {
+        let promise = js_sys::eval("createImageBitmap(new ImageData(new Uint8ClampedArray([255, 0, 0, 255, 0, 0, 255, 255]), 2, 1))").unwrap();
+        let bitmap = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise)).await.unwrap();
+        let texture = device.create_texture(TextureDesc::d2(4, 4, Format::R8G8B8A8_UNORM)).unwrap();
+        texture.copy_image_bitmap(&bitmap).unwrap();
+        let rows = read_texture(&device, &texture).await;
+        assert_eq!(texel(&rows, 4, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(texel(&rows, 4, 1, 0), [0, 0, 255, 255]);
+        let small = device.create_texture(TextureDesc::d2(1, 1, Format::R8G8B8A8_UNORM)).unwrap();
+        assert!(small.copy_image_bitmap(&bitmap).is_err(), "a bitmap larger than the texture");
+        #[cfg(feature = "webgpu-wgsl")]
+        if device.backend() == BackendKind::WebGpu {
+            let make = js_sys::Function::new_with_args("d", "return d.createTexture({ size: [4, 4], format: 'rgba8unorm', usage: 0x17 })");
+            let page = make.call1(&wasm_bindgen::JsValue::NULL, &device.webgpu_device().unwrap()).unwrap();
+            let adopted = device.adopt_webgpu_texture(&page).unwrap();
+            adopted.copy_image_bitmap(&bitmap).unwrap();
+            let rows = read_texture(&device, &adopted).await;
+            assert_eq!(texel(&rows, 4, 1, 0), [0, 0, 255, 255], "adopted");
+        }
+    }
+);

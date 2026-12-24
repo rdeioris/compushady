@@ -851,6 +851,12 @@ impl WebGpuResource {
 }
 
 impl ResourceImpl for WebGpuResource {
+    fn copy_image_bitmap(&self, bitmap: &JsValue, width: u32, height: u32) -> Result<()> {
+        let Kind::Texture { texture, .. } = &self.kind else { return Err(Error::Value("copy_image_bitmap writes a texture".into())) };
+        let source = obj(&[("source", bitmap.clone())]);
+        let destination = obj(&[("texture", texture.clone().into())]);
+        self.gpu.device.queue().copy_external_image_to_texture(&source, &destination, &array([width, height])).map_err(js_err)
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1842,6 +1848,37 @@ pub struct WebGpuDevice {
 impl DeviceImpl for WebGpuDevice {
     fn js_device(&self) -> Option<JsValue> {
         Some(self.gpu.device.clone().into())
+    }
+    fn adopt_js_texture(&self, texture: &JsValue) -> Result<Arc<dyn ResourceImpl>> {
+        if !js::get(texture, "createView").is_function() {
+            return Err(Error::Value("not a GPUTexture".into()));
+        }
+        let number = |name: &str, none: u32| match js::number(texture, name) {
+            n if n >= 1.0 => n as u32,
+            _ => none,
+        };
+        let name = js::get(texture, "format").as_string().unwrap_or_default();
+        let (Some(format), Some(web)) = (formats_of(&name).next(), static_name(&name)) else {
+            return Err(Error::Unsupported(format!("adopting a {name:?} texture")));
+        };
+        if js::get(texture, "dimension").as_string().is_some_and(|d| d != "2d") || number("sampleCount", 1) > 1 {
+            return Err(Error::Unsupported("adopting a GPUTexture that is multisampled or not 2D".into()));
+        }
+        let desc = TextureDesc { slices: number("depthOrArrayLayers", 1), mips: number("mipLevelCount", 1), ..TextureDesc::d2(number("width", 1), number("height", 1), format) };
+        let texture: js::GpuTexture = texture.clone().unchecked_into();
+        let dimension = if desc.slices > 1 { "2d-array" } else { "2d" };
+        let view = texture_view(&texture, &[("dimension", v(dimension))])?;
+        let single = if desc.mips > 1 { texture_view(&texture, &[("dimension", v(dimension)), ("mipLevelCount", v(1))])? } else { view.clone() };
+        let (row_pitch, bytes) = crate::layout::mip0_layout(&desc, ROW_ALIGN);
+        let usage = texture.usage();
+        Ok(Arc::new(WebGpuResource {
+            gpu: self.gpu.clone(),
+            kind: Kind::Texture { texture, view, single, format: web, usage },
+            info: ResourceInfo { texture: Some(desc), buffer: None, size: bytes, heap_size: bytes, row_pitch, heap_type: HeapType::Default },
+            view_of: None,
+            buffer_view: None,
+            owned: false,
+        }))
     }
     /// WebGPU's copy rules for depth and stencil.
     fn check_plane_copy(&self, format: crate::Format, plane: crate::Plane, into_texture: bool, texture_to_texture: bool) -> Result<()> {
