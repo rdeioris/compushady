@@ -2,6 +2,7 @@
 
 pub(crate) mod fold;
 pub(crate) mod fuse;
+pub(crate) mod memory;
 pub(crate) mod resize;
 pub(crate) mod shapes;
 
@@ -12,9 +13,10 @@ use crate::{Error, Result};
 /// few bytes of a file that ask for one.
 const MOST_KERNELS: usize = 1 << 12;
 
-/// Runs the passes. Returns, for every value, the value whose buffer it uses: itself, or the
+/// Runs the passes. Returns, for every value, the value whose buffer it uses: itself, the
 /// input of the Identity nodes it comes through (they move no data; after the shape pass, those
-/// of Reshape, Flatten and whatever else changes no element are Identity).
+/// of Reshape, Flatten and whatever else changes no element are Identity), or a larger value that
+/// is never needed at the same time.
 pub(crate) fn prepare(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<Vec<ValueId>> {
     shapes::infer(graph, given)?;
     fuse::fuse(graph)?;
@@ -37,5 +39,6 @@ pub(crate) fn prepare(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Resu
             storage[node.outputs[0]] = storage[node.inputs[0]];
         }
     }
+    memory::share(graph, &mut storage);
     Ok(storage)
 }

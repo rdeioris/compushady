@@ -1571,3 +1571,46 @@ fn an_average_pool_of_a_large_window_keeps_its_precision() {
         close(actual, &[0.1])
     });
 }
+
+#[test]
+fn tensors_that_share_buffers_do_not_mix() {
+    // Every step adds to a sum that is read again two steps later, so that values of different
+    // lives take turns in the buffers. Two runs: the second starts with what the first left.
+    const STEPS: usize = 12;
+    let mut b = ModelBuilder::new(12);
+    b.input("x", &[1, 2, 5, 7]).output("y", &[1, 2, 5, 7]);
+    let name = |step: usize| match step {
+        0 => "x".to_string(),
+        STEPS => "y".to_string(),
+        _ => format!("v{step}"),
+    };
+    for step in 1..=STEPS {
+        let (one, two) = (name(step - 1), name(step.saturating_sub(2)));
+        b.node("Sigmoid", &[&one], &[&format!("s{step}")], &[]);
+        b.node("Sub", &[&format!("s{step}"), &two], &[&name(step)], &[]);
+    }
+    let expected = |x: &[f32]| {
+        let mut values = vec![x.to_vec()];
+        for step in 1..=STEPS {
+            let two = &values[step.saturating_sub(2)];
+            let next = values[step - 1].iter().zip(two);
+            values.push(
+                next.map(|(v, two)| 1.0 / (1.0 + (-v).exp()) - two)
+                    .collect(),
+            );
+        }
+        values.pop().unwrap()
+    };
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        for scale in [0.1, -0.3] {
+            let x = ramp(70, scale);
+            upload(&device, session.input("x").unwrap().buffer(), &x);
+            session.run().unwrap().wait().unwrap();
+            let y = floats(&device, session.output("y").unwrap().buffer());
+            close(&y[..70], &expected(&x));
+        }
+        clean(&device);
+    }
+}
