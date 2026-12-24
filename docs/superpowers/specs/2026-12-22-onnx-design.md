@@ -168,8 +168,8 @@ or opset we do not handle is an error, not a guess.
 - Whole models: outputs compared with references produced once by onnxruntime (a script writes
   them); models are downloaded by the script, not committed, and the tests skip when absent.
 - Machines: GPU runs on the Linux AMD box and the Mac; D3D12 locally on WARP only.
-- Speed: a benchmark example prints per-model timings; ResNet-50 should stay near the spike's
-  10-12 ms on the RX 6650 XT.
+- Speed: a benchmark example prints per-model timings; ResNet-50 should stay near the 4.7 ms
+  of step 6 on the RX 6650 XT (the spike took 10-12 ms).
 
 ## Build order
 
@@ -178,8 +178,8 @@ or opset we do not handle is an error, not a guess.
 3. Texture helpers.
 4. C API and Python module.
 5. wasm and JS package.
-6. Buffer reuse and depthwise-convolution tuning, which became the tuning of every convolution and
-   of Gemm.
+6. Buffer reuse and depthwise-convolution tuning, which became the tuning of convolutions with
+   small kernels and of Gemm.
 
 Each step lands on its own and leaves main working.
 
