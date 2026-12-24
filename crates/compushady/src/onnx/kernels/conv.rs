@@ -125,13 +125,9 @@ pub(crate) fn conv(graph: &Graph, node: &Node) -> Kernel {
     };
     // A transposed kernel skips most of its taps, a large one would make a long shader.
     let is_written = !transposed && kernel[0] * kernel[1] <= MOST_WRITTEN;
-    // Whether the last position of an axis reaches past the input.
-    let past = |axis: usize, size: usize, count: usize| {
-        let window = (kernel[axis] - 1).saturating_mul(dilations[axis]);
-        let last = count.saturating_sub(1).saturating_mul(strides[axis]);
-        last.saturating_add(window) >= size
-    };
-    let guarded = pads.iter().any(|pad| *pad != 0) || past(0, ih, oh) || past(1, iw, ow);
+    // Without pads no tap of a Conv falls outside: the size of its output is rounded down, and a
+    // kernel that does not fit the input is refused.
+    let guarded = pads.iter().any(|pad| *pad != 0);
     // The sum over the taps: `x` from channel `first` on, by the weights from the run `row` on.
     let sums = |first: &str, row_of: &str| {
         if is_written {

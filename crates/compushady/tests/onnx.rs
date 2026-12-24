@@ -1646,6 +1646,28 @@ fn convs_over_every_number_of_channels_left_over() {
 }
 
 #[test]
+fn a_point_conv_with_pads() {
+    // The bounds check and four channels a turn together; 6 channels leave 2 over.
+    let window = Window {
+        kernel: [1; 2],
+        strides: [1; 2],
+        dilations: [1; 2],
+        pads: [1, 2, 3, 0],
+    };
+    let x = ramp(6 * 5 * 6, 0.02);
+    let weights = ramp(5 * 6, 0.01);
+    let bias = ramp(5, 0.1);
+    let mut b = ModelBuilder::new(12);
+    b.input("x", &[1, 6, 5, 6]).output("y", &[1, 5, 9, 8]);
+    b.floats("w", &[5, 6, 1, 1], &weights)
+        .floats("c", &[5], &bias);
+    let pads = [Attr::Ints("pads", &[1, 2, 3, 0])];
+    b.node("Conv", &["x", "w", "c"], &["y"], &pads);
+    let (expected, _) = reference_conv(&x, [6, 5, 6], &weights, &bias, window, 1);
+    run(&b, Options::default, &x, "y", |y, _| close(y, &expected));
+}
+
+#[test]
 fn a_kernel_too_large_to_write_out() {
     let pad9 = square(9, 1, 4);
     let x = ramp(4 * 10 * 11, 0.02);

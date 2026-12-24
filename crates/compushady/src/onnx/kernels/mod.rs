@@ -537,7 +537,8 @@ pub(crate) mod tests {
             let source = conv_of(channels, 3, group, &padded).source;
             assert!(source.contains("let v8 = select(0.0, x["), "{source}");
             assert!(!source.contains("let v9"), "{source}");
-            let (last_read, first_sum) = (source.rfind("= w["), source.find("acc +="));
+            let last_read = source.rfind("= w[").unwrap();
+            let first_sum = source.find("acc +=").unwrap();
             assert!(last_read < first_sum, "{source}");
         }
         // Nothing falls outside: no test for it.
@@ -558,6 +559,25 @@ pub(crate) mod tests {
         assert!(source.contains("let ic = 4u;"), "{source}");
         assert!(!conv_of(3, 1, 1, &[]).source.contains("for ("));
         assert!(!conv_of(8, 1, 1, &[]).source.contains("let ic ="));
+    }
+
+    #[test]
+    fn a_gemm_reads_four_columns_a_turn() {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 6]).output_of("y", 1, None);
+        b.floats("w", &[5, 6], &[1.0; 30]);
+        b.node("Gemm", &["x", "w"], &["y"], &[Attr::Int("transB", 1)]);
+        let (_, kernels) = kernels_of(&b);
+        validate(&kernels[0]);
+        let source = &kernels[0].source;
+        // 6 columns: a turn of 4 and one of 2.
+        assert!(source.contains("i < 4u; i += 4u"), "{source}");
+        let (turn, left) = source.split_once("let i = 4u;").unwrap();
+        for turn in [turn, left] {
+            let first_sum = turn.find("acc +=").unwrap();
+            assert!(turn.rfind("= x[").unwrap() < first_sum, "{source}");
+            assert!(turn.rfind("= w[").unwrap() < first_sum, "{source}");
+        }
     }
 
     #[test]
