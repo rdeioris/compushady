@@ -1,10 +1,57 @@
 //! Convolution. Without groups, a thread computes four output channels at once: the input is
 //! read once for the four (ResNet-50 went from 17 ms to 10 ms in the spike). With groups
 //! (depthwise included), one output value per thread. ConvTranspose uses the same two shaders:
-//! only the input value a tap meets differs.
+//! only the input value a tap meets differs. The taps of a small kernel are written out, so that a
+//! thread asks for all their values before it waits for the first (on an RX 6650 XT, 4.0 ms of
+//! ResNet-50's 3x3 convolutions became 1.3).
 
-use super::{Kernel, Operand, activation, constants, storage};
+use super::{Kernel, Operand, activation, constants, storage, turns};
 use crate::onnx::graph::{Graph, Node, Op};
+
+/// The most taps of a kernel that are written out: those of 7x7.
+const MOST_WRITTEN: usize = 49;
+
+/// `acc`, plus the taps of a convolution over `count` input channels, all written out. `x` is read
+/// from channel `first` on; `row` is the index of the first of the weights, a run of them for each
+/// channel. `guarded` when a tap can fall outside the input.
+fn written(kernel: [usize; 2], count: usize, [first, row]: [&str; 2], guarded: bool) -> String {
+    let taps: Vec<(usize, usize)> = (0..kernel[0])
+        .flat_map(|ky| (0..kernel[1]).map(move |kx| (ky, kx)))
+        .collect();
+    let mut out = String::new();
+    // Where each tap is in a channel: the same for all of them.
+    for (tap, (ky, kx)) in taps.iter().enumerate() {
+        out += &format!("    let iy{tap} = y0 + {ky} * DH;\n    let ix{tap} = x0 + {kx} * DW;\n");
+        let place = format!("u32(iy{tap} * IW + ix{tap})");
+        out += &if guarded {
+            format!(
+                "    let in{tap} = iy{tap} >= 0 && iy{tap} < IH && ix{tap} >= 0 && ix{tap} < IW;
+    let p{tap} = select(0u, {place}, in{tap});\n"
+            )
+        } else {
+            format!("    let p{tap} = {place};\n")
+        };
+    }
+    // Four channels a turn where a channel is one value.
+    let step = if taps.len() == 1 { 4 } else { 1 };
+    out + &turns("ic", count, step, |channels| {
+        let (mut reads, mut sums) = (String::new(), String::new());
+        for channel in 0..channels {
+            for tap in 0..taps.len() {
+                let at = channel * taps.len() + tap;
+                let value = format!("x[({first} + ic + {channel}u) * PLANE + p{tap}]");
+                reads += &if guarded {
+                    format!("        let v{at} = select(0.0, {value}, in{tap});\n")
+                } else {
+                    format!("        let v{at} = {value};\n")
+                };
+                reads += &format!("        let w{at} = w[({row} + ic) * TAPS + {at}u];\n");
+                sums += &format!("        acc += v{at} * w{at};\n");
+            }
+        }
+        reads + &sums
+    })
+}
 
 pub(crate) fn conv(graph: &Graph, node: &Node) -> Kernel {
     let Op::Conv {
@@ -34,6 +81,8 @@ pub(crate) fn conv(graph: &Graph, node: &Node) -> Kernel {
             ("OCG", out_channels / group),
             ("OH", oh),
             ("OW", ow),
+            ("PLANE", ih * iw),
+            ("TAPS", kernel[0] * kernel[1]),
         ],
         &[
             ("IH", ih),
@@ -74,6 +123,33 @@ pub(crate) fn conv(graph: &Graph, node: &Node) -> Kernel {
     } else {
         "    let y0 = i32(id.y) * SH - PT;\n    let x0 = i32(id.x) * SW - PL;\n"
     };
+    // A transposed kernel skips most of its taps, a large one would make a long shader.
+    let is_written = !transposed && kernel[0] * kernel[1] <= MOST_WRITTEN;
+    // Whether the last position of an axis reaches past the input.
+    let past = |axis: usize, size: usize, count: usize| {
+        let window = (kernel[axis] - 1).saturating_mul(dilations[axis]);
+        let last = count.saturating_sub(1).saturating_mul(strides[axis]);
+        last.saturating_add(window) >= size
+    };
+    let guarded = pads.iter().any(|pad| *pad != 0) || past(0, ih, oh) || past(1, iw, ow);
+    // The sum over the taps: `x` from channel `first` on, by the weights from the run `row` on.
+    let sums = |first: &str, row_of: &str| {
+        if is_written {
+            return written(*kernel, per_group, [first, row_of], guarded);
+        }
+        format!(
+            "    for (var ic = 0u; ic < ICG; ic++) {{
+        for (var ky = 0; ky < KH; ky++) {{
+            {row}
+            for (var kx = 0; kx < KW; kx++) {{
+                {column}
+                acc += x[(({first} + ic) * u32(IH) + u32(iy)) * u32(IW) + u32(ix)] * w[(({row_of} + ic) * u32(KH) + u32(ky)) * u32(KW) + u32(kx)];
+            }}
+        }}
+    }}
+"
+        )
+    };
     let name = if *transposed { "ConvTranspose" } else { "Conv" };
     let label = format!(
         "{name} {}x{} {channels}->{out_channels} g{group} @{oh}x{ow} ({})",
@@ -99,16 +175,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (id.x >= OW || id.y >= OH) {{ return; }}
     let quad = id.z;
     var acc = b[quad];
-{origin}    for (var ic = 0u; ic < ICG; ic++) {{
-        for (var ky = 0; ky < KH; ky++) {{
-            {row}
-            for (var kx = 0; kx < KW; kx++) {{
-                {column}
-                acc += x[(ic * u32(IH) + u32(iy)) * u32(IW) + u32(ix)] * w[((quad * ICG + ic) * u32(KH) + u32(ky)) * u32(KW) + u32(kx)];
-            }}
-        }}
-    }}
-{act}    let plane = OH * OW;
+{origin}{sums}{act}    let plane = OH * OW;
     let o = quad * 4u * plane + id.y * OW + id.x;
     y[o] = acc.x;
     if (quad * 4u + 1u < OC) {{ y[o + plane] = acc.y; }}
@@ -116,7 +183,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (quad * 4u + 3u < OC) {{ y[o + 3u * plane] = acc.w; }}
 }}
 ",
-            decl = storage(&["x: array<f32>", "w: array<vec4<f32>>", "b: array<vec4<f32>>"], "y"),
+            decl = storage(
+                &[
+                    "x: array<f32>",
+                    "w: array<vec4<f32>>",
+                    "b: array<vec4<f32>>"
+                ],
+                "y"
+            ),
+            sums = sums("0u", "quad * ICG"),
             act = activation("acc", "vec4<f32>", act),
         );
         let reads = vec![
@@ -147,19 +222,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     let oc = id.z;
     let first = (oc / OCG) * ICG;
     var acc = b[oc];
-{origin}    for (var ic = 0u; ic < ICG; ic++) {{
-        for (var ky = 0; ky < KH; ky++) {{
-            {row}
-            for (var kx = 0; kx < KW; kx++) {{
-                {column}
-                acc += x[((first + ic) * u32(IH) + u32(iy)) * u32(IW) + u32(ix)] * w[((oc * ICG + ic) * u32(KH) + u32(ky)) * u32(KW) + u32(kx)];
-            }}
-        }}
-    }}
-{act}    y[(oc * OH + id.y) * OW + id.x] = acc;
+{origin}{sums}{act}    y[(oc * OH + id.y) * OW + id.x] = acc;
 }}
 ",
         decl = storage(&["x: array<f32>", "w: array<f32>", "b: array<f32>"], "y"),
+        sums = sums("first", "oc * ICG"),
         act = activation("acc", "f32", act),
     );
     let reads = vec![

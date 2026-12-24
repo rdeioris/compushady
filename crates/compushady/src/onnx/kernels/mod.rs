@@ -52,6 +52,28 @@ fn sum(open: &str, value: &str, close: &str) -> String {
     )
 }
 
+/// A loop of `name` over `count` values, `step` of them a turn: `body` writes the statements of a
+/// turn over as many values as it is told, from `name` on. What is left over gets a turn of its
+/// own. A thread that waits for one value before it asks for the next is slow: a turn asks for
+/// all of its values first.
+fn turns(name: &str, count: usize, step: usize, body: impl Fn(usize) -> String) -> String {
+    let whole = count - count % step;
+    let mut out = String::new();
+    if whole > 0 {
+        out += &format!(
+            "    for (var {name} = 0u; {name} < {whole}u; {name} += {step}u) {{\n{}    }}\n",
+            body(step)
+        );
+    }
+    if whole < count {
+        out += &format!(
+            "    {{\n        let {name} = {whole}u;\n{}    }}\n",
+            body(count - whole)
+        );
+    }
+    out
+}
+
 /// Constants of these values, which `fits` keeps within the types.
 pub(crate) fn constants(unsigned: &[(&str, usize)], signed: &[(&str, usize)]) -> String {
     let mut out = String::new();
@@ -485,6 +507,67 @@ pub(crate) mod tests {
         assert_eq!(&weights[108..112], &[0.25, 0.25, 0.0, 0.0]);
         assert_eq!(bias, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0]);
         assert!(kernel.source.contains("max(acc, vec4<f32>(0.0))"));
+    }
+
+    /// The kernel of a Conv of `channels` channels to 4 on a 9x9 input.
+    fn conv_of(channels: i64, kernel: i64, group: i64, attrs: &[Attr]) -> Kernel {
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, channels, 9, 9]).output_of("y", 1, None);
+        let dims = [4, channels / group, kernel, kernel];
+        b.floats(
+            "w",
+            &dims,
+            &vec![1.0; dims.iter().product::<i64>() as usize],
+        );
+        let mut all = vec![Attr::Int("group", group)];
+        all.extend(attrs.iter().map(|attr| match attr {
+            Attr::Ints(name, values) => Attr::Ints(name, values),
+            _ => unreachable!(),
+        }));
+        b.node("Conv", &["x", "w"], &["y"], &all);
+        let (_, mut kernels) = kernels_of(&b);
+        validate(&kernels[0]);
+        kernels.remove(0)
+    }
+
+    #[test]
+    fn a_small_kernel_reads_all_its_taps_before_it_adds_them() {
+        let padded = [Attr::Ints("pads", &[1, 1, 1, 1])];
+        for (channels, group) in [(4, 1), (4, 2), (4, 4)] {
+            let source = conv_of(channels, 3, group, &padded).source;
+            assert!(source.contains("let v8 = select(0.0, x["), "{source}");
+            assert!(!source.contains("let v9"), "{source}");
+            let (last_read, first_sum) = (source.rfind("= w["), source.find("acc +="));
+            assert!(last_read < first_sum, "{source}");
+        }
+        // Nothing falls outside: no test for it.
+        assert!(!conv_of(4, 3, 1, &[]).source.contains("select"));
+        // An even kernel with a stride and a dilation, whose last position ends inside.
+        let spread = [
+            Attr::Ints("strides", &[2, 2]),
+            Attr::Ints("dilations", &[2, 2]),
+        ];
+        assert!(!conv_of(4, 2, 1, &spread).source.contains("select"));
+    }
+
+    #[test]
+    fn a_point_conv_reads_four_channels_a_turn() {
+        // 6 channels: a turn of 4 and one of 2. 3: no loop.
+        let source = conv_of(6, 1, 1, &[]).source;
+        assert!(source.contains("ic < 4u; ic += 4u"), "{source}");
+        assert!(source.contains("let ic = 4u;"), "{source}");
+        assert!(!conv_of(3, 1, 1, &[]).source.contains("for ("));
+        assert!(!conv_of(8, 1, 1, &[]).source.contains("let ic ="));
+    }
+
+    #[test]
+    fn the_taps_of_a_large_kernel_stay_in_loops() {
+        let pads = [Attr::Ints("pads", &[4, 4, 4, 4])];
+        assert!(conv_of(4, 7, 1, &[]).source.contains("let v48"));
+        for group in [1, 4] {
+            let source = conv_of(4, 9, group, &pads).source;
+            assert!(source.contains("ky < KH"), "{source}");
+        }
     }
 
     #[test]

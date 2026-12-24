@@ -1,7 +1,7 @@
 //! Gemm (a fully connected layer) and MatMul.
 
 use super::map::{ROW, address, coordinates, groups};
-use super::{Kernel, Operand, constants, storage};
+use super::{Kernel, Operand, constants, storage, turns};
 use crate::onnx::graph::{Graph, Node, Op};
 use crate::onnx::view::{View, collapse};
 
@@ -18,14 +18,22 @@ pub(crate) fn gemm(graph: &Graph, node: &Node) -> Kernel {
     };
     // `fits` keeps it within the groups of a dimension.
     let batch = graph.shape(node.inputs[0])[0];
+    let sums = turns("i", *columns, 4, |count| {
+        let (mut reads, mut sums) = (String::new(), String::new());
+        for at in 0..count {
+            reads += &format!("        let v{at} = x[id.y * COLUMNS + i + {at}u];\n");
+            reads += &format!("        let w{at} = w[id.x * COLUMNS + i + {at}u];\n");
+            sums += &format!("        acc += v{at} * w{at};\n");
+        }
+        reads + &sums
+    });
     let source = format!(
         "{header}{decl}
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (id.x >= ROWS) {{ return; }}
     var acc = b[id.x];
-    for (var i = 0u; i < COLUMNS; i++) {{ acc += x[id.y * COLUMNS + i] * w[id.x * COLUMNS + i]; }}
-    y[id.y * ROWS + id.x] = acc;
+{sums}    y[id.y * ROWS + id.x] = acc;
 }}
 ",
         header = constants(&[("ROWS", *rows), ("COLUMNS", *columns)], &[]),

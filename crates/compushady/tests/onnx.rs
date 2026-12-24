@@ -1615,3 +1615,52 @@ fn tensors_that_share_buffers_do_not_mix() {
         clean(&device);
     }
 }
+
+#[test]
+fn convs_over_every_number_of_channels_left_over() {
+    // A 1x1 Conv and a Gemm read four values a turn: 1 to 9 channels leave 0 to 3 of them over.
+    for channels in 1..=9usize {
+        let x = ramp(channels * 5 * 6, 0.02);
+        let weights = ramp(5 * channels, 0.01);
+        let bias = ramp(5, 0.1);
+        let mut b = ModelBuilder::new(12);
+        let dims = [5, channels as i64, 1, 1];
+        b.input("x", &[1, channels as i64, 5, 6])
+            .output("y", &[1, 5, 5, 6]);
+        b.floats("w", &dims, &weights).floats("c", &[5], &bias);
+        b.node("Conv", &["x", "w", "c"], &["y"], &[]);
+        let window = square(1, 1, 0);
+        let (expected, _) = reference_conv(&x, [channels, 5, 6], &weights, &bias, window, 1);
+        run(&b, Options::default, &x, "y", |y, _| close(y, &expected));
+
+        let x = ramp(channels, 0.02);
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, channels as i64]).output("y", &[1, 5]);
+        b.floats("w", &dims[..2], &weights).floats("c", &[5], &bias);
+        b.node("Gemm", &["x", "w", "c"], &["y"], &[Attr::Int("transB", 1)]);
+        let expected: Vec<f32> = (weights.chunks(channels).zip(&bias))
+            .map(|(row, bias)| row.iter().zip(&x).fold(*bias, |sum, (w, x)| sum + w * x))
+            .collect();
+        run(&b, Options::default, &x, "y", |y, _| close(y, &expected));
+    }
+}
+
+#[test]
+fn a_kernel_too_large_to_write_out() {
+    let pad9 = square(9, 1, 4);
+    let x = ramp(4 * 10 * 11, 0.02);
+    for group in [1usize, 4] {
+        let per_group = 4 / group;
+        let weights = ramp(4 * per_group * 81, 0.01);
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 4, 10, 11]).output("y", &[1, 4, 10, 11]);
+        b.floats("w", &[4, per_group as i64, 9, 9], &weights);
+        let attrs = [
+            Attr::Int("group", group as i64),
+            Attr::Ints("pads", &[4, 4, 4, 4]),
+        ];
+        b.node("Conv", &["x", "w"], &["y"], &attrs);
+        let (expected, _) = reference_conv(&x, [4, 10, 11], &weights, &[0.0; 4], pad9, group);
+        run(&b, Options::default, &x, "y", |y, _| close(y, &expected));
+    }
+}
