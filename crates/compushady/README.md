@@ -2509,18 +2509,22 @@ device.submit(list)?.wait()?;
 `examples/onnx_bench.rs` times a model:
 `cargo run --release -p compushady --features onnx --example onnx_bench -- model.onnx 1 3 224 224`.
 
-Milliseconds for one run, Vulkan, 2026-12-22 (median of 50 runs, then of three launches). The GPU
-times are of `run` and the wait for it: upload and readback are not included, and the input buffer
-is not filled. onnxruntime 1.32.0 ran on the CPU, an Intel Core i7-8700.
+Milliseconds for one run, Vulkan, 2026-12-24 (median of 50 runs, then of three launches, or of nine
+where they varied). The GPU times are of `run` and the wait for it: upload and readback are not
+included, and the input buffer is not filled. onnxruntime 1.32.0, timed on 2026-12-22, ran on the
+CPU, an Intel Core i7-8700.
 
 | Model | Input | Radeon RX 6650 XT | GeForce GTX 1070 Ti | onnxruntime, i7-8700 |
 |---|---|---|---|---|
-| SqueezeNet 1.1 | 1x3x224x224 | 1.33 | 1.73 | not timed |
-| MobileNetV2 | 1x3x224x224 | 3.28 | 1.79 | not timed |
-| ResNet-50 | 1x3x224x224 | 10.66 | 14.52 | not timed |
-| YOLO11n | 1x3x640x640 | 6.84 | 11.36 | 24.95 |
-| YOLO11n-seg | 1x3x640x640 | 9.21 | 16.62 | 33.19 |
-| YOLOX-Nano | 1x3x416x416 | 2.81 | 2.41 | 4.63 |
+| SqueezeNet 1.1 | 1x3x224x224 | 0.88 | 1.62 | not timed |
+| MobileNetV2 | 1x3x224x224 | 1.24 | 1.67 | not timed |
+| ResNet-50 | 1x3x224x224 | 4.72 | 13.00 | not timed |
+| YOLO11n | 1x3x640x640 | 4.98 | 10.88 | 24.95 |
+| YOLO11n-seg | 1x3x640x640 | 6.32 | 16.93 | 33.19 |
+| YOLOX-Nano | 1x3x416x416 | 1.45 | 2.47 | 4.63 |
+
+The tensors between the nodes take turns in a few buffers: 18.5 MB for YOLO11n, whose tensors add up
+to 140.5 MB, and 9.2 MB for ResNet-50 (62.2 MB). The weights, the inputs and the outputs come on top.
 
 ### Tests
 

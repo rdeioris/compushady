@@ -1,7 +1,7 @@
 # compushady::onnx — design
 
-Date: 2026-12-22. Status: approved design; steps 1 to 5 of the build order are implemented, step
-6 is not.
+Date: 2026-12-22. Status: approved design; the six steps of the build order are
+implemented.
 
 ## Goal
 
@@ -27,9 +27,10 @@ RADV), batch 1, 224x224, with another job loading the machine:
 Outputs matched onnxruntime to about 1e-5 with identical top-5. Naive convolution (one thread per
 output value, no fusion) gave 17 ms for ResNet-50; computing four output channels per thread and
 folding BatchNormalization, Relu and Clip into the convolution gave the numbers above. Depthwise
-convolutions stayed naive, which is why MobileNetV2 only ties the CPU. compushady itself needed no
-changes. Not measured: GPU runtimes (onnxruntime GPU providers, TensorRT, ncnn), other backends,
-memory use.
+convolutions stayed naive. (Step 6 measured each dispatch: they were 6% of MobileNetV2 on that card,
+not what held it back. Threads that waited for one value before asking for the next were.) compushady
+itself needed no changes. Not measured: GPU runtimes (onnxruntime GPU providers, TensorRT, ncnn),
+other backends, memory use.
 
 ## Scope of the first version
 
@@ -177,11 +178,13 @@ or opset we do not handle is an error, not a guess.
 3. Texture helpers.
 4. C API and Python module.
 5. wasm and JS package.
-6. Buffer reuse and depthwise-convolution tuning.
+6. Buffer reuse and depthwise-convolution tuning, which became the tuning of every convolution and
+   of Gemm.
 
 Each step lands on its own and leaves main working.
 
 ## Later
 
-Half floats, int8-quantized models, transformers, input sizes that change without a rebuild,
-a shadewire emitter behind `kernels`.
+Four channels side by side in memory (NC4HW4), which may suit 1x1 convolutions better (not tried);
+Concat and Split without copies; half floats, int8-quantized models, transformers, input sizes that
+change without a rebuild, a shadewire emitter behind `kernels`.
