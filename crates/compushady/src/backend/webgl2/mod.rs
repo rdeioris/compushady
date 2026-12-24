@@ -33,10 +33,11 @@ use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImp
 use crate::types::*;
 use crate::{Error, Format, Result};
 
-/// Declares `$t` usable from "any" thread: wasm32 without atomics has one.
+/// Declares `$t` usable from "any" thread: wasm32 without atomics has one, and with them the
+/// feature `web-threads` promises that a device's objects stay on its own.
 macro_rules! single_threaded {
     ($($t:ty),*) => {$(
-        // SAFETY: wasm32 without `atomics` runs one thread.
+        // SAFETY: see above; without either the crate does not compile.
         unsafe impl Send for $t {}
         unsafe impl Sync for $t {}
     )*};
@@ -48,6 +49,9 @@ mod pipeline;
 /// Texture rows in buffers, as on WebGPU: GL takes any row length, but copying the rows out of a
 /// tighter buffer that `readPixels` filled costs the browser tens of milliseconds a copy.
 const ROW_ALIGN: u32 = 256;
+
+#[cfg(all(target_feature = "atomics", not(feature = "web-threads")))]
+compile_error!("wasm with `atomics` needs compushady's feature `web-threads`, a promise: a device and all it makes stay on the thread that made it, dropped there too");
 
 /// `EXT_texture_filter_anisotropic`'s enums.
 const MAX_ANISOTROPY: u32 = 0x84FE;
@@ -120,7 +124,7 @@ pub async fn request(options: BackendOptions) -> Result<Arc<dyn DeviceImpl>> {
     // The defaults every command assumes (and restores).
     gl.pixel_storei(Gl::UNPACK_ALIGNMENT, 1);
     gl.pixel_storei(Gl::PACK_ALIGNMENT, 1);
-    let gpu = Arc::new(Gpu { gl, canvas, ext, max, vao, errors: Mutex::new(Vec::new()), debug: options.debug, fbos: RefCell::default(), modules: RefCell::default(), programs: RefCell::default() });
+    let gpu = Arc::new(Gpu { thread: super::WebThread::current(), gl, canvas, ext, max, vao, errors: Mutex::new(Vec::new()), debug: options.debug, fbos: RefCell::default(), modules: RefCell::default(), programs: RefCell::default() });
     let info = DeviceInfo { name: format!("{name} (WebGL2)"), is_hardware: !software, is_discrete: false, ..Default::default() };
     Ok(Arc::new(WebGl2Device { gpu, info }))
 }
@@ -152,6 +156,7 @@ struct Max {
 }
 
 pub(crate) struct Gpu {
+    thread: super::WebThread,
     gl: Gl,
     canvas: web_sys::OffscreenCanvas,
     ext: Ext,
@@ -202,6 +207,7 @@ impl Drop for Gpu {
 
 impl Gpu {
     fn check_lost(&self) -> Result<()> {
+        self.thread.check()?;
         if self.gl.is_context_lost() {
             return Err(Error::DeviceLost { reason: "the WebGL2 context was lost".into(), report: None });
         }

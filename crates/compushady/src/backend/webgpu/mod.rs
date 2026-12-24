@@ -39,7 +39,8 @@ use crate::{Error, Format, Result};
 /// Declares `$t` usable from "any" thread: wasm32 without atomics has one.
 macro_rules! single_threaded {
     ($($t:ty),*) => {$(
-        // SAFETY: wasm32 without `atomics` (refused in js.rs) runs one thread.
+        // SAFETY: wasm32 without `atomics` runs one thread; with them js.rs asks for
+        // `web-threads`, whose user keeps a device's objects on its own.
         unsafe impl Send for $t {}
         unsafe impl Sync for $t {}
     )*};
@@ -134,7 +135,7 @@ pub async fn request(_options: BackendOptions) -> Result<Arc<dyn DeviceImpl>> {
     let fallback = js::get(&info, "isFallbackAdapter").as_bool().unwrap_or(false);
     let device_limits = device.limits();
     let binding_limits = ["maxUniformBufferBindingSize", "maxStorageBufferBindingSize"].map(|n| js::number(&device_limits, n) as u64 & !3);
-    let gpu = Arc::new(Gpu { queue: device.queue(), device, features, modules: Mutex::default(), texts: Mutex::default(), layouts: Mutex::default(), pipeline_layouts: Mutex::default(), groups: Mutex::default(), timeline: Arc::default(), binding_limits, errors: Mutex::new(Vec::new()), lost: Mutex::new(None) });
+    let gpu = Arc::new(Gpu { thread: super::WebThread::current(), queue: device.queue(), device, features, modules: Mutex::default(), texts: Mutex::default(), layouts: Mutex::default(), pipeline_layouts: Mutex::default(), groups: Mutex::default(), timeline: Arc::default(), binding_limits, errors: Mutex::new(Vec::new()), lost: Mutex::new(None) });
 
     let weak = Arc::downgrade(&gpu);
     let on_error = wasm_bindgen::closure::Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
@@ -167,6 +168,7 @@ pub async fn request(_options: BackendOptions) -> Result<Arc<dyn DeviceImpl>> {
         reusable_lists: true,
         dynamic_constant_buffers: true,
         depth_clamp: gpu.has("depth-clip-control"),
+        timestamps: gpu.has("timestamp-query"),
         vertex_buffers: true,
         ..Default::default()
     };
@@ -174,6 +176,7 @@ pub async fn request(_options: BackendOptions) -> Result<Arc<dyn DeviceImpl>> {
 }
 
 pub(crate) struct Gpu {
+    thread: super::WebThread,
     device: js::GpuDevice,
     queue: js::GpuQueue,
     features: std::collections::HashSet<String>,
@@ -213,6 +216,7 @@ impl Gpu {
     }
 
     fn check_lost(&self) -> Result<()> {
+        self.thread.check()?;
         match self.lost.lock().unwrap().clone() {
             Some(reason) => Err(Error::DeviceLost { reason, report: None }),
             None => Ok(()),
@@ -1845,7 +1849,40 @@ pub struct WebGpuDevice {
     capabilities: Capabilities,
 }
 
+/// Timestamp slots: a query set, and the buffer it resolves into (`resolveQuerySet` wants a usage
+/// and an alignment the caller's buffer may not have), copied from there.
+pub(crate) struct WebGpuTimestamps {
+    set: js::GpuQuerySet,
+    resolved: js::GpuBuffer,
+}
+
+single_threaded!(WebGpuTimestamps);
+
+impl crate::backend::TimestampsImpl for WebGpuTimestamps {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl Drop for WebGpuTimestamps {
+    fn drop(&mut self) {
+        self.set.destroy();
+        self.resolved.destroy();
+    }
+}
+
 impl DeviceImpl for WebGpuDevice {
+    fn create_timestamps(&self, count: u32) -> Result<Arc<dyn crate::backend::TimestampsImpl>> {
+        self.gpu.check_lost()?;
+        // GPUBufferUsage QUERY_RESOLVE | COPY_SRC.
+        let resolved = self.gpu.device.create_buffer(&obj(&[("size", v(count * 8)), ("usage", v(0x0200 | 0x0004))])).map_err(js_err)?;
+        let set = self.gpu.device.create_query_set(&obj(&[("type", v("timestamp")), ("count", v(count))])).map_err(js_err)?;
+        Ok(Arc::new(WebGpuTimestamps { set, resolved }))
+    }
+    /// The browser's timestamps are nanoseconds.
+    fn timestamp_period_ns(&self) -> f64 {
+        1.0
+    }
     fn js_device(&self) -> Option<JsValue> {
         Some(self.gpu.device.clone().into())
     }

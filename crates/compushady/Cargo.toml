@@ -23,6 +23,10 @@ webgpu-wgsl = ["dep:wasm-bindgen", "dep:js-sys", "dep:wasm-bindgen-futures"]
 # The browser's WebGL2, for browsers without WebGPU: rasterizer only (no compute). Only effective
 # on wasm32.
 webgl2 = ["dep:naga", "dep:wasm-bindgen", "dep:js-sys", "dep:wasm-bindgen-futures", "dep:web-sys"]
+# For wasm32 built with `atomics` (threads), whose browser backends do not compile without it. The
+# browser's GPU objects belong to one thread, and Rust cannot check that they stay there: turning it
+# on promises that a device and all it makes are used and dropped on the thread that made it.
+web-threads = []
 # Only effective on Windows.
 d3d12 = ["dep:windows"]
 # Only effective on Apple platforms.

@@ -207,6 +207,10 @@ fn rasterizer(p: &dyn Any) -> Result<&WebGpuRasterizer> {
     p.downcast_ref::<WebGpuRasterizer>().ok_or_else(|| Error::Value("Expected a WebGPU Rasterizer".into()))
 }
 
+fn timestamps(q: &dyn crate::backend::TimestampsImpl) -> Result<&super::WebGpuTimestamps> {
+    q.as_any().downcast_ref().ok_or_else(|| Error::Value("Expected WebGPU timestamps".into()))
+}
+
 fn indirect(r: &dyn ResourceImpl) -> Result<&js::GpuBuffer> {
     as_web(r)?.buffer().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))
 }
@@ -348,6 +352,30 @@ impl CommandListImpl for WebGpuCommandList {
             }
             // Never issued: WebGPU zero-fills new textures itself.
             Op::InitTexture { .. } => return Err(Error::Unsupported("texture initialisation in a WebGPU command list".into())),
+        }
+        Ok(())
+    }
+
+    /// A stamp at the start of an empty compute pass: WebGPU times only the ends of passes.
+    fn write_timestamp(&mut self, q: &dyn crate::backend::TimestampsImpl, index: u32) -> Result<()> {
+        let set: JsValue = timestamps(q)?.set.clone().into();
+        let writes: JsValue = obj(&[("querySet", set), ("beginningOfPassWriteIndex", v(index))]).into();
+        self.encoder()?.begin_compute_pass(&obj(&[("timestampWrites", writes)])).map_err(js_err)?.end();
+        Ok(())
+    }
+
+    fn resolve_timestamps(&mut self, q: &dyn crate::backend::TimestampsImpl, runs: &[crate::backend::TimestampRun], dst: &dyn ResourceImpl) -> Result<()> {
+        let (q, dst) = (timestamps(q)?, indirect(dst)?);
+        let encoder = self.encoder()?;
+        for run in runs {
+            let count = run.slots.end - run.slots.start;
+            let (offset, size) = (run.offset as f64, count as f64 * 8.0);
+            if run.written {
+                encoder.resolve_query_set(&q.set, run.slots.start, count, &q.resolved, 0.0).map_err(js_err)?;
+                encoder.copy_buffer_to_buffer(&q.resolved, 0.0, dst, offset, size).map_err(js_err)?;
+            } else {
+                encoder.clear_buffer(dst, offset, size).map_err(js_err)?;
+            }
         }
         Ok(())
     }

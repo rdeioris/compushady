@@ -3,13 +3,14 @@
 //! descriptors, mapping) are `catch`: the error comes back as `Err`.
 //!
 //! Every GPU object lives on the one thread of the page or worker that made it: the backend's
-//! structs holding them are `Send + Sync` only because wasm32 without atomics has one thread.
+//! structs holding them are `Send + Sync` only because wasm32 without atomics has one thread, or,
+//! with the feature `web-threads`, because the program keeps them on it.
 
 use js_sys::{Array, Object, Promise};
 use wasm_bindgen::prelude::*;
 
-#[cfg(target_feature = "atomics")]
-compile_error!("the webgpu backend needs single-threaded wasm (no `atomics`): its JS objects belong to one thread");
+#[cfg(all(target_feature = "atomics", not(feature = "web-threads")))]
+compile_error!("wasm with `atomics` needs compushady's feature `web-threads`, a promise: a device and all it makes stay on the thread that made it, dropped there too");
 
 /// `GPUIndexFormat`: crosses to JS as a number, where a `&str` is decoded at every call.
 #[wasm_bindgen]
@@ -160,6 +161,8 @@ extern "C" {
     #[wasm_bindgen(extends = Object, js_name = GPUQuerySet)]
     #[derive(Clone, Debug)]
     pub type GpuQuerySet;
+    #[wasm_bindgen(method)]
+    pub fn destroy(this: &GpuQuerySet);
 
     #[wasm_bindgen(extends = Object, js_name = GPUCommandBuffer)]
     #[derive(Clone, Debug)]

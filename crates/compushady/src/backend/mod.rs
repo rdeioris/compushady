@@ -1827,3 +1827,22 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 5);
     }
 }
+
+/// The thread a browser backend's device was made on: its JS objects are no other thread's.
+#[cfg(all(target_arch = "wasm32", any(feature = "webgpu", feature = "webgpu-wgsl", feature = "webgl2")))]
+pub(crate) struct WebThread(usize);
+
+#[cfg(all(target_arch = "wasm32", any(feature = "webgpu", feature = "webgpu-wgsl", feature = "webgl2")))]
+impl WebThread {
+    pub(crate) fn current() -> Self {
+        thread_local!(static HERE: u8 = const { 0 });
+        // A live thread's own address of it, which no other live thread has.
+        WebThread(HERE.with(|h| h as *const u8 as usize))
+    }
+    pub(crate) fn check(&self) -> crate::Result<()> {
+        if self.0 == Self::current().0 {
+            return Ok(());
+        }
+        Err(crate::Error::Value("a browser device used off the thread that made it".into()))
+    }
+}
