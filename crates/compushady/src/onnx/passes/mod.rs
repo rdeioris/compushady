@@ -15,8 +15,8 @@ const MOST_KERNELS: usize = 1 << 12;
 
 /// Runs the passes. Returns, for every value, the value whose buffer it uses: itself, the
 /// input of the Identity nodes it comes through (they move no data; after the shape pass, those
-/// of Reshape, Flatten and whatever else changes no element are Identity), or a larger value that
-/// is never needed at the same time.
+/// of Reshape, Flatten and whatever else changes no element are Identity), or a value at least as
+/// large that is never needed at the same time.
 pub(crate) fn prepare(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result<Vec<ValueId>> {
     shapes::infer(graph, given)?;
     fuse::fuse(graph)?;

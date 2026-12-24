@@ -1574,8 +1574,9 @@ fn an_average_pool_of_a_large_window_keeps_its_precision() {
 
 #[test]
 fn tensors_that_share_buffers_do_not_mix() {
-    // Every step adds to a sum that is read again two steps later, so that values of different
-    // lives take turns in the buffers. Two runs: the second starts with what the first left.
+    // Every step is the Sigmoid of the one before less the one two steps back, so that values of
+    // different lives take turns in the buffers. Two runs: the second starts with what the first
+    // left.
     const STEPS: usize = 12;
     let mut b = ModelBuilder::new(12);
     b.input("x", &[1, 2, 5, 7]).output("y", &[1, 2, 5, 7]);

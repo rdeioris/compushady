@@ -137,16 +137,20 @@ mod tests {
     fn a_buffer_is_as_large_as_the_largest_value_in_it() {
         let mut b = ModelBuilder::new(12);
         b.input("x", &[1, 1, 4, 4]).output("y", &[1, 1, 4, 4]);
+        b.floats("w", &[1, 1, 2, 2], &[1.0; 4]);
         let shrink = [
             Attr::Ints("kernel_shape", &[2, 2]),
             Attr::Ints("strides", &[2, 2]),
         ];
-        b.node("AveragePool", &["x"], &["small"], &shrink);
-        b.floats("w", &[1, 1, 2, 2], &[1.0; 4]);
         let grow = [Attr::Ints("strides", &[2, 2])];
-        b.node("ConvTranspose", &["small", "w"], &["large"], &grow);
-        b.node("AveragePool", &["large"], &["last"], &shrink);
-        b.node("ConvTranspose", &["last", "w"], &["y"], &grow);
+        // Two small values that are done before the large ones, and two that come after them.
+        b.node("AveragePool", &["x"], &["small"], &shrink);
+        pool(&mut b, "small", "small2");
+        b.node("ConvTranspose", &["small2", "w"], &["large"], &grow);
+        pool(&mut b, "large", "large2");
+        b.node("AveragePool", &["large2"], &["small3"], &shrink);
+        pool(&mut b, "small3", "small4");
+        b.node("ConvTranspose", &["small4", "w"], &["y"], &grow);
         let (graph, storage) = prepared(&b);
         for value in 0..graph.values.len() {
             let owner = storage[value];
@@ -160,7 +164,9 @@ mod tests {
                 assert!(size(value) <= size(owner));
             }
         }
-        assert_eq!(storage[id(&graph, "last")], storage[id(&graph, "small")]);
+        let of = |name: &str| storage[id(&graph, name)];
+        assert_eq!(of("small"), id(&graph, "large"));
+        assert_eq!(of("small3"), id(&graph, "large"));
     }
 
     #[test]
