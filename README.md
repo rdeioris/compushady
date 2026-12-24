@@ -2691,7 +2691,7 @@ The `webgl2` backend (browsers without WebGPU, or on request) only rasterizes:
   `EXT_color_buffer_float`; views cannot change format, and a sampled view must show every slice
   of an array (mip ranges work)
 * multisampled textures are render targets and resolve sources only (not sampled or copied)
-* depth and stencil cannot be read back; texture rows are tightly packed (`row_pitch` alignment 1)
+* depth and stencil cannot be read back; texture rows in buffers are aligned to 256 bytes, as on WebGPU
 * `readback` blocks (`getBufferSubData`); `readback_async` waits for the GPU without blocking
 * WebGL2 never lets a buffer be an index buffer and anything else: one made with
   `BufferDesc::index_only` is drawn from directly, any other is copied to an index-only twin

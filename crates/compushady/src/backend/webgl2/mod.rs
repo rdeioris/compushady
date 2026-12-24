@@ -45,8 +45,9 @@ macro_rules! single_threaded {
 mod command_list;
 mod pipeline;
 
-/// Texture rows are tightly packed (`UNPACK_ROW_LENGTH` takes any row length).
-const ROW_ALIGN: u32 = 1;
+/// Texture rows in buffers, as on WebGPU: GL takes any row length, but copying the rows out of a
+/// tighter buffer that `readPixels` filled costs the browser tens of milliseconds a copy.
+const ROW_ALIGN: u32 = 256;
 
 /// `EXT_texture_filter_anisotropic`'s enums.
 const MAX_ANISOTROPY: u32 = 0x84FE;
