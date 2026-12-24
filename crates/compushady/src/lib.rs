@@ -1741,8 +1741,9 @@ impl Resource {
     }
 
     /// Write whole words into a default-heap buffer through the browser's queue
-    /// (`queue.writeBuffer`): ordered with the submits, with no staging copy. WebGPU only.
-    #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
+    /// (`queue.writeBuffer`, `bufferSubData`): ordered with the submits, with no staging copy.
+    /// WebGPU and WebGL2 only.
+    #[cfg(all(any(feature = "webgpu-wgsl", feature = "webgl2"), target_arch = "wasm32"))]
     pub fn queue_write(&self, data: &[u8], offset: u64) -> Result<()> {
         self.device.alive()?;
         if self.inner.is_view() || offset + data.len() as u64 > self.size() {

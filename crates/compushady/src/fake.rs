@@ -828,7 +828,7 @@ mod tests {
     use crate::{BufferViewDesc, CopyRegion, NATIVE_STATE_COMMON, NATIVE_VERSION, NativeResource, tracked_key};
 
     fn desc(size: u64) -> BufferDesc {
-        BufferDesc { size, heap_type: HeapType::Default, stride: 0, format: None, sparse: false, shared: false }
+        BufferDesc { size, heap_type: HeapType::Default, stride: 0, format: None, sparse: false, shared: false, index_only: false }
     }
 
     #[test]

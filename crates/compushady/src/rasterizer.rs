@@ -718,7 +718,7 @@ impl Device {
         )?;
         crate::check_dynamic_cbv(self, desc.dynamic_cbv, &lists.cbv, stages, desc.bindless > 0)?;
         let laid_out = match *stages {
-            [vs, ps] if self.backend() == crate::BackendKind::WebGpu && !mesh => vs.laid_out().zip(ps.laid_out()),
+            [vs, ps] if matches!(self.backend(), crate::BackendKind::WebGpu | crate::BackendKind::WebGl2) && !mesh => vs.laid_out().zip(ps.laid_out()),
             _ => None,
         };
         // The browser takes a laid out pipeline's WGSL itself: no blobs.

@@ -171,7 +171,8 @@ pub struct LaidOutWgsl {
 /// WGSL for the browser's WebGPU as it is written, with the bind group layout the application
 /// knows it to have: nothing parses, checks or rewrites it here (the browser reports what is
 /// wrong with it), so a pipeline costs what the browser takes. Both stages of a pipeline must
-/// be given this way, with one `layout`. `Error::Unsupported` on every other backend.
+/// be given this way, with one `layout`. WebGL2 takes it too: naga reads a source once for all
+/// its entry points and writes each stage's GLSL. `Error::Unsupported` on every other backend.
 pub fn wgsl_laid_out(source: Arc<str>, entry_point: &str, layout: Arc<WgslLayout>) -> Shader {
     Shader::new(Source::LaidOut(LaidOutWgsl { source, entry_point: entry_point.into(), layout }))
 }

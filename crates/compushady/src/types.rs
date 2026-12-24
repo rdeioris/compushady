@@ -551,6 +551,11 @@ pub struct BufferDesc {
     /// ([`Resource::export_shared`](crate::Resource::export_shared)): an allocation of its
     /// own, `HeapType::Default` only, not sparse, with `Capabilities::shared_memory`.
     pub shared: bool,
+    /// An index buffer and nothing else, written by `queue_write` or copies from upload
+    /// buffers. A hint WebGL2 alone reads, where a buffer holds indices or anything else, never
+    /// both: without it an index buffer there is drawn from a second copy, read back from the
+    /// first at the draw after each write.
+    pub index_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
