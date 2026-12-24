@@ -1617,6 +1617,66 @@ fn tensors_that_share_buffers_do_not_mix() {
 }
 
 #[test]
+fn values_of_different_sizes_do_not_mix_in_shared_buffers() {
+    // Every step halves the Sigmoid of the value before, restores its size and subtracts the
+    // value two steps back, so that large and small values take turns in the buffers. The second
+    // run is submitted while the first may still be running.
+    const STEPS: usize = 6;
+    let weights = ramp(2 * 2 * 4, 0.02);
+    let mut b = ModelBuilder::new(12);
+    b.input("x", &[1, 2, 8, 8]).output("y", &[1, 2, 8, 8]);
+    b.floats("w", &[2, 2, 2, 2], &weights);
+    let name = |step: usize| match step {
+        0 => "x".to_string(),
+        STEPS => "y".to_string(),
+        _ => format!("v{step}"),
+    };
+    let halve = [
+        Attr::Ints("kernel_shape", &[2, 2]),
+        Attr::Ints("strides", &[2, 2]),
+    ];
+    let double = [Attr::Ints("strides", &[2, 2])];
+    for step in 1..=STEPS {
+        let (one, two) = (name(step - 1), name(step.saturating_sub(2)));
+        let [s, p, u] = ["s", "p", "u"].map(|kind| format!("{kind}{step}"));
+        b.node("Sigmoid", &[&one], &[&s], &[]);
+        b.node("AveragePool", &[&s], &[&p], &halve);
+        b.node("ConvTranspose", &[&p, "w"], &[&u], &double);
+        b.node("Sub", &[&u, &two], &[&name(step)], &[]);
+    }
+    let expected = |x: &[f32]| {
+        let mut values = vec![x.to_vec()];
+        for step in 1..=STEPS {
+            let s: Vec<f32> = (values[step - 1].iter())
+                .map(|v| 1.0 / (1.0 + (-v).exp()))
+                .collect();
+            // The average pool, as a convolution of each channel by quarters.
+            let window = square(2, 2, 0);
+            let (p, _) = reference_conv(&s, [2, 8, 8], &[0.25; 8], &[0.0; 2], window, 2);
+            let u = reference_transposed(&p, [2, 4, 4], &weights, 2, window, 1, [8, 8]);
+            let two = &values[step.saturating_sub(2)];
+            values.push(u.iter().zip(two).map(|(u, two)| u - two).collect());
+        }
+        values.pop().unwrap()
+    };
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        for scale in [0.02, -0.03] {
+            let x = ramp(128, scale);
+            upload(&device, session.input("x").unwrap().buffer(), &x);
+            let first = session.run().unwrap();
+            let second = session.run().unwrap();
+            second.wait().unwrap();
+            first.wait().unwrap();
+            let y = floats(&device, session.output("y").unwrap().buffer());
+            close(&y[..128], &expected(&x));
+        }
+        clean(&device);
+    }
+}
+
+#[test]
 fn convs_over_every_number_of_channels_left_over() {
     // A 1x1 Conv and a Gemm read four values a turn: 1 to 9 channels leave 0 to 3 of them over.
     for channels in 1..=9usize {

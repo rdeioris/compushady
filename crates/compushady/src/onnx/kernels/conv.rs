@@ -1,9 +1,9 @@
 //! Convolution. Without groups, a thread computes four output channels at once: the input is
 //! read once for the four (ResNet-50 went from 17 ms to 10 ms in the spike). With groups
 //! (depthwise included), one output value per thread. ConvTranspose uses the same two shaders:
-//! only the input value a tap meets differs. The taps of a small kernel are written out, so that a
+//! only the input value a tap meets differs. The taps of a small Conv are written out, so that a
 //! thread asks for all their values before it waits for the first (on an RX 6650 XT, 4.0 ms of
-//! ResNet-50's 3x3 convolutions became 1.3).
+//! ResNet-50's 3x3 convolutions became 1.3); a large Conv and a ConvTranspose loop over them.
 
 use super::{Kernel, Operand, activation, constants, storage, turns};
 use crate::onnx::graph::{Graph, Node, Op};
