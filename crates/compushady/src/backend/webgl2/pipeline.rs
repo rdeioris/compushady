@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use web_sys::{WebGl2RenderingContext as Gl, WebGlProgram, WebGlShader, WebGlUniformLocation};
 
@@ -31,7 +31,9 @@ struct Immediate {
     offset: u32,
 }
 
-struct Program {
+pub(super) struct Program {
+    serial: u64,
+    gl: Gl,
     program: WebGlProgram,
     /// The CBV indices the program reads (each bound at its own binding point).
     cbv: Vec<u32>,
@@ -143,37 +145,75 @@ fn write_glsl(module: &naga::Module, info: &naga::valid::ModuleInfo, stage: naga
     Ok(Stage { source, reflection, slots })
 }
 
+/// Whether it compiled is asked only once the program does not link: the question waits for the
+/// compiler, which otherwise works on both stages at once.
 fn compile(gl: &Gl, kind: u32, source: &str) -> Result<WebGlShader> {
     let shader = gl.create_shader(kind).ok_or_else(|| Error::Backend("unable to create a shader".into()))?;
     gl.shader_source(&shader, source);
     gl.compile_shader(&shader);
-    if !gl.get_shader_parameter(&shader, Gl::COMPILE_STATUS).as_bool().unwrap_or(false) {
-        let log = gl.get_shader_info_log(&shader).unwrap_or_default();
-        gl.delete_shader(Some(&shader));
-        return Err(Error::Value(format!("WebGL2 refused the GLSL of a shader: {log}\n{source}")));
-    }
     Ok(shader)
 }
 
+/// What tells two programs apart: the GLSL of their stages and where its names are bound.
+fn program_key(stages: &[Stage; 2], push_size: u32) -> String {
+    use std::fmt::Write;
+    let mut key = format!("{push_size}");
+    for s in stages {
+        let slot = |h: &naga::Handle<naga::GlobalVariable>| s.slots.get(h).map(|b| b.1);
+        let mut names: Vec<_> = s.reflection.uniforms.iter().map(|(h, name)| (name, slot(h), None)).collect();
+        names.extend(s.reflection.texture_mapping.iter().map(|(name, m)| (name, slot(&m.texture), m.sampler.as_ref().and_then(slot))));
+        names.sort();
+        let _ = write!(key, "\n{names:?}\n{}", s.source);
+    }
+    key
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        self.gl.delete_program(Some(&self.program));
+    }
+}
+
 impl Program {
-    fn new(gpu: &Gpu, vs: Stage, fs: Stage, desc: &crate::backend::ComputeDescImpl<'_>) -> Result<Self> {
+    /// The program of `stages`: a live pipeline's, or a new one.
+    fn get(gpu: &Gpu, stages: [Stage; 2], desc: &crate::backend::ComputeDescImpl<'_>) -> Result<Arc<Self>> {
+        let key = program_key(&stages, desc.push_size);
+        if let Some(program) = gpu.programs.borrow().get(&key).and_then(Weak::upgrade) {
+            return Ok(program);
+        }
+        let program = Arc::new(Self::new(gpu, stages, desc)?);
+        let mut programs = gpu.programs.borrow_mut();
+        programs.retain(|_, p| p.strong_count() > 0);
+        programs.insert(key, Arc::downgrade(&program));
+        Ok(program)
+    }
+
+    fn new(gpu: &Gpu, stages: [Stage; 2], desc: &crate::backend::ComputeDescImpl<'_>) -> Result<Self> {
         let gl = &gpu.gl;
+        let [vs, fs] = &stages;
         let (v, f) = (compile(gl, Gl::VERTEX_SHADER, &vs.source)?, compile(gl, Gl::FRAGMENT_SHADER, &fs.source)?);
         let program = gl.create_program().ok_or_else(|| Error::Backend("unable to create a program".into()))?;
         gl.attach_shader(&program, &v);
         gl.attach_shader(&program, &f);
         gl.link_program(&program);
-        gl.delete_shader(Some(&v));
-        gl.delete_shader(Some(&f));
         if !gl.get_program_parameter(&program, Gl::LINK_STATUS).as_bool().unwrap_or(false) {
             let log = gl.get_program_info_log(&program).unwrap_or_default();
+            let refused = [(&v, vs), (&f, fs)].into_iter().find(|(s, _)| !gl.get_shader_parameter(s, Gl::COMPILE_STATUS).as_bool().unwrap_or(false));
+            let error = match refused {
+                Some((s, stage)) => format!("WebGL2 refused the GLSL of a shader: {}\n{}", gl.get_shader_info_log(s).unwrap_or_default(), stage.source),
+                None => format!("WebGL2 refused to link the program: {log}"),
+            };
+            gl.delete_shader(Some(&v));
+            gl.delete_shader(Some(&f));
             gl.delete_program(Some(&program));
-            return Err(Error::Value(format!("WebGL2 refused to link the program: {log}")));
+            return Err(Error::Value(error));
         }
-        let mut this = Program { program, cbv: Vec::new(), textures: Vec::new(), immediates: Vec::new(), first_instance: None, first: Cell::new(0) };
+        gl.delete_shader(Some(&v));
+        gl.delete_shader(Some(&f));
+        let mut this = Program { serial: super::serial(), gl: gl.clone(), program, cbv: Vec::new(), textures: Vec::new(), immediates: Vec::new(), first_instance: None, first: Cell::new(0) };
         this.first_instance = gl.get_uniform_location(&this.program, naga::back::glsl::FIRST_INSTANCE_BINDING);
         gl.use_program(Some(&this.program));
-        let result = this.reflect(gpu, &[vs, fs], desc);
+        let result = this.reflect(gpu, &stages, desc);
         gl.use_program(None);
         result.map(|()| this)
     }
@@ -369,9 +409,8 @@ fn changed<T: PartialEq + Clone>(list: &mut Vec<Option<T>>, i: usize, value: T) 
 }
 
 pub struct WebGl2Rasterizer {
-    serial: u64,
     gpu: Arc<Gpu>,
-    program: Program,
+    program: Arc<Program>,
     bindings: Bindings,
     state: State,
     /// The targets of draws outside a render pass.
@@ -380,12 +419,6 @@ pub struct WebGl2Rasterizer {
 }
 
 single_threaded!(WebGl2Rasterizer, BindingVersion, Bindings);
-
-impl Drop for WebGl2Rasterizer {
-    fn drop(&mut self) {
-        self.gpu.gl.delete_program(Some(&self.program.program));
-    }
-}
 
 fn blend_factor(f: BlendFactor) -> Result<u32> {
     Ok(match f {
@@ -493,7 +526,7 @@ impl WebGl2Rasterizer {
             Some((v, p)) => (translate_laid_out(&gpu, v, naga::ShaderStage::Vertex)?, translate_laid_out(&gpu, p, naga::ShaderStage::Fragment)?),
             None => (translate(vs, &desc.bindings, naga::ShaderStage::Vertex)?, translate(ps, &desc.bindings, naga::ShaderStage::Fragment)?),
         };
-        let program = Program::new(&gpu, vstage, fstage, &desc.bindings)?;
+        let program = Program::get(&gpu, [vstage, fstage], &desc.bindings)?;
         let r = &desc.bindings;
         let bindings = Bindings {
             resources: Mutex::new([r.cbv.to_vec(), r.srv.to_vec()]),
@@ -501,7 +534,7 @@ impl WebGl2Rasterizer {
             current: Mutex::new(None),
             dynamic_cbv: r.dynamic_cbv.to_vec(),
         };
-        Ok(Self { serial: super::serial(), gpu, program, bindings, state, rtv: desc.rtv.to_vec(), dsv: desc.dsv.cloned() })
+        Ok(Self { gpu, program, bindings, state, rtv: desc.rtv.to_vec(), dsv: desc.dsv.cloned() })
     }
 
     pub(super) fn mode(&self) -> u32 {
@@ -580,9 +613,9 @@ impl WebGl2Rasterizer {
     pub(super) fn apply(&self, bound: &mut Bound, version: &BindingVersion, offsets: &[u32], push: &[u8], first_instance: u32) -> Result<()> {
         let gpu = &*self.gpu;
         let gl = &gpu.gl;
-        if bound.program != Some(self.serial) {
+        if bound.program != Some(self.program.serial) {
             gl.use_program(Some(&self.program.program));
-            bound.program = Some(self.serial);
+            bound.program = Some(self.program.serial);
         }
         if let Some(location) = &self.program.first_instance {
             if self.program.first.replace(first_instance) != first_instance {

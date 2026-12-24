@@ -24,7 +24,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{WebGl2RenderingContext as Gl, WebGlBuffer, WebGlFramebuffer, WebGlRenderbuffer, WebGlSampler, WebGlTexture};
@@ -119,7 +119,7 @@ pub async fn request(options: BackendOptions) -> Result<Arc<dyn DeviceImpl>> {
     // The defaults every command assumes (and restores).
     gl.pixel_storei(Gl::UNPACK_ALIGNMENT, 1);
     gl.pixel_storei(Gl::PACK_ALIGNMENT, 1);
-    let gpu = Arc::new(Gpu { gl, canvas, ext, max, vao, errors: Mutex::new(Vec::new()), debug: options.debug, fbos: RefCell::default(), modules: RefCell::default() });
+    let gpu = Arc::new(Gpu { gl, canvas, ext, max, vao, errors: Mutex::new(Vec::new()), debug: options.debug, fbos: RefCell::default(), modules: RefCell::default(), programs: RefCell::default() });
     let info = DeviceInfo { name: format!("{name} (WebGL2)"), is_hardware: !software, is_discrete: false, ..Default::default() };
     Ok(Arc::new(WebGl2Device { gpu, info }))
 }
@@ -165,6 +165,9 @@ pub(crate) struct Gpu {
     fbos: RefCell<HashMap<FboKey, WebGlFramebuffer>>,
     /// The laid out WGSL read so far, by its text: one module holds many pipelines' stages.
     modules: RefCell<HashMap<Arc<str>, Arc<(naga::Module, naga::valid::ModuleInfo)>>>,
+    /// The programs of the live pipelines, by their GLSL and slots: linking takes the browser
+    /// tens of milliseconds, and pipelines that differ in fixed state alone share one.
+    programs: RefCell<HashMap<String, Weak<pipeline::Program>>>,
 }
 
 /// A colour or depth attachment: the texture's serial, mip and layer (serial 0: none).
