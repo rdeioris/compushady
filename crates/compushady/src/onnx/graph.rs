@@ -44,6 +44,8 @@ pub(crate) enum Arithmetic {
     Mul,
     Div,
     Pow,
+    Max,
+    Min,
 }
 
 /// One step on the value `v` a kernel is about to write.
@@ -69,7 +71,12 @@ pub(crate) enum Unary {
     Sqrt,
     Square,
     Exp,
-    /// `v op value`, or `value op v` when `reversed`. The value is finite, the operator not Pow.
+    Log,
+    Erf,
+    /// `log(exp(v) + 1)`
+    Softplus,
+    /// `v op value`, or `value op v` when `reversed`. The value is finite, the operator not Pow,
+    /// Max or Min.
     Scalar {
         op: Arithmetic,
         value: f32,
@@ -306,6 +313,12 @@ const SUPPORTED: &[&str] = &[
     "Tanh",
     "Sqrt",
     "Exp",
+    "Log",
+    "Erf",
+    "Reciprocal",
+    "Softplus",
+    "Max",
+    "Min",
     "Concat",
     "Softmax",
     "MatMul",
@@ -398,7 +411,7 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Resize" => 4,
         "BatchNormalization" => 5,
         "Constant" => 0,
-        "Concat" => usize::MAX,
+        "Concat" | "Max" | "Min" => usize::MAX,
         _ => 1,
     };
     if node.inputs.len() > most {
@@ -1141,6 +1154,26 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 let act = Vec::new();
                 (Op::Binary { op, act }, all.clone())
             }
+            "Max" | "Min" => {
+                // One input is its own maximum; more than two would need a value between them.
+                if all.len() > 2 {
+                    return Err(Error::Unsupported(format!(
+                        "ONNX node {:?}: {} of {} inputs (at most 2)",
+                        node.name,
+                        node.op_type,
+                        all.len()
+                    )));
+                }
+                let op = match node.op_type {
+                    "Max" => Arithmetic::Max,
+                    _ => Arithmetic::Min,
+                };
+                let act = Vec::new();
+                match all.len() {
+                    2 => (Op::Binary { op, act }, all.clone()),
+                    _ => (Op::Identity, first()?),
+                }
+            }
             "Sigmoid" => (Op::Unary(vec![Unary::Sigmoid]), first()?),
             "HardSigmoid" => {
                 let (alpha, beta) = (finite("alpha", 0.2)?, finite("beta", 0.5)?);
@@ -1163,6 +1196,17 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             "Tanh" => (Op::Unary(vec![Unary::Tanh]), first()?),
             "Sqrt" => (Op::Unary(vec![Unary::Sqrt]), first()?),
             "Exp" => (Op::Unary(vec![Unary::Exp]), first()?),
+            "Log" => (Op::Unary(vec![Unary::Log]), first()?),
+            "Erf" => (Op::Unary(vec![Unary::Erf]), first()?),
+            "Softplus" => (Op::Unary(vec![Unary::Softplus]), first()?),
+            "Reciprocal" => {
+                let step = Unary::Scalar {
+                    op: Arithmetic::Div,
+                    value: 1.0,
+                    reversed: true,
+                };
+                (Op::Unary(vec![step]), first()?)
+            }
             "Relu" => {
                 let relu = Activation {
                     min: Some(0.0),
@@ -1931,14 +1975,14 @@ mod tests {
     fn every_unsupported_operator_is_listed() {
         let mut b = ModelBuilder::new(12);
         b.input("x", &[1, 4]).output("y", &[1, 4]);
-        b.node("Erf", &["x"], &["a"], &[])
-            .node("Erf", &["a"], &["b"], &[])
+        b.node("Cosh", &["x"], &["a"], &[])
+            .node("Cosh", &["a"], &["b"], &[])
             .node("Einsum", &["b"], &["y"], &[]);
         let Err(Error::Unsupported(message)) = lowered(&b) else {
             panic!()
         };
         assert!(
-            message.contains("Erf (opset 12; nodes Erf_a, Erf_b)")
+            message.contains("Cosh (opset 12; nodes Cosh_a, Cosh_b)")
                 && message.contains("Einsum (opset 12; nodes Einsum_y)"),
             "{message}"
         );
@@ -2551,6 +2595,21 @@ mod tests {
     }
 
     #[test]
+    fn a_maximum_takes_one_input_or_two() {
+        for op in ["Max", "Min"] {
+            let one = with_inputs(13, op, 1, &[]).unwrap();
+            assert!(matches!(one.nodes[0].op, Op::Identity));
+            let two = with_inputs(13, op, 2, &[]).unwrap();
+            assert!(matches!(two.nodes[0].op, Op::Binary { .. }));
+            unsupported_error(
+                with_inputs(13, op, 3, &[]),
+                &[&format!("{op}_y"), "3 inputs"],
+            );
+            value_error(with_inputs(13, op, 0, &[]), &["no input"]);
+        }
+    }
+
+    #[test]
     fn a_conv_takes_three_inputs_and_no_output_padding() {
         let of = |inputs: &[&str], attrs: &[Attr]| {
             let mut b = ModelBuilder::new(12);
@@ -2949,6 +3008,8 @@ mod tests {
             let result = with_inputs(19, op, 6, &[Attr::Int("axis", 0)]);
             match *op {
                 "Concat" => assert!(result.is_ok()),
+                // Their number has no limit, but we take two.
+                "Max" | "Min" => unsupported_error(result, &["6 inputs"]),
                 _ => value_error(result, &[&format!("{op}_y"), "inputs"]),
             }
         }
@@ -3001,7 +3062,7 @@ mod tests {
         assert_eq!(of("Relu", &["x"], &["y"]).unwrap().nodes[0].name, "Relu:y");
         value_error(of("Relu", &["x", "x"], &["y"]), &["\"Relu:y\""]);
         value_error(of("Constant", &[], &["y"]), &["\"Constant:y\""]);
-        unsupported_error(of("Erf", &["x"], &["y"]), &["nodes Erf:y"]);
+        unsupported_error(of("Cosh", &["x"], &["y"]), &["nodes Cosh:y"]);
         // The first that is not omitted.
         let graph = of("Split", &["x"], &["", "y"]).unwrap();
         assert_eq!(graph.nodes[0].name, "Split:y part 1");

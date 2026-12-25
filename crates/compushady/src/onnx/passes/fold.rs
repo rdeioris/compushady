@@ -5,6 +5,7 @@
 
 use crate::onnx::ElementType;
 use crate::onnx::graph::{Activation, Arithmetic, Data, Node, Op, Unary};
+use crate::onnx::kernels::erf;
 use crate::onnx::proto;
 use crate::onnx::view::View;
 use crate::{Error, Result};
@@ -91,6 +92,9 @@ fn step(v: f32, step: &Unary) -> f32 {
         Unary::Sqrt => v.sqrt(),
         Unary::Square => v * v,
         Unary::Exp => v.exp(),
+        Unary::Log => v.ln(),
+        Unary::Erf => erf(v),
+        Unary::Softplus => v.max(0.0) + (-v.abs()).exp().ln_1p(),
         Unary::Scalar {
             op,
             value,
@@ -111,6 +115,8 @@ fn float(op: Arithmetic, a: f32, b: f32) -> f32 {
         Arithmetic::Mul => a * b,
         Arithmetic::Div => a / b,
         Arithmetic::Pow => a.powf(b),
+        Arithmetic::Max => a.max(b),
+        Arithmetic::Min => a.min(b),
     }
 }
 
@@ -121,6 +127,8 @@ fn integer(node: &Node, op: Arithmetic, a: i64, b: i64) -> Result<i64> {
         Arithmetic::Mul => a.checked_mul(b),
         Arithmetic::Div => a.checked_div(b),
         Arithmetic::Pow => u32::try_from(b).ok().and_then(|b| a.checked_pow(b)),
+        Arithmetic::Max => Some(a.max(b)),
+        Arithmetic::Min => Some(a.min(b)),
     };
     result.ok_or_else(|| invalid(node, format!("{op:?} of the integers {a} and {b}")))
 }
@@ -408,6 +416,41 @@ mod tests {
 
     fn scalar_float(b: &mut ModelBuilder, name: &str, value: f32) {
         b.floats(name, &[], &[value]);
+    }
+
+    #[test]
+    fn the_functions_of_one_value() {
+        let g = model(|b| {
+            b.floats("c", &[4], &[-2.0, 0.5, 1.0, 100.0]);
+            b.floats("d", &[], &[0.75]).ints("i", &[2], &[-3, 4]);
+            b.ints("j", &[], &[1]);
+            b.node("Erf", &["c"], &["erf"], &[])
+                .node("Softplus", &["c"], &["plus"], &[])
+                .node("Reciprocal", &["c"], &["one over"], &[])
+                .node("Exp", &["d"], &["e"], &[])
+                .node("Log", &["e"], &["log"], &[])
+                .node("Max", &["c", "d"], &["max"], &[])
+                .node("Min", &["i", "j"], &["min"], &[]);
+        })
+        .unwrap();
+        let near = |name: &str, expected: &[f32]| {
+            let (_, Data::F32(found)) = folded(&g, name) else {
+                panic!()
+            };
+            assert_eq!(found.len(), expected.len());
+            for (a, e) in found.iter().zip(expected) {
+                assert!(
+                    (a - e).abs() <= 3e-7 * e.abs().max(1.0),
+                    "{name}: {a}, not {e}"
+                );
+            }
+        };
+        near("erf", &[-0.995_322_3, 0.520_499_9, 0.842_700_8, 1.0]);
+        near("plus", &[0.126_928, 0.974_077, 1.313_261_7, 100.0]);
+        near("one over", &[-0.5, 2.0, 1.0, 0.01]);
+        near("log", &[0.75]);
+        near("max", &[0.75, 0.75, 1.0, 100.0]);
+        assert_eq!(folded(&g, "min").1, &Data::I64(vec![-3, 1]));
     }
 
     #[test]

@@ -93,6 +93,38 @@ pub(crate) fn literal(ty: &str, value: f32) -> String {
     format!("{ty}({:?})", f64::from(value))
 }
 
+/// Erf up to 1 is `v` times the first polynomial of `v * v`; from there on it is 1 minus the exp
+/// of the second one of `|v|`, which is cut at 4, where the result is 1. Least squares at the
+/// Chebyshev points; in f32 the largest difference is 2.3e-7. Lowest power first.
+const ERF_NEAR: [f32; 6] = [
+    std::f32::consts::FRAC_2_SQRT_PI,
+    -0.376_123_5,
+    0.112_803_645,
+    -0.026_716_385,
+    0.004_923_277_5,
+    -0.000_565_410_6,
+];
+const ERF_FAR: [f32; 8] = [
+    -0.000_756_968_6,
+    -1.125_925_9,
+    -0.639_093_34,
+    -0.103_318_98,
+    0.022_621_986,
+    -0.003_436_867_6,
+    0.000_317_572_03,
+    -0.000_013_309_391,
+];
+
+/// Erf as the kernels compute it.
+pub(crate) fn erf(v: f32) -> f32 {
+    let polynomial = |terms: &[f32], x: f32| terms.iter().rev().fold(0.0, |sum, c| sum * x + c);
+    if v.abs() < 1.0 {
+        v * polynomial(&ERF_NEAR, v * v)
+    } else {
+        v.signum() * (1.0 - polynomial(&ERF_FAR, v.abs().min(4.0)).exp())
+    }
+}
+
 /// Statements applying `act` to `variable`, of WGSL type `ty` (one f32 or a vector of them).
 pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
     let v = variable;
@@ -139,6 +171,37 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
             Unary::Sqrt => set(format!("sqrt({v})")),
             Unary::Square => set(format!("{v} * {v}")),
             Unary::Exp => set(format!("exp({v})")),
+            Unary::Log => set(format!("log({v})")),
+            // exp of v alone overflows above 88. 1 + e drops digits of a small e, all of them past
+            // -17: from 4 away from 0, the first terms of the series of log(1 + e).
+            Unary::Softplus => {
+                let series = format!(
+                    "e * ({} - e * ({} - e * ({} - e * {})))",
+                    l(1.0),
+                    l(0.5),
+                    l(1.0 / 3.0),
+                    l(0.25)
+                );
+                out += &format!(
+                    "    {{ let e = exp(-abs({v})); {v} = max({v}, {}) + select(log({} + e), {series}, abs({v}) > {}); }}\n",
+                    l(0.0),
+                    l(1.0),
+                    l(4.0)
+                );
+            }
+            Unary::Erf => {
+                let polynomial = |terms: &[f32], x: &str| {
+                    let mut terms = terms.iter().rev();
+                    let last = terms.next().map_or(String::new(), |c| l(*c));
+                    terms.fold(last, |sum, c| format!("({sum} * {x} + {})", l(*c)))
+                };
+                let near = polynomial(&ERF_NEAR, &format!("({v} * {v})"));
+                let far = polynomial(&ERF_FAR, &format!("min(abs({v}), {})", l(4.0)));
+                set(format!(
+                    "select(sign({v}) * ({one} - exp({far})), {v} * {near}, abs({v}) < {one})",
+                    one = l(1.0)
+                ));
+            }
             Unary::Scalar {
                 op,
                 value,
@@ -149,7 +212,9 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
                     Arithmetic::Sub => "-",
                     Arithmetic::Mul => "*",
                     Arithmetic::Div => "/",
-                    Arithmetic::Pow => unreachable!("the shape pass keeps Pow a Binary"),
+                    Arithmetic::Pow | Arithmetic::Max | Arithmetic::Min => {
+                        unreachable!("the shape pass makes no such step")
+                    }
                 };
                 set(if reversed {
                     format!("{} {sign} {v}", l(value))
@@ -1011,6 +1076,9 @@ pub(crate) mod tests {
             Unary::Sqrt,
             Unary::Square,
             Unary::Exp,
+            Unary::Log,
+            Unary::Erf,
+            Unary::Softplus,
             Unary::Scalar {
                 op: Arithmetic::Sub,
                 value: 1.5,

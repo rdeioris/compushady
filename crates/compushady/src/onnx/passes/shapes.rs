@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::onnx::Dim;
 use crate::onnx::graph::{
-    Arithmetic, Coordinates, Data, Graph, Interpolation, Node, Op, Pool, Taps, Unary, Value,
-    ValueId, few_dimensions,
+    Activation, Arithmetic, Coordinates, Data, Graph, Interpolation, Node, Op, Pool, Taps, Unary,
+    Value, ValueId, few_dimensions,
 };
 use crate::onnx::passes::{fold, resize};
 use crate::onnx::view::View;
@@ -612,6 +612,14 @@ fn with_scalar(graph: &Graph, node: &Node, op: Arithmetic, shape: &[usize]) -> O
         Arithmetic::Pow if value == 2.0 => vec![Unary::Square],
         Arithmetic::Pow if value == 0.5 => vec![Unary::Sqrt],
         Arithmetic::Pow => return None,
+        Arithmetic::Max => vec![Unary::Clamp(Activation {
+            min: Some(value),
+            max: None,
+        })],
+        Arithmetic::Min => vec![Unary::Clamp(Activation {
+            min: None,
+            max: Some(value),
+        })],
         _ => vec![Unary::Scalar {
             op,
             value,
@@ -1371,7 +1379,8 @@ mod tests {
         let g = graph(&b, &[("x", &[1, 4, 2])]).unwrap();
         assert_eq!(shape_of(&g, "y"), vec![1, 4, 2]);
         value_error(graph(&b, &[]), "\"x\"");
-        let how = "give its shape (`Options::shape`, `shapes=` in Python, `{ shapes }` in JavaScript)";
+        let how =
+            "give its shape (`Options::shape`, `shapes=` in Python, `{ shapes }` in JavaScript)";
         value_error(graph(&b, &[]), how);
         value_error(graph(&b, &[("x", &[1, 0])]), "\"x\"");
         // A shape of no dimensions is a scalar, whose rank is known.

@@ -144,6 +144,8 @@ pub(crate) fn binary(graph: &Graph, node: &Node) -> Kernel {
         Arithmetic::Mul => ("Mul", "", "a * b"),
         Arithmetic::Div => ("Div", "", "a / b"),
         Arithmetic::Pow => ("Pow", POWER, "power(a, b)"),
+        Arithmetic::Max => ("Max", "", "max(a, b)"),
+        Arithmetic::Min => ("Min", "", "min(a, b)"),
     };
     map(Map {
         label: format!("{name} ({})", node.name),

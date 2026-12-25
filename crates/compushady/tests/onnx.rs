@@ -657,6 +657,81 @@ fn roots_exponentials_and_the_powers_that_are_steps() {
 }
 
 #[test]
+fn erf_log_reciprocal_and_softplus() {
+    // Erf changes its polynomial at 1 and is 1 from 4 on. Values from Python's math.erf.
+    let x = [-30.0, -1.5, -1.0, -0.3, -0.001, 0.0, 0.9999, 2.5, 5.0];
+    let erf = [
+        -1.0,
+        -0.966_105_1,
+        -0.842_700_8,
+        -0.328_626_76,
+        -0.001_128_378_8,
+        0.0,
+        0.842_659_3,
+        0.999_593,
+        1.0,
+    ];
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[9]).output("y", &[9]);
+    b.node("Erf", &["x"], &["y"], &[]);
+    run(&b, Options::default, &x, "y", |actual, _| {
+        for (a, e) in actual.iter().zip(&erf) {
+            assert!((a - e).abs() <= 1e-6, "{a} instead of {e}");
+        }
+    });
+    let ops: [(&str, &[f32], Unary); 3] = [
+        ("Log", &[1e-10, 0.5, 1.0, 3.0, 1e6], f32::ln),
+        ("Reciprocal", &[-4.0, 0.5, 1e4], |v| 1.0 / v),
+        ("Softplus", &[-100.0, -2.0, 0.0, 3.0, 1000.0], |v| {
+            v.max(0.0) + (-v.abs()).exp().ln_1p()
+        }),
+    ];
+    // Far below 0 the values are small, and their digits count: Tanh(Softplus(x)) reads them.
+    let far = [-3.9f32, -4.1, -10.0, -20.0, -50.0];
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[5]).output("y", &[5]);
+    b.node("Softplus", &["x"], &["y"], &[]);
+    run(&b, Options::default, &far, "y", |actual, _| {
+        for (a, v) in actual.iter().zip(&far) {
+            let e = v.exp().ln_1p();
+            assert!((a - e).abs() <= 2e-5 * e, "{a} instead of {e} at {v}");
+        }
+    });
+    for (op, x, f) in ops {
+        let mut b = ModelBuilder::new(13);
+        let size = [x.len() as i64];
+        b.input("x", &size).output("y", &size);
+        b.node(op, &["x"], &["y"], &[]);
+        let expected: Vec<f32> = x.iter().map(|v| f(*v)).collect();
+        run(&b, Options::default, x, "y", |actual, _| {
+            close(actual, &expected)
+        });
+    }
+}
+
+#[test]
+fn the_larger_and_the_smaller_of_two() {
+    let x = ramp(6, 0.1);
+    let row = [x[0], x[1], x[2]];
+    for (op, f) in [("Max", f32::max as fn(f32, f32) -> f32), ("Min", f32::min)] {
+        // Both computed and broadcast, and a constant that becomes a bound.
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2, 3])
+            .output("y", &[2, 3])
+            .output("z", &[2, 3]);
+        b.ints("from", &[1], &[0]).ints("to", &[1], &[1]);
+        b.floats("half", &[], &[0.5]);
+        b.node("Slice", &["x", "from", "to"], &["row"], &[]);
+        b.node(op, &["row", "x"], &["y"], &[]);
+        b.node(op, &["half", "x"], &["z"], &[]);
+        let y: Vec<f32> = (0..6).map(|i| f(row[i % 3], x[i])).collect();
+        let z: Vec<f32> = x.iter().map(|v| f(*v, 0.5)).collect();
+        run(&b, Options::default, &x, "y", |actual, _| close(actual, &y));
+        run(&b, Options::default, &x, "z", |actual, _| close(actual, &z));
+    }
+}
+
+#[test]
 fn activations_far_from_zero() {
     let x = [-1000.0, -20.0, -5.0, -0.4, 0.0, 0.6, 5.0, 90.0, 1000.0];
     let ops: [(&str, Unary); 5] = [
