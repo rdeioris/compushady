@@ -441,6 +441,7 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         | Op::ConstantOfShape { .. }
         | Op::EyeLike { .. }
         | Op::Equal
+        | Op::If { .. }
         | Op::Squeeze { .. }
         | Op::Unsqueeze { .. } => {
             return Err(Error::Unsupported(format!(

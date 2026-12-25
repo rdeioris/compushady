@@ -29,6 +29,8 @@ pub enum Attr<'a> {
     Bytes(&'a str, &'a [u8]),
     /// A tensor, as `dims`, element type and bytes.
     Tensor(&'a str, &'a [i64], i64, &'a [u8]),
+    /// A graph: the nodes, constants and outputs of this model, whose operator set is not used.
+    Graph(&'a str, &'a ModelBuilder),
     /// Another one, with the attribute's type (AttributeProto.type) in the file: exporters write
     /// it, the variants above do not.
     Typed(i64, &'a Attr<'a>),
@@ -58,6 +60,10 @@ fn attribute(attr: &Attr) -> Vec<u8> {
         Attr::Tensor(name, dims, data_type, raw) => {
             bytes_field(&mut a, 1, name.as_bytes());
             bytes_field(&mut a, 5, &tensor("", dims, *data_type, raw));
+        }
+        Attr::Graph(name, model) => {
+            bytes_field(&mut a, 1, name.as_bytes());
+            bytes_field(&mut a, 6, &model.graph);
         }
         Attr::Float(name, value) => {
             bytes_field(&mut a, 1, name.as_bytes());

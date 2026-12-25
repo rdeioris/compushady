@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-use super::proto::{self, AttributeProto, AttributeType, ModelProto, NodeProto};
+use super::proto::{self, AttributeProto, AttributeType, GraphProto, ModelProto, NodeProto};
 use super::view::View;
 use super::{Dim, ElementType};
 use crate::{Error, Result};
@@ -293,6 +293,11 @@ pub(crate) enum Op {
     Unsqueeze {
         axes: Option<Vec<i64>>,
     },
+    /// The nodes of one branch take its place in the shape pass, where the condition is known.
+    If {
+        then_branch: Branch,
+        else_branch: Branch,
+    },
     /// The output's coordinates read the input through this.
     View(View),
     /// As the file gives it, until the shape pass makes it a `Sample` or an `Identity`. The
@@ -310,6 +315,13 @@ pub(crate) enum Op {
         /// Between two positions of each axis, instead of one.
         linear: bool,
     },
+}
+
+/// One graph of an If. Its values are among those of the graph around it.
+pub(crate) struct Branch {
+    pub nodes: Vec<Node>,
+    /// What the outputs of the If are, in order.
+    pub outputs: Vec<ValueId>,
 }
 
 pub(crate) struct SliceAttrs {
@@ -401,6 +413,7 @@ const SUPPORTED: &[&str] = &[
     "ConstantOfShape",
     "EyeLike",
     "Resize",
+    "If",
     "Constant",
 ];
 
@@ -748,7 +761,9 @@ const MOST_TAKEN: usize = 4;
 const MORE_TAKEN: usize = 1 << 22;
 
 /// The values of a graph under construction, by name.
-struct Values {
+struct Values<'r> {
+    /// The names that a node or an output reads.
+    read: HashSet<&'r str>,
     values: Vec<Value>,
     ids: HashMap<String, ValueId>,
     /// The floats that `floats` has given so far, and the most it may.
@@ -756,7 +771,7 @@ struct Values {
     most_taken: usize,
 }
 
-impl Values {
+impl Values<'_> {
     fn id_of(&mut self, name: &str) -> ValueId {
         if let Some(id) = self.ids.get(name) {
             return *id;
@@ -915,6 +930,88 @@ fn positive(node: &NodeProto, value: i64, what: &str) -> Result<usize> {
         .ok_or_else(|| invalid(node, format!("{what} is {value}")))
 }
 
+/// The graphs of an If; none for another operator.
+fn branches<'n, 'a>(node: &'n NodeProto<'a>) -> impl Iterator<Item = &'n GraphProto<'a>> {
+    let graphs = node.attributes.iter().filter_map(|a| a.g.as_deref());
+    graphs.filter(|_| node.op_type == "If")
+}
+
+/// Whether nothing reads this constant, whose type we do not read.
+fn skipped(table: &Values, tensor: &proto::TensorProto, name: &str) -> bool {
+    !is_readable(tensor.data_type) && !table.read.contains(name)
+}
+
+/// Puts the initializers of `graph` in the table. Returns their names.
+fn initializers<'a>(graph: &GraphProto<'a>, table: &mut Values) -> Result<HashSet<&'a str>> {
+    // The passes and the kernels take a value to have one writer.
+    let mut constants = HashSet::new();
+    for tensor in &graph.initializers {
+        if !constants.insert(tensor.name) {
+            return Err(Error::Value(format!(
+                "ONNX model has two initializers named {:?}",
+                tensor.name
+            )));
+        }
+        if !skipped(table, tensor, tensor.name) {
+            table.constant(tensor, tensor.name)?;
+        }
+    }
+    Ok(constants)
+}
+
+/// Adds the outputs of the nodes to `written`, which has those of nothing else twice.
+fn outputs_of<'a>(nodes: &[NodeProto<'a>], written: &mut HashSet<&'a str>) -> Result<()> {
+    for node in nodes {
+        // The first output is the one every operator here must have, but for Split, any of
+        // whose outputs may be left out; an empty name omits one.
+        if node.op_type == "Split" {
+            if node.outputs.iter().all(|name| name.is_empty()) {
+                return Err(invalid(node, "no outputs"));
+            }
+        } else if node.outputs.first().is_none_or(|name| name.is_empty()) {
+            return Err(invalid(node, "no first output"));
+        }
+        for name in node.outputs.iter().filter(|name| !name.is_empty()) {
+            if !written.insert(name) {
+                return Err(invalid(
+                    node,
+                    format!(
+                        "writes {name:?}, which is already an input, a constant or the output of a node"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Puts the Constant nodes in the table: before the other nodes, whose attributes some are.
+fn constant_nodes(nodes: &[NodeProto], opset: i64, table: &mut Values) -> Result<()> {
+    for node in nodes.iter().filter(|n| n.op_type == "Constant") {
+        check_form(node, opset)?;
+        let given = value_of(node)?;
+        if let Some((shape, data)) = listed_constant(node, given, opset)? {
+            let id = table.id_of(node.outputs[0]);
+            table.values[id].shape = Some(shape);
+            table.values[id].data = Some(data);
+            continue;
+        }
+        let value = Attrs(node).find("value", AttributeType::Tensor)?;
+        let value = value.ok_or_else(|| {
+            Error::Unsupported(format!(
+                "ONNX node {:?}: a Constant given by {} (only by a tensor or numbers)",
+                node.name, given.name
+            ))
+        })?;
+        let tensor = value.t.as_ref();
+        let tensor = tensor.ok_or_else(|| invalid(node, "value holds no tensor"))?;
+        if !skipped(table, tensor, node.outputs[0]) {
+            table.constant(tensor, node.outputs[0])?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
     let opset = model.opset;
     if opset < OLDEST_OPSET {
@@ -928,7 +1025,9 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         )));
     }
     let mut unsupported: BTreeMap<(String, i64), Vec<&str>> = BTreeMap::new();
-    for node in &model.graph.nodes {
+    let nodes = &model.graph.nodes;
+    let inner = || nodes.iter().flat_map(branches);
+    for node in nodes.iter().chain(inner().flat_map(|g| &g.nodes)) {
         if !SUPPORTED.contains(&node.op_type) || !proto::is_default(node.domain) {
             let nodes = unsupported.entry(model.operator(node)).or_default();
             nodes.push(&node.name);
@@ -950,33 +1049,19 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         )));
     }
 
+    // A constant of a type we do not read only matters if something reads it.
+    let read = (nodes.iter().chain(inner().flat_map(|g| &g.nodes)))
+        .flat_map(|n| n.inputs.iter().copied())
+        .chain(model.graph.outputs.iter().map(|o| o.name))
+        .chain(inner().flat_map(|g| g.outputs.iter().map(|o| o.name)));
     let mut table = Values {
+        read: read.collect(),
         values: Vec::new(),
         ids: HashMap::new(),
         taken: Cell::new(0),
         most_taken: 0,
     };
-    // A constant of a type we do not read only matters if something reads it.
-    let read: HashSet<&str> = (model.graph.nodes.iter())
-        .flat_map(|n| n.inputs.iter().copied())
-        .chain(model.graph.outputs.iter().map(|o| o.name))
-        .collect();
-    let skipped =
-        |tensor: &proto::TensorProto, name| !is_readable(tensor.data_type) && !read.contains(name);
-    // The passes and the kernels take a value to have one writer.
-    let mut constants = HashSet::new();
-    for tensor in &model.graph.initializers {
-        if !constants.insert(tensor.name) {
-            return Err(Error::Value(format!(
-                "ONNX model has two initializers named {:?}",
-                tensor.name
-            )));
-        }
-        if !skipped(tensor, tensor.name) {
-            table.constant(tensor, tensor.name)?;
-        }
-    }
-
+    let constants = initializers(&model.graph, &mut table)?;
     let mut written = constants.clone();
     let mut inputs = Vec::new();
     for input in &model.graph.inputs {
@@ -1005,50 +1090,8 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         }
     }
 
-    for node in &model.graph.nodes {
-        // The first output is the one every operator here must have, but for Split, any of
-        // whose outputs may be left out; an empty name omits one.
-        if node.op_type == "Split" {
-            if node.outputs.iter().all(|name| name.is_empty()) {
-                return Err(invalid(node, "no outputs"));
-            }
-        } else if node.outputs.first().is_none_or(|name| name.is_empty()) {
-            return Err(invalid(node, "no first output"));
-        }
-        for name in node.outputs.iter().filter(|name| !name.is_empty()) {
-            if !written.insert(name) {
-                return Err(invalid(
-                    node,
-                    format!(
-                        "writes {name:?}, which is already an input, a constant or the output of a node"
-                    ),
-                ));
-            }
-        }
-    }
-    // Before the other nodes, whose attributes some constants are.
-    for node in model.graph.nodes.iter().filter(|n| n.op_type == "Constant") {
-        check_form(node, opset)?;
-        let given = value_of(node)?;
-        if let Some((shape, data)) = listed_constant(node, given, opset)? {
-            let id = table.id_of(node.outputs[0]);
-            table.values[id].shape = Some(shape);
-            table.values[id].data = Some(data);
-            continue;
-        }
-        let value = Attrs(node).find("value", AttributeType::Tensor)?;
-        let value = value.ok_or_else(|| {
-            Error::Unsupported(format!(
-                "ONNX node {:?}: a Constant given by {} (only by a tensor or numbers)",
-                node.name, given.name
-            ))
-        })?;
-        let tensor = value.t.as_ref();
-        let tensor = tensor.ok_or_else(|| invalid(node, "value holds no tensor"))?;
-        if !skipped(tensor, node.outputs[0]) {
-            table.constant(tensor, node.outputs[0])?;
-        }
-    }
+    outputs_of(nodes, &mut written)?;
+    constant_nodes(nodes, opset, &mut table)?;
     let floats = table.values.iter().map(|value| match &value.data {
         Some(Data::F32(data)) => data.len(),
         _ => 0,
@@ -1056,13 +1099,90 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
     let floats: usize = floats.sum();
     table.most_taken = floats.saturating_mul(MOST_TAKEN).saturating_add(MORE_TAKEN);
 
+    let nodes = lower_nodes(nodes, opset, &mut table)?;
+    let outputs = model
+        .graph
+        .outputs
+        .iter()
+        .map(|o| table.id_of(o.name))
+        .collect();
+    Ok(Graph {
+        values: table.values,
+        nodes,
+        inputs,
+        outputs,
+    })
+}
+
+/// An If with the nodes of its two graphs, which can read the values around them.
+fn conditional(node: &NodeProto, opset: i64, table: &mut Values) -> Result<Node> {
+    let condition = match node.inputs[..] {
+        [name] if !name.is_empty() => table.id_of(name),
+        _ => return Err(invalid(node, "no condition")),
+    };
+    let mut branch = |name: &str| -> Result<Branch> {
+        let graph = Attrs(node).find(name, AttributeType::Graph)?;
+        let graph = graph.and_then(|a| a.g.as_deref());
+        let graph = graph.ok_or_else(|| invalid(node, format!("no {name}")))?;
+        if graph.outputs.len() != node.outputs.len() {
+            return Err(invalid(
+                node,
+                format!(
+                    "{name} has {} outputs, the node {}",
+                    graph.outputs.len(),
+                    node.outputs.len()
+                ),
+            ));
+        }
+        if graph.nodes.iter().any(|inner| inner.op_type == "If") {
+            return Err(Error::Unsupported(format!(
+                "ONNX node {:?}: an If inside {name}",
+                node.name
+            )));
+        }
+        // Its own names are not seen outside it: the other branch may have the same ones.
+        let mut own: HashSet<&str> = graph.initializers.iter().map(|t| t.name).collect();
+        outputs_of(&graph.nodes, &mut own)?;
+        if let Some(name) = own.iter().find(|name| table.ids.contains_key(**name)) {
+            return Err(invalid(
+                node,
+                format!("{name:?} is a value of the graph around it too"),
+            ));
+        }
+        initializers(graph, table)?;
+        constant_nodes(&graph.nodes, opset, table)?;
+        let nodes = lower_nodes(&graph.nodes, opset, table)?;
+        let outputs = graph.outputs.iter().map(|o| table.id_of(o.name)).collect();
+        for name in own {
+            table.ids.remove(name);
+        }
+        Ok(Branch { nodes, outputs })
+    };
+    let op = Op::If {
+        then_branch: branch("then_branch")?,
+        else_branch: branch("else_branch")?,
+    };
+    Ok(Node {
+        name: short_name(&node.name),
+        op,
+        inputs: vec![condition],
+        outputs: node.outputs.iter().map(|name| table.id_of(name)).collect(),
+    })
+}
+
+/// The nodes other than the Constant ones, which are in the table already.
+fn lower_nodes(protos: &[NodeProto], opset: i64, table: &mut Values) -> Result<Vec<Node>> {
     let mut nodes = Vec::new();
-    for node in model.graph.nodes.iter().filter(|n| n.op_type != "Constant") {
+    for node in protos.iter().filter(|n| n.op_type != "Constant") {
         check_form(node, opset)?;
+        if node.op_type == "If" {
+            nodes.push(conditional(node, opset, table)?);
+            continue;
+        }
         let attrs = Attrs(node);
         let all: Vec<ValueId> = node.inputs.iter().map(|name| table.id_of(name)).collect();
         let outputs: Vec<ValueId> = node.outputs.iter().map(|name| table.id_of(name)).collect();
-        let values = &table;
+        let values = &*table;
         let first = || {
             all.first()
                 .copied()
@@ -1599,19 +1719,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             outputs: vec![outputs[0]],
         });
     }
-
-    let outputs = model
-        .graph
-        .outputs
-        .iter()
-        .map(|o| table.id_of(o.name))
-        .collect();
-    Ok(Graph {
-        values: table.values,
-        nodes,
-        inputs,
-        outputs,
-    })
+    Ok(nodes)
 }
 
 #[cfg(test)]

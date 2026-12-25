@@ -186,6 +186,37 @@ fn broadcast(node: &Node, a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
         .collect()
 }
 
+/// The nodes of the branch an If takes, and the ones that give its outputs their values.
+fn taken(graph: &Graph, node: Node) -> Result<Vec<Node>> {
+    let condition = match &graph.values[node.inputs[0]].data {
+        Some(Data::Bool(data)) if data.len() == 1 => data[0],
+        Some(_) => return Err(invalid(&node, "a condition that is not one boolean")),
+        None => return Err(unsupported(&node, "If of a condition the model computes")),
+    };
+    let Op::If {
+        then_branch,
+        else_branch,
+    } = node.op
+    else {
+        unreachable!("only an If has branches")
+    };
+    let branch = if condition { then_branch } else { else_branch };
+    let mut nodes = branch.nodes;
+    // An output may be left out, but for the first.
+    let outputs = branch.outputs.into_iter().zip(node.outputs);
+    nodes.extend(
+        outputs
+            .filter(|(_, output)| !graph.values[*output].name.is_empty())
+            .map(|(value, output)| Node {
+                name: node.name.clone(),
+                op: Op::Identity,
+                inputs: vec![value],
+                outputs: vec![output],
+            }),
+    );
+    Ok(nodes)
+}
+
 /// Input `index`, unless the node omits it.
 fn given(graph: &Graph, node: &Node, index: usize) -> Option<ValueId> {
     node.inputs
@@ -1333,6 +1364,7 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             return padded(graph, node, input, *fill, pads.as_deref());
         }
         Op::Padded { .. } => unreachable!("only this pass makes pads"),
+        Op::If { .. } => unreachable!("its branch has taken its place"),
         Op::Block { .. } => unreachable!("only this pass makes blocks"),
         Op::View(_) => unreachable!("only this pass makes views"),
     };
@@ -1398,7 +1430,14 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
     let mut computed = HashSet::new();
     let mut folded = 0;
     let mut kept = Vec::with_capacity(graph.nodes.len());
-    for mut node in std::mem::take(&mut graph.nodes) {
+    // The next one last: the nodes of a branch take the place of its If.
+    let mut waiting = std::mem::take(&mut graph.nodes);
+    waiting.reverse();
+    while let Some(mut node) = waiting.pop() {
+        if matches!(node.op, Op::If { .. }) {
+            waiting.extend(taken(graph, node)?.into_iter().rev());
+            continue;
+        }
         folded += float_operand(graph, &mut node, &mut converted, MOST_FOLDED - folded)?;
         let output = node.outputs[0];
         // Asked before the outcome, which replaces the operator.
@@ -2979,6 +3018,92 @@ mod tests {
             of(13, &["x", "p"], &pads, &[Attr::Str("mode", "wrap")]),
             "unknown mode",
         );
+    }
+
+    /// `If(c)` of `x: [1, 4]`: [4] with a Squeeze whose axis is a constant of the branch, or x.
+    fn conditional(condition: &str, change: impl Fn(&mut ModelBuilder)) -> crate::Result<Graph> {
+        let mut then_branch = ModelBuilder::new(13);
+        then_branch.output("out", &[4]).ints("axis", &[1], &[0]);
+        then_branch.node("Relu", &["x"], &["r"], &[]);
+        then_branch.node("Squeeze", &["r", "axis"], &["out"], &[]);
+        // The same names as the other's: neither sees the other.
+        let mut else_branch = ModelBuilder::new(13);
+        else_branch.output("out", &[1, 4]);
+        else_branch.node("Identity", &["x"], &["out"], &[]);
+        change(&mut else_branch);
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4]).output("y", &[-1]);
+        b.ints("s", &[1], &[1]).ints("one", &[1], &[1]);
+        b.bools("no", &[], &[false]).bools("two", &[2], &[true; 2]);
+        b.node("Equal", &["s", "one"], &["yes"], &[]);
+        let branches = [
+            Attr::Typed(5, &Attr::Graph("then_branch", &then_branch)),
+            Attr::Graph("else_branch", &else_branch),
+        ];
+        b.node("If", &[condition], &["v"], &branches);
+        b.node("Tanh", &["v"], &["y"], &[]);
+        graph(&b, &[])
+    }
+
+    #[test]
+    fn an_if_of_a_constant_is_the_branch_it_takes() {
+        let g = conditional("yes", |_| {}).unwrap();
+        assert_eq!(shape_of(&g, "y"), [4]);
+        assert_eq!(g.nodes.len(), 4, "Relu, two that move nothing, Tanh");
+        assert!(matches!(g.nodes[0].op, Op::Unary(_)));
+        let g = conditional("no", |_| {}).unwrap();
+        assert_eq!(shape_of(&g, "y"), [1, 4]);
+        assert_eq!(g.nodes.len(), 3);
+
+        unsupported_error(conditional("x", |_| {}), "a condition the model computes");
+        value_error(conditional("two", |_| {}), "not one boolean");
+        value_error(conditional("one", |_| {}), "not one boolean");
+        value_error(conditional("", |_| {}), "no condition");
+        let more = |b: &mut ModelBuilder| {
+            b.output("more", &[1]);
+        };
+        value_error(
+            conditional("yes", more),
+            "else_branch has 2 outputs, the node 1",
+        );
+        let nested = |b: &mut ModelBuilder| {
+            b.node("If", &["no"], &["z"], &[]);
+        };
+        unsupported_error(conditional("yes", nested), "an If inside else_branch");
+        let unknown = |b: &mut ModelBuilder| {
+            b.node("Cosh", &["x"], &["z"], &[]);
+        };
+        unsupported_error(conditional("yes", unknown), "nodes Cosh_z");
+        let twice = |b: &mut ModelBuilder| {
+            b.node("Relu", &["x"], &["out"], &[]);
+        };
+        value_error(conditional("yes", twice), "already an input");
+        let shadow = |b: &mut ModelBuilder| {
+            b.node("Relu", &["x"], &["one"], &[]);
+        };
+        value_error(conditional("yes", shadow), "the graph around it");
+        // What a branch names is not there after it.
+        let mut b = ModelBuilder::new(13);
+        let mut branch = ModelBuilder::new(13);
+        branch
+            .output("out", &[1])
+            .node("Relu", &["x"], &["out"], &[]);
+        b.input("x", &[1])
+            .output("y", &[1])
+            .bools("yes", &[], &[true]);
+        let both = [
+            Attr::Graph("then_branch", &branch),
+            Attr::Graph("else_branch", &branch),
+        ];
+        b.node("If", &["yes"], &["v"], &both);
+        b.node("Relu", &["out"], &["y"], &[]);
+        value_error(graph(&b, &[]), "has no shape");
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1])
+            .output("y", &[1])
+            .bools("yes", &[], &[true]);
+        b.node("If", &["yes"], &["y"], &both[..1]);
+        value_error(graph(&b, &[]), "no else_branch");
     }
 
     #[test]

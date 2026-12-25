@@ -298,6 +298,7 @@ pub(crate) enum AttributeType {
     Int = 2,
     String = 3,
     Tensor = 4,
+    Graph = 5,
     Floats = 6,
     Ints = 7,
 }
@@ -310,12 +311,15 @@ pub(crate) struct AttributeProto<'a> {
     pub f: f32,
     pub i: i64,
     pub t: Option<TensorProto<'a>>,
+    /// `None` also for a graph inside one of these: we read one level.
+    pub g: Option<Box<GraphProto<'a>>>,
     pub floats: Vec<f32>,
     pub ints: Vec<i64>,
     pub s: &'a [u8],
 }
 
-fn parse_attribute(data: &[u8]) -> Result<AttributeProto<'_>> {
+/// `inner`: the node is in a graph that is itself an attribute.
+fn parse_attribute(data: &[u8], inner: bool) -> Result<AttributeProto<'_>> {
     let mut a = AttributeProto::default();
     let mut reader = Reader::new(data);
     while let Some((number, field)) = reader.next()? {
@@ -325,6 +329,8 @@ fn parse_attribute(data: &[u8]) -> Result<AttributeProto<'_>> {
             (3, Field::Varint(v)) => a.i = v as i64,
             (4, Field::Bytes(b)) => a.s = b,
             (5, Field::Bytes(b)) => a.t = Some(parse_tensor(b)?),
+            // Reading them all would nest as deep as the file says.
+            (6, Field::Bytes(b)) if !inner => a.g = Some(Box::new(parse_graph(b, true)?)),
             (7, f) => push_floats(&mut a.floats, f)?,
             (8, f) => push_ints(&mut a.ints, f)?,
             (20, Field::Varint(v)) => a.kind = v as i32,
@@ -346,7 +352,7 @@ pub(crate) struct NodeProto<'a> {
     pub attributes: Vec<AttributeProto<'a>>,
 }
 
-fn parse_node(data: &[u8]) -> Result<NodeProto<'_>> {
+fn parse_node(data: &[u8], inner: bool) -> Result<NodeProto<'_>> {
     let mut n = NodeProto::default();
     let mut reader = Reader::new(data);
     while let Some((number, field)) = reader.next()? {
@@ -355,7 +361,7 @@ fn parse_node(data: &[u8]) -> Result<NodeProto<'_>> {
             (2, Field::Bytes(b)) => n.outputs.push(text(b)?),
             (3, Field::Bytes(b)) => n.name = text(b)?.into(),
             (4, Field::Bytes(b)) => n.op_type = text(b)?,
-            (5, Field::Bytes(b)) => n.attributes.push(parse_attribute(b)?),
+            (5, Field::Bytes(b)) => n.attributes.push(parse_attribute(b, inner)?),
             (7, Field::Bytes(b)) => n.domain = text(b)?,
             _ => {}
         }
@@ -451,6 +457,21 @@ pub(crate) struct GraphProto<'a> {
     pub outputs: Vec<ValueInfoProto<'a>>,
 }
 
+fn parse_graph(data: &[u8], inner: bool) -> Result<GraphProto<'_>> {
+    let mut g = GraphProto::default();
+    let mut reader = Reader::new(data);
+    while let Some((number, field)) = reader.next()? {
+        match (number, field) {
+            (1, Field::Bytes(b)) => g.nodes.push(parse_node(b, inner)?),
+            (5, Field::Bytes(b)) => g.initializers.push(parse_tensor(b)?),
+            (11, Field::Bytes(b)) => g.inputs.push(parse_value_info(b)?),
+            (12, Field::Bytes(b)) => g.outputs.push(parse_value_info(b)?),
+            _ => {}
+        }
+    }
+    Ok(g)
+}
+
 pub(crate) struct ModelProto<'a> {
     /// The version of the default (`""` or `ai.onnx`) operator set.
     pub opset: i64,
@@ -486,20 +507,7 @@ pub(crate) fn parse_model(data: &[u8]) -> Result<ModelProto<'_>> {
     let mut reader = Reader::new(data);
     while let Some((number, field)) = reader.next()? {
         match (number, field) {
-            (7, Field::Bytes(b)) => {
-                let mut g = GraphProto::default();
-                let mut graph_reader = Reader::new(b);
-                while let Some((number, field)) = graph_reader.next()? {
-                    match (number, field) {
-                        (1, Field::Bytes(b)) => g.nodes.push(parse_node(b)?),
-                        (5, Field::Bytes(b)) => g.initializers.push(parse_tensor(b)?),
-                        (11, Field::Bytes(b)) => g.inputs.push(parse_value_info(b)?),
-                        (12, Field::Bytes(b)) => g.outputs.push(parse_value_info(b)?),
-                        _ => {}
-                    }
-                }
-                graph = Some(g);
-            }
+            (7, Field::Bytes(b)) => graph = Some(parse_graph(b, false)?),
             (8, Field::Bytes(b)) => {
                 let (mut domain, mut version) = ("", 0);
                 let mut opset_reader = Reader::new(b);
