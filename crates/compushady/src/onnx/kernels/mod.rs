@@ -40,6 +40,10 @@ pub(crate) struct Kernel {
 /// milliseconds, and far above the lines, planes and layers of the detectors.
 const MOST_WALKED: usize = 1 << 20;
 
+/// The most loops an Einsum nests, one for each summed dimension that is not joined to its
+/// neighbour. Shader compilers take time that grows steeply with the depth: 20 loops took 14 s.
+const MOST_LOOPS: usize = 8;
+
 /// `acc`, the f32 sum of `value` over the loops that `open` and `close` write. Added in parts of
 /// 1024: a running sum grows far above its terms and drops their low digits (one part in a
 /// hundred of a mean over 1024x1024).
@@ -354,6 +358,15 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
             "ONNX node {:?}: {what} of {count} values, one thread walks at most {MOST_WALKED}",
             node.name
         )));
+    }
+    if let Op::Product { views, sums } = &node.op {
+        let loops = matrix::loops(graph.shape(node.outputs[0]).len(), views, sums);
+        if loops > MOST_LOOPS {
+            return Err(Error::Unsupported(format!(
+                "ONNX node {:?}: Einsum sums over {loops} dimensions that cannot be joined, at most {MOST_LOOPS}",
+                node.name
+            )));
+        }
     }
     let (kernel, strides, dilations, pads) = match &node.op {
         // A dispatch has a row of groups for each row of the batch.
@@ -1456,6 +1469,45 @@ pub(crate) mod tests {
                 Err(other) => panic!("{op}: {other}"),
                 Ok(()) => panic!("{op} was accepted"),
             }
+        }
+    }
+
+    #[test]
+    fn the_loops_of_an_einsum_are_bounded() {
+        let letters = "abcdefghijklmnopqrst";
+        let reversed: String = letters.chars().rev().collect();
+        // Both inputs of `rank` dimensions of 2, all of them summed.
+        let emitted = |rank: usize, second: &str| {
+            let equation = format!("{},{second}->", &letters[..rank]);
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &vec![2; rank])
+                .input("z", &vec![2; rank])
+                .output("y", &[-1]);
+            let equation = [Attr::Str("equation", &equation)];
+            b.node("Einsum", &["x", "z"], &["y"], &equation);
+            let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+            prepare(&mut graph, &[]).unwrap();
+            emit(&graph, &graph.nodes[0])
+        };
+        // Walked backwards by the other input, no dimension joins its neighbour.
+        for rank in [9, 20] {
+            match emitted(rank, &reversed[20 - rank..]) {
+                Err(Error::Unsupported(message)) => assert!(
+                    message.contains("Einsum_y") && message.contains("at most 8"),
+                    "{message}"
+                ),
+                Err(other) => panic!("{rank}: {other}"),
+                Ok(_) => panic!("{rank} loops were accepted"),
+            }
+        }
+        for kernel in emitted(8, &reversed[12..]).unwrap() {
+            assert_eq!(kernel.source.matches("for (var s").count(), 8);
+            validate(&kernel);
+        }
+        // In the same order they are one.
+        for kernel in emitted(20, letters).unwrap() {
+            assert_eq!(kernel.source.matches("for (var s").count(), 1);
+            validate(&kernel);
         }
     }
 

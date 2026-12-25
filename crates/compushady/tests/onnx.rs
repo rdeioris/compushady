@@ -2497,6 +2497,28 @@ fn einsum_of_attention() {
     );
 }
 
+/// A running sum of this many values grows far above them and drops their low digits.
+#[test]
+fn einsum_of_very_many_values() {
+    let x: Vec<f32> = (0..1024 * 1024u64)
+        .map(|i| 0.10 + 0.06 * (i * 7919 % 1000) as f32 / 1000.0)
+        .collect();
+    let exact: f64 = x.iter().map(|v| f64::from(*v)).sum();
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1024, 1024]).output("y", &[-1]);
+    b.node("Einsum", &["x"], &["y"], &[Attr::Str("equation", "ij->")]);
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        upload_bytes(&device, session.input("x").unwrap().buffer(), &bytes(&x));
+        session.run().unwrap();
+        let words = words_of(&device, session.output("y").unwrap().buffer());
+        let sum = f64::from(f32::from_le_bytes(words[0]));
+        assert!((sum - exact).abs() <= 1e-5 * exact, "{sum} for {exact}");
+        clean(&device);
+    }
+}
+
 #[test]
 fn einsum_of_one_input_and_of_a_constant() {
     let x = ramp(3 * 3, 0.1);

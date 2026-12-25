@@ -1,7 +1,7 @@
 //! Gemm (a fully connected layer), MatMul and Einsum.
 
 use super::map::{ROW, address, coordinates, groups};
-use super::{Kernel, Operand, constants, storage, turns};
+use super::{Kernel, Operand, constants, storage, sum, turns};
 use crate::onnx::graph::{Graph, Node, Op};
 use crate::onnx::view::{View, collapse};
 
@@ -111,22 +111,30 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     }
 }
 
+/// What the views of an Einsum keep of the dimensions `from..from + dims.len()`, joined where
+/// every input walks neighbours as one: the dimensions left and the views over them.
+fn part(dims: &[usize], views: &[View], from: usize) -> (Vec<usize>, Vec<View>) {
+    let mut part: Vec<View> = (views.iter())
+        .map(|view| View {
+            offset: 0,
+            strides: view.strides[from..from + dims.len()].to_vec(),
+        })
+        .collect();
+    (collapse(dims, &mut part), part)
+}
+
+/// The loops the kernel of an Einsum nests for one value; `output` is the rank of its output.
+pub(crate) fn loops(output: usize, views: &[View], sums: &[usize]) -> usize {
+    part(sums, views, output).0.len()
+}
+
 /// An Einsum: one output value per thread, the sum over `sums` of the product of the inputs.
 pub(crate) fn product(graph: &Graph, node: &Node, views: &[View], sums: &[usize]) -> Kernel {
     let shape = graph.shape(node.outputs[0]);
     // Each view is over the output's dimensions, which the thread is at, and then the sums, which
     // it walks.
-    let part = |from: usize, to: usize| -> Vec<View> {
-        let part = views.iter().map(|view| View {
-            offset: 0,
-            strides: view.strides[from..to].to_vec(),
-        });
-        part.collect()
-    };
-    let mut places = part(0, shape.len());
-    let mut walks = part(shape.len(), shape.len() + sums.len());
-    let dims = collapse(shape, &mut places);
-    let sums = collapse(sums, &mut walks);
+    let (dims, places) = part(shape, views, 0);
+    let (sums, walks) = part(sums, views, shape.len());
     let count: usize = shape.iter().product();
     let names = ["a", "b"];
     let (mut begins, mut factors) = (String::new(), Vec::new());
@@ -143,6 +151,8 @@ pub(crate) fn product(graph: &Graph, node: &Node, views: &[View], sums: &[usize]
             format!("    for (var s{axis} = 0u; s{axis} < {size}u; s{axis}++) {{\n")
         })
         .collect();
+    let close = "    }\n".repeat(sums.len());
+    let total = sum(&loops, &factors.join(" * "), &close);
     let decl: Vec<String> = names[..views.len()]
         .iter()
         .map(|n| format!("{n}: array<f32>"))
@@ -154,17 +164,12 @@ pub(crate) fn product(graph: &Graph, node: &Node, views: &[View], sums: &[usize]
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     let i = id.y * ROW + id.x;
     if (id.x >= ROW || i >= N) {{ return; }}
-{coordinates}{begins}    var acc = 0.0;
-{loops}        acc += {factors};
-    {ends}
-    y[i] = acc;
+{coordinates}{begins}{total}    y[i] = acc;
 }}
 ",
         header = constants(&[("N", count), ("ROW", ROW)], &[]),
         decl = storage(&decl, "y"),
         coordinates = coordinates(&dims),
-        factors = factors.join(" * "),
-        ends = "}".repeat(sums.len()),
     );
     Kernel {
         label: format!("Einsum ({})", node.name),
