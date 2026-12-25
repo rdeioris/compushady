@@ -183,5 +183,98 @@ class OtherHandleTests(unittest.TestCase):
         commands.submit().wait()
 
 
+class PublicObjectTests(unittest.TestCase):
+    """The public object of another kind: the ``handle`` of a SharedMemory or SharedFence is an int,
+    that of the others a pointer to something else."""
+
+    def setUp(self):
+        fence = compushady.SharedFence(compushady.SHARED_FENCE_D3D12_FENCE, 0x10)
+        memory = compushady.SharedMemory.__new__(compushady.SharedMemory)
+        memory._open, memory.handle = False, 0x10
+        self.wrong = (fence, memory, Sampler(), CommandList())
+
+    def heap_calls(self, *calls):
+        """``calls`` (name, method, arguments before the object) on a descriptor heap, where the device has them."""
+        try:
+            heap = DescriptorHeap(4, 4)
+        except NotImplementedError:
+            return ()
+        return tuple((name, lambda o, method=method, first=first: getattr(heap, method)(*(first + (o,)))) for name, method, first in calls)
+
+    def refused(self, expected, call, *others):
+        for wrong in self.wrong + others:
+            if type(wrong).__name__ == expected:
+                continue
+            with self.assertRaises(TypeError) as raised:
+                call(wrong)
+            self.assertIn("expected a {0}, not {1}".format(expected, type(wrong.handle).__name__), str(raised.exception))
+
+    def test_resources(self):
+        buffer, texture = Buffer(64), Texture2D(4, 4, R8G8B8A8_UNORM)
+        commands = CommandList()
+        for name, call in (
+            ("copy_to", buffer.copy_to),
+            ("copy_to_submit", buffer.copy_to_submit),
+            ("resolve_to", texture.resolve_to),
+            ("resolve_to_submit", texture.resolve_to_submit),
+            ("Compute cbv", lambda o: Compute(b"", cbv=[o])),
+            ("Compute srv", lambda o: Compute(b"", srv=[o])),
+            ("Compute uav", lambda o: Compute(b"", uav=[o])),
+            ("Rasterizer rtv", lambda o: Rasterizer(b"", b"", rtv=[o])),
+            ("Rasterizer dsv", lambda o: Rasterizer(b"", b"", rtv=[texture], dsv=o)),
+            ("RayTracer srv", lambda o: RayTracer(b"", srv=[o])),
+            ("copy source", lambda o: commands.copy(o, buffer)),
+            ("copy destination", lambda o: commands.copy(buffer, o)),
+            ("resolve", lambda o: commands.resolve(texture, o)),
+            ("generate_mips", commands.generate_mips),
+            ("set_vertex_buffer", lambda o: commands.set_vertex_buffer(0, o)),
+            ("set_index_buffer", commands.set_index_buffer),
+            ("barrier", lambda o: commands.barrier(buffer, o)),
+            ("heap_accesses", lambda o: commands.heap_accesses([(o, 0)])),
+            ("begin_render", lambda o: commands.begin_render([(o, compushady.LOAD)])),
+        ) + self.heap_calls(("add_cbv", "add_cbv", ()), ("add_srv", "add_srv", ()), ("add_uav", "add_uav", ()), ("set_srv", "set_srv", (0,))):
+            with self.subTest(name):
+                self.refused("Resource", call)
+        # What was refused left the list usable.
+        commands.copy(buffer, Buffer(64))
+        commands.submit().wait()
+
+    def test_others(self):
+        buffer, commands = Buffer(64), CommandList()
+        for expected, call in (
+            ("Heap", lambda o: Buffer(64, heap=o)),
+            ("Heap", lambda o: Texture2D(4, 4, R8G8B8A8_UNORM, heap=o)),
+            ("Sampler", lambda o: Compute(b"", samplers=[o])),
+            ("DescriptorHeap", lambda o: Compute(b"", heap=o)),
+            ("Compute", lambda o: commands.dispatch(o, 1, 1, 1)),
+            ("Compute", lambda o: commands.dispatch_indirect(o, buffer)),
+            ("Rasterizer", lambda o: commands.draw(o, 3)),
+            ("Rasterizer", lambda o: commands.clear(o)),
+            ("RayTracer", lambda o: commands.dispatch_rays(o, 1, 1, 1)),
+            ("Blas", lambda o: commands.build_blas(o, [])),
+        ) + self.heap_calls(("Sampler", "add_sampler", ()), ("Sampler", "set_sampler", (0,))):
+            with self.subTest(expected):
+                self.refused(expected, call, buffer)
+        commands.submit().wait()
+
+    def test_modules(self):
+        try:
+            from compushady.html import HtmlView
+        except ImportError:
+            pass
+        else:
+            view, texture = HtmlView(64, 64), Texture2D(64, 64, R8G8B8A8_UNORM)
+            view.update(0)
+            self.refused("Resource", view.render_to)
+            self.refused("Resource", lambda o: view.draw(CommandList(), o))
+            self.refused("CommandList", lambda o: view.draw(o, texture))
+        from compushady import utils
+
+        if utils.HAS_UTILS_IMAGE:
+            self.refused("Resource", lambda o: utils.save_texture("never.png", o))
+            self.refused("Resource", lambda o: utils.save_binary("never.bin", o))
+            self.refused("Resource", lambda o: utils.save_buffer_image("never.png", o, 1, 1, 4))
+
+
 if __name__ == "__main__":
     unittest.main()

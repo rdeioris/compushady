@@ -1421,16 +1421,33 @@ class _Handle(object):
 
 # ctypes takes a str, bytes, an int and any _Handle for a c_void_p argument, whatever object the
 # function wants, and the library then reads wild memory. What a caller of the package hands over
-# as an object to pass on goes through one of the two functions below; the methods that take the
-# `handle` of a public object (dispatch, copy, draws) do not pay for a check.
+# as an object to pass on goes through one of the functions below, and so does the `handle` of a
+# public object: a SharedMemory's or a SharedFence's is an int. (Not the BLASes of TLAS instances,
+# thousands a frame: an int among them is an AttributeError.)
 
 
-def _handle_arg(cls, handle):
-    """``handle`` if it is a ``cls``, an object standing for one (with ``_as_parameter_``) or None
-    (which the library refuses itself)."""
-    if handle is None or isinstance(handle, cls) or (not isinstance(handle, _Handle) and hasattr(handle, "_as_parameter_")):
-        return handle
-    raise TypeError("expected a {0}, not {1}".format(cls.__name__, type(handle).__name__))
+def _handle_arg(cls):
+    """The check of a ``cls``: a function that returns its argument if it is one, an object standing
+    for one (with ``_as_parameter_``) or None (which the library refuses itself), and raises
+    TypeError otherwise. A function for each class: Python inlines a call to it, unlike a partial."""
+
+    def check(handle):
+        if type(handle) is cls or handle is None or isinstance(handle, cls) or (not isinstance(handle, _Handle) and hasattr(handle, "_as_parameter_")):
+            return handle
+        raise TypeError("expected a {0}, not {1}".format(cls.__name__, type(handle).__name__))
+
+    return check
+
+
+def _pointer(arg, handle):
+    """The pointer in a struct's field: ``handle`` checked by ``arg`` (``_resource_arg``...), or None."""
+    return arg(handle)._as_parameter_ if handle is not None else None
+
+
+def _pointers(arg, handles):
+    """An array of the pointers of ``handles``, each checked by ``arg``, and its length."""
+    pointers = [arg(h)._as_parameter_ for h in handles]
+    return ctypes.cast((_vp * max(len(pointers), 1))(*pointers), ctypes.POINTER(_vp)), len(pointers)
 
 
 def _device_arg(device):
@@ -1914,13 +1931,13 @@ class Device(_Handle):
 
     def create_buffer(self, heap_type, size, stride=0, format=0, heap=None, heap_offset=0, sparse=False, shared=False):
         flags = (_RESOURCE_SPARSE if sparse else 0) | (_RESOURCE_SHARED if shared else 0)
-        handle = _create(_lib.compushady_device_create_buffer, self, heap_type, size, stride, format, heap, heap_offset, flags)
+        handle = _create(_lib.compushady_device_create_buffer, self, heap_type, size, stride, format, _heap_arg(heap), heap_offset, flags)
         return Resource(handle, heap)
 
     def _texture(self, dimension, width, height, depth, slices, format, heap, heap_offset, sparse, mips=1, mutable_format=False, shared=False, subsampled=False):
         flags = (_RESOURCE_SPARSE if sparse else 0) | (_RESOURCE_SHARED if shared else 0) | (_RESOURCE_SUBSAMPLED if subsampled else 0)
         desc = _TextureDesc(dimension, width, height, depth, slices, mips, format, flags, 1 if mutable_format else 0)
-        handle = _create(_lib.compushady_device_create_texture2, self, ctypes.byref(desc), heap, heap_offset)
+        handle = _create(_lib.compushady_device_create_texture2, self, ctypes.byref(desc), _heap_arg(heap), heap_offset)
         return Resource(handle, heap)
 
     def create_texture1d(self, width, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1, mutable_format=False, shared=False):
@@ -2006,19 +2023,14 @@ class Device(_Handle):
         workgroup = getattr(shader, "workgroup_size", None) or (0, 0, 0)
         workgroup_array = (_u32 * 3)(*workgroup)
 
-        def handles(items):
-            items = list(items)
-            array = (_vp * max(len(items), 1))(*[i._as_parameter_ for i in items])
-            return ctypes.cast(array, ctypes.POINTER(_vp)), len(items)
-
         desc = _sized(_ComputeDesc)
-        desc.cbv, desc.cbv_count = handles(cbv)
-        desc.srv, desc.srv_count = handles(srv)
-        desc.uav, desc.uav_count = handles(uav)
-        desc.samplers, desc.samplers_count = handles(samplers)
+        desc.cbv, desc.cbv_count = _pointers(_resource_arg, cbv)
+        desc.srv, desc.srv_count = _pointers(_resource_arg, srv)
+        desc.uav, desc.uav_count = _pointers(_resource_arg, uav)
+        desc.samplers, desc.samplers_count = _pointers(_sampler_arg, samplers)
         desc.push_size = push_size
         desc.bindless = bindless
-        desc.heap = heap._as_parameter_ if heap is not None else None
+        desc.heap = _pointer(_descriptor_heap_arg, heap)
         desc.dynamic_cbv, desc.dynamic_cbv_count = _u32_array(dynamic_cbv)
         handle = _create(
             _lib.compushady_device_create_compute2,
@@ -2083,31 +2095,23 @@ class Device(_Handle):
             entry_point = getattr(shader, "entry_point", None)
             return [code, length, binary_type, entry_point.encode("utf8") if entry_point else None], keep
 
-        def handles(items):
-            items = list(items)
-            array = (_vp * max(len(items), 1))(*[i._as_parameter_ for i in items])
-            return ctypes.cast(array, ctypes.POINTER(_vp)), len(items)
-
-        def handle(item):
-            return item._as_parameter_ if item is not None else None
-
         vs_args, vs_keep = blob(vs)
         ps_args, ps_keep = blob(ps)
         if hs or ds:
             hs_args, hs_keep = blob(hs if hs else b"")
             ds_args, ds_keep = blob(ds if ds else b"")
         desc = _RasterizerDesc()
-        desc.rtv, desc.rtv_count = handles(rtv)
-        desc.dsv = handle(dsv)
-        desc.cbv, desc.cbv_count = handles(cbv)
-        desc.srv, desc.srv_count = handles(srv)
-        desc.uav, desc.uav_count = handles(uav)
-        desc.samplers, desc.samplers_count = handles(samplers)
+        desc.rtv, desc.rtv_count = _pointers(_resource_arg, rtv)
+        desc.dsv = _pointer(_resource_arg, dsv)
+        desc.cbv, desc.cbv_count = _pointers(_resource_arg, cbv)
+        desc.srv, desc.srv_count = _pointers(_resource_arg, srv)
+        desc.uav, desc.uav_count = _pointers(_resource_arg, uav)
+        desc.samplers, desc.samplers_count = _pointers(_sampler_arg, samplers)
         desc.push_size = push_size
         desc.wireframe = 1 if wireframe else 0
         desc.ccw = 1 if ccw else 0
         desc.bindless = bindless
-        desc.heap = handle(heap)
+        desc.heap = _pointer(_descriptor_heap_arg, heap)
         rtv_formats = list(rtv_formats)
         desc.rtv_formats = (_u32 * max(len(rtv_formats), 1))(*rtv_formats)
         desc.rtv_formats_count = len(rtv_formats)
@@ -2167,11 +2171,6 @@ class Device(_Handle):
                 keep = [keep, size]
             return args, keep
 
-        def handles(items):
-            items = list(items)
-            array = (_vp * max(len(items), 1))(*[i._as_parameter_ for i in items])
-            return ctypes.cast(array, ctypes.POINTER(_vp)), len(items)
-
         if amplification:
             as_args, as_keep = blob(amplification, True)
         else:
@@ -2180,17 +2179,17 @@ class Device(_Handle):
         ps_args, ps_keep = blob(ps, False)
         desc2 = _sized(_RasterizerDesc2)
         desc = desc2.desc
-        desc.rtv, desc.rtv_count = handles(rtv)
-        desc.dsv = dsv._as_parameter_ if dsv is not None else None
-        desc.cbv, desc.cbv_count = handles(cbv)
-        desc.srv, desc.srv_count = handles(srv)
-        desc.uav, desc.uav_count = handles(uav)
-        desc.samplers, desc.samplers_count = handles(samplers)
+        desc.rtv, desc.rtv_count = _pointers(_resource_arg, rtv)
+        desc.dsv = _pointer(_resource_arg, dsv)
+        desc.cbv, desc.cbv_count = _pointers(_resource_arg, cbv)
+        desc.srv, desc.srv_count = _pointers(_resource_arg, srv)
+        desc.uav, desc.uav_count = _pointers(_resource_arg, uav)
+        desc.samplers, desc.samplers_count = _pointers(_sampler_arg, samplers)
         desc.push_size = push_size
         desc.wireframe = 1 if wireframe else 0
         desc.ccw = 1 if ccw else 0
         desc.bindless = bindless
-        desc.heap = heap._as_parameter_ if heap is not None else None
+        desc.heap = _pointer(_descriptor_heap_arg, heap)
         desc2.dynamic_cbv, desc2.dynamic_cbv_count = _u32_array(dynamic_cbv)
         desc2.samples = samples
         desc2.alpha_to_coverage = 1 if alpha_to_coverage else 0
@@ -2226,13 +2225,13 @@ class Device(_Handle):
 
     def create_blas_triangles(self, vertices, vertex_count, vertex_stride=12, vertex_offset=0, indices=None, index_count=0):
         blas = Blas(
-            _create(_lib.compushady_device_create_blas_triangles, self, vertices, vertex_offset, vertex_stride, vertex_count, indices, index_count)
+            _create(_lib.compushady_device_create_blas_triangles, self, _resource_arg(vertices), vertex_offset, vertex_stride, vertex_count, _resource_arg(indices), index_count)
         )
         blas._keep = [vertices, indices]
         return blas
 
     def create_blas_aabbs(self, aabbs, count, stride=24, offset=0):
-        blas = Blas(_create(_lib.compushady_device_create_blas_aabbs, self, aabbs, offset, stride, count))
+        blas = Blas(_create(_lib.compushady_device_create_blas_aabbs, self, _resource_arg(aabbs), offset, stride, count))
         blas._keep = [aabbs]
         return blas
 
@@ -2291,7 +2290,7 @@ class Device(_Handle):
 
     def create_cluster_blas(self, clusters, max_clusters):
         """An unbuilt BLAS of at most ``max_clusters`` clusters of ``clusters``."""
-        return Blas(_create(_lib.compushady_device_create_cluster_blas, self, clusters, max_clusters))
+        return Blas(_create(_lib.compushady_device_create_cluster_blas, self, _clusters_arg(clusters), max_clusters))
 
     def create_micromap(self, usage):
         """An unbuilt opacity micromap: ``usage`` is (count, subdivision_level, format) tuples,
@@ -2307,7 +2306,7 @@ class Device(_Handle):
             raise ValueError("one micromap entry per geometry")
         descs = (_GeometryDesc * max(len(geometry), 1))(*[g._native() for g in geometry])
         maps = (_BlasMicromap * max(len(micromaps), 1))(
-            *[_BlasMicromap() if m is None else _BlasMicromap(m[0]._as_parameter_, m[1]._as_parameter_, m[2], _INDEX_CODE[m[3]], m[4]) for m in micromaps]
+            *[_BlasMicromap() if m is None else _BlasMicromap(_pointer(_micromap_arg, m[0]), _pointer(_resource_arg, m[1]), m[2], _INDEX_CODE[m[3]], m[4]) for m in micromaps]
         )
         desc = _BlasDesc(ctypes.cast(descs, ctypes.POINTER(_GeometryDesc)), len(geometry), prefer, 1 if allow_update else 0)
         return Blas(_create(_lib.compushady_device_create_blas_with_micromaps, self, ctypes.byref(desc), ctypes.cast(maps, ctypes.POINTER(_BlasMicromap))))
@@ -2394,7 +2393,7 @@ class Device(_Handle):
 
     def upload_shading_rates(self, image, rates):
         data = bytes(bytearray(rates))
-        _check(_lib.compushady_device_upload_shading_rates(self, image, data, len(data)))
+        _check(_lib.compushady_device_upload_shading_rates(self, _resource_arg(image), data, len(data)))
 
     @property
     def has_depth_clamp(self):
@@ -2473,7 +2472,7 @@ class Device(_Handle):
         if len(flat) % 2:
             raise ValueError("a density is an (across, down) pair")
         data = (ctypes.c_float * max(len(flat), 1))(*flat)
-        _check(_lib.compushady_device_upload_densities(self, map, data, len(flat) // 2))
+        _check(_lib.compushady_device_upload_densities(self, _resource_arg(map), data, len(flat) // 2))
 
     def create_queries(self, kind, count):
         """``count`` queries of ``kind`` (``QUERY_OCCLUSION`` or ``QUERY_PIPELINE_STATISTICS``);
@@ -2483,7 +2482,7 @@ class Device(_Handle):
         return queries
 
     def compress_texture(self, source, format):
-        return Resource(_create(_lib.compushady_device_compress_texture, self, source, format), None)
+        return Resource(_create(_lib.compushady_device_compress_texture, self, _resource_arg(source), format), None)
 
     @property
     def has_heap_acceleration_structures(self):
@@ -2599,23 +2598,18 @@ class Device(_Handle):
         intersection, _ = names([g[2] for g in hit_groups])
         callable_array, callable_count = names(callable)
 
-        def handles(items):
-            items = list(items)
-            array = (_vp * max(len(items), 1))(*[i._as_parameter_ for i in items])
-            return ctypes.cast(array, ctypes.POINTER(_vp)), len(items)
-
         desc = _sized(_RayTracerDesc)
         desc.raygen = raygen.encode("utf8")
         desc.miss, desc.miss_count = miss_array, miss_count
         desc.hit_closest, desc.hit_any, desc.hit_intersection, desc.hit_count = closest, any_hit, intersection, hit_count
         desc.callable, desc.callable_count = callable_array, callable_count
         desc.max_payload_size, desc.max_attribute_size, desc.max_recursion = max_payload_size, max_attribute_size, max_recursion
-        desc.cbv, desc.cbv_count = handles(cbv)
-        desc.srv, desc.srv_count = handles(srv)
-        desc.uav, desc.uav_count = handles(uav)
-        desc.samplers, desc.samplers_count = handles(samplers)
+        desc.cbv, desc.cbv_count = _pointers(_resource_arg, cbv)
+        desc.srv, desc.srv_count = _pointers(_resource_arg, srv)
+        desc.uav, desc.uav_count = _pointers(_resource_arg, uav)
+        desc.samplers, desc.samplers_count = _pointers(_sampler_arg, samplers)
         desc.push_size = push_size
-        desc.heap = heap._as_parameter_ if heap is not None else None
+        desc.heap = _pointer(_descriptor_heap_arg, heap)
         desc.dynamic_cbv, desc.dynamic_cbv_count = _u32_array(dynamic_cbv)
         handle = _create(_lib.compushady_device_create_raytracer2, self, code, length, binary_type, ctypes.byref(desc))
         raytracer = RayTracer(handle)
@@ -2733,10 +2727,10 @@ class Resource(_Labelled):
         return bool(v.value)
 
     def resolve_to(self, destination):
-        _check(_lib.compushady_resource_resolve_to(self, destination))
+        _check(_lib.compushady_resource_resolve_to(self, _resource_arg(destination)))
 
     def resolve_to_submit(self, destination):
-        return Fence(_create(_lib.compushady_resource_resolve_to_submit, self, destination))
+        return Fence(_create(_lib.compushady_resource_resolve_to_submit, self, _resource_arg(destination)))
 
     def generate_mips(self, submit=False):
         fence = _vp()
@@ -2820,7 +2814,7 @@ class Resource(_Labelled):
         region = _CopyRegion(
             size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane
         )
-        _check(_lib.compushady_resource_copy_to(self, destination, ctypes.byref(region)))
+        _check(_lib.compushady_resource_copy_to(self, _resource_arg(destination), ctypes.byref(region)))
 
     def copy_to_submit(
         self,
@@ -2847,16 +2841,16 @@ class Resource(_Labelled):
         region = _CopyRegion(
             size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane
         )
-        return Fence(_create(_lib.compushady_resource_copy_to_submit, self, destination, ctypes.byref(region)))
+        return Fence(_create(_lib.compushady_resource_copy_to_submit, self, _resource_arg(destination), ctypes.byref(region)))
 
     def bind_tile(self, x, y, z, heap=None, heap_offset=0, slice=0):
-        _check(_lib.compushady_resource_bind_tile(self, x, y, z, heap, heap_offset, slice))
+        _check(_lib.compushady_resource_bind_tile(self, x, y, z, _heap_arg(heap), heap_offset, slice))
 
     def bind_tiles(self, tiles, submit=False):
         """``tiles``: (x, y, z, heap or None, heap_offset, slice) tuples."""
         count = len(tiles)
         arrays = [(_u32 * max(count, 1))(*[t[i] for t in tiles]) for i in (0, 1, 2, 5)]
-        heaps = (_vp * max(count, 1))(*[t[3]._as_parameter_ if t[3] is not None else None for t in tiles])
+        heaps = (_vp * max(count, 1))(*[_pointer(_heap_arg, t[3]) for t in tiles])
         offsets = (_u64 * max(count, 1))(*[t[4] for t in tiles])
         fence = _vp()
         _check(
@@ -2906,7 +2900,7 @@ class Compute(_Labelled):
 
     def dispatch_indirect(self, indirect_buffer, offset=0, push=None):
         ptr, length, keep = _readable(push)
-        _check(_lib.compushady_compute_dispatch_indirect(self, indirect_buffer, offset, ptr, length))
+        _check(_lib.compushady_compute_dispatch_indirect(self, _resource_arg(indirect_buffer), offset, ptr, length))
 
     def dispatch_submit(self, x, y, z, push=None):
         ptr, length, keep = _readable(push)
@@ -2914,10 +2908,10 @@ class Compute(_Labelled):
 
     def dispatch_indirect_submit(self, indirect_buffer, offset=0, push=None):
         ptr, length, keep = _readable(push)
-        return Fence(_create(_lib.compushady_compute_dispatch_indirect_submit, self, indirect_buffer, offset, ptr, length))
+        return Fence(_create(_lib.compushady_compute_dispatch_indirect_submit, self, _resource_arg(indirect_buffer), offset, ptr, length))
 
     def _bind(self, cls, index, resource):
-        _check(_lib.compushady_compute_bind(self, cls, index, resource))
+        _check(_lib.compushady_compute_bind(self, cls, index, _resource_arg(resource)))
         self._keep.append([resource])
 
     def bind_cbv(self, index, resource):
@@ -2977,19 +2971,19 @@ class DescriptorHeap(_Labelled):
 
     def add(self, cls, resource):
         index = _u32()
-        _check(_lib.compushady_descriptor_heap_add(self, cls, resource, ctypes.byref(index)))
+        _check(_lib.compushady_descriptor_heap_add(self, cls, _resource_arg(resource), ctypes.byref(index)))
         return index.value
 
     def add_sampler(self, sampler):
         index = _u32()
-        _check(_lib.compushady_descriptor_heap_add_sampler(self, sampler, ctypes.byref(index)))
+        _check(_lib.compushady_descriptor_heap_add_sampler(self, _sampler_arg(sampler), ctypes.byref(index)))
         return index.value
 
     def set(self, index, cls, resource):
-        _check(_lib.compushady_descriptor_heap_set(self, index, cls, resource))
+        _check(_lib.compushady_descriptor_heap_set(self, index, cls, _resource_arg(resource)))
 
     def set_sampler(self, index, sampler):
-        _check(_lib.compushady_descriptor_heap_set_sampler(self, index, sampler))
+        _check(_lib.compushady_descriptor_heap_set_sampler(self, index, _sampler_arg(sampler)))
 
     def remove(self, index, sampler=False):
         _check(_lib.compushady_descriptor_heap_remove(self, index, 1 if sampler else 0))
@@ -3015,7 +3009,7 @@ class Rasterizer(_Labelled):
         fence = _vp()
         _check(
             _lib.compushady_rasterizer_dispatch_mesh_indirect(
-                self, args, offset, draw_count, stride, count, count_offset, ptr, length, ctypes.byref(fence) if submit else None
+                self, _resource_arg(args), offset, draw_count, stride, _resource_arg(count), count_offset, ptr, length, ctypes.byref(fence) if submit else None
             )
         )
         return Fence(fence.value) if submit else None
@@ -3035,7 +3029,7 @@ class Rasterizer(_Labelled):
         fence = _vp()
         _check(
             _lib.compushady_rasterizer_draw_shaded(
-                self, rate, image, vertex_count, instance_count, first_vertex, first_instance, ptr, length, ctypes.byref(fence) if submit else None
+                self, rate, _resource_arg(image), vertex_count, instance_count, first_vertex, first_instance, ptr, length, ctypes.byref(fence) if submit else None
             )
         )
         return Fence(fence.value) if submit else None
@@ -3045,7 +3039,7 @@ class Rasterizer(_Labelled):
         fence = _vp()
         _check(
             _lib.compushady_rasterizer_draw_indirect(
-                self, args, offset, draw_count, stride, count, count_offset, ptr, length, ctypes.byref(fence) if submit else None
+                self, _resource_arg(args), offset, draw_count, stride, _resource_arg(count), count_offset, ptr, length, ctypes.byref(fence) if submit else None
             )
         )
         return Fence(fence.value) if submit else None
@@ -3054,7 +3048,7 @@ class Rasterizer(_Labelled):
         ptr, length, keep = _readable(push)
         _check(
             _lib.compushady_rasterizer_draw_indexed(
-                self, index_buffer, offset, format, indices, instances, first_index, base_vertex, first_instance, ptr, length
+                self, _resource_arg(index_buffer), offset, format, indices, instances, first_index, base_vertex, first_instance, ptr, length
             )
         )
 
@@ -3066,14 +3060,14 @@ class Rasterizer(_Labelled):
         _check(
             _lib.compushady_rasterizer_draw_indexed_indirect(
                 self,
-                index_buffer,
+                _resource_arg(index_buffer),
                 index_offset,
                 format,
-                args,
+                _resource_arg(args),
                 offset,
                 draw_count,
                 stride,
-                count,
+                _resource_arg(count),
                 count_offset,
                 ptr,
                 length,
@@ -3089,7 +3083,7 @@ class Rasterizer(_Labelled):
         return Fence(_create(_lib.compushady_rasterizer_clear_submit, self, (ctypes.c_float * 4)(*color)))
 
     def _bind(self, cls, index, resource):
-        _check(_lib.compushady_rasterizer_bind(self, cls, index, resource))
+        _check(_lib.compushady_rasterizer_bind(self, cls, index, _resource_arg(resource)))
         self._keep.append([resource])
 
     def bind_cbv(self, index, resource):
@@ -3310,14 +3304,14 @@ class RayTracer(_Labelled):
 
     def dispatch_rays_indirect(self, indirect_buffer, offset=0, push=None):
         ptr, length, keep = _readable(push)
-        _check(_lib.compushady_raytracer_dispatch_rays_indirect(self, indirect_buffer, offset, ptr, length))
+        _check(_lib.compushady_raytracer_dispatch_rays_indirect(self, _resource_arg(indirect_buffer), offset, ptr, length))
 
     def dispatch_rays_indirect_submit(self, indirect_buffer, offset=0, push=None):
         ptr, length, keep = _readable(push)
-        return Fence(_create(_lib.compushady_raytracer_dispatch_rays_indirect_submit, self, indirect_buffer, offset, ptr, length))
+        return Fence(_create(_lib.compushady_raytracer_dispatch_rays_indirect_submit, self, _resource_arg(indirect_buffer), offset, ptr, length))
 
     def _bind(self, cls, index, resource):
-        _check(_lib.compushady_raytracer_bind(self, cls, index, resource))
+        _check(_lib.compushady_raytracer_bind(self, cls, index, _resource_arg(resource)))
         self._keep.append([resource])
 
     def bind_cbv(self, index, resource):
@@ -3347,7 +3341,7 @@ class Swapchain(_Handle):
         return self._size()[1]
 
     def present(self, resource, x=0, y=0):
-        _check(_lib.compushady_swapchain_present(self, resource, x, y))
+        _check(_lib.compushady_swapchain_present(self, _resource_arg(resource), x, y))
 
     def acquire(self):
         return Resource(_create(_lib.compushady_swapchain_acquire, self))
@@ -3423,47 +3417,47 @@ class CommandList(_Handle):
         _check(_lib.compushady_command_list_write_timestamp(self, _timestamps_arg(queries), index))
 
     def resolve_timestamps(self, queries, start, stop, buffer, offset=0):
-        _check(_lib.compushady_command_list_resolve_timestamps(self, _timestamps_arg(queries), start, stop, buffer, offset))
+        _check(_lib.compushady_command_list_resolve_timestamps(self, _timestamps_arg(queries), start, stop, _resource_arg(buffer), offset))
 
     def dispatch(self, compute, x, y, z, push=None):
         ptr, length, keep = _readable(push)
-        _check(_lib.compushady_command_list_dispatch(self, compute, x, y, z, ptr, length))
+        _check(_lib.compushady_command_list_dispatch(self, _compute_arg(compute), x, y, z, ptr, length))
 
     def dispatch_indirect(self, compute, args, offset=0, push=None):
         ptr, length, keep = _readable(push)
-        _check(_lib.compushady_command_list_dispatch_indirect(self, compute, args, offset, ptr, length))
+        _check(_lib.compushady_command_list_dispatch_indirect(self, _compute_arg(compute), _resource_arg(args), offset, ptr, length))
 
     def dispatch_rays(self, raytracer, x, y, z, push=None):
         ptr, length, keep = _readable(push)
-        _check(_lib.compushady_command_list_dispatch_rays(self, raytracer, x, y, z, ptr, length))
+        _check(_lib.compushady_command_list_dispatch_rays(self, _raytracer_arg(raytracer), x, y, z, ptr, length))
 
     def dispatch_rays_indirect(self, raytracer, args, offset=0, push=None):
         ptr, length, keep = _readable(push)
-        _check(_lib.compushady_command_list_dispatch_rays_indirect(self, raytracer, args, offset, ptr, length))
+        _check(_lib.compushady_command_list_dispatch_rays_indirect(self, _raytracer_arg(raytracer), _resource_arg(args), offset, ptr, length))
 
     def draw(self, rasterizer, vertices, instances=1, first_vertex=0, first_instance=0, push=None):
         ptr, length, keep = _readable(push)
-        _check(_lib.compushady_command_list_draw(self, rasterizer, vertices, instances, first_vertex, first_instance, ptr, length))
+        _check(_lib.compushady_command_list_draw(self, _rasterizer_arg(rasterizer), vertices, instances, first_vertex, first_instance, ptr, length))
 
     def draw_indirect(self, rasterizer, args, offset=0, draw_count=1, stride=16, count=None, count_offset=0, push=None):
         ptr, length, keep = _readable(push)
-        _check(_lib.compushady_command_list_draw_indirect(self, rasterizer, args, offset, draw_count, stride, count, count_offset, ptr, length))
+        _check(_lib.compushady_command_list_draw_indirect(self, _rasterizer_arg(rasterizer), _resource_arg(args), offset, draw_count, stride, _resource_arg(count), count_offset, ptr, length))
 
     def dispatch_mesh(self, rasterizer, x, y, z, push=None):
         ptr, length, keep = _readable(push)
-        _check(_lib.compushady_command_list_dispatch_mesh(self, rasterizer, x, y, z, ptr, length))
+        _check(_lib.compushady_command_list_dispatch_mesh(self, _rasterizer_arg(rasterizer), x, y, z, ptr, length))
 
     def dispatch_mesh_indirect(self, rasterizer, args, offset=0, draw_count=1, stride=12, count=None, count_offset=0, push=None):
         ptr, length, keep = _readable(push)
         _check(
-            _lib.compushady_command_list_dispatch_mesh_indirect(self, rasterizer, args, offset, draw_count, stride, count, count_offset, ptr, length)
+            _lib.compushady_command_list_dispatch_mesh_indirect(self, _rasterizer_arg(rasterizer), _resource_arg(args), offset, draw_count, stride, _resource_arg(count), count_offset, ptr, length)
         )
 
     def clear(self, rasterizer, color=(0.0, 0.0, 0.0, 0.0)):
-        _check(_lib.compushady_command_list_clear(self, rasterizer, (ctypes.c_float * 4)(*color)))
+        _check(_lib.compushady_command_list_clear(self, _rasterizer_arg(rasterizer), (ctypes.c_float * 4)(*color)))
 
     def resolve(self, source, destination):
-        _check(_lib.compushady_command_list_resolve(self, source, destination))
+        _check(_lib.compushady_command_list_resolve(self, _resource_arg(source), _resource_arg(destination)))
 
     def copy(
         self,
@@ -3491,48 +3485,48 @@ class CommandList(_Handle):
         region = _CopyRegion(
             size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane
         )
-        _check(_lib.compushady_command_list_copy(self, source, destination, ctypes.byref(region)))
+        _check(_lib.compushady_command_list_copy(self, _resource_arg(source), _resource_arg(destination), ctypes.byref(region)))
 
     def build_blas(self, blas, geometry, mode=BUILD):
         """``geometry``: (kind, buffer, offset, stride, count, indices or None, index_offset, index_count) tuples."""
         items = (_BlasGeometry * max(len(geometry), 1))(
-            *[_BlasGeometry(k, b._as_parameter_, o, s, c, i._as_parameter_ if i is not None else None, io, ic) for (k, b, o, s, c, i, io, ic) in geometry]
+            *[_BlasGeometry(k, _pointer(_resource_arg, b), o, s, c, _pointer(_resource_arg, i), io, ic) for (k, b, o, s, c, i, io, ic) in geometry]
         )
-        _check(_lib.compushady_command_list_build_blas(self, blas, ctypes.cast(items, ctypes.POINTER(_BlasGeometry)), len(geometry), mode))
+        _check(_lib.compushady_command_list_build_blas(self, _blas_arg(blas), ctypes.cast(items, ctypes.POINTER(_BlasGeometry)), len(geometry), mode))
 
     def build_clusters(self, clusters, first, items, vertices, vertex_offset, vertex_stride, indices, index_offset, index_size):
         """Build ``items`` ((id, first_vertex, vertex_count, first_index, triangle_count,
         geometry, flags) tuples) into slots ``first..``."""
         native = (_Cluster * max(len(items), 1))(*[_Cluster(*i) for i in items])
-        source = _ClusterInput(vertices._as_parameter_, vertex_offset, indices._as_parameter_, index_offset, vertex_stride, index_size)
-        _check(_lib.compushady_command_list_build_clusters(self, clusters, first, ctypes.byref(source), native, len(items)))
+        source = _ClusterInput(_pointer(_resource_arg, vertices), vertex_offset, _pointer(_resource_arg, indices), index_offset, vertex_stride, index_size)
+        _check(_lib.compushady_command_list_build_clusters(self, _clusters_arg(clusters), first, ctypes.byref(source), native, len(items)))
 
     def build_cluster_blas(self, blas, slots):
         """Build a BLAS of clusters from slots of its set."""
-        _check(_lib.compushady_command_list_build_cluster_blas(self, blas, (_u32 * max(len(slots), 1))(*slots), len(slots)))
+        _check(_lib.compushady_command_list_build_cluster_blas(self, _blas_arg(blas), (_u32 * max(len(slots), 1))(*slots), len(slots)))
 
     def build_cluster_blas_from(self, blas, buffer, offset, count):
         """Build a BLAS of clusters from 64-bit cluster addresses in ``buffer``."""
-        _check(_lib.compushady_command_list_build_cluster_blas_from(self, blas, buffer, offset, count))
+        _check(_lib.compushady_command_list_build_cluster_blas_from(self, _blas_arg(blas), _resource_arg(buffer), offset, count))
 
     def build_micromap(self, micromap, data, data_offset, triangles, triangles_offset):
         """Build ``micromap`` from packed opacity bits in ``data`` and 8-byte triangle records
         (uint32 data byte offset, uint16 subdivision level, uint16 format) in ``triangles``;
         both offsets multiples of 256."""
-        _check(_lib.compushady_command_list_build_micromap(self, micromap, data, data_offset, triangles, triangles_offset))
+        _check(_lib.compushady_command_list_build_micromap(self, _micromap_arg(micromap), _resource_arg(data), data_offset, _resource_arg(triangles), triangles_offset))
 
     def build_tlas(self, tlas, instances, mode=BUILD):
         """``instances``: (blas, transform (12 floats, row-major 3x4), id, mask, hit_group[, flags]) tuples."""
-        _check(_lib.compushady_command_list_build_tlas(self, tlas, *(_instance_arrays(instances) + (mode,))))
+        _check(_lib.compushady_command_list_build_tlas(self, _tlas_arg(tlas), *(_instance_arrays(instances) + (mode,))))
 
     def build_tlas_from(self, tlas, instances, mode=BUILD):
         """Build (or update) ``tlas`` from what the ``TlasInstances`` hold when the list is submitted."""
-        _check(_lib.compushady_command_list_build_tlas_from(self, tlas, instances, mode))
+        _check(_lib.compushady_command_list_build_tlas_from(self, _tlas_arg(tlas), _tlas_instances_arg(instances), mode))
 
     def write_tlas_transforms(self, instances, src, offset, first, count):
         """Copy ``count`` row-major 3x4 transforms (48 bytes each) from ``src`` at ``offset`` into
         instances ``first..first + count`` when the GPU runs the list."""
-        _check(_lib.compushady_command_list_write_tlas_transforms(self, instances, src, offset, first, count))
+        _check(_lib.compushady_command_list_write_tlas_transforms(self, _tlas_instances_arg(instances), _resource_arg(src), offset, first, count))
 
     def finish(self):
         """Close a reusable list for reuse: returns a ``RecordedList``. The list cannot be used
@@ -3541,13 +3535,13 @@ class CommandList(_Handle):
 
     def barrier(self, resources):
         count = len(resources)
-        handles = (_vp * max(count, 1))(*[r._as_parameter_ for r in resources])
+        handles = (_vp * max(count, 1))(*[_resource_arg(r)._as_parameter_ for r in resources])
         _check(_lib.compushady_command_list_barrier(self, ctypes.cast(handles, ctypes.POINTER(_vp)), count))
 
     @staticmethod
     def _accesses(uses):
         uses = list(uses)
-        items = (_HeapAccess * max(len(uses), 1))(*[_HeapAccess(r._as_parameter_, int(a)) for r, a in uses])
+        items = (_HeapAccess * max(len(uses), 1))(*[_HeapAccess(_resource_arg(r)._as_parameter_, int(a)) for r, a in uses])
         return items, len(uses)
 
     def heap_accesses(self, uses):
@@ -3571,12 +3565,12 @@ class CommandList(_Handle):
         stencil_load, stencil_clear), or None. ``load``: 0 Load, 1 Clear, 2 DontCare."""
         color = list(color)
         targets = (_ColorTarget * max(len(color), 1))(
-            *[_ColorTarget(view._as_parameter_, load, (ctypes.c_float * 4)(*clear), 1 if store else 0) for view, load, clear, store in color]
+            *[_ColorTarget(_resource_arg(view)._as_parameter_, load, (ctypes.c_float * 4)(*clear), 1 if store else 0) for view, load, clear, store in color]
         )
         desc = _RenderPassDesc(targets, len(color), None)
         if depth is not None:
             view, load, clear, store, stencil_load, stencil_clear = depth
-            desc.depth = ctypes.pointer(_DepthTarget(view._as_parameter_, load, clear, 1 if store else 0, stencil_load, stencil_clear))
+            desc.depth = ctypes.pointer(_DepthTarget(_resource_arg(view)._as_parameter_, load, clear, 1 if store else 0, stencil_load, stencil_clear))
         _check(_lib.compushady_command_list_begin_render(self, ctypes.byref(desc)))
 
     def end_render(self):
@@ -3595,16 +3589,16 @@ class CommandList(_Handle):
         _check(_lib.compushady_command_list_set_shading_rate(self, rate))
 
     def set_shading_rate_image(self, image):
-        _check(_lib.compushady_command_list_set_shading_rate_image(self, image))
+        _check(_lib.compushady_command_list_set_shading_rate_image(self, _resource_arg(image)))
 
     def set_depth_bounds(self, min_depth, max_depth):
         _check(_lib.compushady_command_list_set_depth_bounds(self, min_depth, max_depth))
 
     def set_density_map(self, map):
-        _check(_lib.compushady_command_list_set_density_map(self, map))
+        _check(_lib.compushady_command_list_set_density_map(self, _resource_arg(map)))
 
     def generate_mips(self, texture):
-        _check(_lib.compushady_command_list_generate_mips(self, texture))
+        _check(_lib.compushady_command_list_generate_mips(self, _resource_arg(texture)))
 
     def begin_query(self, queries, index):
         _check(_lib.compushady_command_list_begin_query(self, _queries_arg(queries), index))
@@ -3613,22 +3607,22 @@ class CommandList(_Handle):
         _check(_lib.compushady_command_list_end_query(self, _queries_arg(queries), index))
 
     def resolve_queries(self, queries, start, stop, buffer, offset=0):
-        _check(_lib.compushady_command_list_resolve_queries(self, _queries_arg(queries), start, stop, buffer, offset))
+        _check(_lib.compushady_command_list_resolve_queries(self, _queries_arg(queries), start, stop, _resource_arg(buffer), offset))
 
     def set_vertex_buffer(self, slot, buffer, offset=0):
-        _check(_lib.compushady_command_list_set_vertex_buffer(self, slot, buffer, offset))
+        _check(_lib.compushady_command_list_set_vertex_buffer(self, slot, _resource_arg(buffer), offset))
 
     def set_index_buffer(self, buffer, offset=0, format=1):
-        _check(_lib.compushady_command_list_set_index_buffer(self, buffer, offset, format))
+        _check(_lib.compushady_command_list_set_index_buffer(self, _resource_arg(buffer), offset, format))
 
     def draw_indexed(self, rasterizer, indices, instances=1, first_index=0, base_vertex=0, first_instance=0, push=None):
         ptr, length, keep = _readable(push)
-        _check(_lib.compushady_command_list_draw_indexed(self, rasterizer, indices, instances, first_index, base_vertex, first_instance, ptr, length))
+        _check(_lib.compushady_command_list_draw_indexed(self, _rasterizer_arg(rasterizer), indices, instances, first_index, base_vertex, first_instance, ptr, length))
 
     def draw_indexed_indirect(self, rasterizer, args, offset=0, draw_count=1, stride=20, count=None, count_offset=0, push=None):
         ptr, length, keep = _readable(push)
         _check(
-            _lib.compushady_command_list_draw_indexed_indirect(self, rasterizer, args, offset, draw_count, stride, count, count_offset, ptr, length)
+            _lib.compushady_command_list_draw_indexed_indirect(self, _rasterizer_arg(rasterizer), _resource_arg(args), offset, draw_count, stride, _resource_arg(count), count_offset, ptr, length)
         )
 
 
@@ -3638,7 +3632,7 @@ class VideoEncoder(_Handle):
     def encode(self, resource, force_idr):
         data = _vp()
         size = _usize()
-        _check(_lib.compushady_video_encoder_encode(self, resource, 1 if force_idr else 0, ctypes.byref(data), ctypes.byref(size)))
+        _check(_lib.compushady_video_encoder_encode(self, _resource_arg(resource), 1 if force_idr else 0, ctypes.byref(data), ctypes.byref(size)))
         try:
             return ctypes.string_at(data, size.value) if size.value else b""
         finally:
@@ -3683,7 +3677,7 @@ class VideoDecoder(_Handle):
         order = ctypes.c_int64()
         key = _u32()
         pointer, length, keep = _readable(access_unit)
-        _check(_lib.compushady_video_decoder_decode(self, pointer, length, resource, ctypes.byref(order), ctypes.byref(key)))
+        _check(_lib.compushady_video_decoder_decode(self, pointer, length, _resource_arg(resource), ctypes.byref(order), ctypes.byref(key)))
         return VideoPicture(order.value, bool(key.value))
 
 
@@ -3712,12 +3706,24 @@ class Fence(_Handle):
 
 # _handle_arg by class, so that the methods using them do not name one: _HANDLE_MAKERS below would
 # take them for methods that make a handle.
-_timestamps_arg = functools.partial(_handle_arg, Timestamps)
-_queries_arg = functools.partial(_handle_arg, Queries)
-_command_list_arg = functools.partial(_handle_arg, CommandList)
-_recorded_list_arg = functools.partial(_handle_arg, RecordedList)
-_timeline_arg = functools.partial(_handle_arg, SharedTimeline)
-_fence_arg = functools.partial(_handle_arg, Fence)
+_timestamps_arg = _handle_arg(Timestamps)
+_queries_arg = _handle_arg(Queries)
+_command_list_arg = _handle_arg(CommandList)
+_recorded_list_arg = _handle_arg(RecordedList)
+_timeline_arg = _handle_arg(SharedTimeline)
+_fence_arg = _handle_arg(Fence)
+_resource_arg = _handle_arg(Resource)
+_heap_arg = _handle_arg(Heap)
+_sampler_arg = _handle_arg(Sampler)
+_descriptor_heap_arg = _handle_arg(DescriptorHeap)
+_compute_arg = _handle_arg(Compute)
+_rasterizer_arg = _handle_arg(Rasterizer)
+_raytracer_arg = _handle_arg(RayTracer)
+_blas_arg = _handle_arg(Blas)
+_tlas_arg = _handle_arg(Tlas)
+_tlas_instances_arg = _handle_arg(TlasInstances)
+_clusters_arg = _handle_arg(Clusters)
+_micromap_arg = _handle_arg(Micromap)
 # What makes an object that is not a Device stand for one (_device_arg).
 _DEVICE_METHODS = [name for name in vars(Device) if name.startswith(("create_", "adopt_", "import_")) or name in ("sample_counts", "format_caps")]
 

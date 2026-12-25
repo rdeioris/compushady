@@ -25,7 +25,7 @@ import threading
 from operator import index as _index
 
 from compushady import HEAP_READBACK, HEAP_UPLOAD, Buffer, CommandList, _device_or_current, _numpy
-from compushady._native import Fence, Resource, _check, _create, _cstr, _Handle, _lib, _out, _sig, _u32, _u64, _usize, _vp
+from compushady._native import Fence, Resource, _check, _command_list_arg, _create, _cstr, _Handle, _lib, _out, _resource_arg, _sig, _u32, _u64, _usize, _vp
 
 if not hasattr(_lib, "compushady_onnx_model_load"):
     raise ImportError("this compushady library was built without ONNX models (the onnx feature of compushady-capi)")
@@ -261,7 +261,7 @@ class Session(object):
 
     def record(self, command_list):
         """Append the model's dispatches to ``command_list``, between the caller's own passes."""
-        _check(_lib.compushady_onnx_session_record(self._handle, command_list.handle))
+        _check(_lib.compushady_onnx_session_record(self._handle, _command_list_arg(command_list.handle)))
 
     def run(self):
         """Run the model on what the input buffers hold. Returns a ``Fence`` (``wait()``,
@@ -343,12 +343,12 @@ class TextureToTensor(_Handle):
         )
         session, kind, index = tensor._at
         create = _lib.compushady_onnx_texture_to_tensor_create
-        _Handle.__init__(self, _create(create, texture.handle, session, kind, index, ctypes.byref(desc)))
+        _Handle.__init__(self, _create(create, _resource_arg(texture.handle), session, kind, index, ctypes.byref(desc)))
         self._device = session._device
 
     def set_texture(self, texture):
         """Read another texture of the same size and format from now on (a video's next frame)."""
-        _check(_lib.compushady_onnx_texture_to_tensor_set_texture(self, texture.handle))
+        _check(_lib.compushady_onnx_texture_to_tensor_set_texture(self, _resource_arg(texture.handle)))
 
     @property
     def placement(self):
@@ -366,7 +366,7 @@ class TextureToTensor(_Handle):
 
     def record(self, command_list):
         """Append the pass to ``command_list``, before ``Session.record``."""
-        _check(_lib.compushady_onnx_texture_to_tensor_record(self, command_list.handle))
+        _check(_lib.compushady_onnx_texture_to_tensor_record(self, _command_list_arg(command_list.handle)))
 
 
 class TensorToTexture(_Handle):
@@ -380,13 +380,13 @@ class TensorToTexture(_Handle):
         desc = _TensorToTextureDesc(_choice(_ORDERS, order, "order"), _floats(scale, 4, "scale"), _floats(offset, 4, "offset"))
         session, kind, index = tensor._at
         create = _lib.compushady_onnx_tensor_to_texture_create
-        _Handle.__init__(self, _create(create, session, kind, index, texture.handle, ctypes.byref(desc)))
+        _Handle.__init__(self, _create(create, session, kind, index, _resource_arg(texture.handle), ctypes.byref(desc)))
         self._device = session._device
 
     def set_texture(self, texture):
         """Write another texture of the same size and format from now on."""
-        _check(_lib.compushady_onnx_tensor_to_texture_set_texture(self, texture.handle))
+        _check(_lib.compushady_onnx_tensor_to_texture_set_texture(self, _resource_arg(texture.handle)))
 
     def record(self, command_list):
         """Append the pass to ``command_list``, after ``Session.record``."""
-        _check(_lib.compushady_onnx_tensor_to_texture_record(self, command_list.handle))
+        _check(_lib.compushady_onnx_tensor_to_texture_record(self, _command_list_arg(command_list.handle)))

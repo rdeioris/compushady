@@ -47,7 +47,7 @@ import ctypes
 import math
 import os
 
-from compushady._native import _lib, _check, _create, _readable, _Handle, _vp, _u32, _u64, _usize
+from compushady._native import _lib, _check, _create, _readable, _Handle, _resource_arg, _vp, _u32, _u64, _usize
 from compushady._utils_native import HAS_UTILS_IMAGE, HAS_UTILS_WINDOW, _ImageDesc, _ImageEncoding, _TextureFileDesc, _WindowDesc, _InputState, _Event, _Touch
 from compushady._utils_native import HAS_UTILS_GAMEPAD, HAS_UTILS_HID, _GamepadInfo, _GamepadState, _GamepadEvent, _HidInfo
 
@@ -134,24 +134,24 @@ def save_texture(path, texture, encoding=None, quality=90, compression="deflate"
     _need_image()
     container = _texture_encoding(path, encoding)
     if container:
-        _check(_lib.compushady_utils_save_texture_as(_path(path), texture.handle, container, 1 if cube else 0))
+        _check(_lib.compushady_utils_save_texture_as(_path(path), _resource_arg(texture.handle), container, 1 if cube else 0))
         return
     if cube:
         raise ValueError("cube needs a DDS or KTX2 file")
-    _check(_lib.compushady_utils_save_texture(_path(path), texture.handle, _encoding(path, encoding, quality, compression)))
+    _check(_lib.compushady_utils_save_texture(_path(path), _resource_arg(texture.handle), _encoding(path, encoding, quality, compression)))
 
 
 def save_buffer_image(path, buffer, width, height, channels, sample="u8", offset=0, row_pitch=0, encoding=None, quality=90, compression="deflate"):
     """Save an image stored in a Buffer at ``offset``."""
     _need_image()
     desc = _image_desc(width, height, channels, sample, row_pitch)
-    _check(_lib.compushady_utils_save_buffer_image(_path(path), buffer.handle, offset, ctypes.byref(desc), _encoding(path, encoding, quality, compression)))
+    _check(_lib.compushady_utils_save_buffer_image(_path(path), _resource_arg(buffer.handle), offset, ctypes.byref(desc), _encoding(path, encoding, quality, compression)))
 
 
 def save_binary(path, resource):
     """Save the raw bytes of a Buffer, or of mip 0 / slice 0 of a texture (tightly packed)."""
     _need_image()
-    _check(_lib.compushady_utils_save_binary(_path(path), resource.handle))
+    _check(_lib.compushady_utils_save_binary(_path(path), _resource_arg(resource.handle)))
 
 
 def load_image_data(path):
@@ -636,7 +636,7 @@ class Window(object):
         return self._input
 
     def present(self, texture, x=0, y=0):
-        self._call("present", texture.handle, x, y)
+        self._call("present", _resource_arg(texture.handle), x, y)
 
     def acquire(self):
         """The swapchain image to draw the next frame into, as ``compushady.Swapchain.acquire``."""

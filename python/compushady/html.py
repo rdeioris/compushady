@@ -18,7 +18,7 @@ import ctypes
 import os
 import time
 
-from compushady._native import _check, _cstr, _Handle, _lib, _out, _sig, _take_string, _u32, _u64, _usize, _vp
+from compushady._native import _check, _command_list_arg, _cstr, _Handle, _lib, _out, _resource_arg, _sig, _take_string, _u32, _u64, _usize, _vp
 
 if not hasattr(_lib, "compushady_html_create"):
     raise ImportError("this compushady library was built without HTML pages (the html feature of compushady-capi)")
@@ -238,11 +238,11 @@ class HtmlView(_Handle):
         Submit the lists in the order they were drawn, with at most three that followed a True
         ``update`` still running on the GPU. When this raises, drop the list. When a drawn list
         is dropped or its submission fails, call ``invalidate``."""
-        _check(_lib.compushady_html_draw(self, command_list.handle, target.handle, self._draw_desc(x, y, clear, white_scale)))
+        _check(_lib.compushady_html_draw(self, _command_list_arg(command_list.handle), _resource_arg(target.handle), self._draw_desc(x, y, clear, white_scale)))
 
     def render_to(self, target, x=0, y=0, clear=None, white_scale=1.0):
         """As ``draw``, in a command list of its own that is submitted and waited for."""
-        _check(_lib.compushady_html_render_to(self, target.handle, self._draw_desc(x, y, clear, white_scale)))
+        _check(_lib.compushady_html_render_to(self, _resource_arg(target.handle), self._draw_desc(x, y, clear, white_scale)))
 
     def invalidate(self):
         """Paint everything again at the next draw: for when a drawn list never ran."""
