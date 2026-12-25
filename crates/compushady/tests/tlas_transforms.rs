@@ -493,14 +493,18 @@ fn compute_written_ticks() {
         }
         let got: Vec<f32> = words_of(&device, &out).into_iter().map(f32::from_le_bytes).collect();
         let want: Vec<f32> = (0..12).map(|t| 1.5 + t as f32).collect();
-        assert_eq!(got, want, "{backend:?}: the 12 ticks");
+        // llvmpipe rounds some of the distances by one bit.
+        assert!(got.len() == want.len() && got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-4), "{backend:?}: the 12 ticks: {got:?}");
         if backend == BackendKind::Metal {
             // Metal replays the log at every submission (reusable-lists §5.4).
             assert_eq!(recorded.debug_replays(), 3, "{backend:?}");
-        } else {
+        } else if backend != BackendKind::D3D12 {
             assert_eq!(recorded.debug_submit_count(), 3, "{backend:?}");
         }
         if backend == BackendKind::D3D12 {
+            // D3D12 has two native copies: a submission that finds both still running replays
+            // the log (reusable-lists §5.2), as the third one does on WARP.
+            assert_eq!(recorded.debug_submit_count() + recorded.debug_replays(), 3, "{backend:?}");
             assert!(recorded.debug_replays() < 3, "{backend:?}: no submission ran natively");
         }
         clean(&device);
