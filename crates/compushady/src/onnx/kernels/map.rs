@@ -2,7 +2,7 @@
 //! with broadcasting, the copies of Concat and those of views (Transpose, Slice, Split, Expand,
 //! Gather).
 
-use super::{Kernel, Operand, activation, constants, storage};
+use super::{Kernel, Operand, activation, constants, scalar, storage_of};
 use crate::onnx::graph::{Arithmetic, Graph, Node, Op, Unary, ValueId};
 use crate::onnx::view::{View, collapse};
 
@@ -63,6 +63,8 @@ pub(crate) fn address(view: &View) -> String {
 }
 
 pub(crate) struct Map<'a> {
+    /// It knows what the buffers hold.
+    pub graph: &'a Graph,
     pub label: String,
     /// The sizes of the iteration: one thread each.
     pub dims: &'a [usize],
@@ -79,8 +81,9 @@ pub(crate) fn map(map: Map) -> Kernel {
     let mut views: Vec<View> = map.reads.iter().map(|(_, view)| view.clone()).collect();
     views.push(map.write.1);
     let dims = collapse(map.dims, &mut views);
-    let names: Vec<String> = (0..map.reads.len())
-        .map(|index| format!("r{index}: array<f32>"))
+    let reads = map.reads.iter().enumerate();
+    let names: Vec<String> = reads
+        .map(|(index, (id, _))| format!("r{index}: array<{}>", scalar(map.graph, *id)))
         .collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut values = String::new();
@@ -101,7 +104,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 }}
 ",
         header = constants(&[("N", count), ("ROW", ROW)], &[]),
-        decl = storage(&names, "y"),
+        decl = storage_of(&names, "y", scalar(map.graph, map.write.0)),
         functions = map.functions,
         coordinates = coordinates(&dims),
         expression = map.expression,
@@ -149,6 +152,7 @@ pub(crate) fn binary(graph: &Graph, node: &Node) -> Kernel {
         Arithmetic::Min => ("Min", "", "min(a, b)"),
     };
     map(Map {
+        graph,
         label: format!("{name} ({})", node.name),
         dims: shape,
         reads: node
@@ -167,6 +171,7 @@ pub(crate) fn choice(graph: &Graph, node: &Node) -> Kernel {
     let output = node.outputs[0];
     let shape = graph.shape(output);
     map(Map {
+        graph,
         label: format!("Where ({})", node.name),
         dims: shape,
         reads: node
@@ -187,6 +192,7 @@ pub(crate) fn unary(graph: &Graph, node: &Node) -> Kernel {
     };
     let shape = graph.shape(node.outputs[0]);
     map(Map {
+        graph,
         label: format!("Unary ({})", node.name),
         dims: shape,
         reads: vec![(node.inputs[0], View::of(shape))],
@@ -203,11 +209,28 @@ pub(crate) fn view(graph: &Graph, node: &Node) -> Kernel {
     };
     let shape = graph.shape(node.outputs[0]);
     map(Map {
+        graph,
         label: format!("Copy ({})", node.name),
         dims: shape,
         reads: vec![(node.inputs[0], view.clone())],
         functions: "",
         expression: "a",
+        act: &[],
+        write: (node.outputs[0], View::of(shape)),
+    })
+}
+
+/// A float to an integer drops its fraction; one that is out of range becomes the nearest integer
+/// of 32 bits.
+pub(crate) fn convert(graph: &Graph, node: &Node) -> Kernel {
+    let shape = graph.shape(node.outputs[0]);
+    map(Map {
+        graph,
+        label: format!("Cast ({})", node.name),
+        dims: shape,
+        reads: vec![(node.inputs[0], View::of(shape))],
+        functions: "",
+        expression: &format!("{}(a)", scalar(graph, node.outputs[0])),
         act: &[],
         write: (node.outputs[0], View::of(shape)),
     })
@@ -224,6 +247,7 @@ pub(crate) fn concat(graph: &Graph, node: &Node, axis: usize) -> Vec<Kernel> {
             continue;
         }
         kernels.push(map(Map {
+            graph,
             label: format!("Concat part {part} ({})", node.name),
             dims: shape,
             reads: vec![(*input, View::of(shape))],

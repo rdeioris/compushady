@@ -10,7 +10,7 @@ mod reduce;
 mod resize;
 
 use crate::onnx::graph::{
-    Activation, Arithmetic, Graph, Node, Op, Pool, Reduction, Unary, ValueId,
+    Activation, Arithmetic, Element, Graph, Node, Op, Pool, Reduction, Unary, ValueId,
 };
 use crate::{Error, Result};
 
@@ -29,7 +29,7 @@ pub(crate) struct Kernel {
     pub source: String,
     /// Read-only storage buffers, at bindings `0..reads.len()`.
     pub reads: Vec<Operand>,
-    /// The read-write storage buffer, an `array<f32>` at binding `reads.len()`.
+    /// The read-write storage buffer, at binding `reads.len()`.
     pub write: ValueId,
     pub groups: [u32; 3],
 }
@@ -243,14 +243,28 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
     out
 }
 
+/// How WGSL names what the buffer of `value` holds.
+pub(crate) fn scalar(graph: &Graph, value: ValueId) -> &'static str {
+    match graph.element(value) {
+        Some(Element::I32) => "i32",
+        Some(Element::F32) => "f32",
+        None => unreachable!("the shape pass checked what the kernels read"),
+    }
+}
+
 /// The declarations of the buffers: `reads` as `name: type`, then `write` as an `array<f32>`.
 pub(crate) fn storage(reads: &[&str], write: &str) -> String {
+    storage_of(reads, write, "f32")
+}
+
+/// `storage` with what `write` is an array of.
+pub(crate) fn storage_of(reads: &[&str], write: &str, scalar: &str) -> String {
     let mut out = String::new();
     for (binding, read) in reads.iter().enumerate() {
         out += &format!("@group(0) @binding({binding}) var<storage, read> {read};\n");
     }
     out + &format!(
-        "@group(0) @binding({}) var<storage, read_write> {write}: array<f32>;\n",
+        "@group(0) @binding({}) var<storage, read_write> {write}: array<{scalar}>;\n",
         reads.len()
     )
 }
@@ -424,6 +438,7 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         Op::Unary(_) => vec![map::unary(graph, node)],
         Op::Where => vec![map::choice(graph, node)],
         Op::View(_) => vec![map::view(graph, node)],
+        Op::Convert { .. } => vec![map::convert(graph, node)],
         Op::Concat { axis } => {
             let rank = graph.shape(node.outputs[0]).len() as i64;
             let axis = usize::try_from(if *axis < 0 { axis + rank } else { *axis })

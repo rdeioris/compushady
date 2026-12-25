@@ -22,6 +22,25 @@ pub(crate) enum Data {
     Bool(Vec<bool>),
 }
 
+/// What a buffer holds, 4 bytes an element. The integers of 32 and 64 bits are both `I32`: WGSL
+/// has no others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Element {
+    F32,
+    I32,
+}
+
+impl Element {
+    /// Of a tensor whose elements the file says are of this ONNX type.
+    pub(crate) fn from_onnx(number: i32) -> Option<Element> {
+        match number {
+            proto::FLOAT => Some(Element::F32),
+            proto::INT32 | proto::INT64 => Some(Element::I32),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct Value {
     pub name: String,
     /// The shape the file gives a graph input, if it does (`None` for every other value).
@@ -29,6 +48,8 @@ pub(crate) struct Value {
     /// Known for constants at once, for the rest after `passes::shapes`.
     pub shape: Option<Vec<usize>>,
     pub data: Option<Data>,
+    /// Of what the caller or a node writes; `Graph::element` also knows that of constants.
+    pub element: Element,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -270,9 +291,13 @@ pub(crate) enum Op {
         fill: Fill,
         begins: Vec<usize>,
     },
-    /// To an ONNX element type.
+    /// To an ONNX element type. The shape pass makes it a `Convert` or an `Identity`.
     Cast {
         to: i32,
+    },
+    /// From floats to integers, or back.
+    Convert {
+        to: Element,
     },
     /// The numbers from input 0 to before input 1, in steps of input 2.
     Range,
@@ -342,9 +367,21 @@ pub(crate) struct Graph {
     pub nodes: Vec<Node>,
     pub inputs: Vec<ValueId>,
     pub outputs: Vec<ValueId>,
+    /// What the file says each output holds, if it does.
+    pub declared: Vec<Option<Element>>,
 }
 
 impl Graph {
+    /// What the buffer of this value holds; `None` for constants that no kernel reads.
+    pub(crate) fn element(&self, value: ValueId) -> Option<Element> {
+        match &self.values[value].data {
+            Some(Data::F32(_)) => Some(Element::F32),
+            Some(Data::I64(_)) => Some(Element::I32),
+            Some(Data::U64(_) | Data::Bool(_)) => None,
+            None => Some(self.values[value].element),
+        }
+    }
+
     pub(crate) fn shape(&self, value: ValueId) -> &[usize] {
         self.values[value]
             .shape
@@ -781,6 +818,7 @@ impl Values<'_> {
             declared: None,
             shape: None,
             data: None,
+            element: Element::F32,
         });
         self.ids.insert(name.to_string(), self.values.len() - 1);
         self.values.len() - 1
@@ -890,9 +928,9 @@ fn is_readable(data_type: i32) -> bool {
     )
 }
 
-fn only_floats(value: &proto::ValueInfoProto, what: &str) -> Error {
+fn no_buffer(value: &proto::ValueInfoProto, what: &str) -> Error {
     Error::Unsupported(format!(
-        "ONNX {what} {:?}: element type {} (only 32-bit float {what}s are supported)",
+        "ONNX {what} {:?}: element type {} ({what}s of float, int32 and int64 are supported)",
         value.name,
         ElementType::from_onnx(value.elem_type)
     ))
@@ -1080,9 +1118,8 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         if constants.contains(input.name) {
             continue;
         }
-        if input.elem_type != proto::FLOAT {
-            return Err(only_floats(input, "input"));
-        }
+        let element = Element::from_onnx(input.elem_type);
+        let element = element.ok_or_else(|| no_buffer(input, "input"))?;
         if !written.insert(input.name) {
             return Err(Error::Value(format!(
                 "ONNX model has two inputs named {:?}",
@@ -1091,14 +1128,18 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         }
         let id = table.id_of(input.name);
         table.values[id].declared = super::info(input).shape;
+        table.values[id].element = element;
         inputs.push(id);
     }
 
+    let mut declared = Vec::new();
     for output in &model.graph.outputs {
-        // A type the file leaves out contradicts nothing: every output is computed as floats.
-        if output.elem_type != proto::FLOAT && output.elem_type != 0 {
-            return Err(only_floats(output, "output"));
+        // The file may leave the type out: the shape pass finds it.
+        let element = Element::from_onnx(output.elem_type);
+        if element.is_none() && output.elem_type != 0 {
+            return Err(no_buffer(output, "output"));
         }
+        declared.push(element);
     }
 
     outputs_of(nodes, &mut written)?;
@@ -1118,6 +1159,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         nodes,
         inputs,
         outputs,
+        declared,
     })
 }
 
@@ -2496,7 +2538,7 @@ mod tests {
     }
 
     #[test]
-    fn inputs_and_outputs_that_are_not_floats_are_unsupported() {
+    fn inputs_and_outputs_of_other_types_are_unsupported() {
         let relu = |input: i64, output: i64| {
             let mut b = ModelBuilder::new(13);
             b.input_of("x", input, Some(&[1, 4]))
@@ -2505,7 +2547,9 @@ mod tests {
             lowered(&b)
         };
         assert!(relu(1, 1).is_ok());
-        unsupported_error(relu(7, 1), &["input \"x\"", "int64"]);
+        // The shape pass refuses the operators that take no integers.
+        assert!(relu(7, 6).is_ok());
+        unsupported_error(relu(12, 1), &["input \"x\"", "uint32"]);
         unsupported_error(relu(10, 10), &["input \"x\"", "float16"]);
         unsupported_error(relu(1, 11), &["output \"y\"", "double"]);
         unsupported_error(relu(1, 9), &["output \"y\"", "bool"]);

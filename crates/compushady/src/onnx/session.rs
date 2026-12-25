@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::kernels::{self, Operand};
-use super::{Model, graph, passes, proto};
+use super::{ElementType, Model, graph, passes, proto};
 use crate::{
     Buffer, BufferDesc, CommandList, Compute, ComputeDesc, CopyRegion, Device, Error, Fence,
     HeapType, RecordedList, Result, shaders,
@@ -25,7 +25,8 @@ impl Options {
     }
 }
 
-/// An input or an output: 32-bit floats in ONNX order in a default-heap buffer of stride 4.
+/// An input or an output: 32-bit floats, or signed 32-bit integers where the model has int32 or
+/// int64, in ONNX order in a default-heap buffer of stride 4.
 ///
 /// Reshape, Flatten, Squeeze, Unsqueeze, Identity (which Dropout is), a Cast to float, a Pow by 1,
 /// a Max or Min of one input, and an If that passes a value through move no data. Nor does a
@@ -36,10 +37,11 @@ impl Options {
 pub struct Tensor {
     buffer: Buffer,
     shape: Vec<usize>,
+    element_type: ElementType,
 }
 
 impl Tensor {
-    /// The elements as 32-bit floats in ONNX order.
+    /// The elements in ONNX order, 4 bytes each.
     pub fn buffer(&self) -> &Buffer {
         &self.buffer
     }
@@ -47,6 +49,12 @@ impl Tensor {
     /// The dimensions in ONNX order, all fixed.
     pub fn shape(&self) -> &[usize] {
         &self.shape
+    }
+
+    /// What the buffer holds: [`ElementType::Float32`], or [`ElementType::Int32`] also where the
+    /// model has int64.
+    pub fn element_type(&self) -> ElementType {
+        self.element_type
     }
 }
 
@@ -82,16 +90,19 @@ fn buffer_bytes(dimensions: &[usize], limit: u64, what: impl FnOnce() -> String)
     }
 }
 
+fn float_bytes(data: &[f32]) -> Vec<u8> {
+    data.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
 /// Uploads weights into a buffer of `size` bytes.
-fn constant(device: &Device, data: &[f32], size: u64, stride: u32) -> Result<Buffer> {
-    let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+fn constant(device: &Device, bytes: &[u8], size: u64, stride: u32) -> Result<Buffer> {
     let size = size.max(u64::from(stride));
     let staging = device.create_buffer(BufferDesc {
         size,
         heap_type: HeapType::Upload,
         ..Default::default()
     })?;
-    staging.upload(&bytes, 0)?;
+    staging.upload(bytes, 0)?;
     let buffer = device.create_buffer(BufferDesc {
         size,
         stride,
@@ -129,10 +140,16 @@ impl Session {
             })?;
             let buffer = match &graph.values[root].data {
                 Some(data) => {
-                    let graph::Data::F32(data) = data else {
-                        unreachable!("the shape pass lets kernels read floats only")
+                    let bytes = match data {
+                        graph::Data::F32(data) => float_bytes(data),
+                        // The shape pass checked that they fit.
+                        graph::Data::I64(data) => data
+                            .iter()
+                            .flat_map(|v| (*v as i32).to_le_bytes())
+                            .collect(),
+                        _ => unreachable!("the shape pass lets kernels read no others"),
                     };
-                    constant(device, data, size, 4)?
+                    constant(device, &bytes, size, 4)?
                 }
                 None => device.create_buffer(BufferDesc {
                     size,
@@ -156,7 +173,7 @@ impl Session {
                             let size = buffer_bytes(&[data.len()], limit, || {
                                 format!("ONNX kernel {}: its weights", kernel.label)
                             })?;
-                            constant(device, data, size, *stride)?
+                            constant(device, &float_bytes(data), size, *stride)?
                         }
                     });
                 }
@@ -204,6 +221,10 @@ impl Session {
                 Tensor {
                     buffer: buffer_of(value)?,
                     shape: graph.shape(value).to_vec(),
+                    element_type: match graph.element(value) {
+                        Some(graph::Element::I32) => ElementType::Int32,
+                        _ => ElementType::Float32,
+                    },
                 },
             ))
         };

@@ -7,12 +7,15 @@
 mod debug_common;
 
 use compushady::onnx::testing::{Attr, ModelBuilder};
-use compushady::onnx::{Model, Options, Session};
+use compushady::onnx::{ElementType, Model, Options, Session};
 use compushady::*;
 use debug_common::*;
 
 fn upload(device: &Device, target: &Buffer, values: &[f32]) {
-    let data = bytes(values);
+    upload_bytes(device, target, &bytes(values));
+}
+
+fn upload_bytes(device: &Device, target: &Buffer, data: &[u8]) {
     let staging = device
         .create_buffer(BufferDesc {
             size: data.len() as u64,
@@ -20,7 +23,7 @@ fn upload(device: &Device, target: &Buffer, values: &[f32]) {
             ..Default::default()
         })
         .unwrap();
-    staging.upload(&data, 0).unwrap();
+    staging.upload(data, 0).unwrap();
     staging.copy_to(target, &CopyRegion::default()).unwrap();
 }
 
@@ -2104,4 +2107,146 @@ fn a_kernel_too_large_to_write_out() {
         let (expected, _) = reference_conv(&x, [4, 10, 11], &weights, &[0.0; 4], pad9, group);
         run(&b, Options::default, &x, "y", |y, _| close(y, &expected));
     }
+}
+
+/// The values of an input or an output, in the type its tensor says.
+#[derive(Debug, Clone, PartialEq)]
+enum Values {
+    F(Vec<f32>),
+    I(Vec<i32>),
+}
+use Values::{F, I};
+
+/// Runs a model whose inputs are of either type, and compares the outputs: integers exactly.
+#[track_caller]
+fn run_typed(b: &ModelBuilder, inputs: &[(&str, Values)], outputs: &[(&str, &[usize], Values)]) {
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        for (name, values) in inputs {
+            let tensor = session.input(name).unwrap();
+            let (data, element) = match values {
+                F(values) => (bytes(values), ElementType::Float32),
+                I(values) => (
+                    values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    ElementType::Int32,
+                ),
+            };
+            assert_eq!(tensor.element_type(), element, "{name}");
+            upload_bytes(&device, tensor.buffer(), &data);
+        }
+        session.run().unwrap();
+        for (name, shape, expected) in outputs {
+            let tensor = session.output(name).unwrap();
+            assert_eq!(tensor.shape(), *shape, "{name}");
+            let mut words = words_of(&device, tensor.buffer());
+            words.truncate(shape.iter().product());
+            match expected {
+                F(expected) => {
+                    assert_eq!(tensor.element_type(), ElementType::Float32, "{name}");
+                    let actual: Vec<f32> = words.into_iter().map(f32::from_le_bytes).collect();
+                    close(&actual, expected);
+                }
+                I(expected) => {
+                    assert_eq!(tensor.element_type(), ElementType::Int32, "{name}");
+                    let actual: Vec<i32> = words.into_iter().map(i32::from_le_bytes).collect();
+                    assert_eq!(&actual, expected, "{name}");
+                }
+            }
+        }
+        clean(&device);
+    }
+}
+
+type Integers = fn(i32, i32) -> i32;
+
+#[test]
+fn arithmetic_of_integers() {
+    let x = vec![7, -7, 7, -7, i32::MAX, 0];
+    let ops: [(&str, Integers); 6] = [
+        ("Add", i32::wrapping_add),
+        ("Sub", i32::wrapping_sub),
+        ("Mul", i32::wrapping_mul),
+        ("Div", |a, b| a / b),
+        ("Max", i32::max),
+        ("Min", i32::min),
+    ];
+    for (op, f) in ops {
+        let mut b = ModelBuilder::new(13);
+        b.input_of("x", 7, Some(&[3, 2]))
+            .input_of("z", 7, Some(&[2]))
+            .output_of("y", 7, None)
+            .output_of("c", 7, None);
+        b.ints("three", &[], &[3]);
+        b.node(op, &["x", "z"], &["y"], &[]);
+        b.node(op, &["three", "z"], &["c"], &[]);
+        let y = (0..6).map(|i| f(x[i], [2, -3][i % 2])).collect();
+        let c = vec![f(3, 2), f(3, -3)];
+        run_typed(
+            &b,
+            &[("x", I(x.clone())), ("z", I(vec![2, -3]))],
+            &[("y", &[3, 2], I(y)), ("c", &[2], I(c))],
+        );
+    }
+}
+
+#[test]
+fn views_joins_and_choices_of_integers() {
+    let mut b = ModelBuilder::new(13);
+    b.input_of("x", 6, Some(&[2, 3]));
+    for name in ["turned", "joined", "chosen", "same"] {
+        b.output_of(name, 6, None);
+    }
+    b.output_of("shape", 7, None);
+    // Not a float: as one, its bits are a signalling NaN, which a copy of floats could change.
+    let odd = 0x7f80_0001;
+    b.raw(
+        "c",
+        &[1, 3],
+        6,
+        &[10i32, 20, odd].map(i32::to_le_bytes).concat(),
+    );
+    b.bools("mask", &[3], &[true, false, false]);
+    b.node("Transpose", &["x"], &["turned"], &[]);
+    b.node("Concat", &["x", "c"], &["joined"], &[Attr::Int("axis", 0)]);
+    b.node("Where", &["mask", "x", "c"], &["chosen"], &[]);
+    b.node("Identity", &["x"], &["same"], &[]);
+    b.node("Shape", &["x"], &["shape"], &[]);
+    run_typed(
+        &b,
+        &[("x", I(vec![1, 2, odd, -4, 5, 6]))],
+        &[
+            ("turned", &[3, 2], I(vec![1, -4, 2, 5, odd, 6])),
+            ("joined", &[3, 3], I(vec![1, 2, odd, -4, 5, 6, 10, 20, odd])),
+            ("chosen", &[2, 3], I(vec![1, 20, odd, -4, 20, odd])),
+            ("same", &[2, 3], I(vec![1, 2, odd, -4, 5, 6])),
+            ("shape", &[2], I(vec![2, 3])),
+        ],
+    );
+}
+
+#[test]
+fn casts_between_floats_and_integers() {
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[5])
+        .input_of("i", 7, Some(&[3]))
+        .output_of("down", 7, None)
+        .output("up", &[3])
+        .output("steps", &[3]);
+    b.floats("half", &[], &[0.5]);
+    b.node("Cast", &["x"], &["down"], &[Attr::Int("to", 7)]);
+    b.node("Cast", &["i"], &["up"], &[Attr::Int("to", 1)]);
+    b.node("Mul", &["up", "half"], &["steps"], &[]);
+    run_typed(
+        &b,
+        &[
+            ("x", F(vec![1.9, -1.9, 0.0, -0.5, 1e6])),
+            ("i", I(vec![3, -5, 1 << 24])),
+        ],
+        &[
+            ("down", &[5], I(vec![1, -1, 0, 0, 1_000_000])),
+            ("up", &[3], F(vec![3.0, -5.0, 16_777_216.0])),
+            ("steps", &[3], F(vec![1.5, -2.5, 8_388_608.0])),
+        ],
+    );
 }

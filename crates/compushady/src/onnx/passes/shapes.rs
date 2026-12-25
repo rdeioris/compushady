@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::onnx::Dim;
 use crate::onnx::graph::{
-    Activation, Arithmetic, Coordinates, Data, Fill, Graph, Interpolation, Node, Op, Pool,
+    Activation, Arithmetic, Coordinates, Data, Element, Fill, Graph, Interpolation, Node, Op, Pool,
     Reduction, Taps, Unary, Value, ValueId, few_dimensions,
 };
 use crate::onnx::passes::{fold, resize};
@@ -821,6 +821,7 @@ fn float_operand(
         name: old.name.clone(),
         declared: None,
         shape: old.shape.clone(),
+        element: Element::F32,
         data: old
             .data
             .as_ref()
@@ -967,6 +968,9 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
         return Err(invalid(node, "an input of Range is missing"));
     }
     let input = shape_of(node.inputs[0])?;
+    if let Op::Binary { op, .. } = node.op {
+        check_operands(graph, node, op)?;
+    }
     let shape = match &node.op {
         Op::Conv {
             transposed,
@@ -1080,6 +1084,7 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
                 Some(Data::I64(_)) => proto::INT64,
                 Some(Data::U64(_)) => proto::UINT64,
                 Some(Data::Bool(_)) => proto::BOOL,
+                None if graph.element(node.inputs[0]) == Some(Element::I32) => proto::INT64,
                 _ => proto::FLOAT,
             };
             let to = to.unwrap_or(own);
@@ -1225,18 +1230,20 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             return Ok(Outcome::Constant(shape, picked));
         }
         Op::Cast { to } => {
-            // A constant is converted with the others; what the model computes is floats.
+            // A constant is converted with the others.
             if graph.values[node.inputs[0]].data.is_none() {
-                if *to != proto::FLOAT {
-                    return Err(unsupported(
+                let element = Element::from_onnx(*to).ok_or_else(|| {
+                    let kind = ElementType::from_onnx(*to);
+                    unsupported(
                         node,
-                        format!(
-                            "Cast to {} of a tensor the model computes",
-                            ElementType::from_onnx(*to)
-                        ),
-                    ));
+                        format!("Cast to {kind} of a tensor the model computes"),
+                    )
+                })?;
+                if graph.element(node.inputs[0]) == Some(element) {
+                    return Ok(reshaped(node, input.to_vec()));
                 }
-                return Ok(reshaped(node, input.to_vec()));
+                let op = Op::Convert { to: element };
+                return Ok(Outcome::Becomes(op, vec![node.inputs[0]], input.to_vec()));
             }
             input.to_vec()
         }
@@ -1375,31 +1382,63 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
         Op::If { .. } => unreachable!("its branch has taken its place"),
         Op::Block { .. } => unreachable!("only this pass makes blocks"),
         Op::View(_) => unreachable!("only this pass makes views"),
+        Op::Convert { .. } => unreachable!("only this pass makes conversions"),
     };
     product(node, &shape)?;
     Ok(Outcome::Shape(shape))
 }
 
-/// Only graph inputs and the outputs of nodes get their buffers filled.
-fn reads_floats(graph: &Graph, node: &Node) -> Result<()> {
-    // The session uploads a float constant for the kernels that read their operands as they are.
-    // A MatMul of two constants would be computed here, which it is not.
-    let takes_constants = match node.op {
-        Op::Binary { .. } | Op::Where | Op::Concat { .. } => true,
-        Op::MatMul => node
-            .inputs
-            .iter()
-            .any(|id| graph.values[*id].data.is_none()),
-        _ => false,
+/// The two sides of a Binary are of one type, and the types are those the operator takes.
+fn check_operands(graph: &Graph, node: &Node, op: Arithmetic) -> Result<()> {
+    let sides = [graph.element(node.inputs[0]), graph.element(node.inputs[1])];
+    // Of constants alone it is computed on the CPU, which has more types.
+    if node
+        .inputs
+        .iter()
+        .all(|id| graph.values[*id].data.is_some())
+    {
+        return Ok(());
+    }
+    match (op, sides) {
+        (Arithmetic::Pow, sides) if sides != [Some(Element::F32); 2] => {
+            Err(unsupported(node, "Pow of integers the model computes"))
+        }
+        (_, [Some(a), Some(b)]) if a != b => Err(invalid(node, "floats with integers")),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a buffer of 32-bit integers holds these.
+fn fits_i32(data: &[i64]) -> bool {
+    data.iter().all(|value| i32::try_from(*value).is_ok())
+}
+
+/// Only graph inputs and the outputs of nodes get their buffers filled. `fitting` are the integer
+/// constants already seen to fit: very many nodes can read one.
+fn reads_data(graph: &Graph, node: &Node, fitting: &mut HashSet<ValueId>) -> Result<()> {
+    // The session uploads a constant for the kernels that read their operands as they are. A
+    // MatMul of two constants would be computed here, which it is not.
+    let (floats, integers) = match node.op {
+        Op::Binary { .. } | Op::Where | Op::Concat { .. } => (true, true),
+        Op::MatMul => {
+            let computed = |id: &ValueId| graph.values[*id].data.is_none();
+            (node.inputs.iter().any(computed), false)
+        }
+        _ => (false, false),
     };
     for id in &node.inputs {
         let value = &graph.values[*id];
-        let what = match value.data {
+        let what = match &value.data {
             None => continue,
-            Some(Data::F32(_)) if takes_constants => continue,
-            Some(Data::I64(_) | Data::U64(_) | Data::Bool(_)) if takes_constants => {
-                "integer constant"
+            Some(Data::F32(_)) if floats => continue,
+            Some(Data::I64(data)) if integers => {
+                if fitting.contains(id) || fits_i32(data) {
+                    fitting.insert(*id);
+                    continue;
+                }
+                "constant, with integers of more than 32 bits,"
             }
+            Some(Data::I64(_) | Data::U64(_) | Data::Bool(_)) if floats => "integer constant",
             Some(_) => "constant",
         };
         return Err(unsupported(
@@ -1410,13 +1449,60 @@ fn reads_floats(graph: &Graph, node: &Node) -> Result<()> {
     Ok(())
 }
 
-/// `computed` are the outputs that folding wrote: the session uploads those of floats.
+/// What the output of a node that stays holds. Refuses inputs that its kernel does not read.
+fn output_element(graph: &Graph, node: &Node) -> Result<Element> {
+    let element = |index: usize| {
+        let id = node.inputs[index];
+        (graph.element(id)).ok_or_else(|| unsupported(node, "a constant of this type as data"))
+    };
+    let same = |first: usize| {
+        let kind = element(first)?;
+        for index in first + 1..node.inputs.len() {
+            if element(index)? != kind {
+                return Err(invalid(node, "floats with integers"));
+            }
+        }
+        Ok(kind)
+    };
+    match &node.op {
+        Op::Convert { to } => Ok(*to),
+        Op::Identity | Op::View(_) => element(0),
+        Op::Binary { .. } | Op::Concat { .. } => same(0),
+        Op::Where => same(1),
+        _ => {
+            for (index, id) in node.inputs.iter().enumerate() {
+                if element(index)? != Element::F32 {
+                    let name = &graph.values[*id].name;
+                    return Err(unsupported(node, format!("the integers {name:?} as data")));
+                }
+            }
+            Ok(Element::F32)
+        }
+    }
+}
+
+/// `computed` are the outputs that folding wrote: the session uploads those of floats and of
+/// integers.
 fn check_outputs(graph: &Graph, computed: &HashSet<ValueId>) -> Result<()> {
-    for id in &graph.outputs {
+    // Many outputs can be one value.
+    let mut fitting = HashSet::new();
+    for (id, declared) in graph.outputs.iter().zip(&graph.declared) {
         let value = &graph.values[*id];
-        let uploaded = computed.contains(id)
-            && matches!(&value.data, Some(Data::F32(data)) if !data.is_empty());
-        if value.data.is_some() && !uploaded {
+        let uploaded = match &value.data {
+            None => true,
+            Some(Data::F32(data)) => computed.contains(id) && !data.is_empty(),
+            Some(Data::I64(data)) => {
+                if fitting.insert(*id) && !fits_i32(data) {
+                    return Err(Error::Unsupported(format!(
+                        "ONNX output {:?} has integers of more than 32 bits",
+                        value.name
+                    )));
+                }
+                computed.contains(id) && !data.is_empty()
+            }
+            Some(_) => false,
+        };
+        if !uploaded {
             return Err(Error::Unsupported(format!(
                 "ONNX output {:?} is a constant",
                 value.name
@@ -1428,6 +1514,12 @@ fn check_outputs(graph: &Graph, computed: &HashSet<ValueId>) -> Result<()> {
                 value.name
             )));
         }
+        if declared.is_some() && *declared != graph.element(*id) {
+            return Err(Error::Value(format!(
+                "ONNX output {:?} is not of the element type the file says",
+                value.name
+            )));
+        }
     }
     Ok(())
 }
@@ -1436,6 +1528,7 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
     set_inputs(graph, given)?;
     let mut converted = HashMap::new();
     let mut computed = HashSet::new();
+    let mut fitting = HashSet::new();
     let mut folded = 0;
     let mut kept = Vec::with_capacity(graph.nodes.len());
     // The next one last: the nodes of a branch take the place of its If.
@@ -1481,11 +1574,13 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
             continue;
         }
         folded += indices;
-        reads_floats(graph, &node)?;
+        reads_data(graph, &node, &mut fitting)?;
+        let element = output_element(graph, &node)?;
         if shape.contains(&0) {
             return Err(unsupported(&node, "an output with no elements"));
         }
         graph.values[output].shape = Some(shape);
+        graph.values[output].element = element;
         kept.push(node);
     }
     graph.nodes = kept;
@@ -2079,18 +2174,13 @@ mod tests {
             read("GlobalAveragePool", &["c"]),
             "the constant \"c\" as data",
         );
-        for name in ["i", "t"] {
-            unsupported_error(read("Add", &["x", name]), "Add_y");
-            unsupported_error(read("Add", &["x", name]), "the integer constant");
-        }
+        value_error(read("Add", &["x", "i"]), "floats with integers");
+        unsupported_error(read("Add", &["x", "t"]), "Add_y");
+        unsupported_error(read("Add", &["x", "t"]), "the integer constant");
     }
 
     #[test]
     fn a_constant_graph_output_is_unsupported() {
-        let mut b = ModelBuilder::new(12);
-        b.input("x", &[1, 4]).output("s", &[2]);
-        b.node("Shape", &["x"], &["s"], &[]);
-        unsupported_error(graph(&b, &[]), "output \"s\"");
         let mut b = ModelBuilder::new(12);
         b.input("x", &[1, 4]).output("c", &[1]);
         b.floats("c", &[1], &[1.0]);
@@ -2579,7 +2669,9 @@ mod tests {
     fn views_of_constants() {
         let build = |op: &str, integers: bool| {
             let mut b = ModelBuilder::new(13);
-            b.input("x", &[1]).output("y", &[-1]);
+            let element = if integers { proto::INT64 } else { proto::FLOAT };
+            b.input("x", &[1])
+                .output_of("y", element.into(), Some(&[-1]));
             if integers {
                 b.ints("c", &[1, 3], &[1, 2, 3]);
             } else {
@@ -2588,10 +2680,10 @@ mod tests {
             b.node(op, &["c"], &["y"], &[]);
             graph(&b, &[])
         };
-        // Computed here: floats are then uploaded, integers cannot be an output.
+        // Computed here and then uploaded.
         for op in ["Transpose", "Squeeze", "Identity"] {
             assert!(build(op, false).unwrap().nodes.is_empty(), "{op}");
-            unsupported_error(build(op, true), "output \"y\" is a constant");
+            assert!(build(op, true).unwrap().nodes.is_empty(), "{op}");
         }
         let mut b = ModelBuilder::new(13);
         b.input("x", &[1, 2]).output("y", &[1, 2]);
@@ -2839,7 +2931,7 @@ mod tests {
         assert_eq!(g.nodes[1].inputs[0], condition, "converted once");
         unsupported_error(of(&["x", "x", "low"]), "a condition the model computes");
         value_error(of(&["i", "x", "low"]), "not boolean");
-        unsupported_error(of(&["mask", "x", "i"]), "Where_y");
+        value_error(of(&["mask", "x", "i"]), "Where_y");
         value_error(of(&["wide", "x", "low"]), "broadcast");
     }
 
@@ -3533,5 +3625,106 @@ mod tests {
         };
         assert_eq!(shape_of(&gathers(4).unwrap(), "g3"), [INDICES, 0]);
         unsupported_error(gathers(5), "values computed on the CPU");
+    }
+
+    /// The model of one node on the integer inputs `i` and `j`, the floats `x` and what `more`
+    /// adds. The file leaves out the type of its output.
+    fn mixed(
+        op: &str,
+        inputs: &[&str],
+        attrs: &[Attr],
+        more: impl Fn(&mut ModelBuilder),
+    ) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2, 3])
+            .input_of("i", 7, Some(&[2, 3]))
+            .input_of("j", 6, Some(&[3]))
+            .output_of("y", 0, None);
+        more(&mut b);
+        b.node(op, inputs, &["y"], attrs);
+        graph(&b, &[])
+    }
+
+    fn element(result: crate::Result<Graph>) -> Element {
+        let graph = result.unwrap();
+        graph.element(graph.outputs[0]).unwrap()
+    }
+
+    #[test]
+    fn integers_go_through_the_nodes_that_take_them() {
+        let same = |op: &str, inputs: &[&str]| element(mixed(op, inputs, &[], |_| ()));
+        for op in ["Add", "Sub", "Mul", "Div", "Max", "Min"] {
+            assert_eq!(same(op, &["i", "j"]), Element::I32, "{op}");
+        }
+        assert_eq!(same("Transpose", &["i"]), Element::I32);
+        assert_eq!(same("Identity", &["i"]), Element::I32);
+        // The shape alone, which is a constant.
+        assert_eq!(same("Shape", &["i"]), Element::I32);
+        let axis = [Attr::Int("axis", 0)];
+        let joined = mixed("Concat", &["i", "i"], &axis, |_| ());
+        assert_eq!(element(joined), Element::I32);
+        let chosen = mixed("Where", &["mask", "i", "j"], &[], |b| {
+            b.bools("mask", &[2, 1], &[true, false]);
+        });
+        assert_eq!(element(chosen), Element::I32);
+        let to = |to: i64, from: &str| mixed("Cast", &[from], &[Attr::Int("to", to)], |_| ());
+        assert_eq!(element(to(1, "i")), Element::F32);
+        assert_eq!(element(to(7, "x")), Element::I32);
+        // Both are 32 bits here.
+        assert!(matches!(to(6, "i").unwrap().nodes[0].op, Op::Identity));
+        unsupported_error(to(9, "i"), "Cast to bool");
+    }
+
+    #[test]
+    fn integers_where_only_floats_are_taken() {
+        let of = |op: &str, inputs: &[&str]| mixed(op, inputs, &[], |_| ());
+        for op in ["Relu", "Softmax", "ReduceMean"] {
+            unsupported_error(of(op, &["i"]), &format!("{op}_y"));
+        }
+        unsupported_error(of("MatMul", &["i", "j"]), "the integers \"i\" as data");
+        unsupported_error(of("Pow", &["i", "j"]), "Pow of integers");
+        unsupported_error(of("Pow", &["x", "j"]), "Pow of integers");
+        value_error(of("Add", &["x", "j"]), "floats with integers");
+        value_error(of("Add", &["i", "x"]), "floats with integers");
+        value_error(
+            mixed("Concat", &["x", "i"], &[Attr::Int("axis", 0)], |_| ()),
+            "floats with",
+        );
+    }
+
+    #[test]
+    fn integer_constants_must_fit_32_bits() {
+        let add = |value: i64| {
+            mixed("Add", &["i", "c"], &[], |b| {
+                b.ints("c", &[1], &[value]);
+            })
+        };
+        assert_eq!(element(add(i64::from(i32::MIN))), Element::I32);
+        assert_eq!(element(add(i64::from(i32::MAX))), Element::I32);
+        unsupported_error(add(i64::from(i32::MAX) + 1), "more than 32 bits");
+        // As an output too. In between, on the CPU, they have all their bits.
+        let output = |value: i64| {
+            mixed("Div", &["c", "d"], &[], |b| {
+                b.ints("c", &[1], &[value]).ints("d", &[1], &[4]);
+            })
+        };
+        assert_eq!(element(output(1 << 32)), Element::I32);
+        unsupported_error(
+            output(1 << 40),
+            "output \"y\" has integers of more than 32 bits",
+        );
+    }
+
+    #[test]
+    fn an_output_has_the_type_the_file_says() {
+        let of = |element: i64| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[2, 3]).output_of("y", element, None);
+            b.node("Shape", &["x"], &["y"], &[]);
+            graph(&b, &[])
+        };
+        assert_eq!(element(of(7)), Element::I32);
+        assert_eq!(element(of(0)), Element::I32);
+        value_error(of(1), "element type");
     }
 }
