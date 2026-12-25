@@ -147,6 +147,8 @@ pub(crate) enum Op {
     Conv {
         /// The input is spread by the stride: ConvTranspose.
         transposed: bool,
+        /// Its tensors are `[N, C, W]`: H is 1 in the numbers here.
+        line: bool,
         /// Rows and columns added at the end of a transposed output.
         output_padding: [usize; 2],
         kernel: [usize; 2],
@@ -487,17 +489,27 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
     Ok(())
 }
 
-/// A kernel, stride or dilation pair: zero would divide by zero or never advance.
-fn pair(node: &NodeProto, values: Option<&[i64]>, default: usize) -> Result<[usize; 2]> {
+/// A kernel, stride or dilation pair: zero would divide by zero or never advance. That of a
+/// `line` has one number, for W.
+fn pair(
+    node: &NodeProto,
+    values: Option<&[i64]>,
+    default: usize,
+    line: bool,
+) -> Result<[usize; 2]> {
     match values {
         None => Ok([default; 2]),
-        Some([a, b]) => Ok([
+        Some([b]) if line => Ok([1, positive(node, *b, "a kernel, stride or dilation")?]),
+        Some([a, b]) if !line => Ok([
             positive(node, *a, "a kernel, stride or dilation")?,
             positive(node, *b, "a kernel, stride or dilation")?,
         ]),
         Some(other) => Err(invalid(
             node,
-            format!("only 2D kernels, strides and dilations are supported, got {other:?}"),
+            format!(
+                "a kernel, strides or dilations of {other:?} for {} dimensions",
+                if line { 1 } else { 2 }
+            ),
         )),
     }
 }
@@ -570,7 +582,7 @@ fn resize(node: &NodeProto, attrs: &Attrs, opset: i64) -> Result<Op> {
 }
 
 /// `auto_pad` is written by exporters as `NOTSET` (use `pads`); the others compute padding from the shapes.
-fn pads(node: &NodeProto, attrs: &Attrs) -> Result<[usize; 4]> {
+fn pads(node: &NodeProto, attrs: &Attrs, line: bool) -> Result<[usize; 4]> {
     if let Some(auto) = attrs
         .find("auto_pad", AttributeType::String)?
         .filter(|a| a.s != b"NOTSET")
@@ -583,12 +595,15 @@ fn pads(node: &NodeProto, attrs: &Attrs) -> Result<[usize; 4]> {
     }
     match attrs.ints("pads")? {
         None => Ok([0; 4]),
-        Some(all @ &[t, l, b, r]) => {
+        Some(all) => {
             let pad =
                 |p: i64| usize::try_from(p).map_err(|_| invalid(node, format!("pads {all:?}")));
-            Ok([pad(t)?, pad(l)?, pad(b)?, pad(r)?])
+            match *all {
+                [l, r] if line => Ok([0, pad(l)?, 0, pad(r)?]),
+                [t, l, b, r] if !line => Ok([pad(t)?, pad(l)?, pad(b)?, pad(r)?]),
+                _ => Err(invalid(node, format!("pads {all:?}"))),
+            }
         }
-        Some(other) => Err(invalid(node, format!("pads {other:?}"))),
     }
 }
 
@@ -670,9 +685,9 @@ fn pool(node: &NodeProto, attrs: &Attrs) -> Result<Pool> {
         )));
     }
     Ok(Pool {
-        kernel: pair(node, Some(kernel), 1)?,
-        strides: pair(node, attrs.ints("strides")?, 1)?,
-        pads: pads(node, attrs)?,
+        kernel: pair(node, Some(kernel), 1, false)?,
+        strides: pair(node, attrs.ints("strides")?, 1, false)?,
+        pads: pads(node, attrs, false)?,
         ceil: attrs.int("ceil_mode", 0)? != 0,
     })
 }
@@ -1056,14 +1071,19 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 let weights = values.floats(weights_id, node, "weights")?;
                 let shape = values.weight_shape(weights_id, node)?;
                 // [out][in / group] for a Conv, [in][out / group] transposed.
-                let [first_channels, second_channels, kh, kw] = shape[..] else {
-                    if shape.len() < 3 {
+                let line = shape.len() == 3;
+                let (first_channels, second_channels, kh, kw) = match shape[..] {
+                    [a, b, kw] => (a, b, 1, kw),
+                    [a, b, kh, kw] => (a, b, kh, kw),
+                    [] | [_] | [_, _] => {
                         return Err(invalid(node, format!("weights are {shape:?}")));
                     }
-                    return Err(Error::Unsupported(format!(
-                        "ONNX node {:?}: only 2D convolutions, weights are {shape:?}",
-                        node.name
-                    )));
+                    _ => {
+                        return Err(Error::Unsupported(format!(
+                            "ONNX node {:?}: only 1D and 2D convolutions, weights are {shape:?}",
+                            node.name
+                        )));
+                    }
                 };
                 let group = positive(node, attrs.int("group", 1)?, "group")?;
                 let (out_channels, weights) = if transposed {
@@ -1072,7 +1092,10 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                     (first_channels, weights)
                 };
                 if let Some(given) = attrs.ints("kernel_shape")?
-                    && given != [kh as i64, kw as i64]
+                    && !given
+                        .iter()
+                        .copied()
+                        .eq(shape[2..].iter().map(|d| *d as i64))
                 {
                     return Err(invalid(
                         node,
@@ -1089,20 +1112,25 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                         format!("{} bias values for {out_channels} channels", bias.len()),
                     ));
                 }
-                let strides = pair(node, attrs.ints("strides")?, 1)?;
-                let dilations = pair(node, attrs.ints("dilations")?, 1)?;
+                let strides = pair(node, attrs.ints("strides")?, 1, line)?;
+                let dilations = pair(node, attrs.ints("dilations")?, 1, line)?;
                 let output_padding = match attrs.ints("output_padding")? {
                     // `check_form` refuses it on a Conv.
+                    Some(&[w]) if line => output_padding(node, &[0, w], strides, dilations)?,
+                    Some(given) if line => {
+                        return Err(invalid(node, format!("output_padding {given:?}")));
+                    }
                     Some(given) => output_padding(node, given, strides, dilations)?,
                     None => [0; 2],
                 };
                 let op = Op::Conv {
                     transposed,
+                    line,
                     output_padding,
                     kernel: [kh, kw],
                     strides,
                     dilations,
-                    pads: pads(node, &attrs)?,
+                    pads: pads(node, &attrs, line)?,
                     group,
                     out_channels,
                     weights,
@@ -1851,19 +1879,22 @@ mod tests {
     /// ONNX defines them; what is not supported is no malformed model.
     #[test]
     fn convolutions_and_pools_of_other_ranks_are_unsupported() {
-        let unsupported = |result: crate::Result<Graph>, node: &str| {
+        let unsupported = |result: crate::Result<Graph>, node: &str, only: &str| {
             let Err(Error::Unsupported(message)) = result else {
                 panic!("{node}")
             };
             assert!(
-                message.contains(node) && message.contains("only 2D"),
+                message.contains(node) && message.contains(only),
                 "{message}"
             );
         };
-        for dims in [&[4, 1, 3][..], &[4, 1, 3, 3, 3]] {
-            unsupported(conv(dims, None, &[]), "Conv_y");
-            unsupported(transposed(dims, None, &[]), "ConvTranspose_y");
-        }
+        let dims = &[4, 1, 3, 3, 3];
+        unsupported(conv(dims, None, &[]), "Conv_y", "only 1D and 2D");
+        unsupported(
+            transposed(dims, None, &[]),
+            "ConvTranspose_y",
+            "only 1D and 2D",
+        );
         let pool = |op: &str, kernel: &[i64], dilations: &[i64]| {
             let mut b = ModelBuilder::new(19);
             b.input("x", &[1, 1, 8]).output("y", &[1, 1, 7]);
@@ -1877,8 +1908,8 @@ mod tests {
         for op in ["MaxPool", "AveragePool"] {
             let node = format!("{op}_y");
             // The rank first: without the dilations they would still be refused.
-            unsupported(pool(op, &[2], &[2]), &node);
-            unsupported(pool(op, &[2, 2, 2], &[1, 1, 1]), &node);
+            unsupported(pool(op, &[2], &[2]), &node, "only 2D");
+            unsupported(pool(op, &[2, 2, 2], &[1, 1, 1]), &node, "only 2D");
             assert!(matches!(pool(op, &[], &[]), Err(Error::Value(_))));
         }
         // Fewer than three dimensions are no weights of a convolution.

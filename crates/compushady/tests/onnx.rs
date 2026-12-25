@@ -198,6 +198,62 @@ fn depthwise_and_grouped_conv() {
 }
 
 #[test]
+fn convolutions_of_one_dimension() {
+    // Plain, strided over more than one group of 64 threads, depthwise, and with a kernel too
+    // long to write out.
+    for (channels, out, group, size, stride, pad, length) in [
+        (3, 6, 1, 3, 1, 1, 40),
+        (2, 5, 1, 3, 2, 1, 200),
+        (4, 4, 4, 3, 1, 1, 70),
+        (1, 6, 1, 80, 16, 0, 400),
+    ] {
+        let x = ramp(channels * length, 0.02);
+        let w = ramp(out * channels / group * size, 0.01);
+        let c = ramp(out, 0.1);
+        let window = Window {
+            kernel: [1, size],
+            strides: [1, stride],
+            dilations: [1; 2],
+            pads: [0, pad, 0, pad],
+        };
+        let (y, [_, _, width]) = reference_conv(&x, [channels, 1, length], &w, &c, window, group);
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, channels as i64, length as i64])
+            .output("y", &[1, out as i64, width as i64]);
+        b.floats(
+            "w",
+            &[out as i64, (channels / group) as i64, size as i64],
+            &w,
+        )
+        .floats("c", &[out as i64], &c);
+        let attrs = [
+            Attr::Int("group", group as i64),
+            Attr::Ints("strides", &[stride as i64]),
+            Attr::Ints("pads", &[pad as i64, pad as i64]),
+        ];
+        b.node("Conv", &["x", "w", "c"], &["y"], &attrs);
+        run(&b, Options::default, &x, "y", |actual, shape| {
+            assert_eq!(shape, [1, out, width]);
+            close(actual, &y);
+        });
+    }
+    // Each value of x adds the weights from twice its place on.
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 1, 3]).output("y", &[1, 1, 7]);
+    b.floats("w", &[1, 1, 3], &[1.0, 10.0, 100.0]);
+    b.node(
+        "ConvTranspose",
+        &["x", "w"],
+        &["y"],
+        &[Attr::Ints("strides", &[2])],
+    );
+    let y = [1.0, 10.0, 102.0, 20.0, 203.0, 30.0, 300.0];
+    run(&b, Options::default, &[1.0, 2.0, 3.0], "y", |actual, _| {
+        close(actual, &y)
+    });
+}
+
+#[test]
 fn conv_batch_normalization_clip() {
     let (x, w) = (ramp(2 * 4 * 4, 0.05), ramp(2 * 2, 0.3));
     let mut b = ModelBuilder::new(12);

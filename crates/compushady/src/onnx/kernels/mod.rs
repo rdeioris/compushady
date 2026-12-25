@@ -241,6 +241,15 @@ pub(crate) fn storage(reads: &[&str], write: &str) -> String {
     )
 }
 
+/// The shape of an image, with an H of 1 for `[N, C, W]`.
+fn plane(shape: &[usize]) -> [usize; 4] {
+    match *shape {
+        [n, c, w] => [n, c, 1, w],
+        [n, c, h, w] => [n, c, h, w],
+        _ => unreachable!("the shape pass checked the rank"),
+    }
+}
+
 /// Checks that the kernels can hold the node's numbers: they count and index in 32 bits, signed
 /// where padding makes a position negative.
 fn fits(graph: &Graph, node: &Node) -> Result<()> {
@@ -372,7 +381,7 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
         } => &node.outputs,
         _ => &node.inputs,
     };
-    let from = graph.shape(from[0]);
+    let from = plane(graph.shape(from[0]));
     for axis in 0..2 {
         let window = (kernel[axis] - 1).saturating_mul(dilations[axis]);
         let reach = [from[2 + axis], pads[axis], pads[axis + 2], window, 1]

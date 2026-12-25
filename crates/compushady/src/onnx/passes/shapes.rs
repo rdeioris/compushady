@@ -107,6 +107,17 @@ fn window(
     }
 }
 
+/// The input of a convolution, with an H of 1 for that of a `line`.
+fn convolved(node: &Node, shape: &[usize], line: bool) -> Result<[usize; 4]> {
+    if !line {
+        return image(node, shape);
+    }
+    let [n, c, w] = shape[..] else {
+        return Err(invalid(node, format!("needs a 3D input, got {shape:?}")));
+    };
+    image(node, &[n, c, 1, w])
+}
+
 fn image(node: &Node, shape: &[usize]) -> Result<[usize; 4]> {
     let [n, c, h, w] = shape[..] else {
         return Err(invalid(node, format!("needs a 4D input, got {shape:?}")));
@@ -839,6 +850,7 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
     let shape = match &node.op {
         Op::Conv {
             transposed,
+            line,
             output_padding,
             kernel,
             strides,
@@ -849,7 +861,7 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             weights,
             ..
         } => {
-            let [n, c, h, w] = image(node, input)?;
+            let [n, c, h, w] = convolved(node, input, *line)?;
             if *group == 0
                 || c % group != 0
                 || out_channels % group != 0
@@ -886,12 +898,11 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
                     pads[0] + pads[1],
                 ))
             };
-            vec![
-                n,
-                *out_channels,
-                size(h, 0, [top, bottom])?,
-                size(w, 1, [left, right])?,
-            ]
+            let (h, w) = (size(h, 0, [top, bottom])?, size(w, 1, [left, right])?);
+            match line {
+                true => vec![n, *out_channels, w],
+                false => vec![n, *out_channels, h, w],
+            }
         }
         Op::MaxPool(pool) | Op::AveragePool { pool, .. } => pooled(node, pool, input)?,
         Op::GlobalAveragePool => {
@@ -1478,6 +1489,47 @@ mod tests {
         assert_eq!(shape_of(&g, "a"), vec![1, 8, 112, 112]);
         assert_eq!(shape_of(&g, "b"), vec![1, 8, 56, 56]);
         assert_eq!(shape_of(&g, "y"), vec![1, 8, 1, 1]);
+    }
+
+    #[test]
+    fn a_conv_of_one_dimension() {
+        let of = |op: &str, x: &[i64], w: &[i64], attrs: &[Attr]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", x).output("y", &[-1]);
+            b.floats("w", w, &vec![0.0; w.iter().product::<i64>() as usize]);
+            b.node(op, &["x", "w"], &["y"], attrs);
+            graph(&b, &[])
+        };
+        let wide = [
+            Attr::Ints("strides", &[2]),
+            Attr::Ints("pads", &[1, 2]),
+            Attr::Ints("dilations", &[3]),
+            Attr::Ints("kernel_shape", &[3]),
+        ];
+        let g = of("Conv", &[1, 2, 20], &[4, 2, 3], &wide).unwrap();
+        assert_eq!(shape_of(&g, "y"), [1, 4, 9]);
+        let more = [
+            Attr::Ints("strides", &[3]),
+            Attr::Ints("output_padding", &[1]),
+        ];
+        let g = of("ConvTranspose", &[1, 2, 5], &[2, 4, 3], &more).unwrap();
+        assert_eq!(shape_of(&g, "y"), [1, 4, 16]);
+        value_error(of("Conv", &[1, 2, 5, 5], &[4, 2, 3], &[]), "needs a 3D");
+        value_error(of("Conv", &[1, 2, 5], &[4, 2, 3, 3], &[]), "needs a 4D");
+        unsupported_error(of("Conv", &[2, 2, 5], &[4, 2, 3], &[]), "batch size 2");
+        for attr in [
+            Attr::Ints("strides", &[1, 1]),
+            Attr::Ints("dilations", &[1, 1]),
+            Attr::Ints("pads", &[1, 1, 1, 1]),
+            Attr::Ints("kernel_shape", &[1, 3]),
+        ] {
+            value_error(of("Conv", &[1, 2, 5], &[4, 2, 3], &[attr]), "Conv_y");
+        }
+        for padding in [&[0, 0][..], &[1]] {
+            let attr = [Attr::Ints("output_padding", padding)];
+            let result = of("ConvTranspose", &[1, 2, 5], &[2, 4, 3], &attr);
+            value_error(result, "output_padding");
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! thread asks for all their values before it waits for the first (on an RX 6650 XT, 4.0 ms of
 //! ResNet-50's 3x3 convolutions became 1.3); a large Conv and a ConvTranspose loop over them.
 
-use super::{Kernel, Operand, activation, constants, storage, turns};
+use super::{Kernel, Operand, activation, constants, plane, storage, turns};
 use crate::onnx::graph::{Graph, Node, Op};
 
 /// The most taps of a kernel that are written out: those of 7x7.
@@ -70,9 +70,8 @@ pub(crate) fn conv(graph: &Graph, node: &Node) -> Kernel {
     else {
         unreachable!()
     };
-    let input = graph.shape(node.inputs[0]);
-    let output = graph.shape(node.outputs[0]);
-    let (channels, ih, iw, oh, ow) = (input[1], input[2], input[3], output[2], output[3]);
+    let [_, channels, ih, iw] = plane(graph.shape(node.inputs[0]));
+    let [_, _, oh, ow] = plane(graph.shape(node.outputs[0]));
     let per_group = channels / group;
     let header = constants(
         &[
@@ -97,7 +96,9 @@ pub(crate) fn conv(graph: &Graph, node: &Node) -> Kernel {
             ("PL", pads[1]),
         ],
     );
-    let groups_xy = [ow.div_ceil(8) as u32, oh.div_ceil(8) as u32];
+    // Of a square of 64 threads a single row uses 8.
+    let [gw, gh] = if oh == 1 { [64, 1] } else { [8, 8] };
+    let groups_xy = [ow.div_ceil(gw) as u32, oh.div_ceil(gh) as u32];
     // Which input value a tap meets, as the lines of the two loops over the taps. Transposed, an
     // output position meets one only where the input, spread by the stride, has a value. Not
     // transposed, the part that no tap changes (`y0`, `x0`) stays outside the loops.
@@ -166,7 +167,7 @@ pub(crate) fn conv(graph: &Graph, node: &Node) -> Kernel {
         bias4.resize(quads * 4, 0.0);
         let source = format!(
             "{header}{decl}
-@compute @workgroup_size(8, 8, 1)
+@compute @workgroup_size({gw}, {gh}, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (id.x >= OW || id.y >= OH) {{ return; }}
     let quad = id.z;
@@ -212,7 +213,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 
     let source = format!(
         "{header}{decl}
-@compute @workgroup_size(8, 8, 1)
+@compute @workgroup_size({gw}, {gh}, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (id.x >= OW || id.y >= OH) {{ return; }}
     let oc = id.z;
