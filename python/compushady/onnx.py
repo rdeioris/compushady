@@ -297,8 +297,7 @@ class Session(object):
                 raise ValueError("the input {0!r} is {1}, not {2}".format(name, tensor.shape, array.shape))
             if integers and array.size and (array.min() < -(1 << 31) or array.max() >= 1 << 31):
                 raise ValueError("the input {0!r} has integers of more than 32 bits".format(name))
-            # Not ascontiguousarray, which makes a scalar a list of one.
-            arrays.append(numpy.array(array, dtype=numpy.int32 if integers else numpy.float32, order="C"))
+            arrays.append(numpy.asarray(array, dtype=numpy.int32 if integers else numpy.float32, order="C"))
         with self._lock:
             if self._staging is None:
                 self._staging = [

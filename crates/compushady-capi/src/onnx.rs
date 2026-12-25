@@ -290,8 +290,8 @@ pub unsafe extern "C" fn compushady_onnx_session_tensors(session: *const Compush
     guard(|| unsafe { put_array(&obj(session)?.tensors[kind_arg(kind)?], tensors, count) })
 }
 
-/// The buffer of an input or an output: 32-bit floats in ONNX order, default heap, stride 4. Free
-/// it as any resource.
+/// The buffer of an input or an output: 32-bit floats or integers, as the tensor's `element_type`
+/// says, in ONNX order, default heap, stride 4. Free it as any resource.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_onnx_session_buffer(session: *const CompushadyOnnxSession, kind: u32, index: u32, buffer: *mut *mut CompushadyResource) -> i32 {
     guard(|| {

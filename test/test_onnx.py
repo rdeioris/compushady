@@ -376,10 +376,23 @@ class NumpyTests(unittest.TestCase):
             numpy.testing.assert_array_equal(outputs["y"], [3.5, 1.5])
             self.assertEqual((outputs["next"].dtype, outputs["next"].tolist()), (numpy.dtype("int32"), [4, -6]))
         numpy.testing.assert_array_equal(session.run_numpy({"step": numpy.array([1, 0], "uint64")})["next"], [2, 0])
-        for wrong in (step.astype("float32"), numpy.array([1 << 31, 0]), numpy.array([0, -(1 << 31) - 1]), step > 0):
+        # Every other element of four, in the type of the buffer and in one of the other byte order.
+        for kind in ("int32", ">i8"):
+            strided = numpy.array([2, 9, -3, 9], kind)[::2]
+            self.assertEqual(session.run_numpy({"step": strided})["next"].tolist(), [4, -6])
+        for wrong in (step.astype("float32"), numpy.array([1 << 31, 0]), numpy.array([0, -(1 << 31) - 1]), numpy.array([1 << 63, 0], "uint64"), step > 0):
             self.assertRaises(ValueError, session.run_numpy, {"step": wrong})
-        texture = Texture2D(4, 4, R8G8B8A8_UNORM)
-        self.assertRaises(ValueError, TextureToTensor, texture, session.inputs["step"])
+        scalar = Session(Model(onnx_file([node("Add", ["s", "s"], ["twice"])], [("s", (), 7)], [("twice", (), 7)])))
+        twice = scalar.run_numpy({"s": numpy.int64(-21)})["twice"]
+        self.assertEqual((twice.dtype, twice.shape, int(twice)), (numpy.dtype("int32"), (), -42))
+        # A texture goes into an image of floats, not into one of integers of the same shape.
+        texture, shape = Texture2D(4, 4, R8G8B8A8_UNORM), (1, 3, 2, 2)
+        for element_type in (1, 7):
+            image = Session(Model(onnx_file([node("Add", ["x", "x"], ["o"])], [("x", shape, element_type)], [("o", shape, element_type)])))
+            if element_type == 1:
+                TextureToTensor(texture, image.inputs["x"])
+            else:
+                self.assertRaisesRegex(ValueError, "of floats", TextureToTensor, texture, image.inputs["x"])
 
     def test_threads_do_not_mix_their_inputs(self):
         wrong = []
