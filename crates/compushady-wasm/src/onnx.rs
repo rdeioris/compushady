@@ -107,6 +107,12 @@ impl OnnxSession {
         Ok(dims(self.tensor(output, index)?.shape()))
     }
 
+    /// `float` or `int32`.
+    #[wasm_bindgen(js_name = elementType)]
+    pub fn element_type(&self, output: bool, index: usize) -> Result<String, JsValue> {
+        Ok(self.tensor(output, index)?.element_type().to_string())
+    }
+
     pub fn buffer(&self, output: bool, index: usize) -> Result<Resource, JsValue> {
         Ok(Resource { inner: self.tensor(output, index)?.buffer().clone(), device: self.device.clone() })
     }

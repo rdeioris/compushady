@@ -62,19 +62,24 @@ export class Model {
   }
 }
 
-/** An input or an output of a `Session`: `name`, `shape` and `buffer`, a `Buffer` of 32-bit floats
- * in ONNX order in the default heap. An output that only reshapes an input, or another output, has
+/** An input or an output of a `Session`: `name`, `shape`, `buffer`, a `Buffer` in ONNX order in the
+ * default heap, and `elementType`, what it holds: `'float'` (32 bits), or `'int32'` also where the
+ * model has int64. An output that only reshapes an input, or another output, has
  * the same memory as it. */
 export class Tensor {
   constructor(session, isOutput, index, name) {
     this.name = name;
     this.shape = Array.from(session.handle.shape(isOutput, index));
+    this.elementType = session.handle.elementType(isOutput, index);
     this.buffer = Object.create(Buffer.prototype);
     this.buffer.device = session.device;
     this.buffer.handle = session.handle.buffer(isOutput, index);
     this._at = [session, isOutput, index];
   }
 }
+
+/** The array that `runArrays` takes and gives for a tensor. */
+const arrayOf = (tensor) => (tensor.elementType === 'int32' ? Int32Array : Float32Array);
 
 /** The tensor as the texture passes take it. */
 function placeOf(tensor) {
@@ -126,18 +131,20 @@ export class Session {
   runSubmit() {
     return new Fence(live(this, 'session').runSubmit());
   }
-  /** Run the model on a `Float32Array` for each input, by name, and resolve to an object with a new
-   * `Float32Array` for each output. The arrays are read before this returns, and calls may overlap. */
+  /** Run the model on an array for each input, by name, and resolve to an object with a new one for
+   * each output: a `Float32Array`, or an `Int32Array` where `elementType` is `'int32'`. The arrays are read before this returns, and calls may overlap. */
   async runArrays(arrays) {
     live(this, 'session');
     const names = Object.keys(arrays);
     if (names.length !== this.inputs.size || !names.every((name) => this.inputs.has(name))) {
       throw new TypeError(`the inputs are ${[...this.inputs.keys()].join(', ')}, not ${names.join(', ')}`);
     }
-    for (const { name, shape } of this.inputs.values()) {
+    for (const tensor of this.inputs.values()) {
+      const { name, shape } = tensor;
       const array = arrays[name];
+      const kind = arrayOf(tensor);
       const count = shape.reduce((a, b) => a * b, 1);
-      if (!(array instanceof Float32Array)) throw new TypeError(`the input ${name} takes a Float32Array`);
+      if (!(array instanceof kind)) throw new TypeError(`the input ${name} takes ${kind === Int32Array ? 'an Int32Array' : 'a Float32Array'}`);
       if (array.length !== count) throw new RangeError(`the input ${name} is [${shape}], ${count} values, not ${array.length}`);
     }
     const list = new CommandList(this.device);
@@ -157,13 +164,13 @@ export class Session {
       for (const tensor of this.outputs.values()) {
         const readback = buffer(tensor, HEAP_READBACK);
         list.copy(tensor.buffer, readback);
-        reads.push([tensor.name, readback]);
+        reads.push([tensor, readback]);
       }
       const done = list.submit();
       const read = await Promise.all([done, ...reads.map(([, readback]) => readback.readback())]);
-      return Object.fromEntries(reads.map(([name], index) => {
+      return Object.fromEntries(reads.map(([tensor], index) => {
         const data = read[index + 1];
-        return [name, new Float32Array(data.buffer, data.byteOffset, data.byteLength / 4)];
+        return [tensor.name, new (arrayOf(tensor))(data.buffer, data.byteOffset, data.byteLength / 4)];
       }));
     } finally {
       for (const b of staging) b.handle.free();
