@@ -46,7 +46,7 @@ unsafe impl Sync for RawBuffer {}
 /// not host-visible).
 fn place(logical: &Logical, buffer: vk::Buffer, req: vk::MemoryRequirements, index: u32, dedicated: bool, host_visible: bool, to_compact: bool) -> std::result::Result<(BufferMemory, vk::DeviceMemory, u64, *mut u8), vk::Result> {
     let d = &logical.device;
-    let new_memory = |size: u64, dedicated: Option<vk::Buffer>| -> std::result::Result<super::BlockMemory, vk::Result> {
+    let new_memory = |size: u64, dedicated: Option<vk::Buffer>, map: bool| -> std::result::Result<super::BlockMemory, vk::Result> {
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(dedicated.unwrap_or_default());
         let mut info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(index).push_next(&mut flags);
@@ -54,7 +54,7 @@ fn place(logical: &Logical, buffer: vk::Buffer, req: vk::MemoryRequirements, ind
             info = info.push_next(&mut dedicated_info);
         }
         let memory = logical.allocate_memory(&info)?;
-        let mapped = if host_visible {
+        let mapped = if map {
             match unsafe { d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
                 Ok(p) => p as usize,
                 Err(e) => {
@@ -67,9 +67,9 @@ fn place(logical: &Logical, buffer: vk::Buffer, req: vk::MemoryRequirements, ind
         };
         Ok(super::BlockMemory { memory, mapped })
     };
-    let ptr = |b: &super::BlockMemory, offset: u64| if b.mapped == 0 { std::ptr::null_mut() } else { (b.mapped + offset as usize) as *mut u8 };
+    let ptr = |b: &super::BlockMemory, offset: u64| if !host_visible { std::ptr::null_mut() } else { (b.mapped + offset as usize) as *mut u8 };
     if dedicated {
-        let b = new_memory(req.size, Some(buffer))?;
+        let b = new_memory(req.size, Some(buffer), host_visible)?;
         return Ok((BufferMemory::Dedicated(b.memory), b.memory, 0, ptr(&b, 0)));
     }
     // 256: the alignment of acceleration structure offsets and micromap inputs, whatever the
@@ -77,7 +77,10 @@ fn place(logical: &Logical, buffer: vk::Buffer, req: vk::MemoryRequirements, ind
     let align = req.alignment.max(256).next_power_of_two();
     let block_size = logical.block_size(index);
     let blocks = if to_compact { &logical.compact_blocks } else { &logical.buffer_blocks };
-    let (a, b) = blocks.lock().unwrap_or_else(|e| e.into_inner()).alloc(index, req.size, align, block_size, |size| new_memory(size, None))?;
+    // Blocks are shared by memory type: where one type serves both kinds of buffers (llvmpipe,
+    // unified memory), a block made for a GPU-only buffer holds host-visible ones later.
+    let map = logical.mem_props.memory_types[index as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+    let (a, b) = blocks.lock().unwrap_or_else(|e| e.into_inner()).alloc(index, req.size, align, block_size, |size| new_memory(size, None, map))?;
     let memory = if to_compact { BufferMemory::ToCompact(a) } else { BufferMemory::Block(a) };
     Ok((memory, b.memory, a.offset, ptr(&b, a.offset)))
 }
