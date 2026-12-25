@@ -68,7 +68,7 @@ Out:
   Shadewire's material IR does not fit (per-pixel expressions, no arrays, loops or buffers) and its
   shader syntax tree has no storage buffers, arrays or compute entry points today. When it gains
   them, a shadewire emitter can replace `kernels` without touching the passes.
-- **Tensors** are 32-bit floats in plain Buffers, in ONNX's own order (NCHW for images), index
+- **Tensors** are 32-bit floats, or signed 32-bit integers for int32 and int64 (step 8), in plain Buffers, in ONNX's own order (NCHW for images), index
   `((n * C + c) * H + y) * W + x`.
 - **No protobuf dependency.** A small hand-written reader for the part of the ONNX format we use.
 
@@ -132,7 +132,7 @@ upload and readback buffers. Python sources stay 3.6-compatible; the C API follo
 
 Kernel families: convolution (general, four output channels per thread; depthwise; transposed),
 pooling, elementwise (a fused expression chain with broadcasting; Where), copy (Concat, Split,
-Slice, Transpose, Expand, Gather), pad, resize, matrix (Gemm, MatMul), reduction (Softmax,
+Slice, Transpose, Expand, Gather), pad, resize, matrix (Gemm, MatMul, Einsum), reduction (Softmax,
 ReduceMean, ReduceMax, ReduceL2, GlobalAveragePool).
 
 ## Operators
@@ -148,10 +148,14 @@ Audio and attention networks (step 7): Conv and ConvTranspose of one dimension, 
 reflect), Max, Min, Where, Log, Erf, Reciprocal, Softplus, ReduceMax, ReduceL2, and Gather of a
 computed tensor by evenly spaced indices, which is a view like a Slice.
 
-Folded at build time, never run on the GPU: Constant, ConstantOfShape, EyeLike, Shape, Equal, Cast,
-Range, and the elementwise and data-moving operators (except Pad) whose inputs are all constants.
-Shape, EyeLike, Equal, Cast and Range are not computed on the GPU at all (a Cast to float of a
-computed tensor changes nothing). The condition of an If must fold too: the nodes of the branch it
+Integers (step 8): Mod, Einsum of one or two inputs, Gather by indices that are read on the GPU, and
+Cast between floats and integers. int32 and int64 are both i32 on the GPU, as WGSL has nothing wider:
+an integer constant that does not fit is an error where the GPU would read it, and the GPU's arithmetic wraps. `Tensor` says which
+type it holds, in every language. The arithmetic operators (but Pow), Where, Concat, Gather and the
+views take integers; an operator that takes only floats refuses them, naming the node.
+
+Folded at build time, never run on the GPU: Constant, ConstantOfShape, EyeLike, Shape, Equal, Range, and the elementwise and data-moving operators (except Pad) whose inputs are all constants.
+Shape, EyeLike, Equal and Range are not computed on the GPU at all. The condition of an If must fold too: the nodes of the branch it
 takes then stand in its place, and those of the other are dropped.
 
 Opsets 7 to the current one are accepted where the operator's meaning is the same; an attribute
@@ -191,11 +195,12 @@ or opset we do not handle is an error, not a guess.
    small kernels and of Gemm.
 7. The operators of audio and attention networks, one-dimensional convolutions among them, with
    fixed shapes.
+8. Integer tensors, with Mod, Einsum and Gather by computed indices.
 
 Each step lands on its own and leaves main working.
 
 ## Later
 
 Four channels side by side in memory (NC4HW4), which may suit 1x1 convolutions better (not tried);
-Concat and Split without copies; half floats, int8-quantized models, Einsum, integer inputs, input
+Concat and Split without copies; half floats, int8-quantized models, input
 sizes that change without a rebuild, a shadewire emitter behind `kernels`.

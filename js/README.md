@@ -213,7 +213,7 @@ const list = new compushady.CommandList();
 before.record(list);
 session.record(list);
 await list.submit();
-const output = session.outputs.get('output0'); // output.buffer: a Buffer of 32-bit floats, output.shape: its shape
+const output = session.outputs.get('output0'); // output.buffer: a Buffer, output.shape and output.elementType: what is in it
 
 const readback = new compushady.Buffer(output.buffer.size, compushady.HEAP_READBACK);
 output.buffer.copyTo(readback);
@@ -222,6 +222,8 @@ const [x, y] = before.texturePoint(320, 200);  // a point of the input in the pi
 ```
 
 - `session.inputs` and `session.outputs` are Maps by name, in the model's order.
+- Tensors of int32 and int64 are both 32-bit integers on the GPU. Their `elementType` is `'int32'`, and
+  `runArrays` takes and gives an `Int32Array` for them.
 - `session.run()` queues a run on what the input buffers hold: a later copy or `readback` sees its
   results. `session.runSubmit()` also returns a `Fence` to await. Runs of one session share its
   buffers: each run overwrites the outputs of the one before, and `runArrays` the inputs too.

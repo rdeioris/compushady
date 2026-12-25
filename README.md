@@ -2567,7 +2567,7 @@ commands = CommandList()
 before.record(commands)
 session.record(commands)
 commands.submit().wait()
-output = session.outputs["output0"]    # output.buffer: a Buffer of 32-bit floats, output.shape: its shape
+output = session.outputs["output0"]    # output.buffer: a Buffer, output.shape and output.element_type: what is in it
 x, y = before.texture_point(320, 200)   # a point of the input in the pixels of the camera's picture
 ```
 
@@ -2575,8 +2575,10 @@ x, y = before.texture_point(320, 200)   # a point of the input in the pixels of 
   `session.run_submit()` returns a `Fence` instead.
 * `Session` raises NotImplementedError for a model it cannot run; the message says why, for example
   the list of the operators that are missing. Export detectors without NonMaxSuppression. Batches of
-  more than one image, half floats and integer (quantized) models are not supported: the docs of the
+  more than one image, half floats and quantized (int8) models are not supported: the docs of the
   Rust module `compushady::onnx` (Cargo feature `onnx`) list the operators and the limits.
+* Tensors of int32 and int64 are both 32-bit integers on the GPU, and their `element_type` is
+  "int32": `run_numpy` takes integers of any size that fit, and returns int32.
 * `TextureToTensor` also takes the NV12 and P010 textures of the video decoder, `mean`, `std` and
   `order="bgr"`; `TensorToTexture` writes an output of 1, 3 or 4 channels into a texture.
 * A broken file is a ValueError. A valid file you do not trust can still ask for a lot: a session makes
