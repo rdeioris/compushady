@@ -812,6 +812,7 @@ pub unsafe extern "C" fn compushady_device_create_buffer(
             format: (format > 0).then_some(cs::Format(format)),
             sparse: sparse & COMPUSHADY_RESOURCE_SPARSE != 0,
             shared: sparse & COMPUSHADY_RESOURCE_SHARED != 0,
+            index_only: false,
         };
         let heap = unsafe { heap_arg(heap, heap_offset) };
         let r = d.0.create_buffer_placed(desc, heap.as_ref().map(|(h, o)| (h, *o))).check()?;
@@ -914,6 +915,7 @@ pub unsafe extern "C" fn compushady_device_adopt_buffer(
             format: (format > 0).then_some(cs::Format(format)),
             sparse: false,
             shared: false,
+            index_only: false,
         };
         let r = unsafe { d.0.adopt_buffer(n, desc) }.check()?;
         unsafe { out(resource, CompushadyResource(r)) }
