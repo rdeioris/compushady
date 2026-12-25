@@ -940,6 +940,7 @@ impl ResourceImpl for WebGl2Resource {
         Box::pin(Local(async move {
             let gpu = r.inner.gpu.clone();
             if let Some(sync) = sync {
+                let start = js_sys::Date::now();
                 loop {
                     if gpu.gl.is_context_lost() {
                         break;
@@ -948,7 +949,7 @@ impl ResourceImpl for WebGl2Resource {
                     if status != Gl::TIMEOUT_EXPIRED {
                         break;
                     }
-                    next_task().await?;
+                    next_task(js_sys::Date::now() - start < SOON_MS).await?;
                 }
                 gpu.gl.delete_sync(Some(&sync));
             }
@@ -979,12 +980,37 @@ impl<F: std::future::Future> std::future::Future for Local<F> {
     }
 }
 
-/// The browser's next task (a fence is signalled between tasks, never within one).
-async fn next_task() -> Result<()> {
+/// How long a readback looks at its fence in every task before it leaves gaps between them.
+const SOON_MS: f64 = 8.0;
+
+/// The browser's next task (a fence is signalled between tasks, never within one). `soon`: by a
+/// message to ourselves, which comes at once; else by a timer, which browsers hold for 4 ms once
+/// a few follow one another, and which leaves the page idle meanwhile.
+async fn next_task(soon: bool) -> Result<()> {
+    let global = js_sys::global();
+    let get = |of: &JsValue, name: &str| js_sys::Reflect::get(of, &name.into()).ok().filter(|v| !v.is_undefined());
+    let post = |resolve: &js_sys::Function| -> Option<()> {
+        let make: js_sys::Function = get(&global, "MessageChannel")?.dyn_into().ok()?;
+        let channel = js_sys::Reflect::construct(&make, &js_sys::Array::new()).ok()?;
+        let (from, to) = (get(&channel, "port1")?, get(&channel, "port2")?);
+        let send: js_sys::Function = get(&from, "postMessage")?.dyn_into().ok()?;
+        let (port, resolve) = (to.clone(), resolve.clone());
+        let answered = wasm_bindgen::closure::Closure::once_into_js(move || {
+            // An open port is kept alive.
+            if let Some(close) = js_sys::Reflect::get(&port, &"close".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok()) {
+                drop(close.call0(&port));
+            }
+            drop(resolve.call0(&JsValue::NULL));
+        });
+        js_sys::Reflect::set(&to, &"onmessage".into(), &answered).ok()?;
+        send.call1(&from, &JsValue::NULL).ok().map(drop)
+    };
     let promise = js_sys::Promise::new(&mut |resolve, _| {
-        let set: Option<js_sys::Function> = js_sys::Reflect::get(&js_sys::global(), &"setTimeout".into()).ok().and_then(|f| f.dyn_into().ok());
-        match set {
-            Some(f) => drop(f.call2(&js_sys::global(), &resolve, &JsValue::from(1))),
+        if soon && post(&resolve).is_some() {
+            return;
+        }
+        match get(&global, "setTimeout").and_then(|f| f.dyn_into::<js_sys::Function>().ok()) {
+            Some(f) => drop(f.call2(&global, &resolve, &JsValue::from(1))),
             None => drop(resolve.call0(&JsValue::NULL)),
         }
     });
