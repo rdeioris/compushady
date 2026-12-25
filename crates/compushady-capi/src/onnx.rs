@@ -60,6 +60,8 @@ pub struct CompushadyOnnxTensor {
     pub name: *const c_char,
     pub sizes: *const u64,
     pub rank: u32,
+    /// What the buffer holds, by ONNX's name: `float`, or `int32` also where the model has int64.
+    pub element_type: *const c_char,
 }
 
 pub const COMPUSHADY_ONNX_FIT_STRETCH: u32 = 0;
@@ -145,7 +147,12 @@ impl Kept {
 
     fn tensor(&mut self, (name, tensor): (&str, &Tensor)) -> CompushadyOnnxTensor {
         let sizes: Vec<u64> = tensor.shape().iter().map(|size| *size as u64).collect();
-        let value = CompushadyOnnxTensor { name: self.string(name), sizes: sizes.as_ptr(), rank: sizes.len() as u32 };
+        let value = CompushadyOnnxTensor {
+            name: self.string(name),
+            sizes: sizes.as_ptr(),
+            rank: sizes.len() as u32,
+            element_type: self.string(&tensor.element_type().to_string()),
+        };
         self.sizes.push(sizes);
         value
     }

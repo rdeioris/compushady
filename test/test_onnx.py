@@ -358,6 +358,29 @@ class NumpyTests(unittest.TestCase):
         for inputs in ({"a": a}, {"a": a, "b": b, "c": b}, {"a": a, "b": b[0]}, {"a": a.astype("uint8"), "b": b}):
             self.assertRaises(ValueError, self.session.run_numpy, inputs)
 
+    def test_integers(self):
+        # y = table[step], next = step + step.
+        file = onnx_file(
+            [node("Gather", ["table", "step"], ["y"]), node("Add", ["step", "step"], ["next"])],
+            [("step", (2,), 7)],
+            [("y", (2,)), ("next", (2,), 7)],
+            [floats("table", (3,), [1.5, 2.5, 3.5])],
+        )
+        model = Model(file)
+        self.assertEqual((model.inputs[0].element_type, model.outputs[1].element_type), ("int64", "int64"))
+        session = Session(model)
+        self.assertEqual((session.inputs["step"].element_type, session.outputs["y"].element_type), ("int32", "float"))
+        step = numpy.array([2, -3])
+        for kind in ("int64", "int32", "int8"):
+            outputs = session.run_numpy({"step": step.astype(kind)})
+            numpy.testing.assert_array_equal(outputs["y"], [3.5, 1.5])
+            self.assertEqual((outputs["next"].dtype, outputs["next"].tolist()), (numpy.dtype("int32"), [4, -6]))
+        numpy.testing.assert_array_equal(session.run_numpy({"step": numpy.array([1, 0], "uint64")})["next"], [2, 0])
+        for wrong in (step.astype("float32"), numpy.array([1 << 31, 0]), numpy.array([0, -(1 << 31) - 1]), step > 0):
+            self.assertRaises(ValueError, session.run_numpy, {"step": wrong})
+        texture = Texture2D(4, 4, R8G8B8A8_UNORM)
+        self.assertRaises(ValueError, TextureToTensor, texture, session.inputs["step"])
+
     def test_threads_do_not_mix_their_inputs(self):
         wrong = []
 
