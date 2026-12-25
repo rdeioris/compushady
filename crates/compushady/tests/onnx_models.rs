@@ -160,6 +160,70 @@ fn check(name: &str, classifier: bool) {
     }
 }
 
+/// Every model in the directory that `COMPUSHADY_ONNX_OWN` names, for those that cannot be
+/// downloaded. `scripts/onnx_models.py --own` writes the values beside them.
+#[test]
+fn own_models() {
+    let Ok(directory) = std::env::var("COMPUSHADY_ONNX_OWN") else {
+        println!("skipped: COMPUSHADY_ONNX_OWN is not set");
+        return;
+    };
+    let mut models: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "onnx"))
+        .collect();
+    models.sort();
+    assert!(!models.is_empty(), "no model in {directory}");
+    for path in models {
+        let model = Model::load(&std::fs::read(&path).unwrap()).unwrap();
+        for device in devices() {
+            let session = Session::new(&device, &model, Options::default()).unwrap();
+            let on = format!("{:?} on {}", path.file_stem().unwrap(), device.info().name);
+            println!("{on}: {} dispatches", session.kernel_labels().len());
+            for (index, (name, tensor)) in session.inputs().enumerate() {
+                let values = floats_of(&path.with_extension(format!("input{index}.f32")));
+                let count = tensor.shape().iter().product::<usize>();
+                assert_eq!(values.len(), count, "{on}, input {name}");
+                let staging = device
+                    .create_buffer(BufferDesc {
+                        size: 4 * values.len() as u64,
+                        heap_type: HeapType::Upload,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                staging.upload(&bytes(&values), 0).unwrap();
+                staging
+                    .copy_to(tensor.buffer(), &CopyRegion::default())
+                    .unwrap();
+            }
+            session.run().unwrap().wait().unwrap();
+            for (index, (name, output)) in session.outputs().enumerate() {
+                let expected = floats_of(&path.with_extension(format!("output{index}.f32")));
+                let count = output.shape().iter().product::<usize>();
+                assert_eq!(expected.len(), count, "{on}, output {name}");
+                let actual = words_of(&device, output.buffer());
+                let actual = actual.into_iter().map(f32::from_le_bytes).take(count);
+                let size = expected.iter().fold(0.0f32, |m, e| m.max(e.abs()));
+                assert!(size.is_finite() && size > 0.0, "{on}: nothing to compare");
+                let worst = (actual.zip(&expected))
+                    .map(|(a, e)| (a - e).abs())
+                    // NaN is above every number here, where f32::max would drop it.
+                    .max_by(f32::total_cmp)
+                    .unwrap();
+                println!(
+                    "{on}, output {name}: largest difference {worst:e}, of values to {size:e}"
+                );
+                assert!(
+                    worst <= 1e-3 * size,
+                    "{on}, output {name}: {worst} of {size}"
+                );
+            }
+            clean(&device);
+        }
+    }
+}
+
 #[test]
 fn squeezenet() {
     check("squeezenet1.1-7", true);

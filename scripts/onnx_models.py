@@ -2,8 +2,13 @@
 and the outputs onnxruntime computes for it on the CPU.
 
     python scripts/onnx_models.py third_party/onnx-models
+    python scripts/onnx_models.py --own my-onnx-models
 
-Needs numpy and onnxruntime. The tests read the directory from COMPUSHADY_ONNX_MODELS."""
+Needs numpy and onnxruntime. The tests read the directory from COMPUSHADY_ONNX_MODELS.
+The second form downloads nothing: it writes the inputs and outputs of the models that are in the
+directory already, of any number of float inputs of fixed shapes. An input file that exists
+(<model>.input0.f32, and so on in the model's order) is used: noise is not what every model is
+for. The test `own_models` reads the directory from COMPUSHADY_ONNX_OWN."""
 import glob
 import hashlib
 import os
@@ -55,6 +60,28 @@ def download(name, url, model):
     os.replace(part, model)
 
 
+def own(directory):
+    models = sorted(glob.glob(os.path.join(glob.escape(directory), "*.onnx")))
+    if not models:
+        raise SystemExit(f"no .onnx file in {directory}")
+    for path in models:
+        base = path[:-len(".onnx")]
+        random = numpy.random.default_rng(0)
+        session = onnxruntime.InferenceSession(path, providers=["CPUExecutionProvider"])
+        inputs = {}
+        for index, declared in enumerate(session.get_inputs()):
+            file = f"{base}.input{index}.f32"
+            if not os.path.exists(file):
+                random.uniform(-1, 1, declared.shape).astype("<f4").tofile(file)
+            inputs[declared.name] = numpy.fromfile(file, "<f4").reshape(declared.shape)
+        outputs = session.run(None, inputs)
+        for old in glob.glob(glob.escape(base) + ".output*.f32"):
+            os.remove(old)
+        for index, output in enumerate(outputs):
+            output.astype("<f4").tofile(f"{base}.output{index}.f32")
+        print(os.path.basename(base), "outputs", *(output.shape for output in outputs))
+
+
 def main(directory):
     os.makedirs(directory, exist_ok=True)
     for name, (url, shape, largest) in MODELS.items():
@@ -83,4 +110,7 @@ def main(directory):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[1] == "--own":
+        own(sys.argv[2])
+    else:
+        main(sys.argv[1])

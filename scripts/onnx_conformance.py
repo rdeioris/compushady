@@ -23,7 +23,7 @@ GRAPH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../crates/comp
 # The first input we give as a constant, with all after it: weights, bounds, shapes, scales. In a
 # model some can be computed (those of Gemm and Clip, say), which the module refuses.
 CONSTANTS_FROM = {"BatchNormalization": 1, "Clip": 1, "Conv": 1, "ConvTranspose": 1, "Dropout": 1, "Gemm": 1,
-                  "Resize": 1, "Range": 0, "ConstantOfShape": 0}
+                  "Pad": 1, "Resize": 1, "Range": 0, "ConstantOfShape": 0}
 
 
 def supported():
@@ -64,7 +64,9 @@ def write(case, directory, operators, moved):
     del graph.input[:]
     for index, (info, value) in enumerate(zip(declared, values)):
         value = array(value)
-        if info.name in parameters or (index > 0 and isinstance(value, numpy.ndarray) and not floats(value)):
+        # Booleans in any place: the first input of a Where is its condition.
+        if info.name in parameters or (isinstance(value, numpy.ndarray) and not floats(value)
+                                       and (index > 0 or value.dtype == bool)):
             graph.initializer.append(numpy_helper.from_array(value, info.name))
             constants += 1
         elif not floats(value):

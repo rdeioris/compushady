@@ -13,9 +13,16 @@ only 2D pools
  test_maxpool_3d_dilations
  test_maxpool_3d_dilations_use_ref_impl
  test_maxpool_3d_dilations_use_ref_impl_large
-only 2D convolutions
- test_convtranspose_1d
+only 1D and 2D convolutions
  test_convtranspose_3d
+Max of 3 inputs
+ test_max_example
+Min of 3 inputs
+ test_min_example
+Pad by -1
+ test_negative_pad_reflect
+Pad with mode wrap
+ test_negative_pad_wrap
 pooling with dilations
  test_averagepool_2d_dilations
  test_averagepool_2d_dilations_count_include_pad
@@ -89,10 +96,8 @@ tf_crop_and_resize
 Gather of a tensor the model computes
  test_gather_0
  test_gather_1
- test_gather_2d_indices
  test_gather_negative_indices
  test_groupedmatmul_expanded
- test_groupedmatmul_single_group_expanded
  test_groupedmatmul_transB_expanded
  test_groupedmatmul_transB_explicit_empty_bias_expanded
  test_groupedmatmul_transB_nonzero_-1_expanded
