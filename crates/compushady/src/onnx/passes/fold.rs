@@ -219,7 +219,7 @@ fn computed(
         }
         Op::Where => {
             let Data::Bool(chosen) = spread(inputs[0]).ok_or_else(inconsistent)? else {
-                return Err(mixed());
+                return Err(invalid(node, "a condition that is not boolean"));
             };
             let a = spread(inputs[1]).ok_or_else(inconsistent)?;
             let b = spread(inputs[2]).ok_or_else(inconsistent)?;
@@ -392,7 +392,8 @@ pub(crate) fn filled(value: &Data, length: usize) -> Option<Data> {
 /// The integers of an EyeLike; `length` is `rows * columns`.
 pub(crate) fn eye([rows, columns]: [usize; 2], length: usize, offset: i64) -> Data {
     let mut out = vec![0; length];
-    for row in 0..rows {
+    // With no columns there is nothing to walk, however many rows.
+    for row in 0..rows.min(length) {
         let column = i64::try_from(row).ok().and_then(|r| r.checked_add(offset));
         let column = column.and_then(|c| usize::try_from(c).ok());
         if let Some(column) = column.filter(|c| *c < columns) {
@@ -542,8 +543,14 @@ mod tests {
         };
         unsupported_error(mixed("Equal", &["f", "i"]), "Equal_z");
         unsupported_error(mixed("Where", &["t", "f", "i"]), "Where_z");
-        unsupported_error(mixed("Where", &["i", "f", "f"]), "Where_z");
+        value_error(mixed("Where", &["i", "f", "f"]), "not boolean");
         unsupported_error(mixed("Equal", &["x", "f"]), "Equal of a tensor");
+        let g = model(|b| {
+            b.floats("n", &[1], &[f32::NAN]);
+            b.node("Equal", &["n", "n"], &["e"], &[]);
+        })
+        .unwrap();
+        assert_eq!(folded(&g, "e").1, &Data::Bool(vec![false]));
     }
 
     #[test]
@@ -577,6 +584,21 @@ mod tests {
             }),
             "EyeLike_e",
         );
+        let g = model(|b| {
+            b.ints("m", &[2], &[20, 3]);
+            b.node("Reshape", &["x", "m"], &["r"], &[])
+                .node("EyeLike", &["r"], &["e"], &[]);
+        })
+        .unwrap();
+        assert_eq!(folded(&g, "e").0, [20, 3]);
+        // No columns: nothing to walk, however many rows.
+        let g = model(|b| {
+            b.ints("s", &[2], &[i64::MAX, 0]);
+            b.node("ConstantOfShape", &["s"], &["c"], &[]);
+            b.node("EyeLike", &["c"], &["e"], &[]);
+        })
+        .unwrap();
+        assert_eq!(folded(&g, "e").1, &Data::F32(Vec::new()));
     }
 
     #[test]

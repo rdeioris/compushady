@@ -658,10 +658,6 @@ fn float_operand(
         _ => return Ok(0),
     };
     let operand = node.inputs[index];
-    if let Some(&value) = converted.get(&operand) {
-        node.inputs[index] = value;
-        return Ok(0);
-    }
     let old = &graph.values[operand];
     let count = match (index, &old.data) {
         (1, Some(Data::I64(data))) => data.len(),
@@ -670,6 +666,11 @@ fn float_operand(
         (0, Some(_)) => return Err(invalid(node, "a condition that is not boolean")),
         _ => return Ok(0),
     };
+    // Looked up after the type: another node may have converted it for another use.
+    if let Some(&value) = converted.get(&operand) {
+        node.inputs[index] = value;
+        return Ok(0);
+    }
     let made = bounded(node, count, left)?;
     let value = Value {
         name: old.name.clone(),
@@ -2613,6 +2614,37 @@ mod tests {
         value_error(of(&["i", "x", "low"]), "not boolean");
         unsupported_error(of(&["mask", "x", "i"]), "Where_y");
         value_error(of(&["wide", "x", "low"]), "broadcast");
+    }
+
+    /// Two nodes that read one constant: what the first makes of it does not excuse the second.
+    fn read_twice(first: (&str, &[&str]), second: (&str, &[&str])) -> crate::Result<Graph> {
+        let mut b = ModelBuilder::new(16);
+        b.input("x", &[2, 1, 3])
+            .output("y", &[-1])
+            .output("z", &[-1]);
+        b.bools("mask", &[2, 1], &[true, false]);
+        b.ints("i", &[1], &[1]).floats("low", &[], &[0.0]);
+        b.node(first.0, first.1, &["y"], &[]);
+        b.node(second.0, second.1, &["z"], &[]);
+        graph(&b, &[])
+    }
+
+    #[test]
+    fn an_integer_exponent_is_still_not_a_condition() {
+        let pow: (&str, &[&str]) = ("Pow", &["x", "i"]);
+        let choice: (&str, &[&str]) = ("Where", &["i", "low", "x"]);
+        value_error(read_twice(pow, choice), "not boolean");
+        value_error(read_twice(choice, pow), "not boolean");
+    }
+
+    #[test]
+    fn a_boolean_condition_is_still_not_an_exponent() {
+        let choice: (&str, &[&str]) = ("Where", &["mask", "low", "x"]);
+        let pow: (&str, &[&str]) = ("Pow", &["x", "mask"]);
+        let other: (&str, &[&str]) = ("Relu", &["x"]);
+        unsupported_error(read_twice(other, pow), "Pow_z");
+        unsupported_error(read_twice(choice, pow), "Pow_z");
+        unsupported_error(read_twice(pow, choice), "Pow_y");
     }
 
     #[test]
