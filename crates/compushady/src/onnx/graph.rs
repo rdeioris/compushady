@@ -930,8 +930,19 @@ fn positive(node: &NodeProto, value: i64, what: &str) -> Result<usize> {
         .ok_or_else(|| invalid(node, format!("{what} is {value}")))
 }
 
+/// The floats that these values hold.
+fn float_count(values: &[Value]) -> usize {
+    let counts = values.iter().map(|value| match &value.data {
+        Some(Data::F32(data)) => data.len(),
+        _ => 0,
+    });
+    counts.sum()
+}
+
 /// The graphs of an If; none for another operator.
-fn branches<'n, 'a>(node: &'n NodeProto<'a>) -> impl Iterator<Item = &'n GraphProto<'a>> {
+pub(super) fn branches<'n, 'a>(
+    node: &'n NodeProto<'a>,
+) -> impl Iterator<Item = &'n GraphProto<'a>> {
     let graphs = node.attributes.iter().filter_map(|a| a.g.as_deref());
     graphs.filter(|_| node.op_type == "If")
 }
@@ -1092,11 +1103,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
 
     outputs_of(nodes, &mut written)?;
     constant_nodes(nodes, opset, &mut table)?;
-    let floats = table.values.iter().map(|value| match &value.data {
-        Some(Data::F32(data)) => data.len(),
-        _ => 0,
-    });
-    let floats: usize = floats.sum();
+    let floats = float_count(&table.values);
     table.most_taken = floats.saturating_mul(MOST_TAKEN).saturating_add(MORE_TAKEN);
 
     let nodes = lower_nodes(nodes, opset, &mut table)?;
@@ -1149,8 +1156,12 @@ fn conditional(node: &NodeProto, opset: i64, table: &mut Values) -> Result<Node>
                 format!("{name:?} is a value of the graph around it too"),
             ));
         }
+        let before = table.values.len();
         initializers(graph, table)?;
         constant_nodes(&graph.nodes, opset, table)?;
+        // The branch's constants are part of the file, as those around it.
+        let more = float_count(&table.values[before..]).saturating_mul(MOST_TAKEN);
+        table.most_taken = table.most_taken.saturating_add(more);
         let nodes = lower_nodes(&graph.nodes, opset, table)?;
         let outputs = graph.outputs.iter().map(|o| table.id_of(o.name)).collect();
         for name in own {
@@ -2235,6 +2246,37 @@ mod tests {
     }
 
     #[test]
+    fn the_operators_of_a_model_include_those_of_its_branches() {
+        use crate::onnx::Model;
+        let mut then_branch = ModelBuilder::new(13);
+        then_branch.output("out", &[1]);
+        then_branch.constant("c", &[1], 1, &[0; 4]);
+        then_branch.node("Add", &["x", "c"], &["out"], &[]);
+        let mut else_branch = ModelBuilder::new(13);
+        else_branch.output("out", &[1]);
+        else_branch.node("Erf", &["x"], &["out"], &[]);
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1]).output("y", &[1]);
+        b.bools("yes", &[], &[true]);
+        let branches = [
+            Attr::Graph("then_branch", &then_branch),
+            Attr::Graph("else_branch", &else_branch),
+        ];
+        b.node("If", &["yes"], &["v"], &branches);
+        b.node("Add", &["v", "x"], &["y"], &[]);
+        let model = Model::load(&b.build()).unwrap();
+        let operators: Vec<(&str, usize)> = model
+            .operators()
+            .iter()
+            .map(|o| (o.name.as_str(), o.count))
+            .collect();
+        assert_eq!(
+            operators,
+            [("Add", 2), ("Constant", 1), ("Erf", 1), ("If", 1)]
+        );
+    }
+
+    #[test]
     fn model_summary() {
         use crate::onnx::{Dim, ElementType, Model};
         let mut b = ModelBuilder::new(12);
@@ -3147,8 +3189,9 @@ mod tests {
         value_error(with(13, &[]), &["Resize_y", "input"]);
     }
 
-    /// `count` nodes on x that all take the one constant "w", of 2^18 floats.
-    fn sharing(op: &str, count: usize, as_node: bool) -> crate::Result<Graph> {
+    /// `count` nodes on x that all take the one constant "w", of 2^18 floats. With `inside`, the
+    /// constant and the nodes are those of a branch of an If.
+    fn sharing(op: &str, count: usize, as_node: bool, inside: bool) -> crate::Result<Graph> {
         const SIZE: usize = 1 << 18;
         let dims: &[i64] = match op {
             "Conv" => &[64, 4096, 1, 1],
@@ -3158,17 +3201,31 @@ mod tests {
         };
         let mut b = ModelBuilder::new(13);
         b.input("x", &[1]).output("y0", &[1]);
+        let mut branch = ModelBuilder::new(13);
+        branch.output("y0", &[1]);
+        let holder = if inside { &mut branch } else { &mut b };
         if as_node {
-            b.constant("w", dims, 1, &vec![0; SIZE * 4]);
+            holder.constant("w", dims, 1, &vec![0; SIZE * 4]);
         } else {
-            b.floats("w", dims, &vec![0.0; SIZE]);
+            holder.floats("w", dims, &vec![0.0; SIZE]);
         }
         for index in 0..count {
             let inputs: &[&str] = match op {
                 "BatchNormalization" => &["x", "w", "w", "w", "w"],
                 _ => &["x", "w"],
             };
-            b.node(op, inputs, &[&format!("y{index}")], &[]);
+            holder.node(op, inputs, &[&format!("y{index}")], &[]);
+        }
+        if inside {
+            let mut other = ModelBuilder::new(13);
+            other.output("y0", &[1]);
+            other.node("Identity", &["x"], &["y0"], &[]);
+            b.bools("yes", &[], &[true]);
+            let branches = [
+                Attr::Graph("then_branch", &branch),
+                Attr::Graph("else_branch", &other),
+            ];
+            b.node("If", &["yes"], &["y0"], &branches);
         }
         lowered(&b)
     }
@@ -3183,10 +3240,15 @@ mod tests {
             ("BatchNormalization", 4),
         ] {
             let most = 20 / each;
-            for as_node in [false, true] {
-                assert_eq!(sharing(op, most, as_node).unwrap().nodes.len(), most);
+            for (as_node, inside) in [(false, false), (true, false), (false, true), (true, true)] {
+                let graph = sharing(op, most, as_node, inside).unwrap();
+                let nodes = match &graph.nodes[0].op {
+                    Op::If { then_branch, .. } => &then_branch.nodes,
+                    _ => &graph.nodes,
+                };
+                assert_eq!(nodes.len(), most);
                 unsupported_error(
-                    sharing(op, most + 1, as_node),
+                    sharing(op, most + 1, as_node, inside),
                     &[&format!("{op}_y{most}"), "weights"],
                 );
             }

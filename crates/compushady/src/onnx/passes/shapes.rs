@@ -191,6 +191,9 @@ fn taken(graph: &Graph, node: Node) -> Result<Vec<Node>> {
     let condition = match &graph.values[node.inputs[0]].data {
         Some(Data::Bool(data)) if data.len() == 1 => data[0],
         Some(_) => return Err(invalid(&node, "a condition that is not one boolean")),
+        None if graph.values[node.inputs[0]].shape.is_none() => {
+            return Err(invalid(&node, "the condition has no shape"));
+        }
         None => return Err(unsupported(&node, "If of a condition the model computes")),
     };
     let Op::If {
@@ -3059,6 +3062,7 @@ mod tests {
         value_error(conditional("two", |_| {}), "not one boolean");
         value_error(conditional("one", |_| {}), "not one boolean");
         value_error(conditional("", |_| {}), "no condition");
+        value_error(conditional("nothing", |_| {}), "the condition has no shape");
         let more = |b: &mut ModelBuilder| {
             b.output("more", &[1]);
         };
@@ -3104,6 +3108,59 @@ mod tests {
             .bools("yes", &[], &[true]);
         b.node("If", &["yes"], &["y"], &both[..1]);
         value_error(graph(&b, &[]), "no else_branch");
+    }
+
+    #[test]
+    fn the_outputs_of_an_if_are_those_of_its_branch_in_order() {
+        let mut branch = ModelBuilder::new(13);
+        branch.output("p", &[1, 4]).output("q", &[1, 3]);
+        branch.node("Relu", &["x"], &["p"], &[]);
+        branch.node("Relu", &["z"], &["q"], &[]);
+        let branches = [
+            Attr::Graph("then_branch", &branch),
+            Attr::Graph("else_branch", &branch),
+        ];
+        let inputs = |b: &mut ModelBuilder| {
+            b.input("x", &[1, 4]).input("z", &[1, 3]);
+            b.bools("yes", &[], &[true]);
+        };
+        let mut b = ModelBuilder::new(13);
+        inputs(&mut b);
+        b.output("y", &[1, 4]).output("t", &[1, 3]);
+        b.node("If", &["yes"], &["v", "w"], &branches);
+        b.node("Tanh", &["v"], &["y"], &[]);
+        b.node("Tanh", &["w"], &["t"], &[]);
+        let g = graph(&b, &[]).unwrap();
+        assert_eq!(shape_of(&g, "y"), [1, 4]);
+        assert_eq!(shape_of(&g, "t"), [1, 3]);
+        assert_eq!(g.nodes.len(), 6);
+
+        let mut b = ModelBuilder::new(13);
+        inputs(&mut b);
+        b.output("y", &[1, 4]);
+        b.node("If", &["yes"], &["v", ""], &branches);
+        b.node("Tanh", &["v"], &["y"], &[]);
+        let g = graph(&b, &[]).unwrap();
+        assert_eq!(shape_of(&g, "y"), [1, 4]);
+        assert_eq!(g.nodes.len(), 4, "two Relu, one that moves nothing, Tanh");
+    }
+
+    #[test]
+    fn a_branch_may_hold_a_constant_node() {
+        let mut branch = ModelBuilder::new(13);
+        branch.output("out", &[4]);
+        branch.constant("axis", &[1], 7, &0i64.to_le_bytes());
+        branch.node("Squeeze", &["x", "axis"], &["out"], &[]);
+        let branches = [
+            Attr::Graph("then_branch", &branch),
+            Attr::Graph("else_branch", &branch),
+        ];
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 4]).output("y", &[4]);
+        b.bools("yes", &[], &[true]);
+        b.node("If", &["yes"], &["v"], &branches);
+        b.node("Tanh", &["v"], &["y"], &[]);
+        assert_eq!(shape_of(&graph(&b, &[]).unwrap(), "y"), [4]);
     }
 
     #[test]

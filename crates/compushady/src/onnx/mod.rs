@@ -284,7 +284,12 @@ impl Model {
             .collect();
         let outputs = parsed.graph.outputs.iter().map(info).collect();
         let mut counts = std::collections::BTreeMap::new();
-        for node in &parsed.graph.nodes {
+        let nodes = &parsed.graph.nodes;
+        let inner = nodes
+            .iter()
+            .flat_map(graph::branches)
+            .flat_map(|g| &g.nodes);
+        for node in nodes.iter().chain(inner) {
             *counts.entry(parsed.operator(node)).or_insert(0) += 1;
         }
         Ok(Model {
