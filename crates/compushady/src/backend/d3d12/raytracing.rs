@@ -727,10 +727,49 @@ fn instance_desc(inst: &TlasInstanceImpl<'_>) -> Result<D3D12_RAYTRACING_INSTANC
     })
 }
 
+/// The descriptor of an unused TLAS instance. A null BLAS address makes one inactive (DXR spec,
+/// "Inactive primitives and instances"), but WARP reads through it and the process dies (Windows
+/// 10.0.26100.10248's d3d10warp.dll): a software adapter gets a BLAS of one empty box, with mask 0.
+/// The device keeps that BLAS, since a TLAS built from the instances may outlive them.
+fn unused_instance(logical: &Arc<Logical>) -> Result<D3D12_RAYTRACING_INSTANCE_DESC> {
+    if !logical.software {
+        return Ok(D3D12_RAYTRACING_INSTANCE_DESC::default());
+    }
+    let mut kept = logical.unused_blas.lock().unwrap();
+    let blas = match &*kept {
+        Some(blas) => blas.clone(),
+        None => {
+            let geometry = [GeometryDesc::Aabbs { max_count: 1, flags: GeometryFlags::default() }];
+            let blas = D3d12AccelerationStructure::new_blas(logical.clone(), &BlasDesc { geometry: &geometry, flags: AccelFlags::default() })?;
+            // Zeroed, as every committed resource: one box of no size at the origin.
+            let aabbs = buffer(logical, 24, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            let scratch = buffer(logical, blas.scratch[0], D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?;
+            let mut descs = geometry_descs(&geometry, None)?;
+            descs[0].Anonymous.AABBs.AABBs.StartAddress = unsafe { aabbs.GetGPUVirtualAddress() };
+            let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: blas.gpu_address(),
+                Inputs: blas_inputs(&descs, AccelFlags::default()),
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: unsafe { scratch.GetGPUVirtualAddress() },
+            };
+            logical.submit(|list| {
+                unsafe {
+                    list4(list)?.BuildRaytracingAccelerationStructure(&build, None);
+                    list.ResourceBarrier(&[uav_barrier(None)]);
+                }
+                Ok(())
+            })?;
+            kept.insert(blas.result.clone()).clone()
+        }
+    };
+    Ok(D3D12_RAYTRACING_INSTANCE_DESC { AccelerationStructure: unsafe { blas.GetGPUVirtualAddress() }, ..Default::default() })
+}
+
 /// TLAS instances read when the GPU runs a build (spec 2026-12-02-reusable-command-lists §3.2):
 /// `max` descriptors in a custom heap buffer (`custom_buffer`), mapped for the object's life,
 /// which transform writes copy into (spec 2026-12-03-gpu-tlas-transforms §5.2). Unused
-/// descriptors are inactive: a null BLAS address and mask 0, which DXR skips.
+/// descriptors are inactive: a null BLAS address and mask 0, which DXR skips (on a software
+/// adapter `unused_instance`'s BLAS and mask 0, which no ray enters).
 ///
 /// The buffer is in COMMON at the start of every ExecuteCommandLists (buffers decay): each
 /// command list segment tracks its state itself (`D3d12CommandList::instance_states`).
@@ -739,6 +778,8 @@ pub struct D3d12TlasInstances {
     pub(crate) buffer: ID3D12Resource,
     mapped: *mut D3D12_RAYTRACING_INSTANCE_DESC,
     max: u32,
+    /// What unused descriptors hold.
+    unused: D3D12_RAYTRACING_INSTANCE_DESC,
 }
 
 // The mapping is written only while no submitted build reads it (the core checks).
@@ -748,10 +789,11 @@ unsafe impl Sync for D3d12TlasInstances {}
 impl D3d12TlasInstances {
     pub fn new(logical: Arc<Logical>, max: u32) -> Result<Self> {
         let size = std::mem::size_of::<D3D12_RAYTRACING_INSTANCE_DESC>() as u64 * max as u64;
+        let unused = unused_instance(&logical)?;
         let buffer = custom_buffer(&logical, size)?;
         let mut mapped = std::ptr::null_mut();
         unsafe { buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped)) }.map_err(hr("Unable to map the instance buffer"))?;
-        let out = Self { logical, buffer, mapped: mapped as *mut D3D12_RAYTRACING_INSTANCE_DESC, max };
+        let out = Self { logical, buffer, mapped: mapped as *mut D3D12_RAYTRACING_INSTANCE_DESC, max, unused };
         out.write(&[])?;
         Ok(out)
     }
@@ -767,7 +809,7 @@ impl TlasInstancesImpl for D3d12TlasInstances {
         }
         let descs = instances.iter().map(instance_desc).collect::<Result<Vec<_>>>()?;
         for i in 0..self.max as usize {
-            let desc = descs.get(i).copied().unwrap_or_default();
+            let desc = descs.get(i).copied().unwrap_or(self.unused);
             unsafe { std::ptr::write_unaligned(self.mapped.add(i), desc) };
         }
         Ok(())

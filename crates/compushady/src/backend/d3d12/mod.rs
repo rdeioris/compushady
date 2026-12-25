@@ -421,6 +421,11 @@ pub(crate) struct Logical {
     pub raytracing: bool,
     /// DXR 1.2 opacity micromaps (ray tracing tier 1.2).
     pub opacity_micromap: bool,
+    /// A software adapter (WARP).
+    pub software: bool,
+    /// The BLAS of unused TLAS instances on a software adapter (`raytracing::unused_instance`),
+    /// built the first time one is needed.
+    pub(crate) unused_blas: Mutex<Option<ID3D12Resource>>,
     /// Shader Model 6.9 and a device that reorders (`Capabilities::shader_execution_reordering`).
     pub shader_execution_reordering: bool,
     /// Shader Model 6.9 with its `dx::HitObject` (`Capabilities::hit_objects`; off with
@@ -1421,6 +1426,8 @@ impl D3d12Device {
                 tiled_resources: options.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_1.0,
                 raytracing,
                 opacity_micromap,
+                software: !self.info.is_hardware,
+                unused_blas: Mutex::default(),
                 shader_execution_reordering,
                 hit_objects,
                 ray_query_omm_flags: Default::default(),
