@@ -2250,3 +2250,35 @@ fn casts_between_floats_and_integers() {
         ],
     );
 }
+
+#[test]
+fn remainders_of_every_sign() {
+    let (x, z) = (vec![7, -7, 7, -7, 6, 65536], vec![3, 3, -3, -3, -3, 65536]);
+    let mut b = ModelBuilder::new(13);
+    b.input_of("x", 7, Some(&[6]))
+        .input_of("z", 7, Some(&[6]))
+        .input("f", &[4])
+        .output_of("floor", 7, None)
+        .output_of("trunc", 7, None)
+        .output("float", &[4])
+        .output("round", &[4]);
+    b.floats("g", &[4], &[3.0, 3.0, -3.0, -2.5]);
+    b.node("Mod", &["x", "z"], &["floor"], &[]);
+    b.node("Mod", &["x", "z"], &["trunc"], &[Attr::Int("fmod", 1)]);
+    b.node("Mod", &["f", "g"], &["float"], &[Attr::Int("fmod", 1)]);
+    b.node("Mod", &["f", "g"], &["round"], &[]);
+    run_typed(
+        &b,
+        &[
+            ("x", I(x)),
+            ("z", I(z)),
+            ("f", F(vec![7.5, -7.5, 7.5, -6.0])),
+        ],
+        &[
+            ("floor", &[6], I(vec![1, 2, -2, -1, 0, 0])),
+            ("trunc", &[6], I(vec![1, -1, 1, -1, 0, 0])),
+            ("float", &[4], F(vec![1.5, -1.5, 1.5, -1.0])),
+            ("round", &[4], F(vec![1.5, 1.5, -1.5, -1.0])),
+        ],
+    );
+}

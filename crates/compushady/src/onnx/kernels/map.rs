@@ -3,7 +3,7 @@
 //! Gather).
 
 use super::{Kernel, Operand, activation, constants, scalar, storage_of};
-use crate::onnx::graph::{Arithmetic, Graph, Node, Op, Unary, ValueId};
+use crate::onnx::graph::{Arithmetic, Element, Graph, Node, Op, Unary, ValueId};
 use crate::onnx::view::{View, collapse};
 
 /// Values a row of the dispatch: one dimension holds at most 65535 groups.
@@ -136,12 +136,41 @@ const POWER: &str = "fn power(a: f32, b: f32) -> f32 {
 }
 ";
 
+/// By way of the division, which WGSL defines for every two integers; Vulkan leaves the remainder of
+/// negative ones open.
+const REMAINDER: &str = "fn remainder(a: i32, b: i32) -> i32 { return a - a / b * b; }
+";
+
+/// All of `a` when `b` is infinite, seen by its bits: a compiler may take no float for infinite.
+const FLOAT_REMAINDER: &str = "fn remainder(a: f32, b: f32) -> f32 {
+    if ((bitcast<u32>(b) & 0x7fffffffu) == 0x7f800000u) { return a; }
+    return a % b;
+}
+";
+
+/// `remainder`, with the sign of `b`.
+fn modulo(scalar: &str, remainder: &str) -> String {
+    format!(
+        "{remainder}fn modulo(a: {scalar}, b: {scalar}) -> {scalar} {{
+    let rest = remainder(a, b);
+    if (rest != 0 && (rest < 0) != (b < 0)) {{ return rest + b; }}
+    return rest;
+}}
+"
+    )
+}
+
 pub(crate) fn binary(graph: &Graph, node: &Node) -> Kernel {
     let Op::Binary { op, act } = &node.op else {
         unreachable!()
     };
     let output = node.outputs[0];
     let shape = graph.shape(output);
+    let remainder = match graph.element(output) {
+        Some(Element::I32) => REMAINDER,
+        _ => FLOAT_REMAINDER,
+    };
+    let modulo = modulo(scalar(graph, output), remainder);
     let (name, functions, expression) = match op {
         Arithmetic::Add => ("Add", "", "a + b"),
         Arithmetic::Sub => ("Sub", "", "a - b"),
@@ -150,6 +179,8 @@ pub(crate) fn binary(graph: &Graph, node: &Node) -> Kernel {
         Arithmetic::Pow => ("Pow", POWER, "power(a, b)"),
         Arithmetic::Max => ("Max", "", "max(a, b)"),
         Arithmetic::Min => ("Min", "", "min(a, b)"),
+        Arithmetic::Mod => ("Mod", &modulo[..], "modulo(a, b)"),
+        Arithmetic::Fmod => ("Mod", remainder, "remainder(a, b)"),
     };
     map(Map {
         graph,

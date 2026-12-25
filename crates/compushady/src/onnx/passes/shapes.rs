@@ -756,7 +756,7 @@ fn with_scalar(graph: &Graph, node: &Node, op: Arithmetic, shape: &[usize]) -> O
         Arithmetic::Pow if value == 1.0 => vec![],
         Arithmetic::Pow if value == 2.0 => vec![Unary::Square],
         Arithmetic::Pow if value == 0.5 => vec![Unary::Sqrt],
-        Arithmetic::Pow => return None,
+        Arithmetic::Pow | Arithmetic::Mod | Arithmetic::Fmod => return None,
         Arithmetic::Max => vec![Unary::Clamp(Activation {
             min: Some(value),
             max: None,
@@ -3653,7 +3653,7 @@ mod tests {
     #[test]
     fn integers_go_through_the_nodes_that_take_them() {
         let same = |op: &str, inputs: &[&str]| element(mixed(op, inputs, &[], |_| ()));
-        for op in ["Add", "Sub", "Mul", "Div", "Max", "Min"] {
+        for op in ["Add", "Sub", "Mul", "Div", "Max", "Min", "Mod"] {
             assert_eq!(same(op, &["i", "j"]), Element::I32, "{op}");
         }
         assert_eq!(same("Transpose", &["i"]), Element::I32);
@@ -3690,6 +3690,9 @@ mod tests {
             mixed("Concat", &["x", "i"], &[Attr::Int("axis", 0)], |_| ()),
             "floats with",
         );
+        assert_eq!(element(of("Mod", &["x", "x"])), Element::F32);
+        let whole = mixed("Mod", &["x", "x"], &[Attr::Int("fmod", 1)], |_| ());
+        assert_eq!(element(whole), Element::F32);
     }
 
     #[test]
@@ -3726,5 +3729,26 @@ mod tests {
         assert_eq!(element(of(7)), Element::I32);
         assert_eq!(element(of(0)), Element::I32);
         value_error(of(1), "element type");
+    }
+
+    #[test]
+    fn a_mod_of_constants() {
+        let of = |fmod: i64| {
+            let g = mixed("Mod", &["a", "b"], &[Attr::Int("fmod", fmod)], |b| {
+                b.ints("a", &[4], &[7, -7, 7, -7])
+                    .ints("b", &[4], &[3, 3, -3, -3]);
+            });
+            constant(&g.unwrap(), "y").clone()
+        };
+        assert_eq!(of(0), Data::I64(vec![1, 2, -2, -1]));
+        assert_eq!(of(1), Data::I64(vec![1, -1, 1, -1]));
+        value_error(
+            mixed("Mod", &["i", "i"], &[Attr::Int("fmod", 2)], |_| ()),
+            "fmod is 2",
+        );
+        let by_zero = mixed("Mod", &["a", "b"], &[], |b| {
+            b.ints("a", &[1], &[1]).ints("b", &[1], &[0]);
+        });
+        value_error(by_zero, "Mod_y");
     }
 }

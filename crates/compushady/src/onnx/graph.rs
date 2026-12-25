@@ -67,6 +67,11 @@ pub(crate) enum Arithmetic {
     Pow,
     Max,
     Min,
+    /// The remainder with the sign of the divisor. Of floats only since operator set 28; before it
+    /// they are not refused, as nothing else could be meant.
+    Mod,
+    /// The remainder with the sign of the dividend, C's `fmod`.
+    Fmod,
 }
 
 /// What a reduction makes of a block of values.
@@ -408,6 +413,7 @@ const SUPPORTED: &[&str] = &[
     "Mul",
     "Div",
     "Pow",
+    "Mod",
     "Relu",
     "Clip",
     "Sigmoid",
@@ -517,7 +523,7 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Split" | "Squeeze" | "Unsqueeze" if opset < 13 => 1,
         "Split" | "Squeeze" | "Unsqueeze" | "Expand" | "Gather" => 2,
         "Conv" | "ConvTranspose" | "Range" | "Where" => 3,
-        "Add" | "Sub" | "Mul" | "Div" | "Pow" | "Equal" | "MatMul" | "Reshape" => 2,
+        "Add" | "Sub" | "Mul" | "Div" | "Pow" | "Mod" | "Equal" | "MatMul" | "Reshape" => 2,
         "ReduceMean" | "ReduceMax" | "ReduceL2" if opset >= 18 => 2,
         "Gemm" => 3,
         "Clip" if opset >= 11 => 3,
@@ -1437,6 +1443,15 @@ fn lower_nodes(protos: &[NodeProto], opset: i64, table: &mut Values) -> Result<V
                     2 => (Op::Binary { op, act }, all.clone()),
                     _ => (Op::Identity, first()?),
                 }
+            }
+            "Mod" => {
+                let op = match attrs.int("fmod", 0)? {
+                    0 => Arithmetic::Mod,
+                    1 => Arithmetic::Fmod,
+                    other => return Err(invalid(node, format!("fmod is {other}"))),
+                };
+                let act = Vec::new();
+                (Op::Binary { op, act }, all.clone())
             }
             "Where" => (Op::Where, all.clone()),
             "Equal" => (Op::Equal, all.clone()),

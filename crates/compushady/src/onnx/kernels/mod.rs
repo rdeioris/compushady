@@ -228,7 +228,11 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
                     Arithmetic::Sub => "-",
                     Arithmetic::Mul => "*",
                     Arithmetic::Div => "/",
-                    Arithmetic::Pow | Arithmetic::Max | Arithmetic::Min => {
+                    Arithmetic::Pow
+                    | Arithmetic::Max
+                    | Arithmetic::Min
+                    | Arithmetic::Mod
+                    | Arithmetic::Fmod => {
                         unreachable!("the shape pass makes no such step")
                     }
                 };

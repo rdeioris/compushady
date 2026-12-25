@@ -117,6 +117,11 @@ fn float(op: Arithmetic, a: f32, b: f32) -> f32 {
         Arithmetic::Pow => a.powf(b),
         Arithmetic::Max => a.max(b),
         Arithmetic::Min => a.min(b),
+        Arithmetic::Fmod => a % b,
+        Arithmetic::Mod => match a % b {
+            rest if rest != 0.0 && (rest < 0.0) != (b < 0.0) => rest + b,
+            rest => rest,
+        },
     }
 }
 
@@ -129,6 +134,15 @@ fn integer(node: &Node, op: Arithmetic, a: i64, b: i64) -> Result<i64> {
         Arithmetic::Pow => u32::try_from(b).ok().and_then(|b| a.checked_pow(b)),
         Arithmetic::Max => Some(a.max(b)),
         Arithmetic::Min => Some(a.min(b)),
+        Arithmetic::Fmod => a.checked_rem(b),
+        // The sum is of two numbers of opposite signs.
+        Arithmetic::Mod => (a.checked_rem(b)).map(|rest| {
+            if rest != 0 && (rest < 0) != (b < 0) {
+                rest + b
+            } else {
+                rest
+            }
+        }),
     };
     result.ok_or_else(|| invalid(node, format!("{op:?} of the integers {a} and {b}")))
 }
