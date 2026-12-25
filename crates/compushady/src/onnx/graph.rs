@@ -1561,6 +1561,10 @@ fn lower_nodes(protos: &[NodeProto], opset: i64, table: &mut Values) -> Result<V
             ),
             "MatMul" => (Op::MatMul, all.clone()),
             "Einsum" => {
+                // Required: an empty one says something else, that there is one scalar.
+                attrs
+                    .find("equation", AttributeType::String)?
+                    .ok_or_else(|| invalid(node, "no equation"))?;
                 let equation = attrs.text("equation", "")?.to_string();
                 first()?;
                 (Op::Einsum { equation }, all.clone())
@@ -2785,6 +2789,19 @@ mod tests {
     }
 
     #[test]
+    fn an_einsum_needs_its_equation() {
+        let of = |attrs: &[Attr]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[]).output("y", &[]);
+            b.node("Einsum", &["x"], &["y"], attrs);
+            lowered(&b)
+        };
+        value_error(of(&[]), &["Einsum_y", "no equation"]);
+        // There, and empty: one scalar.
+        assert!(of(&[Attr::Str("equation", "")]).is_ok());
+    }
+
+    #[test]
     fn a_concat_needs_its_axis() {
         let mut b = ModelBuilder::new(12);
         b.input("x", &[1, 4]).output("y", &[2, 4]);
@@ -3396,7 +3413,8 @@ mod tests {
     fn every_operator_but_concat_refuses_surplus_inputs() {
         for op in SUPPORTED {
             // More than any of them takes.
-            let result = with_inputs(19, op, 6, &[Attr::Int("axis", 0)]);
+            let attrs = [Attr::Int("axis", 0), Attr::Str("equation", "")];
+            let result = with_inputs(19, op, 6, &attrs);
             match *op {
                 "Concat" => assert!(result.is_ok()),
                 // Their number has no limit, but we take two.

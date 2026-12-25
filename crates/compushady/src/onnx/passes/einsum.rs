@@ -92,7 +92,13 @@ pub(crate) fn terms(node: &Node, equation: &str, shapes: &[&[usize]]) -> Result<
         })?;
         most = most.max(rest);
         let axes = axes(node, term, rest)?;
-        for (axis, size) in axes.iter().zip(*shape) {
+        for (at, (axis, size)) in axes.iter().zip(*shape).enumerate() {
+            // Only between inputs does a size of 1 repeat.
+            let first = axes[..at].iter().position(|earlier| earlier == axis);
+            if first.is_some_and(|first| shape[first] != *size) {
+                let what = format!("the term {term:?} of an Einsum for an input of {shape:?}");
+                return Err(invalid(node, what));
+            }
             match sizes.iter_mut().find(|(known, _)| known == axis) {
                 None => sizes.push((*axis, *size)),
                 Some((_, known)) if *known == 1 => *known = *size,
@@ -228,6 +234,8 @@ mod tests {
         check(("...i", &[&[2, 3]]), &[2, 3], &[], &[&[3, 1]]);
         // A size of 1 repeats.
         check(("i,i->i", &[&[1], &[3]]), &[3], &[], &[&[0], &[1]]);
+        // One scalar, as it is.
+        check(("", &[&[]]), &[], &[], &[&[]]);
     }
 
     #[test]
@@ -247,6 +255,10 @@ mod tests {
             ("ij->i->j", square),
             ("ij,jk->ik", &[&[2, 3], &[4, 2]]),
             (&"i".repeat(600), square),
+            // Within one term, a 1 does not repeat.
+            ("ii->i", &[&[1, 3]]),
+            ("ii", &[&[3, 1]]),
+            ("ii,i->i", &[&[1, 3], &[3]]),
         ] {
             let Err(Error::Value(message)) = read(equation, shapes) else {
                 panic!("{equation}")

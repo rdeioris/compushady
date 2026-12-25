@@ -2491,6 +2491,11 @@ fn einsum_of_one_input_and_of_a_constant() {
     for name in ["turned", "diagonal", "trace", "total", "outer"] {
         b.output(name, &[-1]);
     }
+    // Dimensions of ... that broadcast: [5, 1] and [4].
+    let (e, f) = (ramp(5 * 2 * 3, 0.01), ramp(4 * 3, 0.07));
+    b.input("e", &[5, 1, 2, 3])
+        .input("f", &[4, 3])
+        .output("batched", &[-1]);
     b.floats("c", &[2], &[2.0, -1.0]);
     let equation = |text| [Attr::Str("equation", text)];
     b.node("Einsum", &["x"], &["turned"], &equation("ij->ji"));
@@ -2498,19 +2503,36 @@ fn einsum_of_one_input_and_of_a_constant() {
     b.node("Einsum", &["x"], &["trace"], &equation("ii"));
     b.node("Einsum", &["x"], &["total"], &equation("ij->"));
     b.node("Einsum", &["c", "x"], &["outer"], &equation("k,ij->ki"));
+    b.node(
+        "Einsum",
+        &["e", "f"],
+        &["batched"],
+        &equation("...ij,...j->...i"),
+    );
+    let batched = (0..5 * 4 * 2).map(|o| {
+        let (b, r, i) = (o / 8, o / 2 % 4, o % 2);
+        (0..3)
+            .map(|j| e[(b * 2 + i) * 3 + j] * f[r * 3 + j])
+            .sum::<f32>()
+    });
     let row = |i: usize| x[i * 3..i * 3 + 3].iter().sum::<f32>();
     let outer = (0..6).map(|o| [2.0, -1.0][o / 3] * row(o % 3));
     let turned = (0..9).map(|o| x[o % 3 * 3 + o / 3]);
     let trace = x[0] + x[4] + x[8];
     run_typed(
         &b,
-        &[("x", F(x.clone()))],
+        &[
+            ("x", F(x.clone())),
+            ("e", F(e.clone())),
+            ("f", F(f.clone())),
+        ],
         &[
             ("turned", &[3, 3], F(turned.collect())),
             ("diagonal", &[3], F(vec![x[0], x[4], x[8]])),
             ("trace", &[], F(vec![trace])),
             ("total", &[], F(vec![x.iter().sum()])),
             ("outer", &[2, 3], F(outer.collect())),
+            ("batched", &[5, 4, 2], F(batched.collect())),
         ],
     );
 }

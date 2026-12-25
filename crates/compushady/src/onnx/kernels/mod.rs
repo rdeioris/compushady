@@ -1416,6 +1416,11 @@ pub(crate) mod tests {
                     b.input("x", &[1, long]).input("w", &[long, 1]);
                     b.node(op, &["x", "w"], &["y"], &[])
                 }
+                // What two letters sum together.
+                "Einsum" => {
+                    b.input("x", &[long / 17, 17]);
+                    b.node(op, &["x"], &["y"], &[Attr::Str("equation", "ij->")])
+                }
                 _ => {
                     b.input("x", &[1, long]);
                     b.floats("w", &[long, 1], &vec![0.0; long as usize]);
@@ -1424,7 +1429,7 @@ pub(crate) mod tests {
             };
             b
         };
-        // 17 divides 2^20 + 1: the block of the Mean is then one past the limit too.
+        // 17 divides 2^20 + 1: the blocks of the Mean and the Einsum are then one past the limit too.
         assert_eq!((MOST + 1) % 17, 0);
         for (op, what) in [
             ("Softmax", "a Softmax line"),
@@ -1432,9 +1437,14 @@ pub(crate) mod tests {
             ("GlobalAveragePool", "a GlobalAveragePool plane"),
             ("MatMul", "the inner size of a MatMul"),
             ("Gemm", "the columns of a Gemm"),
+            ("Einsum", "what an Einsum sums for one value"),
         ] {
-            // The Mean's block is a multiple of 17: the largest under the limit is just short.
-            let under = if op == "ReduceMean" { -16 } else { 0 };
+            // These blocks are multiples of 17: the largest under the limit is just short.
+            let under = if matches!(op, "ReduceMean" | "Einsum") {
+                -16
+            } else {
+                0
+            };
             emitted(&of(op, under)).unwrap();
             match emitted(&of(op, 1)) {
                 Err(Error::Unsupported(message)) => assert!(

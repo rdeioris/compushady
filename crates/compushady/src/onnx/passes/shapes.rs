@@ -2858,6 +2858,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_einsum_of_no_elements_is_unsupported() {
+        for (equation, inputs) in [("ij,jk->ik", &["a", "b"][..]), ("ij->", &["a"])] {
+            let mut m = ModelBuilder::new(13);
+            // A constant: a 0 in the shape of an input is a free dimension.
+            m.floats("a", &[0, 2], &[])
+                .input("b", &[2, 3])
+                .output("y", &[-1]);
+            m.node("Einsum", inputs, &["y"], &[Attr::Str("equation", equation)]);
+            unsupported_error(graph(&m, &[]), "Einsum of a tensor with no elements");
+        }
+    }
+
+    #[test]
+    fn an_einsum_takes_one_constant_but_not_two() {
+        let of = |a: &str, b: &str| {
+            let mut m = ModelBuilder::new(13);
+            m.input("x", &[2, 2]).output("y", &[2, 2]);
+            m.floats("c", &[2, 2], &[1.0; 4])
+                .floats("d", &[2, 2], &[1.0; 4]);
+            let equation = [Attr::Str("equation", "ij,jk->ik")];
+            m.node("Einsum", &[a, b], &["y"], &equation);
+            graph(&m, &[])
+        };
+        for (a, b) in [("x", "c"), ("c", "x")] {
+            let g = of(a, b).unwrap();
+            assert!(matches!(g.nodes[0].op, Op::Product { .. }), "{a} x {b}");
+        }
+        unsupported_error(of("c", "d"), "Einsum_y");
+        unsupported_error(of("c", "d"), "the constant \"c\" as data");
+    }
+
     /// A ReduceMean of `x: [2, 3, 4]`. `list` is the second input, which opset 18 added.
     fn mean(opset: i64, list: Option<&[i64]>, attrs: &[Attr]) -> crate::Result<Graph> {
         let mut b = ModelBuilder::new(opset);
@@ -3725,6 +3757,18 @@ mod tests {
         assert_eq!(element(of("Mod", &["x", "x"])), Element::F32);
         let whole = mixed("Mod", &["x", "x"], &[Attr::Int("fmod", 1)], |_| ());
         assert_eq!(element(whole), Element::F32);
+    }
+
+    #[test]
+    fn an_einsum_of_integers_only_moves_them() {
+        let of = |inputs: &[&str], equation: &str| {
+            mixed("Einsum", inputs, &[Attr::Str("equation", equation)], |_| ())
+        };
+        let turned = of(&["i"], "ab->ba").unwrap();
+        assert!(matches!(turned.nodes[0].op, Op::View(_)));
+        assert_eq!(element(Ok(turned)), Element::I32);
+        unsupported_error(of(&["i", "j"], "ab,b->a"), "the integers \"i\" as data");
+        unsupported_error(of(&["i"], "ab->a"), "the integers \"i\" as data");
     }
 
     #[test]
