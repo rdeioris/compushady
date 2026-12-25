@@ -11,7 +11,7 @@
 //! let model = Model::load(&std::fs::read("resnet50.onnx").unwrap())?;
 //! let session = Session::new(&device, &model, Options::default().shape("data", [1, 3, 224, 224]))?;
 //! // fill session.input("data")?.buffer(), then:
-//! session.run()?.wait()?;
+//! session.run()?;
 //! // read session.outputs().next().unwrap().1.buffer()
 //! # Ok::<(), compushady::Error>(())
 //! ```

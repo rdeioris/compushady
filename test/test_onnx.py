@@ -154,7 +154,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual((session.inputs["a"].buffer.size, session.inputs["a"].buffer.handle.stride), (24, 4))
         write(session.inputs["a"].buffer, self.A)
         write(session.inputs["b"].buffer, self.B)
-        session.run().wait()
+        self.assertIsNone(session.run())
         self.assertEqual(read(session.outputs["sum"].buffer), [11.0, 22.0, 33.0, 14.0, 25.0, 36.0])
         self.assertEqual(read(session.outputs["twice"].buffer), [22.0, 44.0, 66.0, 28.0, 50.0, 72.0])
         self.assertEqual(len(session.kernel_labels), 2)
@@ -234,9 +234,9 @@ class SessionTests(unittest.TestCase):
         session = self.session()
         write(session.inputs["a"].buffer, self.A)
         write(session.inputs["b"].buffer, self.B)
-        session.run().wait()
+        self.assertIsNone(session.run())
         write(session.inputs["b"].buffer, [0.0] * 3)
-        self.assertNotEqual(_lib.compushady_onnx_session_run(session._handle, None), 0)
+        self.assertNotEqual(_lib.compushady_onnx_session_run_submit(session._handle, None), 0)
         self.assertEqual(read(session.outputs["sum"].buffer), [11.0, 22.0, 33.0, 14.0, 25.0, 36.0])
 
     def test_a_session_dropped_while_it_runs(self):
@@ -250,7 +250,7 @@ class SessionTests(unittest.TestCase):
         if gate:  # the run cannot start before the session is gone
             device.queue(QueueKind.MAIN).wait_shared(gate, 1)
         try:
-            fence = session.run()
+            fence = session.run_submit()
             del session
             self.assertIsNone(handle())
             if gate:
@@ -309,7 +309,7 @@ class AdoptedLifetimeTests(unittest.TestCase):
         device = Device.adopt(exporter.export_native(), owner=Owner(exporter))
         session = Session(Model(picture_file()), device=device)
         texture = Texture2D(4, 2, R8G8B8A8_UNORM, device=device)
-        fence = session.run()
+        fence = session.run_submit()
         fence.wait()
         objects = {
             "session": session._handle,

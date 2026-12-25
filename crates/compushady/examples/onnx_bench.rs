@@ -20,7 +20,7 @@ fn main() -> Result<()> {
     }
     let start = Instant::now();
     let session = Session::new(&device, &model, options)?;
-    session.run()?.wait()?;
+    session.run()?;
     println!(
         "{path} on {} ({:?}): {} dispatches, built and first run in {:.2} s",
         device.info().name,
@@ -33,7 +33,6 @@ fn main() -> Result<()> {
             let start = Instant::now();
             session
                 .run()
-                .and_then(|fence| fence.wait())
                 .map(|_| start.elapsed().as_secs_f64() * 1000.0)
         })
         .collect::<Result<_>>()?;

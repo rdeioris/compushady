@@ -274,9 +274,14 @@ impl Session {
         Ok(())
     }
 
-    /// Runs the model once on what the input buffers hold. The outputs are complete when the
-    /// fence is.
-    pub fn run(&self) -> Result<Fence> {
+    /// Runs the model once on what the input buffers hold and waits until the outputs are
+    /// complete. In a browser, where nothing can block, it only queues the run.
+    pub fn run(&self) -> Result<()> {
+        Device::finish(self.run_submit()?)
+    }
+
+    /// [`run`](Self::run) without waiting: the outputs are complete when the fence is.
+    pub fn run_submit(&self) -> Result<Fence> {
         if let Some(recorded) = &self.recorded {
             return self.device.submit_recorded(recorded);
         }

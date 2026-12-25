@@ -90,12 +90,13 @@ let session = onnx::Session::new(
 
 let input = session.input("images")?;           // Tensor: buffer(), shape()
 let output = session.output("output0")?;
-session.run()?;                                 // one submit; returns a Fence
+session.run()?;                                 // waits; run_submit() returns a Fence
 session.record(&mut command_list)?;             // or record into the caller's list
 ```
 
 - `Model` owns the parsed graph and the weights and is independent of any device.
-- `Session` owns the buffers, the pipelines and a recorded list. `run` submits that list;
+- `Session` owns the buffers, the pipelines and a recorded list. `run_submit` submits that
+  list and returns a `Fence`, `run` also waits (as `dispatch` and `dispatch_submit` do);
   `record` appends the same dispatches to a caller's `CommandList`, between the caller's own
   passes.
 - Inputs and outputs are ordinary default-heap Buffers: the caller copies into and out of them, or
@@ -110,7 +111,8 @@ Texture helpers, each one compute pass the caller records before or after the mo
 - `onnx::TensorToTexture`: a 1-, 3- or 4-channel tensor into a `Texture2D`, with scale and offset.
 
 Python mirrors it: `Model(path_or_bytes)`, `Session(model, shapes={...}, device=None)`,
-`session.inputs["images"].buffer`, `.shape`, `session.run()`, `session.record(command_list)`, and
+`session.inputs["images"].buffer`, `.shape`, `session.run()`, `session.run_submit()`,
+`session.record(command_list)`, and
 `session.run_numpy({"images": array}) -> {"output0": array}` as a convenience that stages through
 upload and readback buffers. Python sources stay 3.6-compatible; the C API follows the
 `compushady_html_*` pattern as `compushady_onnx_*`.

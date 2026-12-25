@@ -149,6 +149,7 @@ class GilTest(unittest.TestCase):
             "html_set_inner_html",
             "onnx_model_load",
             "onnx_session_create",
+            "onnx_session_run",  # waits
             "onnx_session_free",
             "onnx_texture_to_tensor_create",
             "onnx_tensor_to_texture_create",
@@ -163,9 +164,9 @@ class GilTest(unittest.TestCase):
                 self.assertFalse(holds_gil(declared(short)), short)
 
     def test_onnx_records_hold(self):
-        if declared("onnx_session_run") is None:
+        if declared("onnx_session_run_submit") is None:
             self.skipTest("a library without ONNX models")
-        for short in ("onnx_session_run", "onnx_session_record", "onnx_texture_to_tensor_record", "onnx_texture_to_tensor_set_texture"):
+        for short in ("onnx_session_run_submit", "onnx_session_record", "onnx_texture_to_tensor_record", "onnx_texture_to_tensor_set_texture"):
             self.assertTrue(holds_gil(declared(short)), short)
 
     def test_html_edits_hold(self):

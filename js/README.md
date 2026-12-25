@@ -222,9 +222,10 @@ const [x, y] = before.texturePoint(320, 200);  // a point of the input in the pi
 ```
 
 - `session.inputs` and `session.outputs` are Maps by name, in the model's order.
-- `session.run()` queues a run on what the input buffers hold and returns a `Fence`. Runs of one
-  session share its buffers: each run overwrites the outputs of the one before, and `runArrays` the
-  inputs too. `runArrays` calls may overlap: each copies its arrays in and out with its own run.
+- `session.run()` queues a run on what the input buffers hold: a later copy or `readback` sees its
+  results. `session.runSubmit()` also returns a `Fence` to await. Runs of one session share its
+  buffers: each run overwrites the outputs of the one before, and `runArrays` the inputs too.
+  `runArrays` calls may overlap: each copies its arrays in and out with its own run.
 - When runs overlap, an error of the device rejects the promise that sees it first, not always the one
   of the run that caused it. After one, do not trust the other results in flight.
 - `new Session` does its work before it returns (a tenth of a second or more for a large model): use a

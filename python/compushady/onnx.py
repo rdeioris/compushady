@@ -94,7 +94,8 @@ _sig("compushady_onnx_session_tensors", [_vp, _u32, ctypes.POINTER(ctypes.POINTE
 _sig("compushady_onnx_session_buffer", [_vp, _u32, _u32, _out])
 _sig("compushady_onnx_session_kernel_labels", [_vp, ctypes.POINTER(ctypes.POINTER(_cstr)), _pusize])
 _sig("compushady_onnx_session_record", [_vp, _vp])
-_sig("compushady_onnx_session_run", [_vp, _out])
+_sig("compushady_onnx_session_run", [_vp])
+_sig("compushady_onnx_session_run_submit", [_vp, _out])
 _sig("compushady_onnx_texture_to_tensor_create", [_vp, _vp, _u32, _u32, ctypes.POINTER(_TextureToTensorDesc), _out])
 _sig("compushady_onnx_texture_to_tensor_free", [_vp], None)
 _sig("compushady_onnx_texture_to_tensor_set_texture", [_vp, _vp])
@@ -215,9 +216,9 @@ class Session(object):
     NotImplementedError for a model that cannot run, naming every operator that is missing, and
     ValueError for a broken file or a wrong shape.
 
-    ``run_numpy`` may be called from several threads, one runs at a time, but ``run()`` and a
-    submitted ``record()`` use the same buffers without waiting for it or for each other, so two
-    runs of one session must not overlap."""
+    ``run_numpy`` may be called from several threads, one runs at a time, but ``run()``,
+    ``run_submit()`` and a submitted ``record()`` use the same buffers without waiting for it or
+    for each other, so two runs of one session must not overlap."""
 
     def __init__(self, model, shapes=None, device=None):
         if not isinstance(model, Model):
@@ -264,9 +265,13 @@ class Session(object):
         _check(_lib.compushady_onnx_session_record(self._handle, _command_list_arg(command_list.handle)))
 
     def run(self):
-        """Run the model on what the input buffers hold. Returns a ``Fence`` (``wait()``,
-        ``done``, ``await``): the outputs are complete when it is."""
-        fence = Fence(_create(_lib.compushady_onnx_session_run, self._handle))
+        """Run the model on what the input buffers hold, and wait for it."""
+        _check(_lib.compushady_onnx_session_run(self._handle))
+
+    def run_submit(self):
+        """``run`` without waiting. Returns a ``Fence`` (``wait()``, ``done``, ``await``): the
+        outputs are complete when it is."""
+        fence = Fence(_create(_lib.compushady_onnx_session_run_submit, self._handle))
         fence._device = self._handle._device
         return fence
 

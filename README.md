@@ -2571,7 +2571,8 @@ output = session.outputs["output0"]    # output.buffer: a Buffer of 32-bit float
 x, y = before.texture_point(320, 200)   # a point of the input in the pixels of the camera's picture
 ```
 
-* `session.run()` runs the model on what the input buffers hold and returns a `Fence`.
+* `session.run()` runs the model on what the input buffers hold and waits for it;
+  `session.run_submit()` returns a `Fence` instead.
 * `Session` raises NotImplementedError for a model it cannot run; the message says why, for example
   the list of the operators that are missing. Export detectors without NonMaxSuppression. Batches of
   more than one image, half floats and integer (quantized) models are not supported: the docs of the

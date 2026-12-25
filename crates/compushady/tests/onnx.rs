@@ -45,7 +45,7 @@ fn run(
         let session = Session::new(&device, &model, options()).unwrap();
         let (_, tensor) = session.inputs().next().unwrap();
         upload(&device, tensor.buffer(), input);
-        session.run().unwrap().wait().unwrap();
+        session.run().unwrap();
         let out = session.output(output).unwrap();
         let count: usize = out.shape().iter().product();
         check(&floats(&device, out.buffer())[..count], out.shape());
@@ -478,7 +478,7 @@ fn records_into_the_callers_list_and_runs_again() {
         // The same session with new input.
         let negated: Vec<f32> = x.iter().map(|v| -v).collect();
         upload(&device, input.buffer(), &negated);
-        session.run().unwrap().wait().unwrap();
+        session.run().unwrap();
         let expected: Vec<f32> = negated.iter().map(|v| v.max(0.0)).collect();
         close(
             &floats(&device, session.output("y").unwrap().buffer())[..8],
@@ -619,7 +619,7 @@ fn concat_of_different_channel_counts() {
         for (name, _, values) in &parts {
             upload(&device, session.input(name).unwrap().buffer(), values);
         }
-        session.run().unwrap().wait().unwrap();
+        session.run().unwrap();
         let out = session.output("y").unwrap();
         assert_eq!(out.shape(), [1, 9, 9, 13]);
         close(&floats(&device, out.buffer())[..expected.len()], &expected);
@@ -638,7 +638,7 @@ fn a_model_that_only_reshapes_has_no_kernels() {
         let session = Session::new(&device, &model, Options::default()).unwrap();
         assert!(session.kernel_labels().is_empty());
         upload(&device, session.input("x").unwrap().buffer(), &x);
-        session.run().unwrap().wait().unwrap();
+        session.run().unwrap();
         let out = session.output("y").unwrap();
         assert_eq!(out.shape(), [1, 12]);
         close(&floats(&device, out.buffer())[..12], &x);
@@ -659,7 +659,7 @@ fn run_with(
         for (name, values) in inputs {
             upload(&device, session.input(name).unwrap().buffer(), values);
         }
-        session.run().unwrap().wait().unwrap();
+        session.run().unwrap();
         let out = session.output(output).unwrap();
         let count: usize = out.shape().iter().product();
         check(&floats(&device, out.buffer())[..count], out.shape());
@@ -1947,7 +1947,7 @@ fn tensors_that_share_buffers_do_not_mix() {
         for scale in [0.1, -0.3] {
             let x = ramp(70, scale);
             upload(&device, session.input("x").unwrap().buffer(), &x);
-            session.run().unwrap().wait().unwrap();
+            session.run().unwrap();
             let y = floats(&device, session.output("y").unwrap().buffer());
             close(&y[..70], &expected(&x));
         }
@@ -2004,8 +2004,8 @@ fn values_of_different_sizes_do_not_mix_in_shared_buffers() {
         for scale in [0.02, -0.03] {
             let x = ramp(128, scale);
             upload(&device, session.input("x").unwrap().buffer(), &x);
-            let first = session.run().unwrap();
-            let second = session.run().unwrap();
+            let first = session.run_submit().unwrap();
+            let second = session.run_submit().unwrap();
             second.wait().unwrap();
             first.wait().unwrap();
             let y = floats(&device, session.output("y").unwrap().buffer());

@@ -83,7 +83,7 @@ def run_onnx():
     upload, readback = Buffer(16, HEAP_UPLOAD), Buffer(16, HEAP_READBACK)
     upload.upload(struct.pack("4f", -1, 2, -3, 4))
     upload.copy_to(session.inputs["x"].buffer)
-    session.run().wait()
+    session.run()
     session.outputs["y"].buffer.copy_to(readback)
     values = struct.unpack("4f", readback.readback())
     if values != (0, 2, 0, 4):

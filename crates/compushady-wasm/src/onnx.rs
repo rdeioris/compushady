@@ -120,8 +120,14 @@ impl OnnxSession {
         self.inner.record(list.list()?).map_err(js_err)
     }
 
-    pub fn run(&self) -> Result<Fence, JsValue> {
-        Ok(Fence::new(self.inner.run().map_err(js_err)?, &self.device))
+    /// Queue a run (it comes before any later readback).
+    pub fn run(&self) -> Result<(), JsValue> {
+        self.inner.run().map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = runSubmit)]
+    pub fn run_submit(&self) -> Result<Fence, JsValue> {
+        Ok(Fence::new(self.inner.run_submit().map_err(js_err)?, &self.device))
     }
 }
 

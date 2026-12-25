@@ -57,7 +57,9 @@ export declare class Session {
   /** Append the model's dispatches to `list`. */
   record(list: CommandList): void;
   /** Queue a run on what the input buffers hold. */
-  run(): Fence;
+  run(): void;
+  /** `run` that returns a `Fence`: await it for completion. */
+  runSubmit(): Fence;
   /** Run on an array for each input, by name. Calls may overlap. */
   runArrays(arrays: Record<string, Float32Array>): Promise<Record<string, Float32Array>>;
   /** Give the pipelines, the weights and the inner buffers back now. The buffers of `inputs` and

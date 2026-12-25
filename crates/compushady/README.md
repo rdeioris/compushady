@@ -2416,7 +2416,7 @@ let device = Device::best(BackendKind::platform_default())?;
 let model = Model::load(&std::fs::read("resnet50.onnx").unwrap())?;
 let session = Session::new(&device, &model, Options::default().shape("data", [1, 3, 224, 224]))?;
 // fill session.input("data")?.buffer(), then:
-session.run()?.wait()?;
+session.run()?; // or run_submit(), which returns a Fence
 // read session.outputs().next().unwrap().1.buffer()
 # Ok(())
 # }
@@ -2513,7 +2513,7 @@ device.submit(list)?.wait()?;
 `cargo run --release -p compushady --features onnx --example onnx_bench -- model.onnx 1 3 224 224`.
 
 Milliseconds for one run, Vulkan, 2026-12-24 (median of 50 runs, then of three launches, or of nine
-where they varied). The GPU times are of `run` and the wait for it: upload and readback are not
+where they varied). The GPU times are of `run`, which waits: upload and readback are not
 included, and the input buffer is not filled. onnxruntime 1.32.0, timed on 2026-12-22, ran on the
 CPU, an Intel Core i7-8700.
 

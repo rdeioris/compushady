@@ -308,15 +308,21 @@ pub unsafe extern "C" fn compushady_onnx_session_record(session: *const Compusha
     })
 }
 
-/// Runs the model on what the input buffers hold; `fence` receives its completion.
+/// Runs the model on what the input buffers hold, and waits for it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compushady_onnx_session_run(session: *const CompushadyOnnxSession, fence: *mut *mut CompushadyFence) -> i32 {
+pub unsafe extern "C" fn compushady_onnx_session_run(session: *const CompushadyOnnxSession) -> i32 {
+    guard(|| unsafe { obj(session)? }.session.run().check())
+}
+
+/// Runs the model without waiting; `fence` receives its completion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_onnx_session_run_submit(session: *const CompushadyOnnxSession, fence: *mut *mut CompushadyFence) -> i32 {
     guard(|| {
         // Before the run: an error means that nothing was submitted.
         if fence.is_null() {
             return Err(value_error("NULL output pointer".into()));
         }
-        let f = unsafe { obj(session)? }.session.run().check()?;
+        let f = unsafe { obj(session)? }.session.run_submit().check()?;
         unsafe { out(fence, CompushadyFence(f)) }
     })
 }
@@ -509,7 +515,8 @@ mod tests {
         assert_eq!(unsafe { compushady_onnx_model_load(b"not a model".as_ptr(), 11, &mut model) }, COMPUSHADY_ERROR_VALUE);
         assert_eq!(unsafe { compushady_onnx_model_load(ptr::null(), 11, &mut model) }, COMPUSHADY_ERROR_VALUE);
         assert!(model.is_null());
-        assert_eq!(unsafe { compushady_onnx_session_run(ptr::null(), ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_onnx_session_run(ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_onnx_session_run_submit(ptr::null(), ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
         unsafe { compushady_onnx_model_free(ptr::null_mut()) };
     }
 }

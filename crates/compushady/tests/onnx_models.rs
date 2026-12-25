@@ -75,7 +75,7 @@ fn check(name: &str, classifier: bool) {
                 &CopyRegion::default(),
             )
             .unwrap();
-        session.run().unwrap().wait().unwrap();
+        session.run().unwrap();
         let labels = session.kernel_labels();
         let on = format!("{name} on {} ({:?})", device.info().name, device.backend());
         println!("{on}: {} dispatches", labels.len());
@@ -197,7 +197,7 @@ fn own_models() {
                     .copy_to(tensor.buffer(), &CopyRegion::default())
                     .unwrap();
             }
-            session.run().unwrap().wait().unwrap();
+            session.run().unwrap();
             // As many files as outputs: one too many is an output that the session lost.
             let prefix = format!("{}.output", path.file_stem().unwrap().to_str().unwrap());
             let files = std::fs::read_dir(&directory)

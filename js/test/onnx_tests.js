@@ -106,12 +106,15 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     assert(session.kernelLabels.length >= 2, 'labels');
     write(session.inputs.get('a').buffer, A);
     write(b.buffer, B);
-    const fence = session.run();
+    const fence = session.runSubmit();
     assert(fence instanceof cs.Fence, 'a Fence');
     await fence;
     assert(fence.done, 'done');
     close(await read(session.outputs.get('twice').buffer), [22, 44, 66, 28, 50, 72]);
     close(await read(session.outputs.get('10').buffer), [11, 22, 33, 14, 25, 36]);
+    write(b.buffer, [0, 0, 0]);
+    assert(session.run() === undefined, 'run returns nothing');
+    close(await read(session.outputs.get('10').buffer), A);
   });
 
   test('onnx: recorded between copies', STORAGE, async () => {
@@ -162,13 +165,13 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     model.free();
     write(session.inputs.get('a').buffer, A);
     write(session.inputs.get('b').buffer, B);
-    const fence = session.run();
+    const fence = session.runSubmit();
     session.free();
     await fence;
     close(await read(session.outputs.get('twice').buffer), [22, 44, 66, 28, 50, 72]);
     session.free();
     model.free();
-    for (const use of [() => session.run(), () => session.record(new cs.CommandList()), () => session.kernelLabels]) {
+    for (const use of [() => session.run(), () => session.runSubmit(), () => session.record(new cs.CommandList()), () => session.kernelLabels]) {
       await assertRejects(use, /^the session was freed$/);
     }
     for (const use of [() => model.inputs, () => model.outputs, () => model.operators, () => new Session(model, SHAPES)]) {
@@ -205,11 +208,12 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
       assert(live() === 0, `${what}: ${live()} buffers without the tensors`);
     };
     let session = new Session(model);
-    await session.run();
+    session.run();
+    await cs.getCurrentDevice().waitIdle();
     session.free();
     left(session, 'after a run');
     session = new Session(model);
-    const fence = session.run();
+    const fence = session.runSubmit();
     session.free();
     assert(live() > 2, 'the run needs its buffers');
     await cs.getCurrentDevice().waitIdle();

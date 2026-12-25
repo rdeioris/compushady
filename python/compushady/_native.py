@@ -665,7 +665,7 @@ _HOLD_GIL = frozenset(
         "onnx_session_buffer",
         "onnx_session_kernel_labels",
         "onnx_session_record",
-        "onnx_session_run",
+        "onnx_session_run_submit",
         "onnx_texture_to_tensor_set_texture",
         "onnx_texture_to_tensor_placement",
         "onnx_texture_to_tensor_texture_point",

@@ -82,7 +82,7 @@ fn run(device: &Device, directory: &Path, name: &str) -> Ran {
             return Ran::Wrong(format!("filling input {input:?}: {error:?}"));
         }
     }
-    if let Err(error) = session.run().and_then(|fence| fence.wait()) {
+    if let Err(error) = session.run() {
         return Ran::Wrong(format!("running it: {error:?}"));
     }
     let expected = expected_outputs(&file(".shapes".into()));

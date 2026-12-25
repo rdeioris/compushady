@@ -117,10 +117,14 @@ export class Session {
   record(list) {
     live(this, 'session').record(list.handle);
   }
-  /** Queue a run of the model on what the input buffers hold. Returns a `Fence` (await it for
-   * completion). A later copy or `readback` sees the results without waiting. */
+  /** Queue a run of the model on what the input buffers hold. A later copy or `readback` sees the
+   * results without waiting. */
   run() {
-    return new Fence(live(this, 'session').run());
+    live(this, 'session').run();
+  }
+  /** `run` that returns a `Fence`: await it for completion. */
+  runSubmit() {
+    return new Fence(live(this, 'session').runSubmit());
   }
   /** Run the model on a `Float32Array` for each input, by name, and resolve to an object with a new
    * `Float32Array` for each output. The arrays are read before this returns, and calls may overlap. */
