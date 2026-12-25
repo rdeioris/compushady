@@ -317,6 +317,10 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
         )),
         Op::GlobalAveragePool => Some(("a GlobalAveragePool plane", first[2] * first[3])),
         Op::MatMul => first.last().map(|k| ("the inner size of a MatMul", *k)),
+        Op::Product { sums, .. } => Some((
+            "what an Einsum sums for one value",
+            sums.iter().fold(1usize, |n, size| n.saturating_mul(*size)),
+        )),
         Op::Gemm { columns, .. } => Some(("the columns of a Gemm", *columns)),
         // Saturating, here and below: the sizes are the file's.
         Op::MaxPool(pool) => Some((
@@ -453,6 +457,7 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         }
         Op::Gemm { .. } => vec![matrix::gemm(graph, node)],
         Op::MatMul => vec![matrix::matmul(graph, node)],
+        Op::Product { views, sums } => vec![matrix::product(graph, node, views, sums)],
         Op::Softmax { .. } => vec![reduce::softmax(graph, node)],
         Op::Block { .. } => vec![reduce::block(graph, node)],
         Op::Sample { .. } => vec![resize::sample(graph, node)],
@@ -466,6 +471,7 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         | Op::BatchNormalization { .. }
         | Op::Shape { .. }
         | Op::Gather { .. }
+        | Op::Einsum { .. }
         | Op::Transpose { .. }
         | Op::Slice { .. }
         | Op::Split { .. }

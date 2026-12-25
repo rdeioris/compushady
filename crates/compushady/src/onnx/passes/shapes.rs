@@ -8,6 +8,7 @@ use crate::onnx::graph::{
     Activation, Arithmetic, Coordinates, Data, Element, Fill, Graph, Interpolation, Node, Op, Pool,
     Reduction, Taps, Unary, Value, ValueId, few_dimensions,
 };
+use crate::onnx::passes::einsum::{Terms, terms};
 use crate::onnx::passes::{fold, resize};
 use crate::onnx::view::View;
 use crate::onnx::{ElementType, proto};
@@ -1100,6 +1101,23 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             axis(node, *a, input.len())?;
             input.to_vec()
         }
+        Op::Einsum { equation } => {
+            let shapes = node
+                .inputs
+                .iter()
+                .map(|id| shape_of(*id))
+                .collect::<Result<Vec<_>>>()?;
+            let Terms { views, shape, sums } = terms(node, equation, &shapes)?;
+            if views.len() == 1 && sums.is_empty() {
+                let view = views.into_iter().next().unwrap();
+                return Ok(viewing(node, input, (view, shape)));
+            }
+            if shapes.iter().any(|shape| shape.contains(&0)) {
+                return Err(unsupported(node, "Einsum of a tensor with no elements"));
+            }
+            let op = Op::Product { views, sums };
+            return Ok(Outcome::Becomes(op, node.inputs.clone(), shape));
+        }
         Op::MatMul => matrix_product(node, input, shape_of(node.inputs[1])?)?,
         Op::Reduce {
             reduction,
@@ -1387,7 +1405,7 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
         Op::If { .. } => unreachable!("its branch has taken its place"),
         Op::Block { .. } => unreachable!("only this pass makes blocks"),
         Op::View(_) => unreachable!("only this pass makes views"),
-        Op::Pick { .. } | Op::Convert { .. } => {
+        Op::Product { .. } | Op::Pick { .. } | Op::Convert { .. } => {
             unreachable!("only this pass makes these")
         }
     };
@@ -1427,7 +1445,7 @@ fn reads_data(graph: &Graph, node: &Node, fitting: &mut HashSet<ValueId>) -> Res
     // MatMul of two constants would be computed here, which it is not.
     let (floats, integers) = match node.op {
         Op::Binary { .. } | Op::Where | Op::Concat { .. } | Op::Pick { .. } => (true, true),
-        Op::MatMul => {
+        Op::MatMul | Op::Product { .. } => {
             let computed = |id: &ValueId| graph.values[*id].data.is_none();
             (node.inputs.iter().any(computed), false)
         }

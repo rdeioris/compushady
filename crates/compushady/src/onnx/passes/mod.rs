@@ -1,5 +1,6 @@
 //! What happens to a graph between the file and the kernels.
 
+pub(crate) mod einsum;
 pub(crate) mod fold;
 pub(crate) mod fuse;
 pub(crate) mod memory;

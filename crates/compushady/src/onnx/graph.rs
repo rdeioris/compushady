@@ -227,6 +227,16 @@ pub(crate) enum Op {
         to_end: bool,
     },
     MatMul,
+    /// As the file gives it, until the shape pass makes it a `Product` or a `View`.
+    Einsum {
+        equation: String,
+    },
+    /// The sum, over the dimensions `sums`, of the product of the inputs. Each is read through its
+    /// view of the output's dimensions and then those.
+    Product {
+        views: Vec<View>,
+        sums: Vec<usize>,
+    },
     /// As the file gives it, until the shape pass makes it a `Block` or an `Identity`.
     Reduce {
         reduction: Reduction,
@@ -439,6 +449,7 @@ const SUPPORTED: &[&str] = &[
     "Concat",
     "Softmax",
     "MatMul",
+    "Einsum",
     "ReduceMean",
     "ReduceMax",
     "ReduceL2",
@@ -536,7 +547,7 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Resize" => 4,
         "BatchNormalization" => 5,
         "Constant" => 0,
-        "Concat" | "Max" | "Min" => usize::MAX,
+        "Concat" | "Max" | "Min" | "Einsum" => usize::MAX,
         _ => 1,
     };
     if node.inputs.len() > most {
@@ -1549,6 +1560,11 @@ fn lower_nodes(protos: &[NodeProto], opset: i64, table: &mut Values) -> Result<V
                 first()?,
             ),
             "MatMul" => (Op::MatMul, all.clone()),
+            "Einsum" => {
+                let equation = attrs.text("equation", "")?.to_string();
+                first()?;
+                (Op::Einsum { equation }, all.clone())
+            }
             "ReduceMean" | "ReduceMax" | "ReduceL2" => (
                 Op::Reduce {
                     reduction: match node.op_type {
@@ -2286,13 +2302,13 @@ mod tests {
         b.input("x", &[1, 4]).output("y", &[1, 4]);
         b.node("Cosh", &["x"], &["a"], &[])
             .node("Cosh", &["a"], &["b"], &[])
-            .node("Einsum", &["b"], &["y"], &[]);
+            .node("Asin", &["b"], &["y"], &[]);
         let Err(Error::Unsupported(message)) = lowered(&b) else {
             panic!()
         };
         assert!(
             message.contains("Cosh (opset 12; nodes Cosh_a, Cosh_b)")
-                && message.contains("Einsum (opset 12; nodes Einsum_y)"),
+                && message.contains("Asin (opset 12; nodes Asin_y)"),
             "{message}"
         );
     }
@@ -3385,6 +3401,8 @@ mod tests {
                 "Concat" => assert!(result.is_ok()),
                 // Their number has no limit, but we take two.
                 "Max" | "Min" => unsupported_error(result, &["6 inputs"]),
+                // As many as its equation says, which the shape pass reads.
+                "Einsum" => assert!(result.is_ok()),
                 _ => value_error(result, &[&format!("{op}_y"), "inputs"]),
             }
         }

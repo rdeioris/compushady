@@ -1,4 +1,4 @@
-//! Gemm (a fully connected layer) and MatMul.
+//! Gemm (a fully connected layer), MatMul and Einsum.
 
 use super::map::{ROW, address, coordinates, groups};
 use super::{Kernel, Operand, constants, storage, turns};
@@ -104,6 +104,70 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     );
     Kernel {
         label: format!("MatMul {m}x{k}x{n} ({})", node.name),
+        source,
+        reads: node.inputs.iter().map(|id| Operand::Value(*id)).collect(),
+        write: node.outputs[0],
+        groups: groups(count),
+    }
+}
+
+/// An Einsum: one output value per thread, the sum over `sums` of the product of the inputs.
+pub(crate) fn product(graph: &Graph, node: &Node, views: &[View], sums: &[usize]) -> Kernel {
+    let shape = graph.shape(node.outputs[0]);
+    // Each view is over the output's dimensions, which the thread is at, and then the sums, which
+    // it walks.
+    let part = |from: usize, to: usize| -> Vec<View> {
+        let part = views.iter().map(|view| View {
+            offset: 0,
+            strides: view.strides[from..to].to_vec(),
+        });
+        part.collect()
+    };
+    let mut places = part(0, shape.len());
+    let mut walks = part(shape.len(), shape.len() + sums.len());
+    let dims = collapse(shape, &mut places);
+    let sums = collapse(sums, &mut walks);
+    let count: usize = shape.iter().product();
+    let names = ["a", "b"];
+    let (mut begins, mut factors) = (String::new(), Vec::new());
+    for ((name, place), walk) in names.iter().zip(&places).zip(&walks) {
+        begins += &format!("    let {name}_begin = {};\n", address(place));
+        let mut at = format!("{name}_begin");
+        for (axis, stride) in walk.strides.iter().enumerate().filter(|(_, s)| **s != 0) {
+            at += &format!(" + s{axis} * {stride}u");
+        }
+        factors.push(format!("{name}[{at}]"));
+    }
+    let loops: String = (sums.iter().enumerate())
+        .map(|(axis, size)| {
+            format!("    for (var s{axis} = 0u; s{axis} < {size}u; s{axis}++) {{\n")
+        })
+        .collect();
+    let decl: Vec<String> = names[..views.len()]
+        .iter()
+        .map(|n| format!("{n}: array<f32>"))
+        .collect();
+    let decl: Vec<&str> = decl.iter().map(String::as_str).collect();
+    let source = format!(
+        "{header}{decl}
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+    let i = id.y * ROW + id.x;
+    if (id.x >= ROW || i >= N) {{ return; }}
+{coordinates}{begins}    var acc = 0.0;
+{loops}        acc += {factors};
+    {ends}
+    y[i] = acc;
+}}
+",
+        header = constants(&[("N", count), ("ROW", ROW)], &[]),
+        decl = storage(&decl, "y"),
+        coordinates = coordinates(&dims),
+        factors = factors.join(" * "),
+        ends = "}".repeat(sums.len()),
+    );
+    Kernel {
+        label: format!("Einsum ({})", node.name),
         source,
         reads: node.inputs.iter().map(|id| Operand::Value(*id)).collect(),
         write: node.outputs[0],

@@ -2418,3 +2418,99 @@ fn a_counter_that_picks_a_row_and_goes_round() {
         );
     }
 }
+
+/// An Einsum as its definition has it: `letters` with their sizes, those of the output first; the
+/// value of each input at a point.
+fn reference_einsum(sizes: &[usize], kept: usize, value: impl Fn(&[usize]) -> f32) -> Vec<f32> {
+    let count = |sizes: &[usize]| sizes.iter().product::<usize>();
+    let mut out = vec![0.0; count(&sizes[..kept])];
+    let inner = count(&sizes[kept..]);
+    for point in 0..count(sizes) {
+        let (mut at, mut rest) = (vec![0; sizes.len()], point);
+        for axis in (0..sizes.len()).rev() {
+            at[axis] = rest % sizes[axis];
+            rest /= sizes[axis];
+        }
+        out[point / inner] += value(&at);
+    }
+    out
+}
+
+#[test]
+fn einsum_of_attention() {
+    let (n, t, s, h, d) = (2, 3, 4, 2, 5);
+    let (q, k) = (ramp(n * t * h * d, 0.02), ramp(n * s * h * d, 0.03));
+    let weights = ramp(n * h * t * s, 0.01);
+    let shape = |sizes: [usize; 4]| sizes.map(|size| size as i64);
+    let mut b = ModelBuilder::new(13);
+    b.input("q", &shape([n, t, h, d]))
+        .input("k", &shape([n, s, h, d]))
+        .input("w", &shape([n, h, t, s]))
+        .output("scores", &shape([n, h, t, s]))
+        .output("mixed", &shape([n, t, h, d]));
+    let equation = |text| [Attr::Str("equation", text)];
+    b.node(
+        "Einsum",
+        &["q", "k"],
+        &["scores"],
+        &equation("bthd,bshd->bhts"),
+    );
+    b.node(
+        "Einsum",
+        &["w", "k"],
+        &["mixed"],
+        &equation("bhts, bshd -> bthd"),
+    );
+    let scores = reference_einsum(&[n, h, t, s, d], 4, |at| {
+        let [b, i, y, x, c] = *at else { panic!() };
+        q[((b * t + y) * h + i) * d + c] * k[((b * s + x) * h + i) * d + c]
+    });
+    let mixed = reference_einsum(&[n, t, h, d, s], 4, |at| {
+        let [b, y, i, c, x] = *at else { panic!() };
+        weights[((b * h + i) * t + y) * s + x] * k[((b * s + x) * h + i) * d + c]
+    });
+    run_typed(
+        &b,
+        &[
+            ("q", F(q.clone())),
+            ("k", F(k.clone())),
+            ("w", F(weights.clone())),
+        ],
+        &[
+            ("scores", &[n, h, t, s], F(scores)),
+            ("mixed", &[n, t, h, d], F(mixed)),
+        ],
+    );
+}
+
+#[test]
+fn einsum_of_one_input_and_of_a_constant() {
+    let x = ramp(3 * 3, 0.1);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[3, 3]);
+    for name in ["turned", "diagonal", "trace", "total", "outer"] {
+        b.output(name, &[-1]);
+    }
+    b.floats("c", &[2], &[2.0, -1.0]);
+    let equation = |text| [Attr::Str("equation", text)];
+    b.node("Einsum", &["x"], &["turned"], &equation("ij->ji"));
+    b.node("Einsum", &["x"], &["diagonal"], &equation("ii->i"));
+    b.node("Einsum", &["x"], &["trace"], &equation("ii"));
+    b.node("Einsum", &["x"], &["total"], &equation("ij->"));
+    b.node("Einsum", &["c", "x"], &["outer"], &equation("k,ij->ki"));
+    let row = |i: usize| x[i * 3..i * 3 + 3].iter().sum::<f32>();
+    let outer = (0..6).map(|o| [2.0, -1.0][o / 3] * row(o % 3));
+    let turned = (0..9).map(|o| x[o % 3 * 3 + o / 3]);
+    let trace = x[0] + x[4] + x[8];
+    run_typed(
+        &b,
+        &[("x", F(x.clone()))],
+        &[
+            ("turned", &[3, 3], F(turned.collect())),
+            ("diagonal", &[3], F(vec![x[0], x[4], x[8]])),
+            ("trace", &[], F(vec![trace])),
+            ("total", &[], F(vec![x.iter().sum()])),
+            ("outer", &[2, 3], F(outer.collect())),
+        ],
+    );
+}
