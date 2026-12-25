@@ -142,7 +142,8 @@ pub(crate) fn evaluate(
 ) -> Option<Result<Data>> {
     let taken = match node.op {
         Op::Identity | Op::View(_) | Op::Unary(_) | Op::Cast { .. } => 1,
-        Op::Binary { .. } => 2,
+        Op::Binary { .. } | Op::Equal => 2,
+        Op::Where => 3,
         Op::Concat { .. } => inputs.len().max(1),
         _ => return None,
     };
@@ -169,6 +170,15 @@ fn computed(
     let mixed = || unsupported(node, "constants of these types");
     let inconsistent = || invalid(node, "constants that do not fit their shapes");
     let first = inputs[0].1;
+    // An input broadcast to the output.
+    let spread = |(from, data): (&[usize], &Data)| {
+        let missing = shape.len().checked_sub(from.len())?;
+        let mut pairs = from.iter().zip(&shape[missing..]);
+        if !pairs.all(|(from, to)| *from == 1 || from == to) {
+            return None;
+        }
+        pick(data, &indices(shape, total, &View::broadcast(from, shape)))
+    };
     match &node.op {
         Op::Identity => Ok(first.clone()),
         Op::View(view) => {
@@ -184,14 +194,6 @@ fn computed(
             _ => Err(mixed()),
         },
         Op::Binary { op, act } => {
-            let spread = |(from, data): (&[usize], &Data)| {
-                let missing = shape.len().checked_sub(from.len())?;
-                let mut pairs = from.iter().zip(&shape[missing..]);
-                if !pairs.all(|(from, to)| *from == 1 || from == to) {
-                    return None;
-                }
-                pick(data, &indices(shape, total, &View::broadcast(from, shape)))
-            };
             let a = spread(inputs[0]).ok_or_else(inconsistent)?;
             let b = spread(inputs[1]).ok_or_else(inconsistent)?;
             match (a, b) {
@@ -209,6 +211,19 @@ fn computed(
                     .map(Data::I64),
                 _ => Err(mixed()),
             }
+        }
+        Op::Equal => {
+            let a = spread(inputs[0]).ok_or_else(inconsistent)?;
+            let b = spread(inputs[1]).ok_or_else(inconsistent)?;
+            equal(&a, &b).ok_or_else(mixed)
+        }
+        Op::Where => {
+            let Data::Bool(chosen) = spread(inputs[0]).ok_or_else(inconsistent)? else {
+                return Err(mixed());
+            };
+            let a = spread(inputs[1]).ok_or_else(inconsistent)?;
+            let b = spread(inputs[2]).ok_or_else(inconsistent)?;
+            either(&chosen, &a, &b).ok_or_else(mixed)
         }
         Op::Concat { axis } => {
             let rank = shape.len();
@@ -231,6 +246,37 @@ fn computed(
             .ok_or_else(|| unsupported(node, format!("Cast to {}", ElementType::from_onnx(*to)))),
         _ => unreachable!("evaluate computes no other operator"),
     }
+}
+
+/// `None` when the two are of different types.
+fn equal(a: &Data, b: &Data) -> Option<Data> {
+    fn each<T: PartialEq>(a: &[T], b: &[T]) -> Vec<bool> {
+        a.iter().zip(b).map(|(a, b)| a == b).collect()
+    }
+    Some(Data::Bool(match (a, b) {
+        (Data::F32(a), Data::F32(b)) => each(a, b),
+        (Data::I64(a), Data::I64(b)) => each(a, b),
+        (Data::U64(a), Data::U64(b)) => each(a, b),
+        (Data::Bool(a), Data::Bool(b)) => each(a, b),
+        _ => return None,
+    }))
+}
+
+/// The elements of `a` where `chosen`, those of `b` elsewhere. `None` when the two are of
+/// different types.
+fn either(chosen: &[bool], a: &Data, b: &Data) -> Option<Data> {
+    fn each<T: Copy>(chosen: &[bool], a: &[T], b: &[T]) -> Vec<T> {
+        let pairs = a.iter().zip(b);
+        let one = |(chosen, (a, b)): (&bool, (&T, &T))| if *chosen { *a } else { *b };
+        chosen.iter().zip(pairs).map(one).collect()
+    }
+    Some(match (a, b) {
+        (Data::F32(a), Data::F32(b)) => Data::F32(each(chosen, a, b)),
+        (Data::I64(a), Data::I64(b)) => Data::I64(each(chosen, a, b)),
+        (Data::U64(a), Data::U64(b)) => Data::U64(each(chosen, a, b)),
+        (Data::Bool(a), Data::Bool(b)) => Data::Bool(each(chosen, a, b)),
+        _ => return None,
+    })
 }
 
 /// `None` when the parts are of different types, or too short. `total` is not 0.
@@ -343,6 +389,19 @@ pub(crate) fn filled(value: &Data, length: usize) -> Option<Data> {
     })
 }
 
+/// The integers of an EyeLike; `length` is `rows * columns`.
+pub(crate) fn eye([rows, columns]: [usize; 2], length: usize, offset: i64) -> Data {
+    let mut out = vec![0; length];
+    for row in 0..rows {
+        let column = i64::try_from(row).ok().and_then(|r| r.checked_add(offset));
+        let column = column.and_then(|c| usize::try_from(c).ok());
+        if let Some(column) = column.filter(|c| *c < columns) {
+            out[row * columns + column] = 1;
+        }
+    }
+    Data::I64(out)
+}
+
 /// `None` for a type constants are not kept in.
 pub(crate) fn cast(data: &Data, to: i32) -> Option<Data> {
     let numbers: Data = match data {
@@ -451,6 +510,73 @@ mod tests {
         near("log", &[0.75]);
         near("max", &[0.75, 0.75, 1.0, 100.0]);
         assert_eq!(folded(&g, "min").1, &Data::I64(vec![-3, 1]));
+    }
+
+    #[test]
+    fn a_mask_from_a_comparison() {
+        let g = model(|b| {
+            b.floats("c", &[2, 2], &[1.0, 0.0, 1.0, 1.0]);
+            b.floats("zero", &[], &[0.0]).ints("i", &[2], &[7, 8]);
+            b.ints("j", &[], &[8]).ints("k", &[1], &[-1]);
+            b.node("Equal", &["c", "zero"], &["masked"], &[])
+                .node("Cast", &["masked"], &["mask"], &[Attr::Int("to", 9)])
+                .node("Where", &["mask", "zero", "c"], &["floats"], &[])
+                .node("Equal", &["i", "j"], &["same"], &[])
+                .node("Where", &["same", "k", "i"], &["integers"], &[])
+                .node("Equal", &["same", "mask"], &["booleans"], &[]);
+        })
+        .unwrap();
+        let mask = Data::Bool(vec![false, true, false, false]);
+        assert_eq!(folded(&g, "mask"), (&[2, 2][..], &mask));
+        assert_eq!(folded(&g, "floats").1, folded(&g, "c").1);
+        assert_eq!(folded(&g, "integers").1, &Data::I64(vec![7, -1]));
+        let booleans = Data::Bool(vec![true, true, true, false]);
+        assert_eq!(folded(&g, "booleans"), (&[2, 2][..], &booleans));
+        // Two types, and a condition that is not one.
+        let mixed = |op: &'static str, inputs: &'static [&str]| {
+            model(|b| {
+                b.floats("f", &[1], &[1.0]).ints("i", &[1], &[1]);
+                b.bools("t", &[1], &[true]);
+                b.node(op, inputs, &["z"], &[]);
+            })
+        };
+        unsupported_error(mixed("Equal", &["f", "i"]), "Equal_z");
+        unsupported_error(mixed("Where", &["t", "f", "i"]), "Where_z");
+        unsupported_error(mixed("Where", &["i", "f", "f"]), "Where_z");
+        unsupported_error(mixed("Equal", &["x", "f"]), "Equal of a tensor");
+    }
+
+    #[test]
+    fn an_identity_matrix() {
+        let of = |attrs: &[Attr]| {
+            model(|b| {
+                b.ints("s", &[2], &[2, 3]).ints("i", &[1, 2], &[5, 6]);
+                b.node("ConstantOfShape", &["s"], &["c"], &[]);
+                b.node("EyeLike", &["c"], &["e"], attrs);
+                b.node("EyeLike", &["i"], &["own"], &[]);
+            })
+        };
+        let g = of(&[]).unwrap();
+        let ones = Data::F32(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(folded(&g, "e"), (&[2, 3][..], &ones));
+        assert_eq!(folded(&g, "own").1, &Data::I64(vec![1, 0]));
+        let g = of(&[Attr::Int("k", 1), Attr::Int("dtype", 7)]).unwrap();
+        assert_eq!(folded(&g, "e").1, &Data::I64(vec![0, 1, 0, 0, 0, 1]));
+        let g = of(&[Attr::Int("k", -1), Attr::Int("dtype", 9)]).unwrap();
+        let below = Data::Bool(vec![false, false, false, true, false, false]);
+        assert_eq!(folded(&g, "e").1, &below);
+        for far in [i64::MIN, i64::MAX] {
+            let g = of(&[Attr::Int("k", far)]).unwrap();
+            assert_eq!(folded(&g, "e").1, &Data::F32(vec![0.0; 6]));
+        }
+        unsupported_error(of(&[Attr::Int("dtype", 11)]), "EyeLike_e");
+        // The shape alone is read, so a computed tensor will do; it must be a matrix.
+        value_error(
+            model(|b| {
+                b.node("EyeLike", &["x"], &["e"], &[]);
+            }),
+            "EyeLike_e",
+        );
     }
 
     #[test]

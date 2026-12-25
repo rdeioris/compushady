@@ -157,6 +157,10 @@ pub(crate) enum Op {
         act: Vec<Unary>,
     },
     Unary(Vec<Unary>),
+    /// Input 1 where the condition, input 0, is not 0, and input 2 elsewhere; all three broadcast.
+    Where,
+    /// Only of constants: its output is one of booleans.
+    Equal,
     Concat {
         axis: i64,
     },
@@ -230,6 +234,12 @@ pub(crate) enum Op {
     /// A tensor of the shape in input 0 filled with `value`, one element.
     ConstantOfShape {
         value: Data,
+    },
+    /// Ones where the column is the row plus `offset`, in the shape of the input. The type is
+    /// `to`, an ONNX element type, or the input's.
+    EyeLike {
+        offset: i64,
+        to: Option<i32>,
     },
     /// The axes are an attribute, or input 1 when `None`.
     Squeeze {
@@ -319,6 +329,8 @@ const SUPPORTED: &[&str] = &[
     "Softplus",
     "Max",
     "Min",
+    "Where",
+    "Equal",
     "Concat",
     "Softmax",
     "MatMul",
@@ -339,6 +351,7 @@ const SUPPORTED: &[&str] = &[
     "Cast",
     "Range",
     "ConstantOfShape",
+    "EyeLike",
     "Resize",
     "Constant",
 ];
@@ -402,8 +415,8 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Slice" => 5,
         "Split" | "Squeeze" | "Unsqueeze" if opset < 13 => 1,
         "Split" | "Squeeze" | "Unsqueeze" | "Expand" | "Gather" => 2,
-        "Conv" | "ConvTranspose" | "Range" => 3,
-        "Add" | "Sub" | "Mul" | "Div" | "Pow" | "MatMul" | "Reshape" => 2,
+        "Conv" | "ConvTranspose" | "Range" | "Where" => 3,
+        "Add" | "Sub" | "Mul" | "Div" | "Pow" | "Equal" | "MatMul" | "Reshape" => 2,
         "ReduceMean" if opset >= 18 => 2,
         "Gemm" => 3,
         "Clip" if opset >= 11 => 3,
@@ -1174,6 +1187,8 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                     _ => (Op::Identity, first()?),
                 }
             }
+            "Where" => (Op::Where, all.clone()),
+            "Equal" => (Op::Equal, all.clone()),
             "Sigmoid" => (Op::Unary(vec![Unary::Sigmoid]), first()?),
             "HardSigmoid" => {
                 let (alpha, beta) = (finite("alpha", 0.2)?, finite("beta", 0.5)?);
@@ -1392,6 +1407,16 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 (Op::Cast { to }, first()?)
             }
             "Range" => (Op::Range, all.clone()),
+            "EyeLike" => {
+                let to = match attrs.find("dtype", AttributeType::Int)?.map(|a| a.i) {
+                    Some(to) => Some(
+                        i32::try_from(to).map_err(|_| invalid(node, format!("dtype is {to}")))?,
+                    ),
+                    None => None,
+                };
+                let offset = attrs.int("k", 0)?;
+                (Op::EyeLike { offset, to }, first()?)
+            }
             "Resize" => {
                 first()?;
                 (resize(node, &attrs, opset)?, all.clone())
@@ -2576,6 +2601,9 @@ mod tests {
             (18, "ReduceMean", 2),
             (13, "Transpose", 1),
             (13, "Range", 3),
+            (16, "Where", 3),
+            (13, "Equal", 2),
+            (13, "EyeLike", 1),
             (13, "Gather", 2),
             (13, "Cast", 1),
             (13, "ConstantOfShape", 1),

@@ -83,7 +83,7 @@ pub(crate) fn map(map: Map) -> Kernel {
         .collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut values = String::new();
-    for (name, (index, view)) in ["a", "b"]
+    for (name, (index, view)) in ["a", "b", "c"]
         .iter()
         .zip(views.iter().take(map.reads.len()).enumerate())
     {
@@ -158,6 +158,24 @@ pub(crate) fn binary(graph: &Graph, node: &Node) -> Kernel {
         functions,
         expression,
         act,
+        write: (output, View::of(shape)),
+    })
+}
+
+pub(crate) fn choice(graph: &Graph, node: &Node) -> Kernel {
+    let output = node.outputs[0];
+    let shape = graph.shape(output);
+    map(Map {
+        label: format!("Where ({})", node.name),
+        dims: shape,
+        reads: node
+            .inputs
+            .iter()
+            .map(|id| (*id, View::broadcast(graph.shape(*id), shape)))
+            .collect(),
+        functions: "",
+        expression: "select(c, b, a != 0.0)",
+        act: &[],
         write: (output, View::of(shape)),
     })
 }

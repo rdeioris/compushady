@@ -393,6 +393,7 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         Op::GlobalAveragePool => vec![pool::global_average(graph, node)],
         Op::Binary { .. } => vec![map::binary(graph, node)],
         Op::Unary(_) => vec![map::unary(graph, node)],
+        Op::Where => vec![map::choice(graph, node)],
         Op::View(_) => vec![map::view(graph, node)],
         Op::Concat { axis } => {
             let rank = graph.shape(node.outputs[0]).len() as i64;
@@ -420,6 +421,8 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         | Op::Cast { .. }
         | Op::Range
         | Op::ConstantOfShape { .. }
+        | Op::EyeLike { .. }
+        | Op::Equal
         | Op::Squeeze { .. }
         | Op::Unsqueeze { .. } => {
             return Err(Error::Unsupported(format!(

@@ -732,6 +732,42 @@ fn the_larger_and_the_smaller_of_two() {
 }
 
 #[test]
+fn attention_hides_what_a_mask_says() {
+    // The mask of a causal attention: scores above the diagonal are -infinity before a Softmax.
+    let x = ramp(2 * 4 * 4, 0.05);
+    let mut b = ModelBuilder::new(16);
+    b.input("x", &[2, 4, 4])
+        .output("y", &[2, 4, 4])
+        .output("z", &[2, 4, 4]);
+    let hidden: Vec<bool> = (0..16).map(|i| i % 4 > i / 4).collect();
+    b.bools("hidden", &[1, 4, 4], &hidden);
+    b.floats("low", &[], &[f32::NEG_INFINITY]);
+    b.floats("row", &[4], &[1.0, 2.0, 3.0, 4.0]);
+    b.node("Where", &["hidden", "low", "x"], &["scores"], &[]);
+    b.node("Softmax", &["scores"], &["y"], &[Attr::Int("axis", -1)]);
+    b.node("Where", &["hidden", "x", "row"], &["z"], &[]);
+    let mut y = vec![0.0; 32];
+    for (line, (from, to)) in x.chunks(4).zip(y.chunks_mut(4)).enumerate() {
+        let shown = line % 4 + 1;
+        let total: f32 = from[..shown].iter().map(|v| v.exp()).sum();
+        for i in 0..shown {
+            to[i] = from[i].exp() / total;
+        }
+    }
+    let z: Vec<f32> = (0..32)
+        .map(|i| {
+            if hidden[i % 16] {
+                x[i]
+            } else {
+                (i % 4 + 1) as f32
+            }
+        })
+        .collect();
+    run(&b, Options::default, &x, "y", |actual, _| close(actual, &y));
+    run(&b, Options::default, &x, "z", |actual, _| close(actual, &z));
+}
+
+#[test]
 fn activations_far_from_zero() {
     let x = [-1000.0, -20.0, -5.0, -0.4, 0.0, 0.6, 5.0, 90.0, 1000.0];
     let ops: [(&str, Unary); 5] = [
