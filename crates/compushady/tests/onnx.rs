@@ -2339,3 +2339,82 @@ fn remainders_of_floats_are_exact() {
         clean(&device);
     }
 }
+
+#[test]
+fn gather_by_indices_of_the_caller() {
+    let x = ramp(2 * 5 * 3, 0.1);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[2, 5, 3])
+        .input_of("i", 7, Some(&[2, 2]))
+        .output("inner", &[2, 2, 2, 3])
+        .output("last", &[2, 5, 2, 2])
+        .output("table", &[2, 2, 2])
+        .output("uneven", &[2, 3, 3])
+        .output_of("whole", 7, None);
+    b.floats("t", &[4, 2], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    b.ints("j", &[3], &[4, 0, -4])
+        .ints("n", &[3], &[10, 20, 30]);
+    b.node("Gather", &["x", "i"], &["inner"], &[Attr::Int("axis", 1)]);
+    b.node("Gather", &["x", "i"], &["last"], &[Attr::Int("axis", -1)]);
+    b.node("Gather", &["t", "i"], &["table"], &[]);
+    b.node("Gather", &["x", "j"], &["uneven"], &[Attr::Int("axis", 1)]);
+    b.node("Gather", &["n", "i"], &["whole"], &[]);
+    let i = [2, 0, -1, 1i32];
+    // Where an index of an axis of `size` is.
+    let at = |k: usize, size: i32| i[k].rem_euclid(size) as usize;
+    let inner = (0..2 * 4 * 3).map(|o| x[(o / 12 * 5 + at(o / 3 % 4, 5)) * 3 + o % 3]);
+    let last = (0..10 * 4).map(|o| x[o / 4 * 3 + at(o % 4, 3)]);
+    let table = (0..4 * 2).map(|o| (at(o / 2, 4) * 2 + o % 2) as f32);
+    let uneven = (0..2 * 3 * 3).map(|o| x[(o / 9 * 5 + [4, 0, 1][o / 3 % 3]) * 3 + o % 3]);
+    let whole = (0..4).map(|o| [10, 20, 30][at(o, 3)]);
+    run_typed(
+        &b,
+        &[("x", F(x.clone())), ("i", I(i.to_vec()))],
+        &[
+            ("inner", &[2, 2, 2, 3], F(inner.collect())),
+            ("last", &[2, 5, 2, 2], F(last.collect())),
+            ("table", &[2, 2, 2], F(table.collect())),
+            ("uneven", &[2, 3, 3], F(uneven.collect())),
+            ("whole", &[2, 2], I(whole.collect())),
+        ],
+    );
+}
+
+#[test]
+fn an_index_out_of_range_reads_the_nearest_slice() {
+    let mut b = ModelBuilder::new(13);
+    b.input_of("i", 7, Some(&[6])).output("y", &[6]);
+    b.floats("t", &[3], &[1.0, 2.0, 3.0]);
+    b.node("Gather", &["t", "i"], &["y"], &[]);
+    run_typed(
+        &b,
+        &[("i", I(vec![3, -4, i32::MAX, i32::MIN, 2, -3]))],
+        &[("y", &[6], F(vec![3.0, 1.0, 3.0, 1.0, 3.0, 1.0]))],
+    );
+}
+
+#[test]
+fn a_counter_that_picks_a_row_and_goes_round() {
+    // The state of a model that runs step by step: a table is read at the step, which is then
+    // increased and wraps.
+    let mut b = ModelBuilder::new(13);
+    b.input_of("step", 7, Some(&[1]))
+        .output("y", &[1, 2])
+        .output_of("next", 7, Some(&[1]));
+    b.floats("t", &[4, 2], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    b.ints("one", &[], &[1]).ints("four", &[], &[4]);
+    b.node("Gather", &["t", "step"], &["y"], &[]);
+    b.node("Add", &["step", "one"], &["more"], &[]);
+    b.node("Mod", &["more", "four"], &["next"], &[]);
+    for step in 0..4 {
+        let row = vec![step as f32 * 2.0, step as f32 * 2.0 + 1.0];
+        run_typed(
+            &b,
+            &[("step", I(vec![step]))],
+            &[
+                ("y", &[1, 2], F(row)),
+                ("next", &[1], I(vec![(step + 1) % 4])),
+            ],
+        );
+    }
+}

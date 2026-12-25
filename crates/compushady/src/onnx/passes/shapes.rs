@@ -1188,12 +1188,20 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             return Ok(Outcome::Constant(vec![end - start], Data::I64(data)));
         }
         Op::Gather { axis: a } => {
-            let indices = integers(node.inputs[1])
-                .ok_or_else(|| unsupported(node, "indices that are not constant integers"))?;
             let a = axis(node, *a, input.len())?;
             let mut shape = input[..a].to_vec();
             shape.extend_from_slice(shape_of(node.inputs[1])?);
             shape.extend_from_slice(&input[a + 1..]);
+            let pick = |shape| Outcome::Becomes(Op::Pick { axis: a }, node.inputs.clone(), shape);
+            if graph.element(node.inputs[1]) != Some(Element::I32) {
+                return Err(invalid(node, "indices that are not int32 or int64"));
+            }
+            let Some(indices) = integers(node.inputs[1]) else {
+                if input[a] == 0 {
+                    return Err(invalid(node, "indices of no values"));
+                }
+                return Ok(pick(shape));
+            };
             // The indices are all resolved, also when they pick nothing.
             let data = graph.values[node.inputs[0]].data.as_ref();
             let resolved = product(node, shape_of(node.inputs[1])?)?;
@@ -1209,10 +1217,7 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
                 .collect::<Result<Vec<_>>>()?;
             let Some(data) = data else {
                 let Some((first, step)) = evenly(&at) else {
-                    return Err(unsupported(
-                        node,
-                        "Gather of a tensor the model computes, by indices that are not evenly spaced",
-                    ));
+                    return Ok(pick(shape));
                 };
                 let own = View::of(input);
                 let mut strides = own.strides[..a].to_vec();
@@ -1382,7 +1387,9 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
         Op::If { .. } => unreachable!("its branch has taken its place"),
         Op::Block { .. } => unreachable!("only this pass makes blocks"),
         Op::View(_) => unreachable!("only this pass makes views"),
-        Op::Convert { .. } => unreachable!("only this pass makes conversions"),
+        Op::Pick { .. } | Op::Convert { .. } => {
+            unreachable!("only this pass makes these")
+        }
     };
     product(node, &shape)?;
     Ok(Outcome::Shape(shape))
@@ -1419,7 +1426,7 @@ fn reads_data(graph: &Graph, node: &Node, fitting: &mut HashSet<ValueId>) -> Res
     // The session uploads a constant for the kernels that read their operands as they are. A
     // MatMul of two constants would be computed here, which it is not.
     let (floats, integers) = match node.op {
-        Op::Binary { .. } | Op::Where | Op::Concat { .. } => (true, true),
+        Op::Binary { .. } | Op::Where | Op::Concat { .. } | Op::Pick { .. } => (true, true),
         Op::MatMul => {
             let computed = |id: &ValueId| graph.values[*id].data.is_none();
             (node.inputs.iter().any(computed), false)
@@ -1466,7 +1473,7 @@ fn output_element(graph: &Graph, node: &Node) -> Result<Element> {
     };
     match &node.op {
         Op::Convert { to } => Ok(*to),
-        Op::Identity | Op::View(_) => element(0),
+        Op::Identity | Op::View(_) | Op::Pick { .. } => element(0),
         Op::Binary { .. } | Op::Concat { .. } => same(0),
         Op::Where => same(1),
         _ => {
@@ -1544,7 +1551,9 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
         // Asked before the outcome, which replaces the operator.
         let resizes = matches!(node.op, Op::Resize { .. });
         let indices = match (&node.op, &node.inputs[..]) {
-            (Op::Gather { .. }, [_, at]) => graph.values[*at].shape.as_deref().and_then(count),
+            (Op::Gather { .. }, [_, at]) if graph.values[*at].data.is_some() => {
+                graph.values[*at].shape.as_deref().and_then(count)
+            }
             _ => None,
         };
         let indices = indices.unwrap_or(0);
@@ -3030,7 +3039,9 @@ mod tests {
         check(of(-1, &[2], &[1, 1]), &[2, 10, 2], 1, &[30, 3, 0]);
         let whole = of(0, &[2], &[0, 1]).unwrap();
         assert!(matches!(whole.nodes[0].op, Op::Identity));
-        unsupported_error(of(1, &[3], &[0, 1, 3]), "not evenly spaced");
+        let uneven = of(1, &[3], &[0, 1, 3]).unwrap();
+        assert!(matches!(uneven.nodes[0].op, Op::Pick { axis: 1 }));
+        value_error(of(1, &[3], &[0, 1, 10]), "index 10");
         value_error(of(1, &[1], &[10]), "index 10");
         unsupported_error(of(1, &[0], &[]), "no elements");
     }
@@ -3658,6 +3669,8 @@ mod tests {
         }
         assert_eq!(same("Transpose", &["i"]), Element::I32);
         assert_eq!(same("Identity", &["i"]), Element::I32);
+        assert_eq!(same("Gather", &["x", "i"]), Element::F32);
+        assert_eq!(same("Gather", &["i", "j"]), Element::I32);
         // The shape alone, which is a constant.
         assert_eq!(same("Shape", &["i"]), Element::I32);
         let axis = [Attr::Int("axis", 0)];
@@ -3690,6 +3703,7 @@ mod tests {
             mixed("Concat", &["x", "i"], &[Attr::Int("axis", 0)], |_| ()),
             "floats with",
         );
+        value_error(of("Gather", &["x", "x"]), "indices");
         assert_eq!(element(of("Mod", &["x", "x"])), Element::F32);
         let whole = mixed("Mod", &["x", "x"], &[Attr::Int("fmod", 1)], |_| ());
         assert_eq!(element(whole), Element::F32);
@@ -3729,6 +3743,15 @@ mod tests {
         assert_eq!(element(of(7)), Element::I32);
         assert_eq!(element(of(0)), Element::I32);
         value_error(of(1), "element type");
+    }
+
+    #[test]
+    fn a_gather_of_no_values_by_computed_indices() {
+        let mut b = ModelBuilder::new(13);
+        b.input_of("i", 7, Some(&[2])).output("y", &[-1]);
+        b.floats("none", &[0, 3], &[]);
+        b.node("Gather", &["none", "i"], &["y"], &[]);
+        value_error(graph(&b, &[]), "indices of no values");
     }
 
     #[test]

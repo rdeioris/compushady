@@ -2,6 +2,7 @@
 //! the kernels are WGSL, so another emitter can replace it.
 
 mod conv;
+mod gather;
 pub(crate) mod map;
 mod matrix;
 mod pad;
@@ -443,6 +444,7 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         Op::Where => vec![map::choice(graph, node)],
         Op::View(_) => vec![map::view(graph, node)],
         Op::Convert { .. } => vec![map::convert(graph, node)],
+        Op::Pick { axis } => vec![gather::pick(graph, node, *axis)],
         Op::Concat { axis } => {
             let rank = graph.shape(node.outputs[0]).len() as i64;
             let axis = usize::try_from(if *axis < 0 { axis + rank } else { *axis })

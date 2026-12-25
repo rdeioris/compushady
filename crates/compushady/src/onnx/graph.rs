@@ -261,8 +261,13 @@ pub(crate) enum Op {
         start: i64,
         end: Option<i64>,
     },
+    /// As the file gives it, until the shape pass makes it a `View` or a `Pick`.
     Gather {
         axis: i64,
+    },
+    /// The slices of input 0 along `axis` that the integers of input 1 say.
+    Pick {
+        axis: usize,
     },
     Transpose {
         perm: Option<Vec<i64>>,
