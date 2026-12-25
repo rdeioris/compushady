@@ -1,6 +1,6 @@
 # compushady::onnx — design
 
-Date: 2026-12-22. Status: approved design; the six steps of the build order are
+Date: 2026-12-22. Status: approved design; the seven steps of the build order are
 implemented.
 
 ## Goal
@@ -129,8 +129,9 @@ upload and readback buffers. Python sources stay 3.6-compatible; the C API follo
 `passes` and `kernels` are pure functions over the graph, so they are tested without a device.
 
 Kernel families: convolution (general, four output channels per thread; depthwise; transposed),
-pooling, elementwise (a fused expression chain with broadcasting), copy (Concat, Split, Slice,
-Transpose), resize, matrix (Gemm, MatMul), reduction (Softmax, ReduceMean, GlobalAveragePool).
+pooling, elementwise (a fused expression chain with broadcasting; Where), copy (Concat, Split,
+Slice, Transpose, Expand, Gather), pad, resize, matrix (Gemm, MatMul), reduction (Softmax,
+ReduceMean, ReduceMax, ReduceL2, GlobalAveragePool).
 
 ## Operators
 
@@ -141,10 +142,15 @@ Detection and segmentation: ConvTranspose, Resize (nearest, linear), Sigmoid, Ha
 HardSwish, LeakyRelu, Tanh, Mul, Sub, Div, Pow, Sqrt, Exp, MatMul, Split, Slice, Transpose,
 Expand, Squeeze, Unsqueeze, ReduceMean.
 
-Folded at build time, never run on the GPU: Constant, ConstantOfShape, Shape, Gather, Cast, Range,
-and the elementwise and data-moving operators whose inputs are all constants. Shape, Gather, Cast
-and Range are not computed on the GPU at all (a Cast to float of a computed tensor changes
-nothing).
+Audio and attention networks (step 7): Conv and ConvTranspose of one dimension, Pad (constant, edge,
+reflect), Max, Min, Where, Log, Erf, Reciprocal, Softplus, ReduceMax, ReduceL2, and Gather of a
+computed tensor by evenly spaced indices, which is a view like a Slice.
+
+Folded at build time, never run on the GPU: Constant, ConstantOfShape, EyeLike, Shape, Equal, Cast,
+Range, and the elementwise and data-moving operators (except Pad) whose inputs are all constants.
+Shape, EyeLike, Equal, Cast and Range are not computed on the GPU at all (a Cast to float of a
+computed tensor changes nothing). The condition of an If must fold too: the nodes of the branch it
+takes then stand in its place, and those of the other are dropped.
 
 Opsets 7 to the current one are accepted where the operator's meaning is the same; an attribute
 or opset we do not handle is an error, not a guess.
@@ -166,7 +172,8 @@ or opset we do not handle is an error, not a guess.
   the `onnx` package by a script into a git-ignored directory and run on each backend. They came
   with step 2, beside the tests that compare operators with results computed in the tests.
 - Whole models: outputs compared with references produced once by onnxruntime (a script writes
-  them); models are downloaded by the script, not committed, and the tests skip when absent.
+  them); models are downloaded by the script, not committed, and the tests skip when absent. A model
+  that cannot be downloaded is tested from a directory of one's own (`COMPUSHADY_ONNX_OWN`).
 - Machines: GPU runs on the Linux AMD box and the Mac; D3D12 locally on WARP only.
 - Speed: a benchmark example prints per-model timings; ResNet-50 should stay near the 4.7 ms
   of step 6 on the RX 6650 XT (the spike took 10-12 ms).
@@ -180,11 +187,13 @@ or opset we do not handle is an error, not a guess.
 5. wasm and JS package.
 6. Buffer reuse and depthwise-convolution tuning, which became the tuning of convolutions with
    small kernels and of Gemm.
+7. The operators of audio and attention networks, one-dimensional convolutions among them, with
+   fixed shapes.
 
 Each step lands on its own and leaves main working.
 
 ## Later
 
 Four channels side by side in memory (NC4HW4), which may suit 1x1 convolutions better (not tried);
-Concat and Split without copies; half floats, int8-quantized models, transformers, input sizes that
-change without a rebuild, a shadewire emitter behind `kernels`.
+Concat and Split without copies; half floats, int8-quantized models, Einsum, integer inputs, input
+sizes that change without a rebuild, a shadewire emitter behind `kernels`.

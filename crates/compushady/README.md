@@ -2427,18 +2427,21 @@ A YOLO-class detector runs the same way: export it without NonMaxSuppression, gi
 shape if the file leaves it free, and do the suppression on the CPU from the outputs.
 
 Supported: opsets 7 to 29, static shapes, 32-bit floats, and these operators: Conv, ConvTranspose,
-MaxPool, AveragePool, GlobalAveragePool, Gemm, MatMul, Softmax, ReduceMean, Add, Sub, Mul, Div, Pow,
-Relu, Clip, Sigmoid, HardSigmoid, HardSwish, LeakyRelu, Tanh, Sqrt, Exp, Resize (nearest, linear),
-Concat, Split, Slice, Transpose, Expand, Reshape, Flatten, Squeeze, Unsqueeze, BatchNormalization
-after a Conv or ConvTranspose, Dropout and Identity. Constant, ConstantOfShape, Shape, Gather, Cast
-and Range are computed when the session is built: a Gather of a tensor the model computes is
-unsupported, and so is a Cast of one to another type than float. Weights must be initializers or
-Constant nodes. The main limits:
+MaxPool, AveragePool, GlobalAveragePool, Gemm, MatMul, Softmax, ReduceMean, ReduceMax, ReduceL2,
+Add, Sub, Mul, Div, Pow, Max, Min, Where, Relu, Clip, Sigmoid, HardSigmoid, HardSwish, LeakyRelu,
+Tanh, Sqrt, Exp, Log, Erf, Reciprocal, Softplus, Resize (nearest, linear), Pad (constant, edge,
+reflect), Concat, Split, Slice, Gather, Transpose, Expand, Reshape, Flatten, Squeeze, Unsqueeze,
+BatchNormalization after a Conv or ConvTranspose, Dropout and Identity. Constant, ConstantOfShape,
+EyeLike, Shape, Equal, Cast, Range and the condition of an If are computed when the session is
+built. Of a tensor the model computes, a Gather must pick evenly spaced indices, a Cast can only be
+to float, and an Equal, a condition of a Where or one of an If are unsupported. Weights must be
+initializers or Constant nodes. The main limits:
 
-- Conv, ConvTranspose and the pools are 2D, with a batch size of 1 and explicit pads;
-- what depends on constants and shapes alone is computed on the CPU when the session is built,
-  at most 4194304 values for one model (copies of initializers through a Reshape or a Transpose
-  count, and so do the position tables of a Resize and the indices of a Gather);
+- Conv and ConvTranspose are 1D or 2D and the pools 2D, with a batch size of 1 and explicit pads;
+- what depends on constants and shapes alone is computed on the CPU when the session is built (a Pad
+  of a constant is refused instead), at most 4194304 values for one model (copies of initializers
+  through a Reshape or a Transpose count, and so do the position tables of a Resize and the indices
+  of a Gather);
 - one thread of the GPU walks at most 1048576 values (a Softmax line, the taps of a convolution and
   the like), but nothing bounds the total work of one dispatch;
 - the weights that all nodes take together are at most 4 times the floats in the file's constants
@@ -2542,6 +2545,12 @@ COMPUSHADY_ONNX_CASES=<directory> cargo test -p compushady --features onnx --tes
 
 It runs them on the best device of each backend (`COMPUSHADY_TEST_BACKEND` picks one). Cases outside
 the supported forms are listed in the test with the reason for their refusal.
+
+For models of your own, with inputs of fixed shapes,
+`python scripts/onnx_models.py --own DIR` writes beside each `.onnx` file in `DIR` the outputs
+onnxruntime computes from its `<model>.input<i>.f32` files, and writes noise to those that are
+missing. `COMPUSHADY_ONNX_OWN=<directory>`, an absolute path, makes `--test onnx_models` compare
+with them.
 
 ## Cargo features
 

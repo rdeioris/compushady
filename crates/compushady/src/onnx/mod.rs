@@ -17,17 +17,18 @@
 //! ```
 //!
 //! Supported: opsets 7 to 29, static shapes, 32-bit floats, and the operators of
-//! classification, detection and segmentation networks:
+//! classification, detection, segmentation and audio networks:
 //!
 //! - convolution and pooling: Conv, ConvTranspose, MaxPool, AveragePool, GlobalAveragePool;
-//! - elementwise, with broadcasting: Add, Sub, Mul, Div, Pow, Relu, Clip, Sigmoid,
-//!   HardSigmoid, HardSwish, LeakyRelu, Tanh, Sqrt, Exp;
-//! - matrices and reductions: Gemm, MatMul, Softmax, ReduceMean;
+//! - elementwise, with broadcasting: Add, Sub, Mul, Div, Pow, Max, Min, Where, Relu, Clip,
+//!   Sigmoid, HardSigmoid, HardSwish, LeakyRelu, Tanh, Sqrt, Exp, Log, Erf, Reciprocal, Softplus;
+//! - matrices and reductions: Gemm, MatMul, Softmax, ReduceMean, ReduceMax, ReduceL2;
 //! - resampling: Resize, nearest and linear;
-//! - moving data: Concat, Split, Slice, Transpose, Expand, Reshape, Flatten, Squeeze,
+//! - moving data: Concat, Split, Slice, Gather, Pad, Transpose, Expand, Reshape, Flatten, Squeeze,
 //!   Unsqueeze, Identity;
 //! - BatchNormalization and Dropout, as a trained model has them;
-//! - computed when the session is built: Constant, ConstantOfShape, Shape, Gather, Cast, Range.
+//! - computed when the session is built: Constant, ConstantOfShape, EyeLike, Shape, Equal, Cast,
+//!   Range, and which branch an If takes.
 //!
 //! [`Session::new`] lists every operator of a model that is not supported, except for a model
 //! with NonMaxSuppression (that error only says to export the model without it) or an operator
@@ -35,17 +36,21 @@
 //!
 //! # Computed when the session is built
 //!
-//! What depends on constants and shapes alone never reaches the GPU: Shape (of any tensor),
-//! Gather, Range, ConstantOfShape, and the elementwise and data-moving operators (Cast, Concat,
-//! Reshape, Transpose, Slice and the like) whose inputs are all constants. A Gather of a tensor
-//! the model computes is unsupported, and so is a Cast of one to another type than float.
+//! What depends on constants and shapes alone never reaches the GPU: Shape and EyeLike (of any
+//! tensor), Range, ConstantOfShape, and the elementwise and data-moving operators (Equal, Where,
+//! Cast, Concat, Gather, Reshape, Transpose, Slice and the like, except Pad) whose inputs are all
+//! constants. Of a tensor the model computes, a Cast can only be to float, a Gather must pick
+//! evenly spaced indices (one index is), and an Equal is unsupported.
 //!
-//! The shapes, axes, sizes, scales and indices that operators take as inputs must be constants,
-//! which may be computed this way. The weights and biases of Conv, ConvTranspose and Gemm, the
-//! statistics of BatchNormalization and the bounds of Clip must be initializers or Constant
-//! nodes themselves. The other operators do not take a constant as data (a Conv of a constant
-//! image is unsupported); the elementwise ones, Concat and MatMul read a float constant beside a
-//! computed tensor.
+//! The conditions of Where and If must be constants too. Of an If only the branch it takes becomes
+//! part of the session, but both may only have supported operators, and no other If.
+//!
+//! The shapes, axes, sizes, scales, pads and indices that operators take as inputs must be
+//! constants, which may be computed this way. The weights and biases of Conv, ConvTranspose and
+//! Gemm, the statistics of BatchNormalization and the bounds of Clip must be initializers or
+//! Constant nodes themselves. The other operators do not take a constant as data (a Conv of a
+//! constant image is unsupported); the elementwise ones of two or three inputs, Concat and MatMul
+//! read a float constant beside a computed tensor.
 //!
 //! At most 4194304 values are computed on the CPU for one model. Every value made counts, so
 //! the copy of an initializer through a Reshape or a Transpose counts too, and so do the tables of
@@ -79,13 +84,18 @@
 //!
 //! # Limits
 //!
-//! - Conv, ConvTranspose and the pools are 2D and take a batch size of 1 only.
+//! - Conv and ConvTranspose are 1D or 2D, the pools 2D. All take a batch size of 1 only.
 //! - `auto_pad` other than NOTSET, dilations of a pool and `output_shape` of a ConvTranspose are
 //!   unsupported.
 //! - BatchNormalization must come right after a Conv or ConvTranspose whose output nothing else
-//!   reads.
+//!   reads. What an If returns is not such an output, also when a Conv in its branch computed it.
 //! - Gemm takes an `[N, K]` input, no `transA`, and a bias of one value or one for each output
 //!   column (`[N]` or `[1, N]`, with N columns in the output).
+//! - Max and Min take at most two inputs.
+//! - What Max, Min and ReduceMax make of a NaN in a computed tensor depends on the GPU.
+//! - Pad takes no negative pads and no `wrap` mode, and reflects at most the size of the dimension
+//!   less one. The value it pads with must be a finite constant.
+//! - ReduceL2 over no axes is unsupported.
 //! - Resize changes H and W of a 4D tensor. Cubic, `antialias`, `exclude_outside`, the
 //!   aspect-keeping policies, the `tf_` coordinate modes and Resize of opset 10 are unsupported.
 //!   Where it keeps a size with a scale other than 1, the input is resampled by the scale, as the
@@ -97,8 +107,8 @@
 //! - Each node has its own copy of the weights it takes (those of Conv, ConvTranspose, Gemm and
 //!   BatchNormalization). Together they are at most 4 times the floats in the file's constants and
 //!   4194304 more: only a model that shares one constant among very many nodes needs more.
-//! - What one thread of the GPU walks is at most 1048576 values: a Softmax line, a ReduceMean
-//!   block, a GlobalAveragePool plane, a MaxPool or AveragePool kernel, the taps of a Conv or
+//! - What one thread of the GPU walks is at most 1048576 values: a Softmax line, the block of a
+//!   reduction, a GlobalAveragePool plane, a MaxPool or AveragePool kernel, the taps of a Conv or
 //!   ConvTranspose, the inner size of a MatMul, the columns of a Gemm. Nothing bounds the total
 //!   work of one dispatch: a large enough model can still make the driver reset the device.
 //!
