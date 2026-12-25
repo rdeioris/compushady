@@ -48,6 +48,26 @@ pub(crate) enum Arithmetic {
     Min,
 }
 
+/// What a reduction makes of a block of values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Reduction {
+    Mean,
+    Max,
+    /// The square root of the sum of the squares.
+    L2,
+}
+
+impl Reduction {
+    /// The operator's name.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Reduction::Mean => "ReduceMean",
+            Reduction::Max => "ReduceMax",
+            Reduction::L2 => "ReduceL2",
+        }
+    }
+}
+
 /// One step on the value `v` a kernel is about to write.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Unary {
@@ -170,16 +190,18 @@ pub(crate) enum Op {
         to_end: bool,
     },
     MatMul,
-    /// As the file gives it, until the shape pass makes it a `Mean` or an `Identity`.
-    ReduceMean {
+    /// As the file gives it, until the shape pass makes it a `Block` or an `Identity`.
+    Reduce {
+        reduction: Reduction,
         /// The attribute, before opset 18; from it on, input 1.
         axes: Option<Vec<i64>>,
         keep: bool,
         /// Without axes the input is left as it is, instead of reducing every one.
         noop: bool,
     },
-    /// The mean over `axes`, in ascending order and not empty.
-    Mean {
+    /// The reduction over `axes`, in ascending order and not empty.
+    Block {
+        reduction: Reduction,
         axes: Vec<usize>,
     },
     BatchNormalization {
@@ -335,6 +357,8 @@ const SUPPORTED: &[&str] = &[
     "Softmax",
     "MatMul",
     "ReduceMean",
+    "ReduceMax",
+    "ReduceL2",
     "BatchNormalization",
     "Reshape",
     "Flatten",
@@ -417,7 +441,7 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Split" | "Squeeze" | "Unsqueeze" | "Expand" | "Gather" => 2,
         "Conv" | "ConvTranspose" | "Range" | "Where" => 3,
         "Add" | "Sub" | "Mul" | "Div" | "Pow" | "Equal" | "MatMul" | "Reshape" => 2,
-        "ReduceMean" if opset >= 18 => 2,
+        "ReduceMean" | "ReduceMax" | "ReduceL2" if opset >= 18 => 2,
         "Gemm" => 3,
         "Clip" if opset >= 11 => 3,
         "Dropout" if opset >= 12 => 3,
@@ -445,8 +469,8 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Split" if opset >= 13 => &["split", "num_outputs"],
         "Split" => &["num_outputs"],
         "Squeeze" | "Unsqueeze" if opset >= 13 => &["axes"],
-        "ReduceMean" if opset >= 18 => &["axes"],
-        "ReduceMean" => &["noop_with_empty_axes"],
+        "ReduceMean" | "ReduceMax" | "ReduceL2" if opset >= 18 => &["axes"],
+        "ReduceMean" | "ReduceMax" | "ReduceL2" => &["noop_with_empty_axes"],
         "Shape" if opset < 15 => &["start", "end"],
         "Reshape" if opset < 14 => &["allowzero"],
         "Cast" if opset < 19 => &["saturate", "round_mode"],
@@ -1278,8 +1302,13 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
                 first()?,
             ),
             "MatMul" => (Op::MatMul, all.clone()),
-            "ReduceMean" => (
-                Op::ReduceMean {
+            "ReduceMean" | "ReduceMax" | "ReduceL2" => (
+                Op::Reduce {
+                    reduction: match node.op_type {
+                        "ReduceMean" => Reduction::Mean,
+                        "ReduceMax" => Reduction::Max,
+                        _ => Reduction::L2,
+                    },
                     axes: attrs.ints("axes")?.map(<[i64]>::to_vec),
                     keep: attrs.int("keepdims", 1)? != 0,
                     noop: attrs.int("noop_with_empty_axes", 0)? != 0,
@@ -2599,6 +2628,10 @@ mod tests {
             (13, "Softmax", 1),
             (17, "ReduceMean", 1),
             (18, "ReduceMean", 2),
+            (17, "ReduceMax", 1),
+            (18, "ReduceMax", 2),
+            (17, "ReduceL2", 1),
+            (18, "ReduceL2", 2),
             (13, "Transpose", 1),
             (13, "Range", 3),
             (16, "Where", 3),
@@ -2667,6 +2700,8 @@ mod tests {
             (13, "Unsqueeze", "axes"),
             (18, "ReduceMean", "axes"),
             (17, "ReduceMean", "noop_with_empty_axes"),
+            (18, "ReduceMax", "axes"),
+            (17, "ReduceL2", "noop_with_empty_axes"),
             (10, "Slice", "starts"),
             (10, "Slice", "ends"),
             (10, "Slice", "axes"),

@@ -1,8 +1,9 @@
-//! Kernels that read a line or a block of the input for what they write: Softmax, ReduceMean.
+//! Kernels that read a line or a block of the input for what they write: Softmax, and the
+//! reductions ReduceMean, ReduceMax and ReduceL2.
 
 use super::map::{ROW, address, coordinates, groups};
 use super::{Kernel, Operand, constants, storage, sum};
-use crate::onnx::graph::{Graph, Node, Op};
+use crate::onnx::graph::{Graph, Node, Op, Reduction};
 use crate::onnx::view::{View, collapse};
 
 /// The axis of a Softmax from the front, the number of values in each of its lines, and the
@@ -67,8 +68,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 }
 
 /// One thread per output value, which reads every value of its block.
-pub(crate) fn mean(graph: &Graph, node: &Node) -> Kernel {
-    let Op::Mean { axes } = &node.op else {
+pub(crate) fn block(graph: &Graph, node: &Node) -> Kernel {
+    let Op::Block { reduction, axes } = &node.op else {
         unreachable!()
     };
     let shape = graph.shape(node.inputs[0]);
@@ -95,7 +96,18 @@ pub(crate) fn mean(graph: &Graph, node: &Node) -> Kernel {
         at += &format!(" + k{axis} * {stride}u");
     }
     let close = "    }\n".repeat(reduced.len());
-    let total = sum(&open, &format!("x[{at}]"), &close);
+    let value = format!("x[{at}]");
+    let (total, result) = match reduction {
+        Reduction::Mean => (sum(&open, &value, &close), "acc / f32(EACH)"),
+        Reduction::L2 => (
+            sum(&open, &format!("{value} * {value}"), &close),
+            "sqrt(acc)",
+        ),
+        Reduction::Max => (
+            format!("    var acc = x[first];\n{open}        acc = max(acc, {value});\n{close}"),
+            "acc",
+        ),
+    };
     let source = format!(
         "{header}{decl}
 @compute @workgroup_size(64, 1, 1)
@@ -103,7 +115,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     let i = id.y * ROW + id.x;
     if (id.x >= ROW || i >= COUNT) {{ return; }}
 {coordinates}    let first = {first};
-{total}    y[i] = acc / f32(EACH);
+{total}    y[i] = {result};
 }}
 ",
         header = constants(&[("COUNT", count), ("ROW", ROW), ("EACH", each)], &[]),
@@ -112,7 +124,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
         first = address(&start),
     );
     Kernel {
-        label: format!("ReduceMean of {each} ({})", node.name),
+        label: format!("{} of {each} ({})", reduction.name(), node.name),
         source,
         reads: vec![Operand::Value(node.inputs[0])],
         write: node.outputs[0],

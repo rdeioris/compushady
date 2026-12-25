@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::onnx::Dim;
 use crate::onnx::graph::{
-    Activation, Arithmetic, Coordinates, Data, Graph, Interpolation, Node, Op, Pool, Taps, Unary,
-    Value, ValueId, few_dimensions,
+    Activation, Arithmetic, Coordinates, Data, Graph, Interpolation, Node, Op, Pool, Reduction,
+    Taps, Unary, Value, ValueId, few_dimensions,
 };
 use crate::onnx::passes::{fold, resize};
 use crate::onnx::view::View;
@@ -412,8 +412,15 @@ fn matrix_product(node: &Node, a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     Ok(shape)
 }
 
-/// ReduceMean as a `Mean` over the axes it reduces, or an `Identity` when there are none.
-fn mean(node: &Node, input: &[usize], axes: &[i64], keep: bool, noop: bool) -> Result<Outcome> {
+/// A reduction as a `Block` over the axes it reduces, or an `Identity` when there are none.
+fn reduced(
+    node: &Node,
+    input: &[usize],
+    reduction: Reduction,
+    axes: &[i64],
+    keep: bool,
+    noop: bool,
+) -> Result<Outcome> {
     let mut reduced = vec![axes.is_empty() && !noop; input.len()];
     for given in axes {
         let a = axis(node, *given, input.len())?;
@@ -423,6 +430,10 @@ fn mean(node: &Node, input: &[usize], axes: &[i64], keep: bool, noop: bool) -> R
     }
     let chosen: Vec<usize> = (0..input.len()).filter(|a| reduced[*a]).collect();
     if chosen.is_empty() {
+        // Of one value alone it is the absolute value, which nobody asks for this way.
+        if reduction == Reduction::L2 {
+            return Err(unsupported(node, "ReduceL2 over no axes"));
+        }
         return Ok(reshaped(node, input.to_vec()));
     }
     let shape = input
@@ -434,7 +445,10 @@ fn mean(node: &Node, input: &[usize], axes: &[i64], keep: bool, noop: bool) -> R
             (true, false) => None,
         })
         .collect();
-    let op = Op::Mean { axes: chosen };
+    let op = Op::Block {
+        reduction,
+        axes: chosen,
+    };
     Ok(Outcome::Becomes(op, vec![node.inputs[0]], shape))
 }
 
@@ -951,12 +965,18 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             input.to_vec()
         }
         Op::MatMul => matrix_product(node, input, shape_of(node.inputs[1])?)?,
-        Op::ReduceMean { axes, keep, noop } => {
+        Op::Reduce {
+            reduction,
+            axes,
+            keep,
+            noop,
+        } => {
             let axes = match axes {
                 Some(axes) => Some(&axes[..]),
                 None => numbers(graph, node, 1, "axes")?,
             };
-            return mean(node, input, axes.unwrap_or_default(), *keep, *noop);
+            let axes = axes.unwrap_or_default();
+            return reduced(node, input, *reduction, axes, *keep, *noop);
         }
         Op::Concat { axis: a } => {
             let a = axis(node, *a, input.len())?;
@@ -1200,7 +1220,7 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             return resized(graph, node, input, rules, axes.as_deref(), left);
         }
         Op::Sample { .. } => unreachable!("only this pass makes samples"),
-        Op::Mean { .. } => unreachable!("only this pass makes means"),
+        Op::Block { .. } => unreachable!("only this pass makes blocks"),
         Op::View(_) => unreachable!("only this pass makes views"),
     };
     product(node, &shape)?;
@@ -2532,7 +2552,11 @@ mod tests {
     }
 
     fn mean_of(g: &Graph) -> (&[usize], Vec<usize>) {
-        let Op::Mean { axes } = &g.nodes[0].op else {
+        let Op::Block {
+            reduction: Reduction::Mean,
+            axes,
+        } = &g.nodes[0].op
+        else {
             panic!("not a mean")
         };
         assert_eq!(g.nodes[0].inputs.len(), 1);
@@ -2645,6 +2669,40 @@ mod tests {
         unsupported_error(read_twice(other, pow), "Pow_z");
         unsupported_error(read_twice(choice, pow), "Pow_z");
         unsupported_error(read_twice(pow, choice), "Pow_y");
+    }
+
+    #[test]
+    fn the_other_reductions_take_the_same_axes() {
+        for (op, expected) in [("ReduceMax", Reduction::Max), ("ReduceL2", Reduction::L2)] {
+            for opset in [13, 18] {
+                let mut b = ModelBuilder::new(opset);
+                b.input("x", &[2, 3, 4]).output("y", &[-1]);
+                b.ints("a", &[1], &[-2]);
+                if opset < 18 {
+                    b.node(op, &["x"], &["y"], &[Attr::Ints("axes", &[1])]);
+                } else {
+                    b.node(op, &["x", "a"], &["y"], &[]);
+                }
+                let g = graph(&b, &[]).unwrap();
+                let Op::Block { reduction, axes } = &g.nodes[0].op else {
+                    panic!("{op} {opset}")
+                };
+                assert_eq!((*reduction, &axes[..]), (expected, &[1][..]));
+                assert_eq!(shape_of(&g, "y"), [2, 1, 4]);
+            }
+        }
+        // Over no axes a maximum is the value, the other one is not.
+        let none = |op: &str| {
+            let mut b = ModelBuilder::new(18);
+            b.input("x", &[2]).output("y", &[2]);
+            b.node(op, &["x"], &["y"], &[Attr::Int("noop_with_empty_axes", 1)]);
+            graph(&b, &[])
+        };
+        assert!(matches!(
+            none("ReduceMax").unwrap().nodes[0].op,
+            Op::Identity
+        ));
+        unsupported_error(none("ReduceL2"), "ReduceL2 over no axes");
     }
 
     #[test]

@@ -8,7 +8,9 @@ mod pool;
 mod reduce;
 mod resize;
 
-use crate::onnx::graph::{Activation, Arithmetic, Graph, Node, Op, Pool, Unary, ValueId};
+use crate::onnx::graph::{
+    Activation, Arithmetic, Graph, Node, Op, Pool, Reduction, Unary, ValueId,
+};
 use crate::{Error, Result};
 
 pub(crate) enum Operand {
@@ -263,8 +265,12 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
         Op::Softmax { axis, to_end } => {
             Some(("a Softmax line", reduce::line(first, *axis, *to_end).1))
         }
-        Op::Mean { axes } => Some((
-            "a ReduceMean block",
+        Op::Block { reduction, axes } => Some((
+            match reduction {
+                Reduction::Mean => "a ReduceMean block",
+                Reduction::Max => "a ReduceMax block",
+                Reduction::L2 => "a ReduceL2 block",
+            },
             axes.iter().map(|a| first[*a]).product(),
         )),
         Op::GlobalAveragePool => Some(("a GlobalAveragePool plane", first[2] * first[3])),
@@ -404,10 +410,10 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         Op::Gemm { .. } => vec![matrix::gemm(graph, node)],
         Op::MatMul => vec![matrix::matmul(graph, node)],
         Op::Softmax { .. } => vec![reduce::softmax(graph, node)],
-        Op::Mean { .. } => vec![reduce::mean(graph, node)],
+        Op::Block { .. } => vec![reduce::block(graph, node)],
         Op::Sample { .. } => vec![resize::sample(graph, node)],
         Op::Resize { .. }
-        | Op::ReduceMean { .. }
+        | Op::Reduce { .. }
         | Op::Reshape { .. }
         | Op::Flatten { .. }
         | Op::Identity
@@ -1252,6 +1258,14 @@ pub(crate) mod tests {
             let (_, kernels) = kernels_of(&b);
             let [kernel] = &kernels[..] else { panic!() };
             validate(kernel);
+            for op in ["ReduceMax", "ReduceL2"] {
+                let mut b = ModelBuilder::new(13);
+                b.input("x", &[2, 3, 4, 5]).output("y", &[-1]);
+                b.node(op, &["x"], &["y"], &attrs);
+                let (_, kernels) = kernels_of(&b);
+                assert!(kernels[0].label.starts_with(op));
+                validate(&kernels[0]);
+            }
             let part = format!("const EACH: u32 = {each}u;");
             assert!(kernel.source.contains(&part), "{}", kernel.source);
             assert_eq!(

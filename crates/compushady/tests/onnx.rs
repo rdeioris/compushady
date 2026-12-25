@@ -1495,6 +1495,38 @@ fn mean_over_two_separate_axes() {
 }
 
 #[test]
+fn the_largest_value_and_the_length() {
+    // All below zero: a maximum that starts from 0 would stay there.
+    let x: Vec<f32> = ramp(2 * 3 * 4 * 5, 0.1).iter().map(|v| v - 7.0).collect();
+    type Fold = fn(f32, f32) -> f32;
+    let ops: [(&str, f32, Fold, Unary); 2] = [
+        ("ReduceMax", f32::MIN, f32::max, |v| v),
+        ("ReduceL2", 0.0, |sum, v| sum + v * v, f32::sqrt),
+    ];
+    for (op, start, fold, finish) in ops {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2, 3, 4, 5])
+            .output("y", &[2, 4])
+            .output("z", &[]);
+        let dropped = Attr::Int("keepdims", 0);
+        b.node(op, &["x"], &["y"], &[Attr::Ints("axes", &[1, 3]), dropped]);
+        b.node(op, &["x"], &["z"], &[Attr::Int("keepdims", 0)]);
+        let mut y = vec![start; 8];
+        for (at, v) in x.iter().enumerate() {
+            let to = &mut y[at / 60 * 4 + at / 5 % 4];
+            *to = fold(*to, *v);
+        }
+        let y: Vec<f32> = y.into_iter().map(finish).collect();
+        let z = [finish(x.iter().fold(start, |a, v| fold(a, *v)))];
+        run(&b, Options::default, &x, "y", |actual, _| close(actual, &y));
+        run(&b, Options::default, &x, "z", |actual, shape| {
+            assert_eq!(shape, [0usize; 0]);
+            close(actual, &z);
+        });
+    }
+}
+
+#[test]
 fn gemm_of_a_batch() {
     let (x, w, c) = (ramp(3 * 5, 0.05), ramp(70 * 5, 0.02), ramp(70, 0.1));
     let mut b = ModelBuilder::new(13);
