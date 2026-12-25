@@ -370,6 +370,22 @@ impl Device {
         *self.caps.lock().unwrap_or_else(|e| e.into_inner()).entry(format).or_insert(caps)
     }
 
+    /// The browser's `GPUDevice` behind a WebGPU device; `None` on the others.
+    #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
+    pub fn webgpu_device(&self) -> Option<wasm_bindgen::JsValue> {
+        self.inner.js_device()
+    }
+
+    /// A `GPUTexture` of [`Device::webgpu_device`] that someone else owns (an `XRGPUSubImage`'s,
+    /// an engine's): never destroyed here. A 2D texture or array of one sample; what is done
+    /// with it needs its `usage`. `Unsupported` on the other backends.
+    #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
+    pub fn adopt_webgpu_texture(&self, texture: &wasm_bindgen::JsValue) -> Result<Texture> {
+        self.alive()?;
+        let inner = self.observe(self.inner.adopt_js_texture(texture))?;
+        Ok(self.adopted(inner))
+    }
+
     /// Both handles are the same device (public for the WASM crate).
     #[doc(hidden)]
     pub fn same(&self, other: &Device) -> bool {
@@ -405,7 +421,7 @@ impl Device {
         options.breadcrumbs |= breadcrumbs_from_env();
         options.video |= std::env::var("COMPUSHADY_VIDEO").is_ok_and(|v| v == "1");
         options.pipeline_cache |= std::env::var("COMPUSHADY_PIPELINE_CACHE").is_ok_and(|v| v == "1");
-        #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+        #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
         if kind == BackendKind::WebGpu {
             return Ok(Device::wrap(backend::webgpu::request(options).await?, options.breadcrumbs));
         }
@@ -1796,6 +1812,37 @@ impl Resource {
             )));
         }
         self.device.observe(self.inner.write(offset, data))
+    }
+
+    /// Write whole words into a default-heap buffer through the browser's queue
+    /// (`queue.writeBuffer`, `bufferSubData`): ordered with the submits, with no staging copy.
+    /// WebGPU and WebGL2 only.
+    #[cfg(all(any(feature = "webgpu-wgsl", feature = "webgl2"), target_arch = "wasm32"))]
+    pub fn queue_write(&self, data: &[u8], offset: u64) -> Result<()> {
+        self.device.alive()?;
+        if self.inner.is_view() || offset + data.len() as u64 > self.size() {
+            return Err(Error::Value("a queue write past the buffer, or to a view of one".into()));
+        }
+        self.device.observe(self.inner.write(offset, data))
+    }
+
+    /// Copy an `ImageBitmap` over the first mip and slice of a 2D colour texture, from its top
+    /// left texel, by the browser's queue (`copyExternalImageToTexture`, `texSubImage2D`): no
+    /// pixels pass through the CPU's side of the page. Straight alpha, sRGB values as they are.
+    /// WebGPU and WebGL2 only.
+    #[cfg(all(any(feature = "webgpu-wgsl", feature = "webgl2"), target_arch = "wasm32"))]
+    pub fn copy_image_bitmap(&self, bitmap: &wasm_bindgen::JsValue) -> Result<()> {
+        self.device.alive()?;
+        let desc = self.inner.info().texture.ok_or_else(|| Error::Value("copy_image_bitmap writes a texture".into()))?;
+        let side = |name: &str| js_sys::Reflect::get(bitmap, &name.into()).ok().and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+        let (width, height) = (side("width"), side("height"));
+        if width == 0 || height == 0 {
+            return Err(Error::Value("not an ImageBitmap, or a closed one".into()));
+        }
+        if self.inner.is_view() || desc.dimension != TextureDimension::D2 || desc.samples > 1 || desc.format.is_depth() || width > desc.width || height > desc.height {
+            return Err(Error::Value(format!("a {width}x{height} bitmap needs a 2D colour texture at least that large, with one sample, and not a view")));
+        }
+        self.device.observe(self.inner.copy_image_bitmap(bitmap, width, height))
     }
 
     /// Upload tightly packed rows into a buffer laid out with `pitch` bytes per row. For a

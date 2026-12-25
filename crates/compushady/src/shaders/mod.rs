@@ -89,8 +89,94 @@ enum Source {
     Hlsl { source: String, entry_point: String, profile: String, options: CompileOptions },
     Wgsl { source: String, entry_point: String, options: WgslOptions },
     Glsl { source: String, entry_point: String },
+    /// WGSL handed to the browser as it is, its bindings declared by the application.
+    LaidOut(LaidOutWgsl),
     /// Already compiled (or MSL source): used as is, for its own binary format only.
     Blob(ShaderBlob),
+}
+
+/// What a binding of a [`WgslLayout`] is, in WebGPU's words (`GPUBindGroupLayoutEntry`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WgslBindingType {
+    /// `dynamic`: the size of the window a dynamic offset moves.
+    Uniform { dynamic: Option<u32> },
+    Storage { read_only: bool },
+    /// "filtering", "non-filtering" or "comparison".
+    Sampler(&'static str),
+    Texture { sample_type: &'static str, dimension: &'static str, multisampled: bool },
+    StorageTexture { access: &'static str, format: &'static str, dimension: &'static str },
+}
+
+impl WgslBindingType {
+    pub fn class(&self) -> crate::BindingClass {
+        use crate::BindingClass as C;
+        match self {
+            Self::Uniform { .. } => C::Cbv,
+            Self::Storage { read_only: true } | Self::Texture { .. } => C::Srv,
+            Self::Storage { read_only: false } | Self::StorageTexture { .. } => C::Uav,
+            Self::Sampler(_) => C::Sampler,
+        }
+    }
+}
+
+/// One resource of a [`WgslLayout`]: `@group(group) @binding(binding)`, seen by the stages of
+/// `visibility` (`GPUShaderStage`: 1 vertex, 2 fragment, 4 compute).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WgslBinding {
+    pub group: u32,
+    pub binding: u32,
+    pub visibility: u32,
+    pub ty: WgslBindingType,
+}
+
+/// The bind group layouts of a WGSL pipeline, as the application declares them: every resource
+/// is named `g<group>b<binding>` ([`WgslLayout::name`]), its slot counted per class in the
+/// (group, binding) order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgslLayout {
+    bindings: Vec<WgslBinding>,
+    reflection: Arc<Reflection>,
+}
+
+impl WgslLayout {
+    pub fn new(mut bindings: Vec<WgslBinding>) -> Self {
+        bindings.sort_by_key(|b| (b.group, b.binding));
+        let mut next = [0u32; 4];
+        let named = bindings.iter().map(|b| {
+            let class = b.ty.class();
+            let n = &mut next[class as usize & 3];
+            *n += 1;
+            ShaderBinding { name: Self::name(b.group, b.binding), class, slot: *n - 1 }
+        });
+        let reflection = Arc::new(Reflection { bindings: named.collect() });
+        Self { bindings, reflection }
+    }
+    /// The name a resource is given to a pipeline by.
+    pub fn name(group: u32, binding: u32) -> String {
+        format!("g{group}b{binding}")
+    }
+    /// The bindings, by (group, binding), each with its class's slot.
+    pub(crate) fn slots(&self) -> impl Iterator<Item = (&WgslBinding, u32)> {
+        self.bindings.iter().zip(self.reflection.bindings.iter().map(|b| b.slot))
+    }
+}
+
+/// See [`wgsl_laid_out`].
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct LaidOutWgsl {
+    pub(crate) source: Arc<str>,
+    pub(crate) entry_point: String,
+    pub(crate) layout: Arc<WgslLayout>,
+}
+
+/// WGSL for the browser's WebGPU as it is written, with the bind group layout the application
+/// knows it to have: nothing parses, checks or rewrites it here (the browser reports what is
+/// wrong with it), so a pipeline costs what the browser takes. Both stages of a pipeline must
+/// be given this way, with one `layout`. WebGL2 takes it too: naga reads a source once for all
+/// its entry points and writes each stage's GLSL. `Error::Unsupported` on every other backend.
+pub fn wgsl_laid_out(source: Arc<str>, entry_point: &str, layout: Arc<WgslLayout>) -> Shader {
+    Shader::new(Source::LaidOut(LaidOutWgsl { source, entry_point: entry_point.into(), layout }))
 }
 
 /// A shader as written: compiled for each device's binary format when first needed.
@@ -117,6 +203,7 @@ impl std::fmt::Debug for Shader {
             Source::Hlsl { entry_point, profile, .. } => format!("HLSL {entry_point} ({profile})"),
             Source::Wgsl { entry_point, .. } => format!("WGSL {entry_point}"),
             Source::Glsl { entry_point, .. } => format!("GLSL {entry_point}"),
+            Source::LaidOut(w) => format!("laid out WGSL {}", w.entry_point),
             Source::Blob(b) => format!("{:?} blob", b.binary_type),
         };
         f.debug_struct("Shader").field("source", &kind).finish()
@@ -152,6 +239,7 @@ impl Shader {
             },
             Source::Wgsl { source, entry_point, .. } => reflect_wgsl_used(source, entry_point)?,
             Source::Glsl { source, entry_point } => reflect_glsl_used(source, entry_point)?,
+            Source::LaidOut(w) => return Ok(w.layout.reflection.clone()),
             Source::Blob(b) => b.reflect_used()?,
         });
         *self.reflection.lock().unwrap() = Some(r.clone());
@@ -179,6 +267,7 @@ impl Shader {
             },
             Source::Wgsl { source, .. } => reflect_wgsl(source)?,
             Source::Glsl { source, .. } => reflect_glsl(source)?,
+            Source::LaidOut(w) => return Ok(w.layout.reflection.clone()),
             Source::Blob(b) => b.reflect()?,
         });
         *self.declared.lock().unwrap() = Some(r.clone());
@@ -210,6 +299,7 @@ impl Shader {
                     }
                 }
             }
+            Source::LaidOut(_) => return Err(Error::Unsupported("what laid out WGSL declares: only its layout is known".into())),
             Source::Wgsl { source, entry_point, .. } => reflect_naga_source(source, entry_point, false)?,
             Source::Glsl { source, entry_point } => reflect_naga_source(source, entry_point, true)?,
             Source::Blob(b) => b.shader_reflection()?,
@@ -244,6 +334,7 @@ impl Shader {
                 self.keep_msl_numbered(target, spirv.as_deref());
                 blob
             }
+            Source::LaidOut(_) => return Err(unsupported("WGSL with its own layout", target)),
             Source::Blob(b) if b.binary_type == target => b.clone(),
             Source::Blob(b) => {
                 return Err(Error::Value(format!("this shader is a precompiled {:?} blob; the device needs {target:?}", b.binary_type)));
@@ -285,6 +376,11 @@ pub trait ShaderSource {
     #[doc(hidden)]
     fn used_slots(&self) -> Result<Arc<Reflection>> {
         self.reflection()
+    }
+    /// The WGSL and its layout, of a [`wgsl_laid_out`] shader.
+    #[doc(hidden)]
+    fn laid_out(&self) -> Option<&LaidOutWgsl> {
+        None
     }
     /// The DXIL has each resource at the register of its slot (WGSL/GLSL through naga): D3D12
     /// may leave holes in its tables.
@@ -364,6 +460,12 @@ impl ShaderSource for Shader {
     }
     fn declared_reflection(&self) -> Result<Arc<Reflection>> {
         self.reflect_declared()
+    }
+    fn laid_out(&self) -> Option<&LaidOutWgsl> {
+        match &*self.source {
+            Source::LaidOut(w) => Some(w),
+            _ => None,
+        }
     }
     fn registers_are_slots(&self) -> bool {
         matches!(*self.source, Source::Wgsl { .. } | Source::Glsl { .. })

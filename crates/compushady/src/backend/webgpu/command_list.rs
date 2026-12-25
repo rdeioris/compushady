@@ -8,8 +8,8 @@ use std::sync::Arc;
 use wasm_bindgen::JsValue;
 
 use super::js::{self, array, obj};
-use super::{Gpu, Kind, WebGpuBindingVersion, WebGpuCompute, WebGpuRasterizer, as_web, color, has_stencil, js_err, texture_view, v};
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
+use super::{Gpu, Group, Kind, WebGpuBindingVersion, WebGpuCompute, WebGpuRasterizer, as_web, color, has_stencil, js_err, texture_view, v};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RasterizerImpl, RenderPassImpl, ResourceImpl};
 use crate::render_pass::{IndexFormat, Load};
 use crate::{Error, Result};
 
@@ -21,15 +21,21 @@ pub(crate) struct WebGpuCommandList {
     /// The open render pass (`BeginRender` to `EndRender`).
     render: Option<js::GpuRenderPassEncoder>,
     /// The index format of the open render pass's index buffer.
-    index_format: Option<&'static str>,
+    index_format: Option<js::GpuIndexFormat>,
+    /// The pipeline (with its strip index format) and bindings the open render pass last drew
+    /// with, kept alive so their addresses stay theirs: a draw sets only what changed.
+    last: Option<(Arc<dyn RasterizerImpl>, Option<js::GpuIndexFormat>)>,
+    last_bindings: Option<RecordedBindings>,
+    /// The bind groups set on the open render pass: they stay set from pipeline to pipeline.
+    set: [Option<Arc<Group>>; 8],
 }
 
 single_threaded!(WebGpuCommandList);
 
 impl WebGpuCommandList {
     pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
-        let encoder = gpu.device.create_command_encoder(&obj(&[("label", v("compushady command list"))])).map_err(js_err)?;
-        Ok(Self { gpu, encoder, pass: None, render: None, index_format: None })
+        let encoder = gpu.device.create_command_encoder().map_err(js_err)?;
+        Ok(Self { gpu, encoder, pass: None, render: None, index_format: None, last: None, last_bindings: None, set: Default::default() })
     }
 
     /// The open compute pass, begun if the last operation was not a dispatch.
@@ -85,60 +91,99 @@ impl WebGpuCommandList {
                 _ => Err(Error::Value("render and depth targets must be textures".into())),
             }
         };
-        let store = |s: bool| v(if s { "store" } else { "discard" });
-        let colors = js_sys::Array::new();
-        for c in pass.color {
-            let (view, _) = view(c.view)?;
-            // DontCare clears to zero.
-            let (load, clear) = match c.load {
-                Load::Load => ("load", JsValue::UNDEFINED),
-                Load::Clear(rgba) => ("clear", color(rgba).into()),
-                Load::DontCare => ("clear", color([0.0; 4]).into()),
-            };
-            colors.push(&obj(&[("view", view), ("loadOp", v(load)), ("clearValue", clear), ("storeOp", store(c.store))]));
-        }
-        let depth = match &pass.depth {
-            Some(d) => {
+        let desc = js::PASS.with(|n| -> Result<js_sys::Object> {
+            let store = |s: bool| if s { &n.store } else { &n.discard };
+            let colors = js_sys::Array::new();
+            for c in pass.color {
+                let (target, _) = view(c.view)?;
+                let a = js_sys::Object::new();
+                js::set(&a, &n.view, &target);
+                match c.load {
+                    Load::Load => js::set(&a, &n.load_op, &n.load),
+                    // DontCare clears to zero, WebGPU's default colour.
+                    Load::DontCare => js::set(&a, &n.load_op, &n.clear),
+                    Load::Clear(rgba) => {
+                        js::set(&a, &n.load_op, &n.clear);
+                        if rgba != [0.0; 4] {
+                            js::set(&a, &n.clear_value, &n.color(rgba));
+                        }
+                    }
+                }
+                js::set(&a, &n.store_op, store(c.store));
+                if let Some(r) = c.resolve {
+                    js::set(&a, &n.resolve_target, &view(r)?.0);
+                }
+                colors.push(&a);
+            }
+            let desc = js_sys::Object::new();
+            js::set(&desc, &n.color_attachments, &colors);
+            if let Some(d) = &pass.depth {
                 let (view, format) = view(d.view)?;
-                let (load, clear) = match d.load {
-                    Load::Load => ("load", JsValue::UNDEFINED),
-                    Load::Clear(z) => ("clear", v(z)),
-                    Load::DontCare => ("clear", v(0.0)),
+                let a = js_sys::Object::new();
+                js::set(&a, &n.view, &view);
+                let clear = match d.load {
+                    Load::Load => None,
+                    Load::Clear(z) => Some(z),
+                    Load::DontCare => Some(0.0),
                 };
-                let mut entries = vec![("view", view), ("depthLoadOp", v(load)), ("depthClearValue", clear), ("depthStoreOp", store(d.store))];
+                js::set(&a, &n.depth_load_op, if clear.is_some() { &n.clear } else { &n.load });
+                if let Some(z) = clear {
+                    js::set(&a, &n.depth_clear_value, &v(z));
+                }
+                js::set(&a, &n.depth_store_op, store(d.store));
                 if has_stencil(format) {
                     let (load, clear) = match d.stencil {
                         Load::Load => ("load", JsValue::UNDEFINED),
                         Load::Clear(s) => ("clear", v(s as u32)),
                         Load::DontCare => ("clear", v(0)),
                     };
-                    entries.extend([("stencilLoadOp", v(load)), ("stencilClearValue", clear), ("stencilStoreOp", v("store"))]);
+                    for (k, x) in [("stencilLoadOp", v(load)), ("stencilClearValue", clear), ("stencilStoreOp", v("store"))] {
+                        if !x.is_undefined() {
+                            js::set(&a, &v(k), &x);
+                        }
+                    }
                 }
-                obj(&entries).into()
+                js::set(&desc, &n.depth_stencil_attachment, &a);
             }
-            None => JsValue::UNDEFINED,
-        };
-        let render = self.encoder()?.begin_render_pass(&obj(&[("colorAttachments", colors.into()), ("depthStencilAttachment", depth)])).map_err(js_err)?;
-        render.set_viewport(0.0, 0.0, pass.width as f32, pass.height as f32, 0.0, 1.0);
-        render.set_scissor_rect(0, 0, pass.width, pass.height);
-        render.set_blend_constant(&color([0.0; 4]));
+            Ok(desc)
+        })?;
+        // The whole target, depth 0 to 1 and a zero blend constant are what a pass begins with.
+        let render = self.encoder()?.begin_render_pass(&desc).map_err(js_err)?;
         self.render = Some(render);
         self.index_format = None;
+        self.last = None;
+        self.last_bindings = None;
+        self.set = Default::default();
+        Ok(())
+    }
+
+    /// Bind what `pipeline` and `bindings` change on the open pass.
+    fn bind(&mut self, pipeline: &Arc<dyn RasterizerImpl>, r: &WebGpuRasterizer, bindings: &RecordedBindings, offsets: &[u32], index: Option<js::GpuIndexFormat>) -> Result<()> {
+        let same = self.last.as_ref().is_some_and(|(p, i)| Arc::ptr_eq(p, pipeline) && *i == index);
+        if same && offsets.is_empty() && self.last_bindings.as_ref().is_some_and(|b| Arc::ptr_eq(b, bindings)) {
+            return Ok(());
+        }
+        let pass = self.render.as_ref().ok_or_else(|| Error::Value("no open render pass".into()))?;
+        r.prepare(pass, version(bindings)?, offsets, index, same, &mut self.set);
+        self.last = Some((pipeline.clone(), index));
+        self.last_bindings = Some(bindings.clone());
         Ok(())
     }
 
     /// A draw: in the open render pass, or in a render pass of its own over the pipeline's
     /// baked targets.
-    fn draw(&mut self, r: &WebGpuRasterizer, groups: &[js::GpuBindGroup], offsets: &[u32], draw: impl FnOnce(&js::GpuRenderPassEncoder)) -> Result<()> {
+    fn draw(&mut self, r: &WebGpuRasterizer, groups: &[Arc<Group>], offsets: &[u32], draw: impl FnOnce(&js::GpuRenderPassEncoder)) -> Result<()> {
         match &self.render {
             Some(pass) => {
-                r.prepare(pass, groups, offsets, None);
+                self.last = None;
+                self.last_bindings = None;
+                r.prepare(pass, groups, offsets, None, false, &mut self.set);
                 draw(pass);
             }
             None => {
                 let enc = self.encoder()?;
                 if let Some(pass) = r.baked_pass(enc, 0, None)? {
-                    r.prepare(&pass, groups, offsets, None);
+                    r.prepare(&pass, groups, offsets, None, false, &mut Default::default());
                     draw(&pass);
                     pass.end();
                 }
@@ -149,7 +194,7 @@ impl WebGpuCommandList {
 }
 
 /// The bind groups a command was recorded with (or the error building them gave).
-fn version(bindings: &RecordedBindings) -> Result<&[js::GpuBindGroup]> {
+fn version(bindings: &RecordedBindings) -> Result<&[Arc<Group>]> {
     let v = bindings.downcast_ref::<WebGpuBindingVersion>().ok_or_else(|| Error::Value("Expected WebGPU bindings".into()))?;
     v.0.as_deref().map_err(Clone::clone)
 }
@@ -160,6 +205,10 @@ fn compute(p: &dyn Any) -> Result<&WebGpuCompute> {
 
 fn rasterizer(p: &dyn Any) -> Result<&WebGpuRasterizer> {
     p.downcast_ref::<WebGpuRasterizer>().ok_or_else(|| Error::Value("Expected a WebGPU Rasterizer".into()))
+}
+
+fn timestamps(q: &dyn crate::backend::TimestampsImpl) -> Result<&super::WebGpuTimestamps> {
+    q.as_any().downcast_ref().ok_or_else(|| Error::Value("Expected WebGPU timestamps".into()))
 }
 
 fn indirect(r: &dyn ResourceImpl) -> Result<&js::GpuBuffer> {
@@ -204,6 +253,11 @@ impl CommandListImpl for WebGpuCommandList {
         Ok(())
     }
 
+    /// The browser places the barriers.
+    fn direct_passes(&self) -> bool {
+        true
+    }
+
     fn record(&mut self, op: Op<'_>) -> Result<()> {
         match op {
             Op::Dispatch { pipeline, bindings, groups: [x, y, z], push: _, offsets } => {
@@ -220,6 +274,11 @@ impl CommandListImpl for WebGpuCommandList {
             }
             Op::Draw { pipeline, bindings, vertices, instances, first_vertex, first_instance, push: _, offsets } => {
                 let (r, groups) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?);
+                if self.render.is_some() {
+                    self.bind(pipeline, r, bindings, offsets, None)?;
+                    self.render()?.draw(vertices, instances, first_vertex, first_instance);
+                    return Ok(());
+                }
                 self.draw(r, groups, offsets, |p| p.draw(vertices, instances, first_vertex, first_instance))?;
             }
             Op::DrawIndirect { pipeline, bindings, args, offset, draw_count, stride, count, push: _, offsets } => {
@@ -232,16 +291,15 @@ impl CommandListImpl for WebGpuCommandList {
                 })?;
             }
             Op::DrawIndexed { pipeline, bindings, indices, instances, first_index, base_vertex, first_instance, push: _, offsets } => {
-                let (r, groups) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?);
+                self.bind(pipeline, rasterizer(pipeline.as_ref() as &dyn Any)?, bindings, offsets, self.index_format)?;
                 let pass = self.render()?;
-                r.prepare(pass, groups, offsets, self.index_format);
                 pass.draw_indexed(indices, instances, first_index, base_vertex, first_instance);
             }
             Op::DrawIndexedIndirect { pipeline, bindings, args, offset, draw_count, stride, count, push: _, offsets } => {
                 no_count(count)?;
-                let (r, groups, buffer) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?, indirect(args)?);
+                self.bind(pipeline, rasterizer(pipeline.as_ref() as &dyn Any)?, bindings, offsets, self.index_format)?;
+                let buffer = indirect(args)?;
                 let pass = self.render()?;
-                r.prepare(pass, groups, offsets, self.index_format);
                 for i in 0..draw_count as u64 {
                     pass.draw_indexed_indirect(buffer, (offset + i * stride as u64) as f64);
                 }
@@ -258,8 +316,8 @@ impl CommandListImpl for WebGpuCommandList {
             Op::SetIndexBuffer { buffer, offset, format } => {
                 let b = as_web(buffer)?.buffer().ok_or_else(|| Error::Value("index buffers must be Buffers".into()))?;
                 let format = match format {
-                    IndexFormat::U16 => "uint16",
-                    IndexFormat::U32 => "uint32",
+                    IndexFormat::U16 => js::GpuIndexFormat::Uint16,
+                    IndexFormat::U32 => js::GpuIndexFormat::Uint32,
                 };
                 self.render()?.set_index_buffer(b, format, offset as f64);
                 self.index_format = Some(format);
@@ -294,6 +352,30 @@ impl CommandListImpl for WebGpuCommandList {
             }
             // Never issued: WebGPU zero-fills new textures itself.
             Op::InitTexture { .. } => return Err(Error::Unsupported("texture initialisation in a WebGPU command list".into())),
+        }
+        Ok(())
+    }
+
+    /// A stamp at the start of an empty compute pass: WebGPU times only the ends of passes.
+    fn write_timestamp(&mut self, q: &dyn crate::backend::TimestampsImpl, index: u32) -> Result<()> {
+        let set: JsValue = timestamps(q)?.set.clone().into();
+        let writes: JsValue = obj(&[("querySet", set), ("beginningOfPassWriteIndex", v(index))]).into();
+        self.encoder()?.begin_compute_pass(&obj(&[("timestampWrites", writes)])).map_err(js_err)?.end();
+        Ok(())
+    }
+
+    fn resolve_timestamps(&mut self, q: &dyn crate::backend::TimestampsImpl, runs: &[crate::backend::TimestampRun], dst: &dyn ResourceImpl) -> Result<()> {
+        let (q, dst) = (timestamps(q)?, indirect(dst)?);
+        let encoder = self.encoder()?;
+        for run in runs {
+            let count = run.slots.end - run.slots.start;
+            let (offset, size) = (run.offset as f64, count as f64 * 8.0);
+            if run.written {
+                encoder.resolve_query_set(&q.set, run.slots.start, count, &q.resolved, 0.0).map_err(js_err)?;
+                encoder.copy_buffer_to_buffer(&q.resolved, 0.0, dst, offset, size).map_err(js_err)?;
+            } else {
+                encoder.clear_buffer(dst, offset, size).map_err(js_err)?;
+            }
         }
         Ok(())
     }

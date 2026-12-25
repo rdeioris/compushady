@@ -182,6 +182,14 @@ struct ListTimestamps {
     local: Vec<Slot>,
 }
 
+/// `BeginRender` of `pass`.
+fn begin_pass(inner: &mut dyn CommandListImpl, pass: &OpenPass) -> Result<()> {
+    let color: Vec<ColorTargetImpl<'_>> = pass.color.iter().map(|(view, load, store, resolve)| ColorTargetImpl { view, load: *load, store: *store, resolve: resolve.as_ref() }).collect();
+    let depth = pass.depth.as_ref().map(|(view, load, store, stencil, resolve)| DepthTargetImpl { view, load: *load, store: *store, stencil: *stencil, resolve: resolve.as_ref() });
+    let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, samples: pass.samples, views: pass.views, shading_rate: pass.shading_rate_image.as_ref(), density_map: pass.density_map.as_ref(), untracked: pass.untracked };
+    inner.record(Op::BeginRender { pass: &rp })
+}
+
 /// A pipeline's bindings as the list last recorded them: the backend's frozen bindings and the
 /// uses they make, worked out once (the binding table is not kept, so a later bind of the
 /// pipeline changes its table in place, as it did before the cache).
@@ -412,7 +420,9 @@ impl Device {
                 extra_resources.insert(*key, blas.clone());
             }
         }
-        let fix = {
+        let fix = if self.inner.tracks_hazards() {
+            crate::tracker::Fixups { barriers: Vec::new(), full: false, waits: Vec::new(), transitions: Vec::new() }
+        } else {
             let receiver = list.as_deref().and_then(|l| l.as_any()).or_else(|| body.and_then(|b| b.as_any()));
             let mut oracle = Oracle { device: self, list: receiver, resources: &parts.resources, extra: &extra_resources, queue, done: [None; crate::stamps::QUEUES] };
             let fix = state.fixups_on(&parts.tracker, queue, &extra, &mut oracle, true);
@@ -801,7 +811,7 @@ impl CommandList {
 
     /// To the open pass's commands, or to the backend now (a failure poisons the list).
     fn group_cmd(&mut self, seq: u32, event: GroupEvent) {
-        if let Some(pass) = self.pass.as_mut() {
+        if let Some(pass) = self.pass.as_mut().filter(|p| !p.direct) {
             pass.commands.push(PassCommand::Group { seq, event });
             return;
         }
@@ -809,6 +819,30 @@ impl CommandList {
             self.poisoned = true;
             // The next fallible call reports the error; a loss becomes sticky now.
             let _ = self.device.observe::<()>(Err(e));
+        }
+    }
+
+    /// A checked command of the open pass: to its commands, or to the backend now where the pass
+    /// is `direct` (a failure poisons the list).
+    fn pass_command(&mut self, c: PassCommand) -> Result<()> {
+        let pass = self.pass.as_mut().expect("a pass is open");
+        if !pass.direct {
+            pass.commands.push(c);
+            return Ok(());
+        }
+        let result = self.inner.record(c.op(pass));
+        self.recorded(result)
+    }
+
+    /// What the backend said of an operation: a failure poisons the list, and a loss becomes
+    /// sticky.
+    fn recorded(&mut self, result: Result<()>) -> Result<()> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.poisoned = true;
+                self.device.observe(Err(e))
+            }
         }
     }
 
@@ -904,6 +938,14 @@ impl CommandList {
             }
         };
         self.resources.entry(resource_key(&target)).or_insert(target);
+    }
+
+    /// An index or vertex buffer (no view) set in the open pass: its use added to the pass's.
+    fn pass_buffer(&mut self, r: &Arc<dyn ResourceImpl>, access: Access) -> Result<()> {
+        let u = Use { key: resource_key(r), sub: Sub::Whole, subs: r.info().subresources(), state: State::new(access, Stages::INDEX) };
+        self.not_resolved_late(std::slice::from_ref(&u))?;
+        self.resources.entry(u.key).or_insert_with(|| r.clone());
+        self.pass.as_mut().unwrap().add_buffer_use(u)
     }
 
     /// The uses of a pipeline's bound resources (spec §5). A bound TLAS also reads the BLASes
@@ -1555,8 +1597,15 @@ impl CommandList {
         indirect: Option<(&Resource, Option<(&Resource, u64)>)>,
         command: impl FnOnce(u32, u32, DynamicOffsets) -> PassCommand,
     ) -> Result<()> {
-        let offsets = self.op_offsets(r.pipe.dynamic_cbv)?;
         let pass = self.pass.as_ref().ok_or_else(|| Error::Value("no render pass is open".into()))?;
+        let drawn_as = (Arc::as_ptr(r.pipe.inner) as *const () as usize, stamp);
+        // The last draw's pipeline and bindings again: all of what follows would find what it
+        // found then, and only the buffers set since, checked as they were set, are new.
+        if indirect.is_none() && pass.repeats == Some(drawn_as) {
+            let (pipeline, binding) = pass.last_interned();
+            return self.pass_command(command(pipeline, binding, DynamicOffsets::default()));
+        }
+        let offsets = self.op_offsets(r.pipe.dynamic_cbv)?;
         if r.state.rtv_formats != pass.formats.0 || r.state.dsv_format != pass.formats.1 {
             return Err(Error::Value(format!(
                 "the pipeline's targets ({:?}, {:?}) do not match the render pass ({:?}, {:?})",
@@ -1597,12 +1646,13 @@ impl CommandList {
         pass.untracked |= r.pipe.untracked() && !declared;
         pass.declared |= declared;
         let (pipeline, binding) = (pass.intern_pipeline(r.pipe.inner), pass.intern_bindings(&bindings));
-        pass.commands.push(command(pipeline, binding, offsets));
         pass.drawn = true;
+        let plain = r.pipe.dynamic_cbv.is_empty() && !r.pipe.untracked() && !uses.iter().any(|u| u.state.access.writes());
+        pass.repeats = (plain && self.snap.as_ref().is_some_and(|s| s.tlases.is_empty())).then_some(drawn_as);
         self.declared(declared);
         self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
-        Ok(())
+        self.pass_command(command(pipeline, binding, offsets))
     }
 
     /// Draw `vertices` vertices `instances` times: into the targets of the open render pass, or
@@ -1957,17 +2007,23 @@ impl CommandList {
             }
             pass.samples = samples.unwrap_or(1);
             pass.views = pass_views;
+            pass.direct = self.inner.direct_passes();
             // A pass of many draws: its command Vec is megabytes, which the system allocator
             // would map and unmap at every pass.
-            if let Some(spare) = self.device.spare_commands.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            if !pass.direct && let Some(spare) = self.device.spare_commands.lock().unwrap_or_else(|e| e.into_inner()).pop() {
                 pass.commands = spare;
             }
         }
         self.groups.enter_pass();
+        if let Some(pass) = self.pass.as_ref().filter(|p| p.direct) {
+            let result = begin_pass(self.inner.as_mut(), pass);
+            return self.recorded(result);
+        }
         Ok(())
     }
 
-    /// End the open render pass: its barriers, then the pass and every command recorded in it.
+    /// End the open render pass: its barriers, then the pass and every command recorded in it
+    /// (`CommandListImpl::direct_passes`: they are recorded already).
     pub fn end_render(&mut self) -> Result<()> {
         let result = self.end_render_now();
         self.logged(result, || LoggedOp::EndRender)
@@ -2010,9 +2066,6 @@ impl CommandList {
     fn flush_pass(&mut self, pass: &OpenPass) -> Result<()> {
         self.inner.set_declared(pass.declared && !pass.untracked);
         self.barriers_before(pass.uses(), pass.untracked)?;
-        let color: Vec<ColorTargetImpl<'_>> = pass.color.iter().map(|(view, load, store, resolve)| ColorTargetImpl { view, load: *load, store: *store, resolve: resolve.as_ref() }).collect();
-        let depth = pass.depth.as_ref().map(|(view, load, store, stencil, resolve)| DepthTargetImpl { view, load: *load, store: *store, stencil: *stencil, resolve: resolve.as_ref() });
-        let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, samples: pass.samples, views: pass.views, shading_rate: pass.shading_rate_image.as_ref(), density_map: pass.density_map.as_ref(), untracked: pass.untracked };
         for c in &pass.commands {
             if let PassCommand::BeginQuery { queries, index } = c {
                 for view in 0..pass.views.max(1) {
@@ -2020,7 +2073,9 @@ impl CommandList {
                 }
             }
         }
-        self.inner.record(Op::BeginRender { pass: &rp })?;
+        if !pass.direct {
+            begin_pass(self.inner.as_mut(), pass)?;
+        }
         for c in &pass.commands {
             match c {
                 PassCommand::Group { seq, event } => self.inner.debug_group(group_cmd(*seq, event))?,
@@ -2042,15 +2097,14 @@ impl CommandList {
 
     fn set_viewport_now(&mut self, v: Viewport) -> Result<()> {
         self.usable()?;
-        let pass = self.open_pass("set_viewport")?;
+        self.open_pass("set_viewport")?;
         // D3D12_VIEWPORT_BOUNDS_MIN/MAX; Vulkan's viewportBoundsRange is at least as wide.
         let bounded = |f: f32| f.is_finite() && (-32768.0..=32767.0).contains(&f);
         let inside = v.width.is_finite() && v.height.is_finite() && [v.x, v.y, v.x + v.width, v.y + v.height].into_iter().all(bounded);
         if !inside || !(v.width > 0.0 && v.height > 0.0) || !(0.0 <= v.min_depth && v.min_depth <= v.max_depth && v.max_depth <= 1.0) {
             return Err(Error::Value(format!("invalid viewport {v:?}: positive size, corners within [-32768, 32767], 0 <= min_depth <= max_depth <= 1")));
         }
-        pass.commands.push(PassCommand::SetViewport(v));
-        Ok(())
+        self.pass_command(PassCommand::SetViewport(v))
     }
 
     /// Set the scissor rectangle of the open render pass (inside its targets).
@@ -2065,14 +2119,14 @@ impl CommandList {
         if r.x as u64 + r.width as u64 > pass.size.0 as u64 || r.y as u64 + r.height as u64 > pass.size.1 as u64 {
             return Err(Error::Value(format!("scissor {r:?} is outside the {} x {} targets", pass.size.0, pass.size.1)));
         }
-        pass.commands.push(PassCommand::SetScissor(r));
-        Ok(())
+        self.pass_command(PassCommand::SetScissor(r))
     }
 
     /// Set the blend constant (`BlendFactor::Constant`) of the open render pass.
     pub fn set_blend_constant(&mut self, c: [f32; 4]) -> Result<()> {
         self.usable()?;
-        self.open_pass("set_blend_constant")?.commands.push(PassCommand::SetBlendConstant(c));
+        self.open_pass("set_blend_constant")?;
+        self.pass_command(PassCommand::SetBlendConstant(c))?;
         if self.reusable {
             self.log.push(LoggedOp::SetBlendConstant(c));
         }
@@ -2217,7 +2271,8 @@ impl CommandList {
         if !(0.0 <= min && min <= max && max <= 1.0) {
             return Err(Error::Value(format!("depth bounds {min}..={max}: 0 <= min <= max <= 1")));
         }
-        self.open_pass("set_depth_bounds")?.commands.push(PassCommand::SetDepthBounds(min, max));
+        self.open_pass("set_depth_bounds")?;
+        self.pass_command(PassCommand::SetDepthBounds(min, max))?;
         Ok(())
     }
 
@@ -2355,12 +2410,13 @@ impl CommandList {
         if offset % format.size() != 0 || offset >= buffer.size() {
             return Err(Error::Value(format!("invalid index buffer offset {offset}: a multiple of {} below the {} bytes of the buffer", format.size(), buffer.size())));
         }
-        let mut uses = Vec::new();
-        self.touch(&mut uses, &buffer.inner, Access::Index, Stages::INDEX);
-        self.not_resolved_late(&uses)?;
+        self.pass_buffer(&buffer.inner, Access::Index)?;
         let pass = self.pass.as_mut().unwrap();
-        pass.add_uses(&uses)?;
         pass.index = Some((format, offset, buffer.size()));
+        if pass.direct {
+            let result = self.inner.record(Op::SetIndexBuffer { buffer: &*buffer.inner, offset, format });
+            return self.recorded(result);
+        }
         pass.commands.push(PassCommand::SetIndexBuffer { buffer: buffer.inner.clone(), offset, format });
         Ok(())
     }
@@ -2394,15 +2450,16 @@ impl CommandList {
         if offset % 4 != 0 || offset >= buffer.size() {
             return Err(Error::Value(format!("invalid vertex buffer offset {offset}: a multiple of 4 below the {} bytes of the buffer", buffer.size())));
         }
-        let mut uses = Vec::new();
-        self.touch(&mut uses, &buffer.inner, Access::Vertex, Stages::INDEX);
-        self.not_resolved_late(&uses)?;
+        self.pass_buffer(&buffer.inner, Access::Vertex)?;
         let pass = self.pass.as_mut().unwrap();
-        pass.add_uses(&uses)?;
         if pass.vertex.len() <= slot as usize {
             pass.vertex.resize(slot as usize + 1, None);
         }
         pass.vertex[slot as usize] = Some((offset, buffer.size()));
+        if pass.direct {
+            let result = self.inner.record(Op::SetVertexBuffer { slot, buffer: &*buffer.inner, offset });
+            return self.recorded(result);
+        }
         pass.commands.push(PassCommand::SetVertexBuffer { slot, buffer: buffer.inner.clone(), offset });
         Ok(())
     }
@@ -3360,6 +3417,99 @@ mod tests {
         assert_eq!(ops(&log), ["Copy", "barriers", "BeginRender", "SetViewport", "Draw", "SetIndexBuffer", "DrawIndexed", "EndRender"]);
         assert_eq!(log.lock().unwrap().untracked, Some(false));
         device.submit(list).unwrap();
+    }
+
+    /// A backend that places the barriers itself gets the pass as it is recorded, refused calls
+    /// left out, and the core's checks and tracking are the buffered pass's.
+    #[test]
+    fn a_direct_pass_reaches_the_backend_as_it_is_recorded() {
+        let (device, log) = fake(None);
+        log.lock().unwrap().direct_passes = true;
+        let (a, b, ib) = (buffer(&device), buffer(&device), buffer(&device));
+        let t = texture(&device);
+        let (r, writes) = (raster(&device, &[&a], &[], 0), raster(&device, &[], &[&a], 0));
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &t);
+        assert_eq!(ops(&log), ["BeginRender"]);
+        list.push_group("draws");
+        list.set_viewport(Viewport { x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0 }).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        // Read by the draw above: written in the same pass, it needs a barrier.
+        assert!(value(list.draw(&writes, 3, 1, 0, 0, &[])));
+        assert!(value(list.draw_indexed(&r, 3, 1, 0, 0, 0, &[])), "no index buffer yet");
+        list.set_index_buffer(&ib, 0, IndexFormat::U32).unwrap();
+        list.draw_indexed(&r, 3, 1, 0, 0, 0, &[]).unwrap();
+        list.pop_group().unwrap();
+        let recorded = ["BeginRender", "Push", "SetViewport", "Draw", "SetIndexBuffer", "DrawIndexed", "Pop"];
+        assert_eq!(ops(&log), recorded);
+        list.end_render().unwrap();
+        // The pass is one operation of the tracker still: what it read is written after it.
+        list.copy(&b, &a, &CopyRegion::default()).unwrap();
+        let after: Vec<_> = ops(&log)[recorded.len()..].iter().copied().filter(|o| *o != "barriers").collect();
+        assert_eq!(after, ["EndRender", "Copy"]);
+        assert!(log.lock().unwrap().barrier_log.iter().any(|(before, after, _)| (*before, *after) == (Access::ShaderRead, Access::CopyDst)));
+        device.submit(list).unwrap();
+    }
+
+    #[test]
+    fn a_direct_pass_the_backend_refuses_poisons_the_list() {
+        for at in 0..2 {
+            let (device, log) = fake(Some(at));
+            log.lock().unwrap().direct_passes = true;
+            let t = texture(&device);
+            let r = raster(&device, &[], &[], 0);
+            let mut list = device.create_command_list().unwrap();
+            let begun = list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: None });
+            assert_eq!(begun.is_err(), at == 0);
+            if at == 1 {
+                assert!(list.draw(&r, 3, 1, 0, 0, &[]).is_err());
+            }
+            assert!(matches!(list.draw(&r, 3, 1, 0, 0, &[]), Err(Error::Backend(_))), "poisoned");
+            assert!(list.end_render().is_err());
+        }
+    }
+
+    /// A draw of the last draw's pipeline and bindings skips their checks: only while nothing
+    /// they depend on changed.
+    #[test]
+    fn a_repeated_draw_is_checked_again_once_something_changed() {
+        for direct in [false, true] {
+            let (device, log) = fake(None);
+            log.lock().unwrap().direct_passes = direct;
+            let (a, b) = (buffer(&device), buffer(&device));
+            let (t, other) = (texture(&device), texture(&device));
+            let (r, writes) = (raster(&device, &[&a], &[], 0), raster(&device, &[], &[&b], 0));
+            let mut list = device.create_command_list().unwrap();
+            begin(&mut list, &t);
+            for _ in 0..3 {
+                list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+            }
+            // Another binding, and one the pass refuses.
+            r.bind_srv(0, &b).unwrap();
+            list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+            r.bind_srv(0, &t).unwrap();
+            assert!(value(list.draw(&r, 3, 1, 0, 0, &[])), "a target of the pass");
+            assert!(value(list.draw(&r, 3, 1, 0, 0, &[])), "still refused");
+            assert!(value(list.draw(&writes, 3, 1, 0, 0, &[])), "read above");
+            r.bind_srv(0, &a).unwrap();
+            list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+            list.end_render().unwrap();
+            // A new pass knows nothing of the last one's draw.
+            begin(&mut list, &other);
+            list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+            list.end_render().unwrap();
+            // A storage write never repeats unchecked.
+            begin(&mut list, &other);
+            list.draw(&writes, 3, 1, 0, 0, &[]).unwrap();
+            assert!(value(list.draw(&writes, 3, 1, 0, 0, &[])));
+            list.end_render().unwrap();
+            assert_eq!(ops(&log).iter().filter(|o| **o == "Draw").count(), 7);
+            // Both buffers were seen: the copy into each waits for its read.
+            let c = buffer(&device);
+            list.copy(&c, &a, &CopyRegion::default()).unwrap();
+            assert!(log.lock().unwrap().barrier_log.iter().any(|(before, after, _)| (*before, *after) == (Access::ShaderRead, Access::CopyDst)));
+            device.submit(list).unwrap();
+        }
     }
 
     #[test]

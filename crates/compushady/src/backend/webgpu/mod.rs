@@ -23,20 +23,24 @@ use std::task::{Context, Poll, Waker};
 use wasm_bindgen::{JsCast, JsValue};
 
 use self::js::{array, buffer_usage, obj, texture_usage};
-use super::web_shaders::{group_of, narrow_storage_access, pair_blend_src, split_binding};
+use super::group_of;
+#[cfg(feature = "webgpu")]
+use super::web_shaders::{narrow_storage_access, pair_blend_src, split_binding};
 use super::{
     AcquiredImage, BackendKind, BackendOptions, BoxFuture, ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, RasterizerDescImpl, RasterizerImpl,
     ResourceImpl, ResourceInfo, SamplerImpl, SwapchainImpl,
 };
 use crate::copy::ResolvedCopy;
 use crate::raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, CompareOp, CullMode, Topology};
+use crate::shaders::{LaidOutWgsl, WgslBindingType as BindingType};
 use crate::types::*;
 use crate::{Error, Format, Result};
 
 /// Declares `$t` usable from "any" thread: wasm32 without atomics has one.
 macro_rules! single_threaded {
     ($($t:ty),*) => {$(
-        // SAFETY: wasm32 without `atomics` (refused in js.rs) runs one thread.
+        // SAFETY: wasm32 without `atomics` runs one thread; with them js.rs asks for
+        // `web-threads`, whose user keeps a device's objects on its own.
         unsafe impl Send for $t {}
         unsafe impl Sync for $t {}
     )*};
@@ -129,7 +133,9 @@ pub async fn request(_options: BackendOptions) -> Result<Arc<dyn DeviceImpl>> {
         })
         .unwrap_or_else(|| "WebGPU adapter".into());
     let fallback = js::get(&info, "isFallbackAdapter").as_bool().unwrap_or(false);
-    let gpu = Arc::new(Gpu { queue: device.queue(), device, features, errors: Mutex::new(Vec::new()), lost: Mutex::new(None) });
+    let device_limits = device.limits();
+    let binding_limits = ["maxUniformBufferBindingSize", "maxStorageBufferBindingSize"].map(|n| js::number(&device_limits, n) as u64 & !3);
+    let gpu = Arc::new(Gpu { thread: super::WebThread::current(), queue: device.queue(), device, features, modules: Mutex::default(), texts: Mutex::default(), layouts: Mutex::default(), pipeline_layouts: Mutex::default(), groups: Mutex::default(), timeline: Arc::default(), binding_limits, errors: Mutex::new(Vec::new()), lost: Mutex::new(None) });
 
     let weak = Arc::downgrade(&gpu);
     let on_error = wasm_bindgen::closure::Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
@@ -152,13 +158,41 @@ pub async fn request(_options: BackendOptions) -> Result<Arc<dyn DeviceImpl>> {
         }
     });
     let info = DeviceInfo { name: format!("{name} (WebGPU)"), is_hardware: !fallback, is_discrete: false, ..Default::default() };
-    Ok(Arc::new(WebGpuDevice { gpu, info }))
+    // Worked out once: recording a draw checks them, and each feature is looked up by name.
+    let capabilities = Capabilities {
+        compute: true,
+        texture1d: true,
+        rasterizer: true,
+        dual_source_blending: gpu.has("dual-source-blending"),
+        shader_16bit: gpu.has("shader-f16"),
+        reusable_lists: true,
+        dynamic_constant_buffers: true,
+        depth_clamp: gpu.has("depth-clip-control"),
+        timestamps: gpu.has("timestamp-query"),
+        vertex_buffers: true,
+        ..Default::default()
+    };
+    Ok(Arc::new(WebGpuDevice { gpu, info, capabilities }))
 }
 
 pub(crate) struct Gpu {
+    thread: super::WebThread,
     device: js::GpuDevice,
     queue: js::GpuQueue,
     features: std::collections::HashSet<String>,
+    /// Shader modules made, by the stage's WGSL as given: its remapped module is the same each time.
+    #[cfg_attr(not(feature = "webgpu"), allow(dead_code))]
+    modules: Mutex<std::collections::HashMap<Vec<u8>, js::GpuShaderModule>>,
+    /// The shader modules of laid out WGSL, by its text.
+    texts: Mutex<Vec<(Arc<str>, js::GpuShaderModule)>>,
+    /// Bind group layouts by their entries, so pipelines of equal layouts share bind groups.
+    layouts: Mutex<std::collections::HashMap<Vec<LayoutEntry>, Arc<GroupLayout>>>,
+    pipeline_layouts: Mutex<std::collections::HashMap<Vec<u64>, js::GpuPipelineLayout>>,
+    /// Bind groups by layout and what they hold.
+    groups: Mutex<Groups>,
+    timeline: Arc<Mutex<Timeline>>,
+    /// The largest constant buffer and storage buffer bindings.
+    binding_limits: [u64; 2],
     errors: Mutex<Vec<String>>,
     lost: Mutex<Option<String>>,
 }
@@ -182,6 +216,7 @@ impl Gpu {
     }
 
     fn check_lost(&self) -> Result<()> {
+        self.thread.check()?;
         match self.lost.lock().unwrap().clone() {
             Some(reason) => Err(Error::DeviceLost { reason, report: None }),
             None => Ok(()),
@@ -193,16 +228,17 @@ impl Gpu {
         gpu.check_lost()?;
         let commands = encoder.finish().map_err(js_err)?;
         gpu.queue.submit(&array([commands])).map_err(js_err)?;
-        let state = Arc::new(Mutex::new(Signal::default()));
-        let signal = state.clone();
-        js::on_settled(gpu.queue.on_submitted_work_done(), move |r| {
-            signal.lock().unwrap().complete(r.map(|_| ()).map_err(|e| Error::Backend(js::message(&e))));
-        });
-        Ok(Arc::new(WebGpuFence { state }))
+        let value = {
+            let mut t = gpu.timeline.lock().unwrap();
+            t.submitted += 1;
+            t.submitted
+        };
+        Timeline::ask(&gpu.timeline, &gpu.queue);
+        Ok(Arc::new(WebGpuFence { timeline: gpu.timeline.clone(), value }))
     }
 
     fn encoder(&self) -> Result<js::GpuCommandEncoder> {
-        self.device.create_command_encoder(&obj(&[])).map_err(js_err)
+        self.device.create_command_encoder().map_err(js_err)
     }
 
     /// What `name` allows on this device.
@@ -239,24 +275,77 @@ impl<T> Signal<T> {
     }
 }
 
+/// The submissions of the queue and how many are done. One `onSubmittedWorkDone` is waited for
+/// at a time, for every submission made before it was asked: a frame submits several lists, and
+/// a promise for each cost more than the lists.
+#[derive(Default)]
+struct Timeline {
+    submitted: u64,
+    completed: u64,
+    waiting: bool,
+    /// Submissions (first, last) whose wait was refused, and why.
+    failed: Vec<(u64, u64, Error)>,
+    wakers: Vec<(u64, Waker)>,
+}
+
+single_threaded!(Timeline);
+
+impl Timeline {
+    fn ask(this: &Arc<Mutex<Timeline>>, queue: &js::GpuQueue) {
+        let asked = {
+            let mut t = this.lock().unwrap();
+            if t.waiting || t.completed >= t.submitted {
+                return;
+            }
+            t.waiting = true;
+            t.submitted
+        };
+        let (timeline, again) = (this.clone(), queue.clone());
+        js::on_settled(queue.on_submitted_work_done(), move |r| {
+            let woken: Vec<Waker> = {
+                let mut t = timeline.lock().unwrap();
+                if let Err(e) = r {
+                    let first = t.completed + 1;
+                    t.failed.push((first, asked, Error::Backend(js::message(&e))));
+                }
+                t.completed = asked;
+                t.waiting = false;
+                let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut t.wakers).into_iter().partition(|(v, _)| *v <= asked);
+                t.wakers = rest;
+                done.into_iter().map(|(_, w)| w).collect()
+            };
+            // Those made since.
+            Timeline::ask(&timeline, &again);
+            woken.into_iter().for_each(Waker::wake);
+        });
+    }
+}
+
 /// Completion of a submission.
 struct WebGpuFence {
-    state: Arc<Mutex<Signal<Result<()>>>>,
+    timeline: Arc<Mutex<Timeline>>,
+    value: u64,
 }
 
 impl FenceImpl for WebGpuFence {
     fn is_done(&self) -> bool {
-        self.state.lock().unwrap().result.is_some()
+        self.timeline.lock().unwrap().completed >= self.value
     }
     fn register_waker(&self, waker: &Waker) -> bool {
-        self.state.lock().unwrap().register(waker);
+        let mut t = self.timeline.lock().unwrap();
+        if t.completed >= self.value {
+            waker.wake_by_ref();
+        } else if !t.wakers.iter().any(|(v, w)| *v == self.value && w.will_wake(waker)) {
+            t.wakers.push((self.value, waker.clone()));
+        }
         true
     }
     fn wait(&self) -> Result<()> {
-        match &self.state.lock().unwrap().result {
-            Some(r) => r.clone(),
-            None => Err(Error::Unsupported("blocking on GPU work in a browser: await the fence instead".into())),
+        let t = self.timeline.lock().unwrap();
+        if t.completed < self.value {
+            return Err(Error::Unsupported("blocking on GPU work in a browser: await the fence instead".into()));
         }
+        t.failed.iter().find(|(a, b, _)| (*a..=*b).contains(&self.value)).map_or(Ok(()), |(_, _, e)| Err(e.clone()))
     }
 }
 
@@ -451,6 +540,7 @@ fn format_features(name: &str, gpu: &Gpu) -> FormatFeatures {
     FormatFeatures { usages, storage_read_write: rw, msaa, resolve, filterable, blendable }
 }
 
+#[cfg(feature = "webgpu")]
 /// The storage texture formats naga and WebGPU share, both ways.
 const STORAGE_FORMATS: &[(naga::StorageFormat, &str)] = {
     use naga::StorageFormat as S;
@@ -498,10 +588,12 @@ const STORAGE_FORMATS: &[(naga::StorageFormat, &str)] = {
     ]
 };
 
+#[cfg(feature = "webgpu")]
 fn storage_format(f: naga::StorageFormat) -> Option<&'static str> {
     STORAGE_FORMATS.iter().find(|(s, _)| *s == f).map(|(_, n)| *n)
 }
 
+#[cfg(feature = "webgpu")]
 fn naga_storage_format(name: &str) -> Option<naga::StorageFormat> {
     STORAGE_FORMATS.iter().find(|(_, n)| *n == name).map(|(s, _)| *s)
 }
@@ -763,6 +855,12 @@ impl WebGpuResource {
 }
 
 impl ResourceImpl for WebGpuResource {
+    fn copy_image_bitmap(&self, bitmap: &JsValue, width: u32, height: u32) -> Result<()> {
+        let Kind::Texture { texture, .. } = &self.kind else { return Err(Error::Value("copy_image_bitmap writes a texture".into())) };
+        let source = obj(&[("source", bitmap.clone())]);
+        let destination = obj(&[("texture", texture.clone().into())]);
+        self.gpu.device.queue().copy_external_image_to_texture(&source, &destination, &array([width, height])).map_err(js_err)
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -852,6 +950,14 @@ impl ResourceImpl for WebGpuResource {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
+        // A default-heap buffer: straight through the queue, which orders it with the submits.
+        if let (Kind::Buffer { buffer, upload: None, .. }, HeapType::Default) = (&self.kind, self.info.heap_type) {
+            return if offset % 4 == 0 && data.len() % 4 == 0 {
+                self.gpu.queue.write_buffer(buffer, offset as f64, data).map_err(js_err)
+            } else {
+                Err(Error::Value("queue writes are whole words on WebGPU".into()))
+            };
+        }
         let Kind::Buffer { buffer, alloc, upload: Some(shadow) } = &self.kind else {
             return Err(Error::Unsupported("writing to buffers other than HEAP_UPLOAD ones on WebGPU".into()));
         };
@@ -970,41 +1076,110 @@ fn as_uav(r: &dyn ResourceImpl) -> Result<&WebGpuResource> {
 // ---------------------------------------------------------------------------------------------
 // Bindings and pipelines
 
-/// A binding's type in a bind group layout.
-#[derive(Clone, Debug, PartialEq)]
-enum BindingType {
-    Uniform { dynamic: Option<u32> },
-    Storage { read_only: bool },
-    Sampler(&'static str),
-    Texture { sample_type: &'static str, dimension: &'static str, multisampled: bool },
-    StorageTexture { access: &'static str, format: &'static str, dimension: &'static str },
+/// The GPUBindGroupLayoutEntry of a binding.
+fn layout_entry(ty: &BindingType, binding: u32, visibility: u32) -> js_sys::Object {
+    let (key, layout) = match ty {
+        BindingType::Uniform { dynamic } => (
+            "buffer",
+            obj(&[("type", v("uniform")), ("hasDynamicOffset", v(dynamic.is_some())), ("minBindingSize", dynamic.map_or(JsValue::UNDEFINED, |w| v(w as f64)))]),
+        ),
+        BindingType::Storage { read_only } => ("buffer", obj(&[("type", v(if *read_only { "read-only-storage" } else { "storage" }))])),
+        BindingType::Sampler(ty) => ("sampler", obj(&[("type", v(*ty))])),
+        BindingType::Texture { sample_type, dimension, multisampled } => {
+            ("texture", obj(&[("sampleType", v(*sample_type)), ("viewDimension", v(*dimension)), ("multisampled", v(*multisampled))]))
+        }
+        BindingType::StorageTexture { access, format, dimension } => ("storageTexture", obj(&[("access", v(*access)), ("format", v(*format)), ("viewDimension", v(*dimension))])),
+    };
+    obj(&[("binding", v(binding)), ("visibility", v(visibility)), (key, layout.into())])
 }
 
-impl BindingType {
-    fn entry(&self, binding: u32, visibility: u32) -> js_sys::Object {
-        let (key, layout) = match self {
-            BindingType::Uniform { dynamic } => (
-                "buffer",
-                obj(&[("type", v("uniform")), ("hasDynamicOffset", v(dynamic.is_some())), ("minBindingSize", dynamic.map_or(JsValue::UNDEFINED, |w| v(w as f64)))]),
-            ),
-            BindingType::Storage { read_only } => ("buffer", obj(&[("type", v(if *read_only { "read-only-storage" } else { "storage" }))])),
-            BindingType::Sampler(ty) => ("sampler", obj(&[("type", v(*ty))])),
-            BindingType::Texture { sample_type, dimension, multisampled } => {
-                ("texture", obj(&[("sampleType", v(*sample_type)), ("viewDimension", v(*dimension)), ("multisampled", v(*multisampled))]))
-            }
-            BindingType::StorageTexture { access, format, dimension } => ("storageTexture", obj(&[("access", v(*access)), ("format", v(*format)), ("viewDimension", v(*dimension))])),
-        };
-        obj(&[("binding", v(binding)), ("visibility", v(visibility)), (key, layout.into())])
+/// A binding number, its type and the stages that see it.
+type LayoutEntry = (u32, BindingType, u32);
+
+/// A bind group layout and a number of its own.
+struct GroupLayout {
+    layout: js::GpuBindGroupLayout,
+    id: u64,
+}
+
+single_threaded!(GroupLayout);
+
+/// A bind group: what a pass compares, so one already set is not set again.
+pub(crate) struct Group(js::GpuBindGroup);
+
+single_threaded!(Group);
+
+/// What a bind group holds, held weakly: a dead entry's address is not given to another object
+/// while its `Weak` is here, so equal addresses are the same live object.
+enum Held {
+    Resource(std::sync::Weak<dyn ResourceImpl>),
+    Sampler(std::sync::Weak<dyn SamplerImpl>),
+}
+
+impl Held {
+    fn alive(&self) -> bool {
+        match self {
+            Held::Resource(r) => r.strong_count() > 0,
+            Held::Sampler(s) => s.strong_count() > 0,
+        }
+    }
+}
+
+/// The bind groups made, by layout and the addresses of what they hold.
+#[derive(Default)]
+struct Groups {
+    map: std::collections::HashMap<(u64, Vec<usize>), (Arc<Group>, Vec<Held>)>,
+    /// The size at which those of let go resources are dropped.
+    sweep: usize,
+}
+
+single_threaded!(Groups);
+
+impl Gpu {
+    fn group_layout(&self, entries: Vec<LayoutEntry>) -> Result<Arc<GroupLayout>> {
+        let mut layouts = self.layouts.lock().unwrap();
+        if let Some(l) = layouts.get(&entries) {
+            return Ok(l.clone());
+        }
+        let desc = obj(&[("entries", array(entries.iter().map(|(b, ty, vis)| layout_entry(ty, *b, *vis))).into())]);
+        let made = Arc::new(GroupLayout { layout: self.device.create_bind_group_layout(&desc).map_err(js_err)?, id: layouts.len() as u64 });
+        layouts.insert(entries, made.clone());
+        Ok(made)
+    }
+
+    fn pipeline_layout(&self, groups: &[Arc<GroupLayout>]) -> Result<js::GpuPipelineLayout> {
+        let key: Vec<u64> = groups.iter().map(|g| g.id).collect();
+        let mut made = self.pipeline_layouts.lock().unwrap();
+        if let Some(l) = made.get(&key) {
+            return Ok(l.clone());
+        }
+        let layout = self.device.create_pipeline_layout(&obj(&[("bindGroupLayouts", array(groups.iter().map(|g| g.layout.clone())).into())])).map_err(js_err)?;
+        made.insert(key, layout.clone());
+        Ok(layout)
+    }
+
+    /// The module of laid out WGSL: made once for a text.
+    fn text_module(&self, source: &Arc<str>) -> Result<js::GpuShaderModule> {
+        let mut texts = self.texts.lock().unwrap();
+        if let Some((_, m)) = texts.iter().find(|(s, _)| Arc::ptr_eq(s, source) || **s == **source) {
+            return Ok(m.clone());
+        }
+        let m = self.device.create_shader_module(&obj(&[("code", v(&**source))])).map_err(js_err)?;
+        texts.push((source.clone(), m.clone()));
+        Ok(m)
     }
 }
 
 struct Slot {
     class: BindingClass,
     index: u32,
+    /// Its number in its bind group.
+    binding: u32,
     ty: BindingType,
     visibility: u32,
 }
 
+#[cfg(feature = "webgpu")]
 fn reflect(module: &naga::Module, var: &naga::GlobalVariable, class: BindingClass, resource: Option<&WebGpuResource>, sampler_filtering: bool) -> Result<BindingType> {
     use naga::{AddressSpace, ImageClass, ImageDimension, ScalarKind, StorageAccess, TypeInner};
     let view_dim = |dim: ImageDimension, arrayed: bool| match (dim, arrayed) {
@@ -1051,6 +1226,7 @@ fn reflect(module: &naga::Module, var: &naga::GlobalVariable, class: BindingClas
     })
 }
 
+#[cfg(feature = "webgpu")]
 /// The WGSL of a naga module, for `createShaderModule`.
 fn to_wgsl(module: &naga::Module) -> Result<String> {
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
@@ -1062,20 +1238,21 @@ fn to_wgsl(module: &naga::Module) -> Result<String> {
     Ok(code.replace("340282350000000000000000000000000000000f", "340282346638528859811704183484516925440f"))
 }
 
+#[cfg(feature = "webgpu")]
 fn shader_module(gpu: &Gpu, module: &naga::Module) -> Result<js::GpuShaderModule> {
     let code = to_wgsl(module)?;
     gpu.device.create_shader_module(&obj(&[("code", v(code))])).map_err(js_err)
 }
 
 /// A frozen set of bindings of a pipeline: its bind groups, or the error building them gave.
-pub(crate) struct WebGpuBindingVersion(Result<Vec<js::GpuBindGroup>>);
+pub(crate) struct WebGpuBindingVersion(Result<Vec<Arc<Group>>>);
 
 single_threaded!(WebGpuBindingVersion);
 
-/// The bind groups of a pipeline (one per class) and the resources bound to them.
+/// The bind groups of a pipeline (one per class, or as its layout says) and the resources bound to them.
 struct Bindings {
     gpu: Arc<Gpu>,
-    layouts: Vec<js::GpuBindGroupLayout>,
+    layouts: Vec<Arc<GroupLayout>>,
     slots: Vec<Vec<Slot>>,
     resources: Mutex<[Vec<Option<Arc<dyn ResourceImpl>>>; 3]>,
     samplers: Vec<Option<Arc<dyn SamplerImpl>>>,
@@ -1094,8 +1271,40 @@ impl Bindings {
         array(self.dynamic_slots.iter().map(|slot| offsets.get(*slot as usize).copied().unwrap_or(0)))
     }
 
+    /// The resources of `desc`, all this backend's.
+    fn resources(desc: &ComputeDescImpl<'_>) -> Result<[Vec<Option<Arc<dyn ResourceImpl>>>; 3]> {
+        let checked = |r: &Option<Arc<dyn ResourceImpl>>| -> Result<Option<Arc<dyn ResourceImpl>>> {
+            if let Some(r) = r {
+                as_web(r.as_ref())?;
+            }
+            Ok(r.clone())
+        };
+        for r in desc.uav.iter().flatten() {
+            as_uav(r.as_ref())?;
+        }
+        Ok([
+            desc.cbv.iter().map(checked).collect::<Result<_>>()?,
+            desc.srv.iter().map(checked).collect::<Result<_>>()?,
+            desc.uav.iter().map(checked).collect::<Result<_>>()?,
+        ])
+    }
+
+    /// The bindings as `layout` declares them.
+    fn laid_out(gpu: Arc<Gpu>, layout: &crate::shaders::WgslLayout, desc: &ComputeDescImpl<'_>) -> Result<(Self, js::GpuPipelineLayout)> {
+        if desc.bindless > 0 || desc.push_size > 0 || !desc.dynamic_cbv.is_empty() {
+            return Err(Error::Unsupported("bindless, push constants or dynamic constant buffers with laid out WGSL".into()));
+        }
+        let mut slots: Vec<Vec<Slot>> = Vec::new();
+        for (b, index) in layout.slots() {
+            slots.resize_with(slots.len().max(b.group as usize + 1), Vec::new);
+            slots[b.group as usize].push(Slot { class: b.ty.class(), index, binding: b.binding, ty: b.ty, visibility: b.visibility });
+        }
+        Self::finish(gpu, slots, Self::resources(desc)?, desc, Vec::new())
+    }
+
     /// Remap the bindings of `modules` (one per stage) to compushady's bind groups and create
     /// the pipeline layout.
+    #[cfg(feature = "webgpu")]
     fn new(gpu: Arc<Gpu>, modules: &mut [(&mut naga::Module, u32)], desc: &ComputeDescImpl<'_>) -> Result<(Self, js::GpuPipelineLayout)> {
         if desc.bindless > 0 {
             return Err(Error::Unsupported("bindless pipelines on WebGPU".into()));
@@ -1103,20 +1312,7 @@ impl Bindings {
         if desc.push_size > 0 {
             return Err(Error::Unsupported("push constants on WebGPU (use a constant buffer)".into()));
         }
-        let checked = |r: &Option<Arc<dyn ResourceImpl>>| -> Result<Option<Arc<dyn ResourceImpl>>> {
-            if let Some(r) = r {
-                as_web(r.as_ref())?;
-            }
-            Ok(r.clone())
-        };
-        let resources: [Vec<Option<Arc<dyn ResourceImpl>>>; 3] = [
-            desc.cbv.iter().map(checked).collect::<Result<_>>()?,
-            desc.srv.iter().map(checked).collect::<Result<_>>()?,
-            desc.uav.iter().map(checked).collect::<Result<_>>()?,
-        ];
-        for r in desc.uav.iter().flatten() {
-            as_uav(r.as_ref())?;
-        }
+        let resources = Self::resources(desc)?;
         let sampler_filtering = desc.samplers.iter().flatten().any(|s| s.as_any().downcast_ref::<WebGpuSampler>().is_some_and(|s| s.filtering));
 
         let mut slots: Vec<Vec<Slot>> = (0..4).map(|_| Vec::new()).collect();
@@ -1157,7 +1353,7 @@ impl Bindings {
                             *a &= b;
                         }
                     }
-                    None => group.push(Slot { class, index, ty, visibility: *stage }),
+                    None => group.push(Slot { class, index, binding: index, ty, visibility: *stage }),
                 }
             }
         }
@@ -1168,11 +1364,12 @@ impl Bindings {
         if dynamic_slots.len() as u64 > max_dynamic {
             return Err(Error::Unsupported(format!("{} dynamic constant buffers on this WebGPU device (at most {max_dynamic})", dynamic_slots.len())));
         }
-        let layouts = slots
-            .iter()
-            .map(|s| gpu.device.create_bind_group_layout(&obj(&[("entries", array(s.iter().map(|slot| slot.ty.entry(slot.index, slot.visibility))).into())])).map_err(js_err))
-            .collect::<Result<Vec<_>>>()?;
-        let layout = gpu.device.create_pipeline_layout(&obj(&[("bindGroupLayouts", array(layouts.iter().cloned()).into())])).map_err(js_err)?;
+        Self::finish(gpu, slots, resources, desc, dynamic_slots)
+    }
+
+    fn finish(gpu: Arc<Gpu>, slots: Vec<Vec<Slot>>, resources: [Vec<Option<Arc<dyn ResourceImpl>>>; 3], desc: &ComputeDescImpl<'_>, dynamic_slots: Vec<u32>) -> Result<(Self, js::GpuPipelineLayout)> {
+        let layouts = slots.iter().map(|s| gpu.group_layout(s.iter().map(|s| (s.binding, s.ty, s.visibility)).collect())).collect::<Result<Vec<_>>>()?;
+        let layout = gpu.pipeline_layout(&layouts)?;
         let bindings = Self { gpu, layouts, slots, resources: Mutex::new(resources), samplers: desc.samplers.to_vec(), current: Mutex::new(None), dynamic_cbv: desc.dynamic_cbv.to_vec(), dynamic_slots };
         Ok((bindings, layout))
     }
@@ -1189,10 +1386,32 @@ impl Bindings {
         version
     }
 
-    fn bind_groups(&self) -> Result<Vec<js::GpuBindGroup>> {
+    fn bind_groups(&self) -> Result<Vec<Arc<Group>>> {
         let resources = self.resources.lock().unwrap();
+        let mut made = self.gpu.groups.lock().unwrap();
         let mut groups = Vec::new();
         for (g, slots) in self.slots.iter().enumerate() {
+            let missing = |slot: &Slot| Error::Value(format!("shader expects {:?} {} but it was not supplied", slot.class, slot.index));
+            let mut held = Vec::with_capacity(slots.len());
+            let mut key = Vec::with_capacity(slots.len());
+            for slot in slots {
+                let i = slot.index as usize;
+                if slot.class == BindingClass::Sampler {
+                    let s = self.samplers.get(i).and_then(|s| s.as_ref()).ok_or_else(|| missing(slot))?;
+                    key.push(Arc::as_ptr(s) as *const () as usize);
+                    held.push(Held::Sampler(Arc::downgrade(s)));
+                } else {
+                    let r = resources[group_of(slot.class)].get(i).and_then(|r| r.as_ref()).ok_or_else(|| missing(slot))?;
+                    key.push(Arc::as_ptr(r) as *const () as usize);
+                    held.push(Held::Resource(Arc::downgrade(r)));
+                }
+            }
+            // The windows of dynamic constant buffers are in the layout.
+            let key = (self.layouts[g].id, key);
+            if let Some((group, _)) = made.map.get(&key) {
+                groups.push(group.clone());
+                continue;
+            }
             let entries = js_sys::Array::new();
             for slot in slots {
                 let resource: JsValue = match slot.class {
@@ -1215,7 +1434,7 @@ impl Bindings {
                                 let (offset, size) = r.binding_range();
                                 let size = match self.dynamic_cbv.get(slot.index as usize) {
                                     Some(&window) if class == BindingClass::Cbv => window as u64,
-                                    _ => size.min(if class == BindingClass::Cbv { self.gpu.limit("maxUniformBufferBindingSize") } else { self.gpu.limit("maxStorageBufferBindingSize") } & !3),
+                                    _ => size.min(self.gpu.binding_limits[usize::from(class != BindingClass::Cbv)]),
                                 };
                                 obj(&[("buffer", buffer.into()), ("offset", v(offset as f64)), ("size", v(size as f64))]).into()
                             }
@@ -1224,9 +1443,15 @@ impl Bindings {
                         }
                     }
                 };
-                entries.push(&obj(&[("binding", v(slot.index)), ("resource", resource)]));
+                entries.push(&obj(&[("binding", v(slot.binding)), ("resource", resource)]));
             }
-            let group = self.gpu.device.create_bind_group(&obj(&[("layout", self.layouts[g].clone().into()), ("entries", entries.into())])).map_err(js_err)?;
+            let group = self.gpu.device.create_bind_group(&obj(&[("layout", self.layouts[g].layout.clone().into()), ("entries", entries.into())])).map_err(js_err)?;
+            let group = Arc::new(Group(group));
+            if made.map.len() >= made.sweep.max(256) {
+                made.map.retain(|_, (_, held)| held.iter().all(Held::alive));
+                made.sweep = made.map.len() * 2;
+            }
+            made.map.insert(key, (group.clone(), held));
             groups.push(group);
         }
         Ok(groups)
@@ -1257,6 +1482,7 @@ pub struct WebGpuCompute {
 single_threaded!(WebGpuCompute);
 
 impl WebGpuCompute {
+    #[cfg(feature = "webgpu")]
     fn new(gpu: Arc<Gpu>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
         let mut module = super::web_shaders::parse_module(shader, desc, "webgpu")?;
         let (bindings, layout) = Bindings::new(gpu.clone(), &mut [(&mut module, js::stage::COMPUTE)], desc)?;
@@ -1267,12 +1493,12 @@ impl WebGpuCompute {
     }
 
     /// Set the pipeline and the recorded bind groups (with the operation's dynamic `offsets`).
-    fn prepare(&self, pass: &js::GpuComputePassEncoder, groups: &[js::GpuBindGroup], offsets: &[u32]) {
+    fn prepare(&self, pass: &js::GpuComputePassEncoder, groups: &[Arc<Group>], offsets: &[u32]) {
         pass.set_pipeline(&self.pipeline);
         let dynamic = self.bindings.dynamic_offsets(offsets);
         let none = js_sys::Array::new();
         for (i, g) in groups.iter().enumerate() {
-            pass.set_bind_group(i as u32, g, if i == group_of(BindingClass::Cbv) { &dynamic } else { &none });
+            pass.set_bind_group(i as u32, &g.0, if i == group_of(BindingClass::Cbv) { &dynamic } else { &none });
         }
     }
 }
@@ -1300,6 +1526,9 @@ pub struct WebGpuRasterizer {
 }
 
 single_threaded!(WebGpuRasterizer);
+
+/// What a pipeline is made of: its bindings, layout, modules and entry points.
+type Stages = (Bindings, js::GpuPipelineLayout, [js::GpuShaderModule; 2], [JsValue; 2]);
 
 /// The GPUVertexFormat of an attribute.
 fn vertex_format(f: crate::AttributeFormat) -> &'static str {
@@ -1335,6 +1564,43 @@ fn color(c: [f32; 4]) -> js_sys::Array {
 }
 
 impl WebGpuRasterizer {
+    /// Both stages as the application wrote them.
+    fn laid_out(gpu: &Arc<Gpu>, vs: &LaidOutWgsl, ps: &LaidOutWgsl, desc: &ComputeDescImpl<'_>) -> Result<Stages> {
+        if !Arc::ptr_eq(&vs.layout, &ps.layout) {
+            return Err(Error::Value("the stages of a pipeline of laid out WGSL need one layout".into()));
+        }
+        let (bindings, layout) = Bindings::laid_out(gpu.clone(), &vs.layout, desc)?;
+        Ok((bindings, layout, [gpu.text_module(&vs.source)?, gpu.text_module(&ps.source)?], [v(&*vs.entry_point), v(&*ps.entry_point)]))
+    }
+
+    /// Without naga there is nothing to read other shaders with.
+    #[cfg(not(feature = "webgpu"))]
+    fn parsed(_: &Arc<Gpu>, _: &ShaderBlob, _: &ShaderBlob, _: &ComputeDescImpl<'_>) -> Result<Stages> {
+        Err(Error::Unsupported("shaders other than laid out WGSL on WebGPU (not available in this build)".into()))
+    }
+
+    #[cfg(feature = "webgpu")]
+    fn parsed(gpu: &Arc<Gpu>, vs: &ShaderBlob, ps: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Stages> {
+        let mut vm = super::web_shaders::parse_module(vs, desc, "webgpu")?;
+        let mut pm = super::web_shaders::parse_module(ps, desc, "webgpu")?;
+        pair_blend_src(&mut pm);
+        let (bindings, layout) = Bindings::new(gpu.clone(), &mut [(&mut vm, js::stage::VERTEX), (&mut pm, js::stage::FRAGMENT)], desc)?;
+        let made = |s: &ShaderBlob, m: &naga::Module, stage: u8| -> Result<js::GpuShaderModule> {
+            // A vertex and a fragment stage of one source are remapped together, so the pair is the key.
+            let key = [&vs.code[..], &[0, stage], vs.entry_point.as_deref().unwrap_or("").as_bytes(), &[0], &ps.code[..], ps.entry_point.as_deref().unwrap_or("").as_bytes()].concat();
+            let _ = s;
+            if let Some(m) = gpu.modules.lock().unwrap().get(&key) {
+                return Ok(m.clone());
+            }
+            let made = shader_module(gpu, m)?;
+            gpu.modules.lock().unwrap().insert(key, made.clone());
+            Ok(made)
+        };
+        let (vsm, psm) = (made(vs, &vm, 0)?, made(ps, &pm, 1)?);
+        let entry = |s: &ShaderBlob| s.entry_point.as_deref().map_or(JsValue::UNDEFINED, v);
+        Ok((bindings, layout, [vsm, psm], [entry(vs), entry(ps)]))
+    }
+
     fn new(gpu: Arc<Gpu>, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
         let state = desc.state;
         if desc.wireframe {
@@ -1421,12 +1687,10 @@ impl WebGpuRasterizer {
             ])
         };
 
-        let mut vm = super::web_shaders::parse_module(vs, &desc.bindings, "webgpu")?;
-        let mut pm = super::web_shaders::parse_module(ps, &desc.bindings, "webgpu")?;
-        pair_blend_src(&mut pm);
-        let (bindings, layout) = Bindings::new(gpu.clone(), &mut [(&mut vm, js::stage::VERTEX), (&mut pm, js::stage::FRAGMENT)], &desc.bindings)?;
-        let (vsm, psm) = (shader_module(&gpu, &vm)?, shader_module(&gpu, &pm)?);
-        let entry = |s: &ShaderBlob| s.entry_point.as_deref().map_or(JsValue::UNDEFINED, v);
+        let (bindings, layout, [vsm, psm], [vs_entry, ps_entry]) = match desc.laid_out {
+            Some((vs, ps)) => Self::laid_out(&gpu, vs, ps, &desc.bindings)?,
+            None => Self::parsed(&gpu, vs, ps, &desc.bindings)?,
+        };
         let buffers = array(state.vertex.iter().map(|slot| {
             let attributes = array(slot.attributes.iter().map(|a| obj(&[("format", v(vertex_format(a.format))), ("offset", v(a.offset)), ("shaderLocation", v(a.location))])));
             obj(&[("arrayStride", v(slot.stride)), ("stepMode", v(if slot.per_instance { "instance" } else { "vertex" })), ("attributes", attributes.into())])
@@ -1435,11 +1699,11 @@ impl WebGpuRasterizer {
             gpu.device
                 .create_render_pipeline(&obj(&[
                     ("layout", layout.clone().into()),
-                    ("vertex", obj(&[("module", vsm.clone().into()), ("entryPoint", entry(vs)), ("buffers", buffers.clone().into())]).into()),
+                    ("vertex", obj(&[("module", vsm.clone().into()), ("entryPoint", vs_entry.clone()), ("buffers", buffers.clone().into())]).into()),
                     ("primitive", primitive(strip_index_format).into()),
                     ("depthStencil", depth_stencil.clone()),
                     ("multisample", obj(&[("count", v(state.samples.max(1))), ("alphaToCoverageEnabled", v(state.alpha_to_coverage))]).into()),
-                    ("fragment", obj(&[("module", psm.clone().into()), ("entryPoint", entry(ps)), ("targets", colors.clone().into())]).into()),
+                    ("fragment", obj(&[("module", psm.clone().into()), ("entryPoint", ps_entry.clone()), ("targets", colors.clone().into())]).into()),
                 ]))
                 .map_err(js_err)
         };
@@ -1448,17 +1712,28 @@ impl WebGpuRasterizer {
     }
 
     /// Bind the pipeline (with strip topologies, the variant for `index`) and the recorded bind
-    /// groups (with the draw's dynamic `offsets`) on `pass`.
-    fn prepare(&self, pass: &js::GpuRenderPassEncoder, groups: &[js::GpuBindGroup], offsets: &[u32], index: Option<&str>) {
-        let pipeline = match (&self.strip16, index) {
-            (Some(p), Some("uint16")) => p,
-            _ => &self.pipeline,
-        };
-        pass.set_pipeline(pipeline);
-        let dynamic = self.bindings.dynamic_offsets(offsets);
-        let none = js_sys::Array::new();
+    /// groups (with the draw's dynamic `offsets`) on `pass`, but for those `set` says it has.
+    fn prepare(&self, pass: &js::GpuRenderPassEncoder, groups: &[Arc<Group>], offsets: &[u32], index: Option<js::GpuIndexFormat>, pipeline_set: bool, set: &mut [Option<Arc<Group>>; 8]) {
+        if !pipeline_set {
+            pass.set_pipeline(match (&self.strip16, index) {
+                (Some(p), Some(js::GpuIndexFormat::Uint16)) => p,
+                _ => &self.pipeline,
+            });
+        }
         for (i, g) in groups.iter().enumerate() {
-            pass.set_bind_group(i as u32, g, if i == group_of(BindingClass::Cbv) { &dynamic } else { &none });
+            if i == group_of(BindingClass::Cbv) && !self.bindings.dynamic_slots.is_empty() {
+                pass.set_bind_group_at(i as u32, &g.0, &self.bindings.dynamic_offsets(offsets));
+                // Its offsets are not remembered: the next draw sets it again.
+                set[i] = None;
+                continue;
+            }
+            if set.get(i).is_some_and(|s| s.as_ref().is_some_and(|s| Arc::ptr_eq(s, g))) {
+                continue;
+            }
+            pass.set_bind_group(i as u32, &g.0);
+            if let Some(s) = set.get_mut(i) {
+                *s = Some(g.clone());
+            }
         }
     }
 
@@ -1589,9 +1864,77 @@ impl RasterizerImpl for WebGpuRasterizer {
 pub struct WebGpuDevice {
     gpu: Arc<Gpu>,
     info: DeviceInfo,
+    capabilities: Capabilities,
+}
+
+/// Timestamp slots: a query set, and the buffer it resolves into (`resolveQuerySet` wants a usage
+/// and an alignment the caller's buffer may not have), copied from there.
+pub(crate) struct WebGpuTimestamps {
+    set: js::GpuQuerySet,
+    resolved: js::GpuBuffer,
+}
+
+single_threaded!(WebGpuTimestamps);
+
+impl crate::backend::TimestampsImpl for WebGpuTimestamps {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl Drop for WebGpuTimestamps {
+    fn drop(&mut self) {
+        self.set.destroy();
+        self.resolved.destroy();
+    }
 }
 
 impl DeviceImpl for WebGpuDevice {
+    fn create_timestamps(&self, count: u32) -> Result<Arc<dyn crate::backend::TimestampsImpl>> {
+        self.gpu.check_lost()?;
+        // GPUBufferUsage QUERY_RESOLVE | COPY_SRC.
+        let resolved = self.gpu.device.create_buffer(&obj(&[("size", v(count * 8)), ("usage", v(0x0200 | 0x0004))])).map_err(js_err)?;
+        let set = self.gpu.device.create_query_set(&obj(&[("type", v("timestamp")), ("count", v(count))])).map_err(js_err)?;
+        Ok(Arc::new(WebGpuTimestamps { set, resolved }))
+    }
+    /// The browser's timestamps are nanoseconds.
+    fn timestamp_period_ns(&self) -> f64 {
+        1.0
+    }
+    fn js_device(&self) -> Option<JsValue> {
+        Some(self.gpu.device.clone().into())
+    }
+    fn adopt_js_texture(&self, texture: &JsValue) -> Result<Arc<dyn ResourceImpl>> {
+        if !js::get(texture, "createView").is_function() {
+            return Err(Error::Value("not a GPUTexture".into()));
+        }
+        let number = |name: &str, none: u32| match js::number(texture, name) {
+            n if n >= 1.0 => n as u32,
+            _ => none,
+        };
+        let name = js::get(texture, "format").as_string().unwrap_or_default();
+        let (Some(format), Some(web)) = (formats_of(&name).next(), static_name(&name)) else {
+            return Err(Error::Unsupported(format!("adopting a {name:?} texture")));
+        };
+        if js::get(texture, "dimension").as_string().is_some_and(|d| d != "2d") || number("sampleCount", 1) > 1 {
+            return Err(Error::Unsupported("adopting a GPUTexture that is multisampled or not 2D".into()));
+        }
+        let desc = TextureDesc { slices: number("depthOrArrayLayers", 1), mips: number("mipLevelCount", 1), ..TextureDesc::d2(number("width", 1), number("height", 1), format) };
+        let texture: js::GpuTexture = texture.clone().unchecked_into();
+        let dimension = if desc.slices > 1 { "2d-array" } else { "2d" };
+        let view = texture_view(&texture, &[("dimension", v(dimension))])?;
+        let single = if desc.mips > 1 { texture_view(&texture, &[("dimension", v(dimension)), ("mipLevelCount", v(1))])? } else { view.clone() };
+        let (row_pitch, bytes) = crate::layout::mip0_layout(&desc, ROW_ALIGN);
+        let usage = texture.usage();
+        Ok(Arc::new(WebGpuResource {
+            gpu: self.gpu.clone(),
+            kind: Kind::Texture { texture, view, single, format: web, usage },
+            info: ResourceInfo { texture: Some(desc), buffer: None, size: bytes, heap_size: bytes, row_pitch, heap_type: HeapType::Default },
+            view_of: None,
+            buffer_view: None,
+            owned: false,
+        }))
+    }
     /// WebGPU's copy rules for depth and stencil.
     fn check_plane_copy(&self, format: crate::Format, plane: crate::Plane, into_texture: bool, texture_to_texture: bool) -> Result<()> {
         use crate::{Format as F, Plane as P};
@@ -1611,19 +1954,7 @@ impl DeviceImpl for WebGpuDevice {
         &self.info
     }
     fn capabilities(&self) -> Capabilities {
-        let gpu = &self.gpu;
-        Capabilities {
-            compute: true,
-            texture1d: true,
-            rasterizer: true,
-            dual_source_blending: gpu.has("dual-source-blending"),
-            shader_16bit: gpu.has("shader-f16"),
-            reusable_lists: true,
-            dynamic_constant_buffers: true,
-            depth_clamp: gpu.has("depth-clip-control"),
-            vertex_buffers: true,
-            ..Default::default()
-        }
+        self.capabilities
     }
     fn limits(&self) -> crate::Limits {
         let l = |name| self.gpu.limit(name);
@@ -1643,6 +1974,12 @@ impl DeviceImpl for WebGpuDevice {
             max_samplers_per_stage: l("maxSamplersPerShaderStage") as u32,
             min_buffer_view_offset_alignment: 256,
         }
+    }
+    fn tracks_hazards(&self) -> bool {
+        true
+    }
+    fn resolves_in_pass(&self) -> bool {
+        true
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
         ShaderBinaryType::Spirv
@@ -1718,7 +2055,13 @@ impl DeviceImpl for WebGpuDevice {
         Ok(Arc::new(WebGpuSampler { sampler, filtering: desc.compare.is_none() && linear }))
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
-        Ok(Arc::new(WebGpuCompute::new(self.gpu.clone(), shader, desc)?))
+        #[cfg(feature = "webgpu")]
+        return Ok(Arc::new(WebGpuCompute::new(self.gpu.clone(), shader, desc)?));
+        #[cfg(not(feature = "webgpu"))]
+        {
+            let _ = (shader, desc);
+            Err(Error::Unsupported("compute pipelines on WebGPU (not available in this build)".into()))
+        }
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
         Ok(Arc::new(WebGpuRasterizer::new(self.gpu.clone(), vs, ps, desc)?))
@@ -1969,7 +2312,7 @@ impl SwapchainImpl for WebGpuSwapchain {
                 .begin_render_pass(&obj(&[("colorAttachments", array([obj(&[("view", target.into()), ("loadOp", v("clear")), ("clearValue", color([0.0, 0.0, 0.0, 1.0]).into()), ("storeOp", v("store"))])]).into())]))
                 .map_err(js_err)?;
             pass.set_pipeline(&blit.pipeline);
-            pass.set_bind_group(0, &group, &js_sys::Array::new());
+            pass.set_bind_group(0, &group);
             pass.draw(3, 1, 0, 0);
             pass.end();
         }

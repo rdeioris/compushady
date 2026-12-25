@@ -9,8 +9,9 @@
 //!
 //! GL runs commands in order and its reads block: a command list is a list of closures run at
 //! submit, fences are complete once submitted, and readbacks are synchronous
-//! (`getBufferSubData`). WebGL2 never lets a buffer be both an index buffer and anything else:
-//! index buffers are drawn from an `ELEMENT_ARRAY_BUFFER` twin filled from the CPU.
+//! (`getBufferSubData`), or wait for a fence between tasks (`read_async`). WebGL2 never lets a
+//! buffer be both an index buffer and anything else: a buffer declared `index_only` is an
+//! `ELEMENT_ARRAY_BUFFER`, any other is drawn from a twin that is one, filled from the CPU.
 //!
 //! The device's context lives on an OffscreenCanvas; a swapchain blits into its drawing buffer
 //! and hands the frame to the target canvas's `bitmaprenderer` context.
@@ -19,9 +20,11 @@
 //! it, which is what their `Send`/`Sync` impls rely on.
 
 use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{WebGl2RenderingContext as Gl, WebGlBuffer, WebGlFramebuffer, WebGlRenderbuffer, WebGlSampler, WebGlTexture};
@@ -30,10 +33,11 @@ use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImp
 use crate::types::*;
 use crate::{Error, Format, Result};
 
-/// Declares `$t` usable from "any" thread: wasm32 without atomics has one.
+/// Declares `$t` usable from "any" thread: wasm32 without atomics has one, and with them the
+/// feature `web-threads` promises that a device's objects stay on its own.
 macro_rules! single_threaded {
     ($($t:ty),*) => {$(
-        // SAFETY: wasm32 without `atomics` runs one thread.
+        // SAFETY: see above; without either the crate does not compile.
         unsafe impl Send for $t {}
         unsafe impl Sync for $t {}
     )*};
@@ -42,8 +46,12 @@ macro_rules! single_threaded {
 mod command_list;
 mod pipeline;
 
-/// Texture rows are tightly packed (`UNPACK_ROW_LENGTH` takes any row length).
-const ROW_ALIGN: u32 = 1;
+/// Texture rows in buffers, as on WebGPU: GL takes any row length, but copying the rows out of a
+/// tighter buffer that `readPixels` filled costs the browser tens of milliseconds a copy.
+const ROW_ALIGN: u32 = 256;
+
+#[cfg(all(target_feature = "atomics", not(feature = "web-threads")))]
+compile_error!("wasm with `atomics` needs compushady's feature `web-threads`, a promise: a device and all it makes stay on the thread that made it, dropped there too");
 
 /// `EXT_texture_filter_anisotropic`'s enums.
 const MAX_ANISOTROPY: u32 = 0x84FE;
@@ -68,7 +76,7 @@ pub fn discover(_options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
 }
 
 /// The WebGL2 context of a new OffscreenCanvas (WebGL2 has one device: the browser's).
-pub async fn request(_options: BackendOptions) -> Result<Arc<dyn DeviceImpl>> {
+pub async fn request(options: BackendOptions) -> Result<Arc<dyn DeviceImpl>> {
     let canvas = web_sys::OffscreenCanvas::new(1, 1).map_err(|e| Error::Backend(format!("unable to create an OffscreenCanvas: {}", js_message(&e))))?;
     let attributes = web_sys::WebGlContextAttributes::new();
     attributes.set_antialias(false);
@@ -116,7 +124,7 @@ pub async fn request(_options: BackendOptions) -> Result<Arc<dyn DeviceImpl>> {
     // The defaults every command assumes (and restores).
     gl.pixel_storei(Gl::UNPACK_ALIGNMENT, 1);
     gl.pixel_storei(Gl::PACK_ALIGNMENT, 1);
-    let gpu = Arc::new(Gpu { gl, canvas, ext, max, vao, errors: Mutex::new(Vec::new()) });
+    let gpu = Arc::new(Gpu { thread: super::WebThread::current(), gl, canvas, ext, max, vao, errors: Mutex::new(Vec::new()), debug: options.debug, fbos: RefCell::default(), modules: RefCell::default(), programs: RefCell::default() });
     let info = DeviceInfo { name: format!("{name} (WebGL2)"), is_hardware: !software, is_discrete: false, ..Default::default() };
     Ok(Arc::new(WebGl2Device { gpu, info }))
 }
@@ -148,6 +156,7 @@ struct Max {
 }
 
 pub(crate) struct Gpu {
+    thread: super::WebThread,
     gl: Gl,
     canvas: web_sys::OffscreenCanvas,
     ext: Ext,
@@ -155,6 +164,32 @@ pub(crate) struct Gpu {
     /// The one vertex array object: its attributes and element buffer are set at every draw.
     vao: web_sys::WebGlVertexArrayObject,
     errors: Mutex<Vec<String>>,
+    /// `BackendOptions::debug`: ask GL for its errors after every submission.
+    debug: bool,
+    /// The framebuffers made, by what is attached: making one and asking whether it is complete
+    /// waits for the browser's GPU process. One goes with any texture attached to it.
+    fbos: RefCell<HashMap<FboKey, WebGlFramebuffer>>,
+    /// The laid out WGSL read so far, by its text: one module holds many pipelines' stages.
+    modules: RefCell<HashMap<Arc<str>, Arc<(naga::Module, naga::valid::ModuleInfo)>>>,
+    /// The programs of the live pipelines, by their GLSL and slots: linking takes the browser
+    /// tens of milliseconds, and pipelines that differ in fixed state alone share one.
+    programs: RefCell<HashMap<String, Weak<pipeline::Program>>>,
+}
+
+/// A colour or depth attachment: the texture's serial, mip and layer (serial 0: none).
+type AttachmentKey = (u64, u32, u32);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FboKey {
+    target: u32,
+    colors: Vec<AttachmentKey>,
+    depth: AttachmentKey,
+}
+
+/// A number for each buffer and texture made: what the state tracking compares.
+fn serial() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 single_threaded!(Gpu);
@@ -172,14 +207,19 @@ impl Drop for Gpu {
 
 impl Gpu {
     fn check_lost(&self) -> Result<()> {
+        self.thread.check()?;
         if self.gl.is_context_lost() {
             return Err(Error::DeviceLost { reason: "the WebGL2 context was lost".into(), report: None });
         }
         Ok(())
     }
 
-    /// Record GL errors as debug messages (`getError` waits for the GL thread: only at submit).
+    /// Record GL errors as debug messages (`getError` waits for the GL thread: on a device with
+    /// `BackendOptions::debug` only, and only at submit).
     fn collect_errors(&self, after: &str) {
+        if !self.debug {
+            return;
+        }
         let mut errors = Vec::new();
         loop {
             let e = self.gl.get_error();
@@ -418,7 +458,10 @@ fn format_name(f: Format) -> String {
 
 pub(crate) struct GlBuffer {
     buffer: WebGlBuffer,
+    serial: u64,
     size: u64,
+    /// `BufferDesc::index_only`: an `ELEMENT_ARRAY_BUFFER`, which binds nowhere else.
+    index: bool,
     /// The CPU copy of an Upload buffer: reads and index twins come from it.
     upload: Option<Mutex<Vec<u8>>>,
     /// Bumped by every write: the index twin is refreshed when it changes.
@@ -433,6 +476,9 @@ pub(crate) struct GlTexture {
     renderbuffer: Option<WebGlRenderbuffer>,
     /// TEXTURE_2D, TEXTURE_2D_ARRAY or TEXTURE_3D.
     target: u32,
+    serial: u64,
+    /// The `TEXTURE_BASE_LEVEL` and `TEXTURE_MAX_LEVEL` set on it.
+    levels: Cell<(u32, u32)>,
     fmt: GlFormat,
     desc: TextureDesc,
 }
@@ -466,6 +512,14 @@ impl Drop for Inner {
                 }
             }
             Object::Texture(t) => {
+                // The framebuffers it is attached to would keep its memory.
+                self.gpu.fbos.borrow_mut().retain(|key, fbo| {
+                    let keep = key.depth.0 != t.serial && key.colors.iter().all(|c| c.0 != t.serial);
+                    if !keep {
+                        gl.delete_framebuffer(Some(fbo));
+                    }
+                    keep
+                });
                 gl.delete_texture(t.texture.as_ref());
                 gl.delete_renderbuffer(t.renderbuffer.as_ref());
             }
@@ -541,19 +595,25 @@ impl Attachment<'_> {
     }
 }
 
-/// A framebuffer (deleted on drop) with `colors` and `depth` attached, bound to `target`.
+/// A framebuffer with `colors` and `depth` attached, bound to `target` until dropped. The
+/// device keeps it for the next use of the same attachments (`Gpu::fbos`).
 pub(crate) struct Fbo<'g> {
     gpu: &'g Gpu,
-    fbo: WebGlFramebuffer,
     target: u32,
 }
 
 impl<'g> Fbo<'g> {
     fn new(gpu: &'g Gpu, target: u32, colors: &[Option<Attachment<'_>>], depth: Option<Attachment<'_>>) -> Result<Self> {
         let gl = &gpu.gl;
+        let part = |a: &Attachment<'_>| (a.texture.serial, a.mip, a.layer);
+        let key = FboKey { target, colors: colors.iter().map(|c| c.as_ref().map_or((0, 0, 0), part)).collect(), depth: depth.as_ref().map_or((0, 0, 0), part) };
+        if let Some(fbo) = gpu.fbos.borrow().get(&key) {
+            gl.bind_framebuffer(target, Some(fbo));
+            return Ok(Self { gpu, target });
+        }
         let fbo = gpu.framebuffer()?;
         gl.bind_framebuffer(target, Some(&fbo));
-        let this = Self { gpu, fbo, target };
+        let this = Self { gpu, target };
         for (i, c) in colors.iter().enumerate() {
             if let Some(c) = c {
                 c.attach(gl, target, Gl::COLOR_ATTACHMENT0 + i as u32);
@@ -573,8 +633,10 @@ impl<'g> Fbo<'g> {
         }
         let status = gl.check_framebuffer_status(target);
         if status != Gl::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(Some(&fbo));
             return Err(Error::Value(format!("incomplete framebuffer (status {status:#x}): the attachments cannot be rendered to together")));
         }
+        gpu.fbos.borrow_mut().insert(key, fbo);
         Ok(this)
     }
 }
@@ -582,7 +644,6 @@ impl<'g> Fbo<'g> {
 impl Drop for Fbo<'_> {
     fn drop(&mut self) {
         self.gpu.gl.bind_framebuffer(self.target, None);
-        self.gpu.gl.delete_framebuffer(Some(&self.fbo));
     }
 }
 
@@ -617,12 +678,14 @@ impl WebGl2Resource {
             HeapType::Readback => Gl::STREAM_READ,
             _ => Gl::STATIC_DRAW,
         };
+        let index = desc.index_only && desc.heap_type == HeapType::Default;
         // COPY_WRITE_BUFFER leaves its type "other data": it never becomes an index buffer.
-        gl.bind_buffer(Gl::COPY_WRITE_BUFFER, Some(&buffer));
-        gl.buffer_data_with_f64(Gl::COPY_WRITE_BUFFER, size as f64, usage);
-        gl.bind_buffer(Gl::COPY_WRITE_BUFFER, None);
+        let target = if index { Gl::ELEMENT_ARRAY_BUFFER } else { Gl::COPY_WRITE_BUFFER };
+        gl.bind_buffer(target, Some(&buffer));
+        gl.buffer_data_with_f64(target, size as f64, usage);
+        gl.bind_buffer(target, None);
         let upload = (desc.heap_type == HeapType::Upload).then(|| Mutex::new(vec![0u8; size as usize]));
-        let object = Object::Buffer(GlBuffer { buffer, size, upload, generation: AtomicU64::new(0), element: Mutex::new(None) });
+        let object = Object::Buffer(GlBuffer { buffer, serial: serial(), size, index, upload, generation: AtomicU64::new(0), element: Mutex::new(None) });
         Ok(Self {
             r: ResRef { inner: Arc::new(Inner { gpu, object, owned: true }), mips: 0..1, slices: 0..1, offset: 0, size: desc.size },
             info: ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size: size, row_pitch: 0, heap_type: desc.heap_type },
@@ -681,7 +744,7 @@ impl WebGl2Resource {
             (Some(tex), None, target)
         };
         let (row_pitch, size) = crate::layout::mip0_layout(desc, ROW_ALIGN);
-        let object = Object::Texture(GlTexture { texture, renderbuffer, target, fmt, desc: *desc });
+        let object = Object::Texture(GlTexture { texture, renderbuffer, target, serial: serial(), levels: Cell::new((0, 1000)), fmt, desc: *desc });
         let slices = if desc.dimension == TextureDimension::D3 { 1 } else { desc.slices.max(1) };
         Ok(Self {
             r: ResRef { inner: Arc::new(Inner { gpu, object, owned: true }), mips: 0..desc.mips.max(1), slices: 0..slices, offset: 0, size: 0 },
@@ -726,8 +789,21 @@ fn gpu_wrote(gpu: &Gpu, b: &GlBuffer, offset: u64, size: u64) {
     }
 }
 
-/// The index buffer copy of `b`, refreshed if `b` changed since it was made.
+/// `data` into `b` at `offset`, by the browser's queue.
+fn sub_data(gpu: &Gpu, b: &GlBuffer, offset: u64, data: &[u8]) {
+    let target = if b.index { Gl::ELEMENT_ARRAY_BUFFER } else { Gl::COPY_WRITE_BUFFER };
+    gpu.gl.bind_buffer(target, Some(&b.buffer));
+    gpu.gl.buffer_sub_data_with_f64_and_u8_array(target, offset as f64, data);
+    gpu.gl.bind_buffer(target, None);
+    b.generation.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The buffer the indices of `b` are drawn from: itself (`index_only`), or its index buffer
+/// copy, refreshed if `b` changed since it was made.
 fn element_twin(gpu: &Gpu, b: &GlBuffer) -> Result<WebGlBuffer> {
+    if b.index {
+        return Ok(b.buffer.clone());
+    }
     let generation = b.generation.load(Ordering::Relaxed);
     let mut element = b.element.lock().unwrap();
     if let Some((e, _)) = element.as_ref().filter(|(_, g)| *g == generation) {
@@ -747,6 +823,20 @@ fn element_twin(gpu: &Gpu, b: &GlBuffer) -> Result<WebGlBuffer> {
 }
 
 impl ResourceImpl for WebGl2Resource {
+    fn copy_image_bitmap(&self, bitmap: &JsValue, width: u32, height: u32) -> Result<()> {
+        let t = self.r.texture()?;
+        let gl = &self.gpu().gl;
+        let bitmap: &web_sys::ImageBitmap = bitmap.dyn_ref().ok_or_else(|| Error::Value("not an ImageBitmap".into()))?;
+        let texture = t.texture.as_ref().ok_or_else(|| Error::Unsupported("copies into multisampled textures on WebGL2".into()))?;
+        let (w, h, format, ty) = (width as i32, height as i32, t.fmt.transfer, t.fmt.ty);
+        gl.bind_texture(t.target, Some(texture));
+        let result = match t.target {
+            Gl::TEXTURE_2D => gl.tex_sub_image_2d_with_i32_and_i32_and_u32_and_type_and_image_bitmap(t.target, 0, 0, 0, w, h, format, ty, bitmap),
+            _ => gl.tex_sub_image_3d_with_image_bitmap(t.target, 0, 0, 0, 0, w, h, 1, format, ty, bitmap),
+        };
+        gl.bind_texture(t.target, None);
+        result.map_err(js_err)
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -808,19 +898,20 @@ impl ResourceImpl for WebGl2Resource {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
-        let Ok(b @ GlBuffer { upload: Some(shadow), .. }) = self.r.buffer() else {
-            return Err(Error::Unsupported("writing to buffers other than HEAP_UPLOAD ones on WebGL2".into()));
-        };
+        // An upload buffer's `upload`, or `queue_write` into a default one (the core refuses an
+        // `upload` into it).
+        let b = self.r.buffer()?;
+        if self.info.heap_type == HeapType::Readback {
+            return Err(Error::Unsupported("writing to HEAP_READBACK buffers on WebGL2".into()));
+        }
         if data.is_empty() {
             return Ok(());
         }
-        let start = offset as usize;
-        shadow.lock().unwrap()[start..start + data.len()].copy_from_slice(data);
-        let gl = &self.gpu().gl;
-        gl.bind_buffer(Gl::COPY_WRITE_BUFFER, Some(&b.buffer));
-        gl.buffer_sub_data_with_f64_and_u8_array(Gl::COPY_WRITE_BUFFER, offset as f64, data);
-        gl.bind_buffer(Gl::COPY_WRITE_BUFFER, None);
-        b.generation.fetch_add(1, Ordering::Relaxed);
+        if let Some(shadow) = &b.upload {
+            let start = offset as usize;
+            shadow.lock().unwrap()[start..start + data.len()].copy_from_slice(data);
+        }
+        sub_data(self.gpu(), b, offset, data);
         Ok(())
     }
 
@@ -836,6 +927,38 @@ impl ResourceImpl for WebGl2Resource {
         }
     }
 
+    /// The bytes once the GPU has done the work before this call: asked for between the
+    /// browser's tasks, for `getBufferSubData` waits with the page stopped until it has.
+    fn read_async(&self, offset: u64, len: usize) -> crate::backend::BoxFuture<Result<Vec<u8>>> {
+        let gl = &self.gpu().gl;
+        let sync = match &self.r.inner.object {
+            Object::Buffer(b) if b.upload.is_none() => gl.fence_sync(Gl::SYNC_GPU_COMMANDS_COMPLETE, 0),
+            _ => None,
+        };
+        gl.flush();
+        let (r, info) = (self.r.clone(), self.info.clone());
+        Box::pin(Local(async move {
+            let gpu = r.inner.gpu.clone();
+            if let Some(sync) = sync {
+                let start = js_sys::Date::now();
+                loop {
+                    if gpu.gl.is_context_lost() {
+                        break;
+                    }
+                    let status = gpu.gl.client_wait_sync_with_u32(&sync, 0, 0);
+                    if status != Gl::TIMEOUT_EXPIRED {
+                        break;
+                    }
+                    next_task(js_sys::Date::now() - start < SOON_MS).await?;
+                }
+                gpu.gl.delete_sync(Some(&sync));
+            }
+            let mut out = vec![0u8; len];
+            WebGl2Resource { r, info, view_of: None, buffer_view: None }.read(offset, &mut out)?;
+            Ok(out)
+        }))
+    }
+
     fn read_uninit(&self, offset: u64, out: &mut [MaybeUninit<u8>]) -> Result<()> {
         out.fill(MaybeUninit::new(0));
         // SAFETY: every byte of `out` is initialised now.
@@ -843,7 +966,59 @@ impl ResourceImpl for WebGl2Resource {
     }
 }
 
+/// A future of JS objects, sent nowhere: wasm32 without atomics has one thread.
+struct Local<F>(F);
+
+// SAFETY: as `single_threaded!`.
+unsafe impl<F> Send for Local<F> {}
+
+impl<F: std::future::Future> std::future::Future for Local<F> {
+    type Output = F::Output;
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<F::Output> {
+        // SAFETY: the field is pinned with the struct, and never moved out of it.
+        unsafe { self.map_unchecked_mut(|s| &mut s.0) }.poll(cx)
+    }
+}
+
+/// How long a readback looks at its fence in every task before it leaves gaps between them.
+const SOON_MS: f64 = 8.0;
+
+/// The browser's next task (a fence is signalled between tasks, never within one). `soon`: by a
+/// message to ourselves, which comes at once; else by a timer, which browsers hold for 4 ms once
+/// a few follow one another, and which leaves the page idle meanwhile.
+async fn next_task(soon: bool) -> Result<()> {
+    let global = js_sys::global();
+    let get = |of: &JsValue, name: &str| js_sys::Reflect::get(of, &name.into()).ok().filter(|v| !v.is_undefined());
+    let post = |resolve: &js_sys::Function| -> Option<()> {
+        let make: js_sys::Function = get(&global, "MessageChannel")?.dyn_into().ok()?;
+        let channel = js_sys::Reflect::construct(&make, &js_sys::Array::new()).ok()?;
+        let (from, to) = (get(&channel, "port1")?, get(&channel, "port2")?);
+        let send: js_sys::Function = get(&from, "postMessage")?.dyn_into().ok()?;
+        let (port, resolve) = (to.clone(), resolve.clone());
+        let answered = wasm_bindgen::closure::Closure::once_into_js(move || {
+            // An open port is kept alive.
+            if let Some(close) = js_sys::Reflect::get(&port, &"close".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok()) {
+                drop(close.call0(&port));
+            }
+            drop(resolve.call0(&JsValue::NULL));
+        });
+        js_sys::Reflect::set(&to, &"onmessage".into(), &answered).ok()?;
+        send.call1(&from, &JsValue::NULL).ok().map(drop)
+    };
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        if soon && post(&resolve).is_some() {
+            return;
+        }
+        match get(&global, "setTimeout").and_then(|f| f.dyn_into::<js_sys::Function>().ok()) {
+            Some(f) => drop(f.call2(&global, &resolve, &JsValue::from(1))),
+            None => drop(resolve.call0(&JsValue::NULL)),
+        }
+    });
+    wasm_bindgen_futures::JsFuture::from(promise).await.map(drop).map_err(js_err)
+}
+
 pub struct WebGl2Sampler {
+    serial: u64,
     gpu: Arc<Gpu>,
     sampler: WebGlSampler,
 }
@@ -986,6 +1161,9 @@ impl DeviceImpl for WebGl2Device {
     fn can_resolve(&self, format: Format) -> bool {
         gl_format(format).is_some_and(|f| f.renderable(&self.gpu.ext) && !f.is_integer() && !f.is_depth())
     }
+    fn resolves_in_pass(&self) -> bool {
+        true
+    }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         let gl = &self.gpu.gl;
         let address = |m| match m {
@@ -1020,7 +1198,7 @@ impl DeviceImpl for WebGl2Device {
         if desc.anisotropy > 1 && self.gpu.ext.anisotropy {
             gl.sampler_parameterf(&sampler, MAX_ANISOTROPY, (desc.anisotropy as f32).min(self.gpu.max.anisotropy));
         }
-        Ok(Arc::new(WebGl2Sampler { gpu: self.gpu.clone(), sampler }))
+        Ok(Arc::new(WebGl2Sampler { serial: serial(), gpu: self.gpu.clone(), sampler }))
     }
     fn create_compute(&self, _shader: &ShaderBlob, _desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
         Err(Error::Unsupported("compute pipelines on WebGL2 (Capabilities::compute)".into()))

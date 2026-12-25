@@ -1464,7 +1464,7 @@ impl Device {
         let size = 64 * max_instances as u64;
         let info = crate::backend::ResourceInfo {
             texture: None,
-            buffer: Some(BufferDesc { size, heap_type: HeapType::Default, stride: 0, format: None, sparse: false, shared: false }),
+            buffer: Some(BufferDesc { size, heap_type: HeapType::Default, stride: 0, format: None, sparse: false, shared: false, index_only: false }),
             size,
             heap_size: size,
             row_pitch: 0,

@@ -2858,15 +2858,23 @@ The `webgl2` backend (browsers without WebGPU, or on request) only rasterizes:
 * no heaps, sparse resources, bindless, queries, timestamps, multiview, depth clamping or
   conservative rasterization
 * one blend state and write mask for every target (different ones are refused)
-* `first_instance` and `base_vertex` must be 0 (also in indirect arguments, which are read on
-  the CPU); indirect draw counts are refused
+* `base_vertex` must be 0 (also in indirect arguments, which are read on the CPU); indirect draw
+  counts are refused. `first_instance` works, in `@builtin(instance_index)` and in the
+  per-instance vertex buffers
 * formats: no BGRA, 16-bit normalized or compressed formats; float targets need
   `EXT_color_buffer_float`; views cannot change format, and a sampled view must show every slice
   of an array (mip ranges work)
 * multisampled textures are render targets and resolve sources only (not sampled or copied)
-* depth and stencil cannot be read back; texture rows are tightly packed (`row_pitch` alignment 1)
-* readbacks block (`getBufferSubData`); index buffers are copied to an index-only buffer before
-  drawing (WebGL2 never lets a buffer be both)
+* depth and stencil cannot be read back; texture rows in buffers are aligned to 256 bytes, as on WebGPU
+* `readback` blocks (`getBufferSubData`); `readback_async` waits for the GPU without blocking
+* WebGL2 never lets a buffer be an index buffer and anything else: one made with
+  `BufferDesc::index_only` is drawn from directly, any other is copied to an index-only twin
+  before drawing
+* GL errors are read (a round trip to the browser's GPU process) only with
+  `BackendOptions::debug`
+
+`Resource::copy_image_bitmap` uploads an `ImageBitmap` into a texture, on `webgl2` and on
+`webgpu`; `Device::adopt_webgpu_texture` wraps a page's own `GPUTexture` (`webgpu` only).
 
 ## Environment variables
 

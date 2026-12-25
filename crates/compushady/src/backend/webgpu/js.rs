@@ -3,13 +3,22 @@
 //! descriptors, mapping) are `catch`: the error comes back as `Err`.
 //!
 //! Every GPU object lives on the one thread of the page or worker that made it: the backend's
-//! structs holding them are `Send + Sync` only because wasm32 without atomics has one thread.
+//! structs holding them are `Send + Sync` only because wasm32 without atomics has one thread, or,
+//! with the feature `web-threads`, because the program keeps them on it.
 
 use js_sys::{Array, Object, Promise};
 use wasm_bindgen::prelude::*;
 
-#[cfg(target_feature = "atomics")]
-compile_error!("the webgpu backend needs single-threaded wasm (no `atomics`): its JS objects belong to one thread");
+#[cfg(all(target_feature = "atomics", not(feature = "web-threads")))]
+compile_error!("wasm with `atomics` needs compushady's feature `web-threads`, a promise: a device and all it makes stay on the thread that made it, dropped there too");
+
+/// `GPUIndexFormat`: crosses to JS as a number, where a `&str` is decoded at every call.
+#[wasm_bindgen]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuIndexFormat {
+    Uint16 = "uint16",
+    Uint32 = "uint32",
+}
 
 #[wasm_bindgen]
 extern "C" {
@@ -69,7 +78,7 @@ extern "C" {
     #[wasm_bindgen(method, catch, js_name = createRenderPipeline)]
     pub fn create_render_pipeline(this: &GpuDevice, desc: &Object) -> Result<GpuRenderPipeline, JsValue>;
     #[wasm_bindgen(method, catch, js_name = createCommandEncoder)]
-    pub fn create_command_encoder(this: &GpuDevice, desc: &Object) -> Result<GpuCommandEncoder, JsValue>;
+    pub fn create_command_encoder(this: &GpuDevice) -> Result<GpuCommandEncoder, JsValue>;
     #[wasm_bindgen(method, catch, js_name = createQuerySet)]
     pub fn create_query_set(this: &GpuDevice, desc: &Object) -> Result<GpuQuerySet, JsValue>;
 
@@ -80,6 +89,8 @@ extern "C" {
     pub fn submit(this: &GpuQueue, buffers: &Array) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch, js_name = writeBuffer)]
     pub fn write_buffer(this: &GpuQueue, buffer: &GpuBuffer, offset: f64, data: &[u8]) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch, js_name = copyExternalImageToTexture)]
+    pub fn copy_external_image_to_texture(this: &GpuQueue, source: &Object, destination: &Object, size: &Array) -> Result<(), JsValue>;
     #[wasm_bindgen(method, js_name = onSubmittedWorkDone)]
     pub fn on_submitted_work_done(this: &GpuQueue) -> Promise;
 
@@ -150,6 +161,8 @@ extern "C" {
     #[wasm_bindgen(extends = Object, js_name = GPUQuerySet)]
     #[derive(Clone, Debug)]
     pub type GpuQuerySet;
+    #[wasm_bindgen(method)]
+    pub fn destroy(this: &GpuQuerySet);
 
     #[wasm_bindgen(extends = Object, js_name = GPUCommandBuffer)]
     #[derive(Clone, Debug)]
@@ -207,7 +220,9 @@ extern "C" {
     #[wasm_bindgen(method, js_name = setPipeline)]
     pub fn set_pipeline(this: &GpuRenderPassEncoder, pipeline: &GpuRenderPipeline);
     #[wasm_bindgen(method, js_name = setBindGroup)]
-    pub fn set_bind_group(this: &GpuRenderPassEncoder, index: u32, group: &GpuBindGroup, offsets: &Array);
+    pub fn set_bind_group(this: &GpuRenderPassEncoder, index: u32, group: &GpuBindGroup);
+    #[wasm_bindgen(method, js_name = setBindGroup)]
+    pub fn set_bind_group_at(this: &GpuRenderPassEncoder, index: u32, group: &GpuBindGroup, offsets: &Array);
     #[wasm_bindgen(method, catch, js_name = setImmediates)]
     pub fn set_immediates(this: &GpuRenderPassEncoder, offset: u32, data: &[u8]) -> Result<(), JsValue>;
     #[wasm_bindgen(method, js_name = setViewport)]
@@ -217,7 +232,7 @@ extern "C" {
     #[wasm_bindgen(method, js_name = setBlendConstant)]
     pub fn set_blend_constant(this: &GpuRenderPassEncoder, color: &Array);
     #[wasm_bindgen(method, js_name = setIndexBuffer)]
-    pub fn set_index_buffer(this: &GpuRenderPassEncoder, buffer: &GpuBuffer, format: &str, offset: f64);
+    pub fn set_index_buffer(this: &GpuRenderPassEncoder, buffer: &GpuBuffer, format: GpuIndexFormat, offset: f64);
     #[wasm_bindgen(method, js_name = setVertexBuffer)]
     pub fn set_vertex_buffer(this: &GpuRenderPassEncoder, slot: u32, buffer: &GpuBuffer, offset: f64);
     #[wasm_bindgen(method)]
@@ -244,6 +259,59 @@ extern "C" {
     pub fn configure(this: &GpuCanvasContext, desc: &Object) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch, js_name = getCurrentTexture)]
     pub fn get_current_texture(this: &GpuCanvasContext) -> Result<GpuTexture, JsValue>;
+}
+
+/// The names a render pass is begun with, made once: each turned into a JS string every time
+/// was most of what beginning a pass cost.
+pub struct PassNames {
+    pub view: JsValue,
+    pub resolve_target: JsValue,
+    pub load_op: JsValue,
+    pub store_op: JsValue,
+    pub clear_value: JsValue,
+    pub depth_load_op: JsValue,
+    pub depth_store_op: JsValue,
+    pub depth_clear_value: JsValue,
+    pub color_attachments: JsValue,
+    pub depth_stencil_attachment: JsValue,
+    pub load: JsValue,
+    pub clear: JsValue,
+    pub store: JsValue,
+    pub discard: JsValue,
+    /// The last clear colours, by their bits.
+    colors: std::cell::RefCell<Vec<([u32; 4], Array)>>,
+}
+
+thread_local!(pub static PASS: PassNames = {
+    let s = JsValue::from_str;
+    PassNames {
+        view: s("view"), resolve_target: s("resolveTarget"), load_op: s("loadOp"), store_op: s("storeOp"), clear_value: s("clearValue"),
+        depth_load_op: s("depthLoadOp"), depth_store_op: s("depthStoreOp"), depth_clear_value: s("depthClearValue"),
+        color_attachments: s("colorAttachments"), depth_stencil_attachment: s("depthStencilAttachment"),
+        load: s("load"), clear: s("clear"), store: s("store"), discard: s("discard"),
+        colors: Default::default(),
+    }
+});
+
+impl PassNames {
+    pub fn color(&self, c: [f32; 4]) -> Array {
+        let bits = c.map(f32::to_bits);
+        let mut kept = self.colors.borrow_mut();
+        if let Some((_, a)) = kept.iter().find(|(b, _)| *b == bits) {
+            return a.clone();
+        }
+        if kept.len() >= 16 {
+            kept.remove(0);
+        }
+        let a = array(c.map(|x| x as f64));
+        kept.push((bits, a.clone()));
+        a
+    }
+}
+
+/// `o[key] = value`.
+pub fn set(o: &Object, key: &JsValue, value: &JsValue) {
+    let _ = js_sys::Reflect::set(o, key, value);
 }
 
 /// GPUBufferUsage.

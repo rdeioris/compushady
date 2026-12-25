@@ -37,3 +37,24 @@ portable_test!(
         assert!(matches!(rb.readback_async(16, 0).await, Err(Error::Value(_))), "{:?}", device.backend());
     }
 );
+
+portable_test!(
+    async fn timestamps_go_up_and_unwritten_slots_read_zero(device) {
+        if !device.capabilities().timestamps {
+            assert!(matches!(device.create_timestamps(2), Err(Error::Unsupported(_))), "{:?}", device.backend());
+            return;
+        }
+        assert!(device.timestamp_period_ns() > 0.0, "{:?}", device.backend());
+        let q = device.create_timestamps(4).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 40, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        for i in 0..3 {
+            list.write_timestamp(&q, i).unwrap();
+        }
+        list.resolve_timestamps(&q, 0..4, &rb, 8).unwrap();
+        device.submit(list).unwrap();
+        let t: Vec<u64> = read(&rb).await.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        assert!(t[1] > 0 && t[1] <= t[2] && t[2] <= t[3], "{:?}: {t:?}", device.backend());
+        assert_eq!(t[4], 0, "{:?}: never written", device.backend());
+    }
+);

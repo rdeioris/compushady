@@ -30,8 +30,20 @@ pub mod vulkan;
 pub(crate) mod web_shaders;
 #[cfg(all(feature = "webgl2", target_arch = "wasm32"))]
 pub mod webgl2;
-#[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+#[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
 pub mod webgpu;
+
+/// The bind group of a class, where compushady lays a WebGPU pipeline out itself.
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+pub(crate) fn group_of(class: BindingClass) -> usize {
+    match class {
+        BindingClass::Cbv => 0,
+        BindingClass::Srv => 1,
+        BindingClass::Uav => 2,
+        BindingClass::Sampler => 3,
+    }
+}
 
 /// Caps for the formats of earlier releases, as every backend handled them before step 3:
 /// a backend that does not query the device yet returns this. New formats get nothing.
@@ -88,7 +100,7 @@ impl BackendKind {
         v.push(BackendKind::Metal);
         #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
         v.push(BackendKind::Vulkan);
-        #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+        #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
         v.push(BackendKind::WebGpu);
         #[cfg(all(feature = "webgl2", target_arch = "wasm32"))]
         v.push(BackendKind::WebGl2);
@@ -202,6 +214,16 @@ pub struct BackendOptions {
 }
 
 pub trait DeviceImpl: Send + Sync {
+    /// The browser's `GPUDevice` (WebGPU only).
+    #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
+    fn js_device(&self) -> Option<wasm_bindgen::JsValue> {
+        None
+    }
+    /// A `GPUTexture` of `js_device` that stays its owner's (WebGPU only).
+    #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
+    fn adopt_js_texture(&self, _texture: &wasm_bindgen::JsValue) -> crate::Result<Arc<dyn ResourceImpl>> {
+        Err(crate::Error::Unsupported("adopting a GPUTexture on this backend".into()))
+    }
     fn backend(&self) -> BackendKind;
     fn info(&self) -> &DeviceInfo;
     fn capabilities(&self) -> Capabilities;
@@ -212,6 +234,11 @@ pub trait DeviceImpl: Send + Sync {
     }
     fn limits(&self) -> crate::Limits;
     fn shader_binary_type(&self) -> ShaderBinaryType;
+    /// The API orders the uses of a resource itself, on its one queue: lists are submitted with
+    /// no fix-ups, none being worked out.
+    fn tracks_hazards(&self) -> bool {
+        false
+    }
     /// What the device can do with `format` (spec §5).
     fn format_caps(&self, format: Format) -> FormatCaps;
     /// The sample counts above 1 a 2D target of `format` can have, as a mask of the counts
@@ -859,6 +886,14 @@ pub trait CommandListImpl: Send {
     fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()>;
     fn full_barrier(&mut self) -> Result<()>;
     fn record(&mut self, op: Op<'_>) -> Result<()>;
+    /// The list needs no barriers (`barriers` and `full_barrier` do nothing), so a render pass
+    /// may begin before the core knows what it uses: the pass's operations are recorded as they
+    /// are made, `BeginRender` first, where other backends get them all at `end_render`, after
+    /// the pass's barriers. Only for a backend without queries, shading rates and density maps,
+    /// whose state comes before the pass.
+    fn direct_passes(&self) -> bool {
+        false
+    }
     /// Prepend `fixups` (and a full barrier if `full`), end the list with the host-visibility
     /// barrier, submit after the GPU `waits` (other queues' values: none while every kind
     /// aliases the main queue).
@@ -1314,6 +1349,12 @@ pub fn read_vec<R: ResourceImpl + ?Sized>(resource: &R, offset: u64, len: usize)
 pub trait ResourceImpl: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
     fn info(&self) -> &ResourceInfo;
+    /// `bitmap` (an open `ImageBitmap` of `width` x `height`, checked to fit) over mip 0 of
+    /// slice 0 of this 2D colour texture.
+    #[cfg(all(any(feature = "webgpu-wgsl", feature = "webgl2"), target_arch = "wasm32"))]
+    fn copy_image_bitmap(&self, _bitmap: &wasm_bindgen::JsValue, _width: u32, _height: u32) -> crate::Result<()> {
+        Err(crate::Error::Unsupported("ImageBitmap copies on this backend".into()))
+    }
     /// This resource's native handles (spec §3.2). The core refuses views, sparse resources,
     /// acceleration structures and cross-device buffers before calling it.
     fn export_native(&self) -> Result<crate::NativeResource> {
@@ -1573,6 +1614,9 @@ pub struct RasterizerDescImpl<'a> {
     pub ccw: bool,
     /// Resolved formats and raster state.
     pub(crate) state: &'a crate::raster_state::RasterState,
+    /// WebGPU: both stages as WGSL with the application's layout, instead of blobs.
+    #[allow(dead_code)]
+    pub(crate) laid_out: Option<(&'a crate::shaders::LaidOutWgsl, &'a crate::shaders::LaidOutWgsl)>,
 }
 
 pub trait RasterizerImpl: Any + Send + Sync {
@@ -1785,7 +1829,7 @@ pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dy
         BackendKind::D3D12 => d3d12::discover(options),
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         BackendKind::Metal => metal::discover(options),
-        #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+        #[cfg(all(feature = "webgpu-wgsl", target_arch = "wasm32"))]
         BackendKind::WebGpu => self::webgpu::discover(options),
         #[cfg(all(feature = "webgl2", target_arch = "wasm32"))]
         BackendKind::WebGl2 => self::webgl2::discover(options),
@@ -1824,5 +1868,24 @@ mod tests {
         // The bin is gone with the outer one.
         release_after_lock(Counted(dropped.clone()));
         assert_eq!(dropped.load(Ordering::Relaxed), 5);
+    }
+}
+
+/// The thread a browser backend's device was made on: its JS objects are no other thread's.
+#[cfg(all(target_arch = "wasm32", any(feature = "webgpu", feature = "webgpu-wgsl", feature = "webgl2")))]
+pub(crate) struct WebThread(usize);
+
+#[cfg(all(target_arch = "wasm32", any(feature = "webgpu", feature = "webgpu-wgsl", feature = "webgl2")))]
+impl WebThread {
+    pub(crate) fn current() -> Self {
+        thread_local!(static HERE: u8 = const { 0 });
+        // A live thread's own address of it, which no other live thread has.
+        WebThread(HERE.with(|h| h as *const u8 as usize))
+    }
+    pub(crate) fn check(&self) -> crate::Result<()> {
+        if self.0 == Self::current().0 {
+            return Ok(());
+        }
+        Err(crate::Error::Value("a browser device used off the thread that made it".into()))
     }
 }

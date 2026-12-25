@@ -15,6 +15,27 @@ use crate::shaders::{naga_diagnostic, shader_error};
 use crate::Result;
 
 pub fn parse_wgsl(source: &str) -> Result<Module> {
+    if cfg!(target_arch = "wasm32") { cached_wgsl(source) } else { parse_wgsl_now(source) }
+}
+
+/// `source` parsed once: a pipeline parses each of its stages again and again (reflection,
+/// layout, code), and a browser has one thread for it.
+pub(crate) fn cached_wgsl(source: &str) -> Result<Module> {
+    thread_local!(static KEPT: std::cell::RefCell<std::collections::VecDeque<(String, Module)>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) });
+    if let Some(m) = KEPT.with_borrow(|k| k.iter().find(|(s, _)| s == source).map(|(_, m)| m.clone())) {
+        return Ok(m);
+    }
+    let module = parse_wgsl_now(source)?;
+    KEPT.with_borrow_mut(|k| {
+        if k.len() >= 64 {
+            k.pop_front();
+        }
+        k.push_back((source.to_string(), module.clone()));
+    });
+    Ok(module)
+}
+
+fn parse_wgsl_now(source: &str) -> Result<Module> {
     naga::front::wgsl::parse_str(source)
         .map_err(|e| shader_error(e.emit_to_string(source), vec![naga_diagnostic(e.message().to_string(), e.location(source))]))
 }
