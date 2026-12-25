@@ -1,5 +1,6 @@
 //! One value per thread, each buffer read and written through a view: the elementwise operators
-//! with broadcasting, the copies of Concat and those of views (Transpose, Slice, Split, Expand).
+//! with broadcasting, the copies of Concat and those of views (Transpose, Slice, Split, Expand,
+//! Gather).
 
 use super::{Kernel, Operand, activation, constants, storage};
 use crate::onnx::graph::{Arithmetic, Graph, Node, Op, Unary, ValueId};

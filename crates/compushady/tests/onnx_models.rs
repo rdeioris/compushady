@@ -198,11 +198,24 @@ fn own_models() {
                     .unwrap();
             }
             session.run().unwrap().wait().unwrap();
+            // As many files as outputs: one too many is an output that the session lost.
+            let prefix = format!("{}.output", path.file_stem().unwrap().to_str().unwrap());
+            let files = std::fs::read_dir(&directory)
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_str()
+                        .and_then(|n| n.strip_prefix(&prefix)?.strip_suffix(".f32"))
+                        .is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
+                })
+                .count();
+            assert_eq!(files, session.outputs().count(), "{on}: output files");
             for (index, (name, output)) in session.outputs().enumerate() {
                 let expected = floats_of(&path.with_extension(format!("output{index}.f32")));
                 let count = output.shape().iter().product::<usize>();
                 assert_eq!(expected.len(), count, "{on}, output {name}");
                 let actual = words_of(&device, output.buffer());
+                assert!(actual.len() >= count, "{on}, output {name}: too short");
                 let actual = actual.into_iter().map(f32::from_le_bytes).take(count);
                 let size = expected.iter().fold(0.0f32, |m, e| m.max(e.abs()));
                 assert!(size.is_finite() && size > 0.0, "{on}: nothing to compare");

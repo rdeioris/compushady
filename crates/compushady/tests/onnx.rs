@@ -199,13 +199,14 @@ fn depthwise_and_grouped_conv() {
 
 #[test]
 fn convolutions_of_one_dimension() {
-    // Plain, strided over more than one group of 64 threads, depthwise, and with a kernel too
-    // long to write out.
-    for (channels, out, group, size, stride, pad, length) in [
-        (3, 6, 1, 3, 1, 1, 40),
-        (2, 5, 1, 3, 2, 1, 200),
-        (4, 4, 4, 3, 1, 1, 70),
-        (1, 6, 1, 80, 16, 0, 400),
+    // Plain, strided over more than one group of 64 threads, depthwise, with a kernel too
+    // long to write out, and dilated with pads that differ.
+    for (channels, out, group, size, stride, dilation, pads, length) in [
+        (3, 6, 1, 3, 1, 1, [1, 1], 40),
+        (2, 5, 1, 3, 2, 1, [1, 1], 200),
+        (4, 4, 4, 3, 1, 1, [1, 1], 70),
+        (1, 6, 1, 80, 16, 1, [0, 0], 400),
+        (3, 4, 1, 3, 1, 2, [2, 0], 40),
     ] {
         let x = ramp(channels * length, 0.02);
         let w = ramp(out * channels / group * size, 0.01);
@@ -213,8 +214,8 @@ fn convolutions_of_one_dimension() {
         let window = Window {
             kernel: [1, size],
             strides: [1, stride],
-            dilations: [1; 2],
-            pads: [0, pad, 0, pad],
+            dilations: [1, dilation],
+            pads: [0, pads[0], 0, pads[1]],
         };
         let (y, [_, _, width]) = reference_conv(&x, [channels, 1, length], &w, &c, window, group);
         let mut b = ModelBuilder::new(13);
@@ -229,7 +230,8 @@ fn convolutions_of_one_dimension() {
         let attrs = [
             Attr::Int("group", group as i64),
             Attr::Ints("strides", &[stride as i64]),
-            Attr::Ints("pads", &[pad as i64, pad as i64]),
+            Attr::Ints("dilations", &[dilation as i64]),
+            Attr::Ints("pads", &pads.map(|p| p as i64)),
         ];
         b.node("Conv", &["x", "w", "c"], &["y"], &attrs);
         run(&b, Options::default, &x, "y", |actual, shape| {
@@ -250,6 +252,34 @@ fn convolutions_of_one_dimension() {
     let y = [1.0, 10.0, 102.0, 20.0, 203.0, 30.0, 300.0];
     run(&b, Options::default, &[1.0, 2.0, 3.0], "y", |actual, _| {
         close(actual, &y)
+    });
+    // In two groups, with pads that differ, output padding and a bias.
+    let x = ramp(4 * 70, 0.02);
+    let w = ramp(4 * 3 * 3, 0.01);
+    let c = ramp(6, 0.1);
+    let window = Window {
+        kernel: [1, 3],
+        strides: [1, 2],
+        dilations: [1; 2],
+        pads: [0, 2, 0, 1],
+    };
+    // 69 steps of 2, the kernel of 3 and 1 of output padding, less the pads.
+    let width = 69 * 2 + 3 + 1 - 3;
+    let mut y = reference_transposed(&x, [4, 1, 70], &w, 6, window, 2, [1, width]);
+    add_bias(&mut y, &c);
+    let mut b = ModelBuilder::new(12);
+    b.input("x", &[1, 4, 70]).output("y", &[1, 6, width as i64]);
+    b.floats("w", &[4, 3, 3], &w).floats("c", &[6], &c);
+    let attrs = [
+        Attr::Int("group", 2),
+        Attr::Ints("strides", &[2]),
+        Attr::Ints("pads", &[2, 1]),
+        Attr::Ints("output_padding", &[1]),
+    ];
+    b.node("ConvTranspose", &["x", "w", "c"], &["y"], &attrs);
+    run(&b, Options::default, &x, "y", |actual, shape| {
+        assert_eq!(shape, [1, 6, width]);
+        close(actual, &y);
     });
 }
 
@@ -767,7 +797,8 @@ fn erf_log_reciprocal_and_softplus() {
 
 #[test]
 fn the_larger_and_the_smaller_of_two() {
-    let x = ramp(6, 0.1);
+    // In the second half, which `row` is broadcast over, each side is the larger somewhere.
+    let x = [1.0, -2.0, 3.0, -4.0, 5.0, 3.5];
     let row = [x[0], x[1], x[2]];
     for (op, f) in [("Max", f32::max as fn(f32, f32) -> f32), ("Min", f32::min)] {
         // Both computed and broadcast, and a constant that becomes a bound.
@@ -1028,11 +1059,55 @@ fn gather_of_a_computed_tensor() {
 }
 
 #[test]
+fn an_if_runs_the_branch_it_takes() {
+    let x = ramp(6, 0.1);
+    let added: Vec<f32> = (0..6).map(|i| x[i] + [10.0, 20.0, 30.0][i % 3]).collect();
+    // Each value twice less the one after it.
+    let convolved = [0, 1, 3, 4].map(|i| 2.0 * x[i] - x[i + 1]);
+    for (taken, shape, computed) in [
+        (true, [1, 2, 3], &added[..]),
+        (false, [1, 2, 2], &convolved[..]),
+    ] {
+        let mut then_branch = ModelBuilder::new(13);
+        then_branch
+            .output("computed", &[1, 2, 3])
+            .output("passed", &[1, 2, 3]);
+        then_branch.floats("k", &[3], &[10.0, 20.0, 30.0]);
+        then_branch.node("Add", &["x", "k"], &["computed"], &[]);
+        then_branch.node("Identity", &["x"], &["passed"], &[]);
+        let mut else_branch = ModelBuilder::new(13);
+        else_branch
+            .output("computed", &[1, 2, 2])
+            .output("passed", &[1, 2, 3]);
+        // One for each of the two channels, in a group of its own.
+        else_branch.floats("w", &[2, 1, 2], &[2.0, -1.0, 2.0, -1.0]);
+        let group = [Attr::Int("group", 2)];
+        else_branch.node("Conv", &["x", "w"], &["computed"], &group);
+        else_branch.node("Identity", &["x"], &["passed"], &[]);
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 2, 3])
+            .output("y", &shape.map(|d| d as i64))
+            .output("z", &[1, 2, 3]);
+        b.bools("c", &[], &[taken]);
+        let branches = [
+            Attr::Graph("then_branch", &then_branch),
+            Attr::Graph("else_branch", &else_branch),
+        ];
+        b.node("If", &["c"], &["y", "z"], &branches);
+        run(&b, Options::default, &x, "y", |actual, found| {
+            assert_eq!(found, shape);
+            close(actual, computed);
+        });
+        run(&b, Options::default, &x, "z", |actual, found| {
+            assert_eq!(found, [1, 2, 3]);
+            close(actual, &x);
+        });
+    }
+}
+
+#[test]
 fn pads_of_every_mode() {
     let x = ramp(2 * 3 * 4, 0.1);
-    let at = |c: usize, h: i64, w: i64| x[(c * 3 + h as usize) * 4 + w as usize];
-    // Where a position before the start or past the end is read from.
-    let mirror = |p: i64, size: i64| (size - 1) - (p.abs() - (size - 1)).abs();
     for mode in ["constant", "edge", "reflect"] {
         let mut b = ModelBuilder::new(13);
         b.input("x", &[2, 3, 4]).output("y", &[2, 6, 9]);
@@ -1044,15 +1119,23 @@ fn pads_of_every_mode() {
             &["x", "p"]
         };
         b.node("Pad", inputs, &["y"], &[Attr::Str("mode", mode)]);
-        let mut y = Vec::new();
-        for i in 0..2 * 6 * 9 {
-            let (c, h, w) = (i / 54, (i / 9 % 6) as i64 - 2, (i % 9) as i64 - 3);
-            y.push(match mode {
-                "constant" if !(0..3).contains(&h) || !(0..4).contains(&w) => -7.5,
-                "reflect" => at(c, mirror(h, 3), mirror(w, 4)),
-                _ => at(c, h.clamp(0, 2), w.clamp(0, 3)),
-            });
-        }
+        // The row and column of x that each of the output's reads; constant reads those of
+        // edge inside x.
+        let (rows, columns): ([usize; 6], [usize; 9]) = match mode {
+            "reflect" => ([2, 1, 0, 1, 2, 1], [3, 2, 1, 0, 1, 2, 3, 2, 1]),
+            _ => ([0, 0, 0, 1, 2, 2], [0, 0, 0, 0, 1, 2, 3, 3, 3]),
+        };
+        let y: Vec<f32> = (0..2 * 6 * 9)
+            .map(|i| {
+                let (c, h, w) = (i / 54, i / 9 % 6, i % 9);
+                let inside = (2..5).contains(&h) && (3..7).contains(&w);
+                if mode == "constant" && !inside {
+                    -7.5
+                } else {
+                    x[(c * 3 + rows[h]) * 4 + columns[w]]
+                }
+            })
+            .collect();
         run(&b, Options::default, &x, "y", |actual, shape| {
             assert_eq!(shape, [2, 6, 9]);
             close(actual, &y);

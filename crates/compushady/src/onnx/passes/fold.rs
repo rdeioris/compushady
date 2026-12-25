@@ -518,10 +518,11 @@ mod tests {
         let g = model(|b| {
             b.floats("c", &[2, 2], &[1.0, 0.0, 1.0, 1.0]);
             b.floats("zero", &[], &[0.0]).ints("i", &[2], &[7, 8]);
+            b.floats("nine", &[], &[9.0]);
             b.ints("j", &[], &[8]).ints("k", &[1], &[-1]);
             b.node("Equal", &["c", "zero"], &["masked"], &[])
                 .node("Cast", &["masked"], &["mask"], &[Attr::Int("to", 9)])
-                .node("Where", &["mask", "zero", "c"], &["floats"], &[])
+                .node("Where", &["mask", "nine", "c"], &["floats"], &[])
                 .node("Equal", &["i", "j"], &["same"], &[])
                 .node("Where", &["same", "k", "i"], &["integers"], &[])
                 .node("Equal", &["same", "mask"], &["booleans"], &[]);
@@ -529,7 +530,8 @@ mod tests {
         .unwrap();
         let mask = Data::Bool(vec![false, true, false, false]);
         assert_eq!(folded(&g, "mask"), (&[2, 2][..], &mask));
-        assert_eq!(folded(&g, "floats").1, folded(&g, "c").1);
+        let floats = Data::F32(vec![1.0, 9.0, 1.0, 1.0]);
+        assert_eq!(folded(&g, "floats").1, &floats);
         assert_eq!(folded(&g, "integers").1, &Data::I64(vec![7, -1]));
         let booleans = Data::Bool(vec![true, true, true, false]);
         assert_eq!(folded(&g, "booleans"), (&[2, 2][..], &booleans));

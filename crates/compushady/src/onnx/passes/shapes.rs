@@ -646,18 +646,6 @@ fn padded(
         Some(pads) => pads,
         None => numbers(graph, node, 1, "pads")?.ok_or_else(|| invalid(node, "no pads"))?,
     };
-    if let (Fill::Value(value), Some(id)) = (&mut fill, given(graph, node, 2)) {
-        *value = match &graph.values[id].data {
-            Some(Data::F32(data)) if data.len() == 1 && data[0].is_finite() => data[0],
-            Some(Data::F32(data)) if data.len() == 1 => {
-                return Err(unsupported(node, format!("Pad with {}", data[0])));
-            }
-            Some(_) => return Err(invalid(node, "a value to pad with that is not one float")),
-            None => {
-                return Err(unsupported(node, "Pad with a value the model computes"));
-            }
-        };
-    }
     let axes: Vec<usize> = match numbers(graph, node, 3, "axes")? {
         None => (0..input.len()).collect(),
         Some(axes) => axes
@@ -700,6 +688,22 @@ fn padded(
     }
     if shape == input {
         return Ok(reshaped(node, shape));
+    }
+    // Only now: a fill that fills nothing can be anything.
+    if let (Fill::Value(value), Some(id)) = (&mut fill, given(graph, node, 2)) {
+        *value = match &graph.values[id].data {
+            Some(Data::F32(data)) if data.len() == 1 => data[0],
+            Some(_) => return Err(invalid(node, "a value to pad with that is not one float")),
+            None => {
+                return Err(unsupported(node, "Pad with a value the model computes"));
+            }
+        };
+    }
+    if let Fill::Value(value) = fill
+        && !value.is_finite()
+    {
+        // WGSL has no literal for it.
+        return Err(unsupported(node, format!("Pad with {value}")));
     }
     let op = Op::Padded { fill, begins };
     Ok(Outcome::Becomes(op, vec![node.inputs[0]], shape))
@@ -1208,7 +1212,8 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
                 let own = View::of(input);
                 let mut strides = own.strides[..a].to_vec();
                 let picks = View::of(shape_of(node.inputs[1])?);
-                // No product of these passes the size of the input, unless there is no element.
+                // No product of these passes the size of the input, but for dimensions of 1, whose
+                // stride is not used, or when there is no element.
                 let stride = own.strides[a].saturating_mul(step);
                 strides.extend(picks.strides.iter().map(|s| s.saturating_mul(stride)));
                 strides.extend_from_slice(&own.strides[a + 1..]);
@@ -2994,8 +2999,16 @@ mod tests {
             Fill::Edge,
             &[0, 1, 0],
         );
-        let none = of(13, &["x", "p"], &[0; 6], &[]).unwrap();
-        assert!(matches!(none.nodes[0].op, Op::Identity));
+        // What fills nothing is not looked at.
+        for inputs in [&["x", "p"][..], &["x", "p", "low"], &["x", "p", "x"]] {
+            let none = of(13, inputs, &[0; 6], &[]).unwrap();
+            assert!(matches!(none.nodes[0].op, Op::Identity), "{inputs:?}");
+        }
+        let low = [
+            Attr::Ints("pads", &pads),
+            Attr::Float("value", f32::NEG_INFINITY),
+        ];
+        unsupported_error(of(10, &["x"], &[], &low), "Pad with -inf");
 
         value_error(of(13, &["x", "p"], &[1; 5], &[]), "5 pads for 3 axes");
         value_error(of(13, &["x"], &[], &[]), "no pads");

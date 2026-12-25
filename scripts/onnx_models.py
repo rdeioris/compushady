@@ -72,11 +72,14 @@ def own(directory):
         for index, declared in enumerate(session.get_inputs()):
             file = f"{base}.input{index}.f32"
             if not os.path.exists(file):
+                print(file, "is missing: writing noise")
                 random.uniform(-1, 1, declared.shape).astype("<f4").tofile(file)
             inputs[declared.name] = numpy.fromfile(file, "<f4").reshape(declared.shape)
         outputs = session.run(None, inputs)
         for old in glob.glob(glob.escape(base) + ".output*.f32"):
-            os.remove(old)
+            # Only ours: <model>.output<number>.f32.
+            if old[len(base) + len(".output"):-len(".f32")].isdecimal():
+                os.remove(old)
         for index, output in enumerate(outputs):
             output.astype("<f4").tofile(f"{base}.output{index}.f32")
         print(os.path.basename(base), "outputs", *(output.shape for output in outputs))

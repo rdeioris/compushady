@@ -136,7 +136,7 @@ pub(crate) enum Interpolation {
 /// What a Pad puts around its input.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Fill {
-    /// A finite one.
+    /// A finite one in a `Padded`; a `Pad` can still hold any.
     Value(f32),
     Edge,
     Reflect,
@@ -1614,7 +1614,8 @@ fn lower_nodes(protos: &[NodeProto], opset: i64, table: &mut Values) -> Result<V
             "Expand" => (Op::Expand, all.clone()),
             "Pad" => {
                 let fill = match attrs.text("mode", "constant")? {
-                    "constant" => Fill::Value(finite("value", 0.0)?),
+                    // The shape pass checks it, when there is something to fill.
+                    "constant" => Fill::Value(attrs.float("value", 0.0)?),
                     "edge" => Fill::Edge,
                     "reflect" => Fill::Reflect,
                     "wrap" if opset >= 19 => {
