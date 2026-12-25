@@ -760,11 +760,6 @@ mod tests {
         let g = gathered(&[], &[-1]).unwrap();
         assert_eq!(folded(&g, "g"), (&[2][..], &Data::I64(vec![3, 6])));
         value_error(gathered(&[1], &[3]), "Gather_g");
-        let computed = model(|b| {
-            b.ints("i", &[], &[0]);
-            b.node("Gather", &["x", "i"], &["g"], &[]);
-        });
-        unsupported_error(computed, "Gather of a tensor the model computes");
     }
 
     #[test]

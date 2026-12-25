@@ -1004,6 +1004,63 @@ fn transpose_slice_split_expand() {
 }
 
 #[test]
+fn gather_of_a_computed_tensor() {
+    let x = ramp(2 * 5 * 3, 0.1);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[2, 5, 3])
+        .output("y", &[2, 3])
+        .output("z", &[2, 2, 3]);
+    b.ints("i", &[], &[-2]).ints("j", &[2], &[4, 1]);
+    b.node("Gather", &["x", "i"], &["y"], &[Attr::Int("axis", 1)]);
+    b.node("Gather", &["x", "j"], &["z"], &[Attr::Int("axis", 1)]);
+    let rows = |rows: &[usize]| -> Vec<f32> {
+        (0..2)
+            .flat_map(|n| rows.iter().map(move |r| (n * 5 + r) * 3))
+            .flat_map(|first| x[first..first + 3].to_vec())
+            .collect()
+    };
+    run(&b, Options::default, &x, "y", |actual, _| {
+        close(actual, &rows(&[3]))
+    });
+    run(&b, Options::default, &x, "z", |actual, _| {
+        close(actual, &rows(&[4, 1]))
+    });
+}
+
+#[test]
+fn pads_of_every_mode() {
+    let x = ramp(2 * 3 * 4, 0.1);
+    let at = |c: usize, h: i64, w: i64| x[(c * 3 + h as usize) * 4 + w as usize];
+    // Where a position before the start or past the end is read from.
+    let mirror = |p: i64, size: i64| (size - 1) - (p.abs() - (size - 1)).abs();
+    for mode in ["constant", "edge", "reflect"] {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2, 3, 4]).output("y", &[2, 6, 9]);
+        b.ints("p", &[6], &[0, 2, 3, 0, 1, 2])
+            .floats("v", &[], &[-7.5]);
+        let inputs = if mode == "constant" {
+            &["x", "p", "v"][..]
+        } else {
+            &["x", "p"]
+        };
+        b.node("Pad", inputs, &["y"], &[Attr::Str("mode", mode)]);
+        let mut y = Vec::new();
+        for i in 0..2 * 6 * 9 {
+            let (c, h, w) = (i / 54, (i / 9 % 6) as i64 - 2, (i % 9) as i64 - 3);
+            y.push(match mode {
+                "constant" if !(0..3).contains(&h) || !(0..4).contains(&w) => -7.5,
+                "reflect" => at(c, mirror(h, 3), mirror(w, 4)),
+                _ => at(c, h.clamp(0, 2), w.clamp(0, 3)),
+            });
+        }
+        run(&b, Options::default, &x, "y", |actual, shape| {
+            assert_eq!(shape, [2, 6, 9]);
+            close(actual, &y);
+        });
+    }
+}
+
+#[test]
 fn concat_on_the_last_axis() {
     let parts = [
         ("a", 1, ramp(6, 0.1)),

@@ -133,6 +133,15 @@ pub(crate) enum Interpolation {
     RoundPreferCeil,
 }
 
+/// What a Pad puts around its input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Fill {
+    /// A finite one.
+    Value(f32),
+    Edge,
+    Reflect,
+}
+
 /// For every position of the output on one axis: the two input positions it lies between and
 /// how far it is towards the second. Nearest has the same one twice.
 #[derive(Debug, Clone, PartialEq)]
@@ -249,6 +258,18 @@ pub(crate) enum Op {
         offsets: Arc<OnceLock<Vec<usize>>>,
     },
     Expand,
+    /// As the file gives it, until the shape pass makes it a `Padded` or an `Identity`. Before
+    /// opset 11 the pads and the value are attributes; from it on, inputs 1 and 2.
+    Pad {
+        fill: Fill,
+        pads: Option<Vec<i64>>,
+    },
+    /// `begins` is how many positions are added before each axis; those after it are what else
+    /// the output has more.
+    Padded {
+        fill: Fill,
+        begins: Vec<usize>,
+    },
     /// To an ONNX element type.
     Cast {
         to: i32,
@@ -373,6 +394,7 @@ const SUPPORTED: &[&str] = &[
     "Slice",
     "Split",
     "Expand",
+    "Pad",
     "Squeeze",
     "Cast",
     "Range",
@@ -438,6 +460,9 @@ fn invalid(node: &NodeProto, what: impl std::fmt::Display) -> Error {
 fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
     let most = match node.op_type {
         "Slice" if opset < 10 => 1,
+        "Pad" if opset < 11 => 1,
+        "Pad" if opset < 18 => 3,
+        "Pad" => 4,
         "Slice" => 5,
         "Split" | "Squeeze" | "Unsqueeze" if opset < 13 => 1,
         "Split" | "Squeeze" | "Unsqueeze" | "Expand" | "Gather" => 2,
@@ -467,6 +492,7 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
     let absent: &[&str] = match node.op_type {
         "Slice" if opset >= 10 => &["starts", "ends", "axes"],
         "Clip" if opset >= 11 => &["min", "max"],
+        "Pad" if opset >= 11 => &["pads", "value"],
         "Split" if opset >= 18 => &["split"],
         "Split" if opset >= 13 => &["split", "num_outputs"],
         "Split" => &["num_outputs"],
@@ -1455,6 +1481,22 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
             }
             "Slice" => (Op::Slice { given: None }, all.clone()),
             "Expand" => (Op::Expand, all.clone()),
+            "Pad" => {
+                let fill = match attrs.text("mode", "constant")? {
+                    "constant" => Fill::Value(finite("value", 0.0)?),
+                    "edge" => Fill::Edge,
+                    "reflect" => Fill::Reflect,
+                    "wrap" if opset >= 19 => {
+                        return Err(Error::Unsupported(format!(
+                            "ONNX node {:?}: Pad with mode wrap",
+                            node.name
+                        )));
+                    }
+                    other => return Err(invalid(node, format!("unknown mode {other:?}"))),
+                };
+                let pads = attrs.ints("pads")?.map(<[i64]>::to_vec);
+                (Op::Pad { fill, pads }, all.clone())
+            }
             "Cast" => {
                 let to = attrs
                     .find("to", AttributeType::Int)?
@@ -2649,6 +2691,9 @@ mod tests {
             (9, "Slice", 1),
             (13, "Slice", 5),
             (13, "Expand", 2),
+            (10, "Pad", 1),
+            (17, "Pad", 3),
+            (18, "Pad", 4),
             (12, "Split", 1),
             (13, "Split", 2),
             (12, "Squeeze", 1),
@@ -2733,6 +2778,7 @@ mod tests {
             (17, "ReduceMean", "noop_with_empty_axes"),
             (18, "ReduceMax", "axes"),
             (17, "ReduceL2", "noop_with_empty_axes"),
+            (11, "Pad", "pads"),
             (10, "Slice", "starts"),
             (10, "Slice", "ends"),
             (10, "Slice", "axes"),

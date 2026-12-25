@@ -4,6 +4,7 @@
 mod conv;
 pub(crate) mod map;
 mod matrix;
+mod pad;
 mod pool;
 mod reduce;
 mod resize;
@@ -421,7 +422,9 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         Op::Softmax { .. } => vec![reduce::softmax(graph, node)],
         Op::Block { .. } => vec![reduce::block(graph, node)],
         Op::Sample { .. } => vec![resize::sample(graph, node)],
+        Op::Padded { .. } => vec![pad::pad(graph, node)],
         Op::Resize { .. }
+        | Op::Pad { .. }
         | Op::Reduce { .. }
         | Op::Reshape { .. }
         | Op::Flatten { .. }
@@ -1283,6 +1286,25 @@ pub(crate) mod tests {
                 "{}",
                 kernel.source
             );
+        }
+    }
+
+    #[test]
+    fn pads_of_every_kind_are_valid() {
+        for mode in ["constant", "edge", "reflect"] {
+            // Four dimensions, the first and the last unchanged; and no dimension left.
+            for (x, pads) in [
+                (&[2i64, 3, 4, 5][..], &[0i64, 1, 0, 0, 0, 0, 2, 0][..]),
+                (&[1, 1, 7], &[0, 0, 6, 0, 0, 6]),
+            ] {
+                let mut b = ModelBuilder::new(13);
+                b.input("x", x).output("y", &[-1]);
+                b.ints("p", &[pads.len() as i64], pads);
+                b.node("Pad", &["x", "p"], &["y"], &[Attr::Str("mode", mode)]);
+                let (_, kernels) = kernels_of(&b);
+                let [kernel] = &kernels[..] else { panic!() };
+                validate(kernel);
+            }
         }
     }
 

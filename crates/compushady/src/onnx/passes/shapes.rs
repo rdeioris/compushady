@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::onnx::Dim;
 use crate::onnx::graph::{
-    Activation, Arithmetic, Coordinates, Data, Graph, Interpolation, Node, Op, Pool, Reduction,
-    Taps, Unary, Value, ValueId, few_dimensions,
+    Activation, Arithmetic, Coordinates, Data, Fill, Graph, Interpolation, Node, Op, Pool,
+    Reduction, Taps, Unary, Value, ValueId, few_dimensions,
 };
 use crate::onnx::passes::{fold, resize};
 use crate::onnx::view::View;
@@ -600,6 +600,88 @@ fn resized(
     Ok(Outcome::Becomes(op, vec![node.inputs[0]], sizes))
 }
 
+/// A Pad as a `Padded`, or an `Identity` when it adds nothing.
+fn padded(
+    graph: &Graph,
+    node: &Node,
+    input: &[usize],
+    mut fill: Fill,
+    pads: Option<&[i64]>,
+) -> Result<Outcome> {
+    let pads = match pads {
+        Some(pads) => pads,
+        None => numbers(graph, node, 1, "pads")?.ok_or_else(|| invalid(node, "no pads"))?,
+    };
+    if let (Fill::Value(value), Some(id)) = (&mut fill, given(graph, node, 2)) {
+        *value = match &graph.values[id].data {
+            Some(Data::F32(data)) if data.len() == 1 && data[0].is_finite() => data[0],
+            Some(Data::F32(data)) if data.len() == 1 => {
+                return Err(unsupported(node, format!("Pad with {}", data[0])));
+            }
+            Some(_) => return Err(invalid(node, "a value to pad with that is not one float")),
+            None => {
+                return Err(unsupported(node, "Pad with a value the model computes"));
+            }
+        };
+    }
+    let axes: Vec<usize> = match numbers(graph, node, 3, "axes")? {
+        None => (0..input.len()).collect(),
+        Some(axes) => axes
+            .iter()
+            .map(|a| axis(node, *a, input.len()))
+            .collect::<Result<_>>()?,
+    };
+    if axes.len().checked_mul(2) != Some(pads.len()) {
+        return Err(invalid(
+            node,
+            format!("{} pads for {} axes", pads.len(), axes.len()),
+        ));
+    }
+    let (mut begins, mut shape) = (vec![0; input.len()], input.to_vec());
+    let mut seen = vec![false; input.len()];
+    for (index, a) in axes.iter().enumerate() {
+        if std::mem::replace(&mut seen[*a], true) {
+            return Err(invalid(node, format!("axis {a} twice")));
+        }
+        let pad = |value: i64| {
+            usize::try_from(value).map_err(|_| unsupported(node, format!("Pad by {value}")))
+        };
+        let (begin, end) = (pad(pads[index])?, pad(pads[axes.len() + index])?);
+        // Further than that it would have to turn round again.
+        if fill == Fill::Reflect && begin.max(end) >= input[*a].max(1) {
+            return Err(unsupported(
+                node,
+                format!(
+                    "Pad reflecting {} positions of a dimension of {}",
+                    begin.max(end),
+                    input[*a]
+                ),
+            ));
+        }
+        begins[*a] = begin;
+        shape[*a] = begin
+            .checked_add(end)
+            .and_then(|added| added.checked_add(input[*a]))
+            .ok_or_else(|| invalid(node, "the output is too large"))?;
+    }
+    if shape == input {
+        return Ok(reshaped(node, shape));
+    }
+    let op = Op::Padded { fill, begins };
+    Ok(Outcome::Becomes(op, vec![node.inputs[0]], shape))
+}
+
+/// The positions of `at` as the first of them and the distance between neighbours, when that is
+/// the same for all.
+fn evenly(at: &[usize]) -> Option<(i64, i64)> {
+    let place = |index: usize| at.get(index).map_or(0, |p| *p as i64);
+    let (first, step) = (place(0), if at.len() > 1 { place(1) - place(0) } else { 0 });
+    let even = at
+        .windows(2)
+        .all(|pair| pair[1] as i64 - pair[0] as i64 == step);
+    even.then_some((first, step))
+}
+
 /// The node reads its first input through `view`, or is that input when this changes nothing.
 fn viewing(node: &Node, input: &[usize], (view, shape): (View, Vec<usize>)) -> Outcome {
     let op = if view.is_whole(&shape, input) {
@@ -1063,9 +1145,6 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             return Ok(Outcome::Constant(vec![end - start], Data::I64(data)));
         }
         Op::Gather { axis: a } => {
-            let Some(data) = &graph.values[node.inputs[0]].data else {
-                return Err(unsupported(node, "Gather of a tensor the model computes"));
-            };
             let indices = integers(node.inputs[1])
                 .ok_or_else(|| unsupported(node, "indices that are not constant integers"))?;
             let a = axis(node, *a, input.len())?;
@@ -1073,8 +1152,10 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             shape.extend_from_slice(shape_of(node.inputs[1])?);
             shape.extend_from_slice(&input[a + 1..]);
             // The indices are all resolved, also when they pick nothing.
+            let data = graph.values[node.inputs[0]].data.as_ref();
             let resolved = product(node, shape_of(node.inputs[1])?)?;
-            bounded(node, product(node, &shape)?.max(resolved), left)?;
+            let picked = product(node, &shape)?;
+            bounded(node, data.map_or(resolved, |_| picked.max(resolved)), left)?;
             let at = indices
                 .iter()
                 .map(|index| {
@@ -1083,6 +1164,23 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let Some(data) = data else {
+                let Some((first, step)) = evenly(&at) else {
+                    return Err(unsupported(
+                        node,
+                        "Gather of a tensor the model computes, by indices that are not evenly spaced",
+                    ));
+                };
+                let own = View::of(input);
+                let mut strides = own.strides[..a].to_vec();
+                let picks = View::of(shape_of(node.inputs[1])?);
+                // No product of these passes the size of the input, unless there is no element.
+                let stride = own.strides[a].saturating_mul(step);
+                strides.extend(picks.strides.iter().map(|s| s.saturating_mul(stride)));
+                strides.extend_from_slice(&own.strides[a + 1..]);
+                let offset = own.strides[a].saturating_mul(first);
+                return Ok(viewing(node, input, (View { offset, strides }, shape)));
+            };
             let picked = fold::gather(input, data, a, &at)
                 .ok_or_else(|| invalid(node, "constants that do not fit their shapes"))?;
             return Ok(Outcome::Constant(shape, picked));
@@ -1231,6 +1329,10 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             return resized(graph, node, input, rules, axes.as_deref(), left);
         }
         Op::Sample { .. } => unreachable!("only this pass makes samples"),
+        Op::Pad { fill, pads } => {
+            return padded(graph, node, input, *fill, pads.as_deref());
+        }
+        Op::Padded { .. } => unreachable!("only this pass makes pads"),
         Op::Block { .. } => unreachable!("only this pass makes blocks"),
         Op::View(_) => unreachable!("only this pass makes views"),
     };
@@ -1301,7 +1403,11 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
         let output = node.outputs[0];
         // Asked before the outcome, which replaces the operator.
         let resizes = matches!(node.op, Op::Resize { .. });
-        let gathers = matches!(node.op, Op::Gather { .. });
+        let indices = match (&node.op, &node.inputs[..]) {
+            (Op::Gather { .. }, [_, at]) => graph.values[*at].shape.as_deref().and_then(count),
+            _ => None,
+        };
+        let indices = indices.unwrap_or(0);
         let (shape, constant) = match node_outcome(graph, &node, MOST_FOLDED - folded)? {
             Outcome::Constant(shape, data) => (shape, Some(data)),
             Outcome::Becomes(op, inputs, shape) => {
@@ -1321,15 +1427,13 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
             None => fold_node(graph, &node, &shape, MOST_FOLDED - folded)?,
         };
         if let Some(data) = constant {
-            folded += match gathers {
-                true => count.max(graph.shape(node.inputs[1]).iter().product()),
-                false => count,
-            };
+            folded += count.max(indices);
             graph.values[output].shape = Some(shape);
             graph.values[output].data = Some(data);
             computed.insert(output);
             continue;
         }
+        folded += indices;
         reads_floats(graph, &node)?;
         if shape.contains(&0) {
             return Err(unsupported(&node, "an output with no elements"));
@@ -2755,6 +2859,126 @@ mod tests {
             Op::Identity
         ));
         unsupported_error(none("ReduceL2"), "ReduceL2 over no axes");
+    }
+
+    #[test]
+    fn a_gather_of_evenly_spaced_indices_is_a_view() {
+        let of = |axis: i64, dims: &[i64], at: &[i64]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[2, 10, 3]).output("y", &[-1]);
+            b.ints("i", dims, at);
+            b.node("Gather", &["x", "i"], &["y"], &[Attr::Int("axis", axis)]);
+            graph(&b, &[])
+        };
+        let check = |g: crate::Result<Graph>, shape: &[usize], offset: i64, strides: &[i64]| {
+            let g = g.unwrap();
+            assert_eq!(shape_of(&g, "y"), shape);
+            let Op::View(view) = &g.nodes[0].op else {
+                panic!("not a view")
+            };
+            assert_eq!((view.offset, &view.strides[..]), (offset, strides));
+            assert_eq!(g.nodes[0].inputs.len(), 1);
+        };
+        // One index takes its dimension away; a list of one does not.
+        check(of(1, &[], &[-4]), &[2, 3], 18, &[30, 1]);
+        check(of(1, &[1], &[6]), &[2, 1, 3], 18, &[30, 0, 1]);
+        check(
+            of(1, &[2, 2], &[9, 7, 5, 3]),
+            &[2, 2, 2, 3],
+            27,
+            &[30, -12, -6, 1],
+        );
+        check(of(-1, &[2], &[1, 1]), &[2, 10, 2], 1, &[30, 3, 0]);
+        let whole = of(0, &[2], &[0, 1]).unwrap();
+        assert!(matches!(whole.nodes[0].op, Op::Identity));
+        unsupported_error(of(1, &[3], &[0, 1, 3]), "not evenly spaced");
+        value_error(of(1, &[1], &[10]), "index 10");
+        unsupported_error(of(1, &[0], &[]), "no elements");
+    }
+
+    #[test]
+    fn a_pad_takes_its_numbers_from_attributes_or_inputs() {
+        // `x` is [1, 4, 3]; "p" the pads, "v" the value, "a" the axes.
+        let of = |opset: i64, inputs: &[&str], pads: &[i64], attrs: &[Attr]| {
+            let mut b = ModelBuilder::new(opset);
+            b.input("x", &[1, 4, 3]).output("y", &[-1]);
+            b.ints("p", &[pads.len() as i64], pads);
+            b.floats("v", &[], &[2.5]).ints("a", &[2], &[-1, 1]);
+            b.floats("low", &[], &[f32::NEG_INFINITY])
+                .floats("two", &[2], &[0.0; 2]);
+            b.node("Pad", inputs, &["y"], attrs);
+            graph(&b, &[])
+        };
+        let check = |g: crate::Result<Graph>, shape: &[usize], fill: Fill, begins: &[usize]| {
+            let g = g.unwrap();
+            assert_eq!(shape_of(&g, "y"), shape);
+            let Op::Padded {
+                fill: found,
+                begins: at,
+            } = &g.nodes[0].op
+            else {
+                panic!("not padded")
+            };
+            assert_eq!((*found, &at[..]), (fill, begins));
+            assert_eq!(g.nodes[0].inputs.len(), 1);
+        };
+        let pads = [0i64, 1, 0, 0, 2, 5];
+        let old = [Attr::Ints("pads", &pads), Attr::Float("value", 1.5)];
+        check(
+            of(7, &["x"], &[], &old),
+            &[1, 7, 8],
+            Fill::Value(1.5),
+            &[0, 1, 0],
+        );
+        check(
+            of(13, &["x", "p"], &pads, &[]),
+            &[1, 7, 8],
+            Fill::Value(0.0),
+            &[0, 1, 0],
+        );
+        check(
+            of(13, &["x", "p", "v"], &pads, &[]),
+            &[1, 7, 8],
+            Fill::Value(2.5),
+            &[0, 1, 0],
+        );
+        let reflect = [Attr::Str("mode", "reflect")];
+        let by_axes = of(18, &["x", "p", "", "a"], &[2, 3, 0, 1], &reflect);
+        check(by_axes, &[1, 8, 5], Fill::Reflect, &[0, 3, 2]);
+        let edge = [Attr::Str("mode", "edge")];
+        check(
+            of(13, &["x", "p"], &pads, &edge),
+            &[1, 7, 8],
+            Fill::Edge,
+            &[0, 1, 0],
+        );
+        let none = of(13, &["x", "p"], &[0; 6], &[]).unwrap();
+        assert!(matches!(none.nodes[0].op, Op::Identity));
+
+        value_error(of(13, &["x", "p"], &[1; 5], &[]), "5 pads for 3 axes");
+        value_error(of(13, &["x"], &[], &[]), "no pads");
+        value_error(of(7, &["x"], &[], &[]), "no pads");
+        unsupported_error(of(13, &["x", "x"], &[], &[]), "pads that are not");
+        unsupported_error(of(13, &["x", "p"], &[0, -1, 0, 0, 0, 0], &[]), "Pad by -1");
+        unsupported_error(
+            of(13, &["x", "p"], &[0, 4, 0, 0, 0, 0], &reflect),
+            "Pad reflecting 4",
+        );
+        unsupported_error(of(13, &["x", "p", "low"], &pads, &[]), "Pad with -inf");
+        unsupported_error(
+            of(13, &["x", "p", "x"], &pads, &[]),
+            "a value the model computes",
+        );
+        value_error(of(13, &["x", "p", "two"], &pads, &[]), "not one float");
+        value_error(of(13, &["x", "p"], &[i64::MAX; 6], &[]), "Pad_y");
+        unsupported_error(
+            of(19, &["x", "p"], &pads, &[Attr::Str("mode", "wrap")]),
+            "mode wrap",
+        );
+        value_error(
+            of(13, &["x", "p"], &pads, &[Attr::Str("mode", "wrap")]),
+            "unknown mode",
+        );
     }
 
     #[test]
