@@ -743,7 +743,7 @@ impl WebGl2Resource {
             gl.bind_texture(target, None);
             (Some(tex), None, target)
         };
-        let (row_pitch, size) = crate::layout::mip0_layout(desc, ROW_ALIGN);
+        let (row_pitch, size) = crate::layout::web_texture_size(desc, ROW_ALIGN);
         let object = Object::Texture(GlTexture { texture, renderbuffer, target, serial: serial(), levels: Cell::new((0, 1000)), fmt, desc: *desc });
         let slices = if desc.dimension == TextureDimension::D3 { 1 } else { desc.slices.max(1) };
         Ok(Self {

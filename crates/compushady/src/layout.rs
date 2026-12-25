@@ -52,6 +52,24 @@ pub(crate) fn mip0_layout(desc: &TextureDesc, align: u32) -> (u32, u64) {
     plane_layout(desc, 0, plane0(desc.format), align).map_or((0, 0), |l| (l.row_pitch, l.size))
 }
 
+/// The row pitch and size of mip 0 of a texture in a buffer, the same in both browser backends:
+/// every row of the usual formats is padded to `align`, the last one too.
+#[cfg(all(any(feature = "webgpu-wgsl", feature = "webgl2"), target_arch = "wasm32"))]
+pub(crate) fn web_texture_size(desc: &crate::TextureDesc, align: u32) -> (u32, u64) {
+    match desc.format.pixel_size() {
+        Some(pixel) if is_legacy(desc.format) => {
+            let row_pitch = (desc.width * pixel).next_multiple_of(align);
+            let rows = match desc.dimension {
+                crate::TextureDimension::D1 => 1,
+                crate::TextureDimension::D2 => desc.height as u64,
+                crate::TextureDimension::D3 => desc.height as u64 * desc.depth as u64,
+            };
+            (row_pitch, row_pitch as u64 * rows)
+        }
+        _ => mip0_layout(desc, align),
+    }
+}
+
 /// The shape rules of spec §3.3 (the caller has already checked the format is known).
 pub(crate) fn check_texture(desc: &TextureDesc) -> Result<()> {
     let f = desc.format;

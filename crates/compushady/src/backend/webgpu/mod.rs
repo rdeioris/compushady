@@ -727,18 +727,7 @@ impl WebGpuResource {
             .map_err(|e| err(js::message(&e)))?;
         let view = texture_view(&texture, &[("dimension", v(view_dimension))])?;
         let single = if desc.mips > 1 { texture_view(&texture, &[("dimension", v(view_dimension)), ("mipLevelCount", v(1))])? } else { view.clone() };
-        let (row_pitch, size) = match desc.format.pixel_size() {
-            Some(pixel) if crate::layout::is_legacy(desc.format) => {
-                let row_pitch = (desc.width * pixel).next_multiple_of(ROW_ALIGN);
-                let size = match desc.dimension {
-                    TextureDimension::D1 => row_pitch as u64,
-                    TextureDimension::D2 => row_pitch as u64 * desc.height as u64,
-                    TextureDimension::D3 => row_pitch as u64 * desc.height as u64 * desc.depth as u64,
-                };
-                (row_pitch, size)
-            }
-            _ => crate::layout::mip0_layout(desc, ROW_ALIGN),
-        };
+        let (row_pitch, size) = crate::layout::web_texture_size(desc, ROW_ALIGN);
         Ok(Self {
             gpu,
             kind: Kind::Texture { texture, view, single, format, usage },
