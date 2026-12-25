@@ -2228,7 +2228,7 @@ fn views_joins_and_choices_of_integers() {
 #[test]
 fn casts_between_floats_and_integers() {
     let mut b = ModelBuilder::new(13);
-    b.input("x", &[5])
+    b.input("x", &[7])
         .input_of("i", 7, Some(&[3]))
         .output_of("down", 7, None)
         .output("up", &[3])
@@ -2240,11 +2240,15 @@ fn casts_between_floats_and_integers() {
     run_typed(
         &b,
         &[
-            ("x", F(vec![1.9, -1.9, 0.0, -0.5, 1e6])),
+            ("x", F(vec![1.9, -1.9, 0.0, -0.5, 1e6, 3e9, -3e9])),
             ("i", I(vec![3, -5, 1 << 24])),
         ],
         &[
-            ("down", &[5], I(vec![1, -1, 0, 0, 1_000_000])),
+            (
+                "down",
+                &[7],
+                I(vec![1, -1, 0, 0, 1_000_000, 2_147_483_520, i32::MIN]),
+            ),
             ("up", &[3], F(vec![3.0, -5.0, 16_777_216.0])),
             ("steps", &[3], F(vec![1.5, -2.5, 8_388_608.0])),
         ],
@@ -2346,11 +2350,13 @@ fn gather_by_indices_of_the_caller() {
     let mut b = ModelBuilder::new(13);
     b.input("x", &[2, 5, 3])
         .input_of("i", 7, Some(&[2, 2]))
+        .input_of("s", 7, Some(&[]))
         .output("inner", &[2, 2, 2, 3])
         .output("last", &[2, 5, 2, 2])
         .output("table", &[2, 2, 2])
         .output("uneven", &[2, 3, 3])
-        .output_of("whole", 7, None);
+        .output_of("whole", 7, None)
+        .output("one", &[2, 3]);
     b.floats("t", &[4, 2], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
     b.ints("j", &[3], &[4, 0, -4])
         .ints("n", &[3], &[10, 20, 30]);
@@ -2359,6 +2365,7 @@ fn gather_by_indices_of_the_caller() {
     b.node("Gather", &["t", "i"], &["table"], &[]);
     b.node("Gather", &["x", "j"], &["uneven"], &[Attr::Int("axis", 1)]);
     b.node("Gather", &["n", "i"], &["whole"], &[]);
+    b.node("Gather", &["x", "s"], &["one"], &[Attr::Int("axis", 1)]);
     let i = [2, 0, -1, 1i32];
     // Where an index of an axis of `size` is.
     let at = |k: usize, size: i32| i[k].rem_euclid(size) as usize;
@@ -2367,15 +2374,22 @@ fn gather_by_indices_of_the_caller() {
     let table = (0..4 * 2).map(|o| (at(o / 2, 4) * 2 + o % 2) as f32);
     let uneven = (0..2 * 3 * 3).map(|o| x[(o / 9 * 5 + [4, 0, 1][o / 3 % 3]) * 3 + o % 3]);
     let whole = (0..4).map(|o| [10, 20, 30][at(o, 3)]);
+    // Of the scalar index -2, the row 3 of 5.
+    let one = (0..2 * 3).map(|o| x[(o / 3 * 5 + 3) * 3 + o % 3]);
     run_typed(
         &b,
-        &[("x", F(x.clone())), ("i", I(i.to_vec()))],
+        &[
+            ("x", F(x.clone())),
+            ("i", I(i.to_vec())),
+            ("s", I(vec![-2])),
+        ],
         &[
             ("inner", &[2, 2, 2, 3], F(inner.collect())),
             ("last", &[2, 5, 2, 2], F(last.collect())),
             ("table", &[2, 2, 2], F(table.collect())),
             ("uneven", &[2, 3, 3], F(uneven.collect())),
             ("whole", &[2, 2], I(whole.collect())),
+            ("one", &[2, 3], F(one.collect())),
         ],
     );
 }

@@ -269,8 +269,8 @@ pub(crate) fn view(graph: &Graph, node: &Node) -> Kernel {
     })
 }
 
-/// A float to an integer drops its fraction; one that is out of range becomes the nearest integer
-/// of 32 bits.
+/// A float to an integer drops its fraction; one that is out of range becomes the nearest end of
+/// the range that a float holds (at most 2147483520), and a NaN gives no particular value.
 pub(crate) fn convert(graph: &Graph, node: &Node) -> Kernel {
     let shape = graph.shape(node.outputs[0]);
     map(Map {

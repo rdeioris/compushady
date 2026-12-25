@@ -81,6 +81,11 @@ def own(directory):
             data = numpy.fromfile(file, "<i4" if integers else "<f4").reshape(declared.shape)
             inputs[declared.name] = data.astype(integers) if integers else data
         outputs = session.run(None, inputs)
+        # Before any output file changes: the module's integers have 32 bits.
+        for declared, output in zip(session.get_outputs(), outputs):
+            if output.dtype.kind == "i" and numpy.any((output < -2**31) | (output >= 2**31)):
+                raise SystemExit(f"{os.path.basename(path)}: output {declared.name} has integers "
+                                 "that do not fit 32 bits")
         for old in glob.glob(glob.escape(base) + ".output*.[fi]32"):
             # Only ours: <model>.output<number>.f32 or .i32.
             if old[len(base) + len(".output"):-len(".f32")].isdecimal():

@@ -24,7 +24,7 @@ GRAPH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../crates/comp
 # The first input we give as a constant, with all after it: weights, bounds, shapes, scales. In a
 # model some can be computed (those of Gemm and Clip, say), which the module refuses.
 CONSTANTS_FROM = {"BatchNormalization": 1, "Clip": 1, "Conv": 1, "ConvTranspose": 1, "CenterCropPad": 1, "Dropout": 1, "Gemm": 1,
-                  "Pad": 1, "Resize": 1, "Range": 0, "ConstantOfShape": 0, "Equal": 0, "Expand": 1,
+                  "Pad": 1, "Resize": 1, "Range": 0, "ConstantOfShape": 0, "Expand": 1,
                   "ReduceL2": 1, "ReduceMax": 1, "ReduceMean": 1, "Reshape": 1, "Slice": 1, "Split": 1,
                   "Squeeze": 1, "Unsqueeze": 1}
 

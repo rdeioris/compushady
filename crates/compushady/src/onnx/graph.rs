@@ -23,7 +23,7 @@ pub(crate) enum Data {
 }
 
 /// What a buffer holds, 4 bytes an element. The integers of 32 and 64 bits are both `I32`: WGSL
-/// has no others.
+/// has no others. int32 and int64 are not told apart, so a model that mixes them is accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Element {
     F32,

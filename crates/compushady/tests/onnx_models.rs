@@ -231,6 +231,7 @@ fn own_models() {
                     let expected = std::fs::read(file).unwrap();
                     let actual = words_of(&device, output.buffer());
                     assert_eq!(expected.len(), 4 * count, "{on}, output {name}");
+                    assert!(actual.len() >= count, "{on}, output {name}: too short");
                     assert_eq!(
                         actual[..count],
                         *expected.as_chunks().0,

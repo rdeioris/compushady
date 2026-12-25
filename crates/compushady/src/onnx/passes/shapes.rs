@@ -1216,7 +1216,7 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             }
             let Some(indices) = integers(node.inputs[1]) else {
                 if input[a] == 0 {
-                    return Err(invalid(node, "indices of no values"));
+                    return Err(invalid(node, "Gather along an axis of size 0"));
                 }
                 return Ok(pick(shape));
             };
@@ -3813,7 +3813,7 @@ mod tests {
         b.input_of("i", 7, Some(&[2])).output("y", &[-1]);
         b.floats("none", &[0, 3], &[]);
         b.node("Gather", &["none", "i"], &["y"], &[]);
-        value_error(graph(&b, &[]), "indices of no values");
+        value_error(graph(&b, &[]), "Gather along an axis of size 0");
     }
 
     #[test]

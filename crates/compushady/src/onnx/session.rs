@@ -28,12 +28,13 @@ impl Options {
 /// An input or an output: 32-bit floats, or signed 32-bit integers where the model has int32 or
 /// int64, in ONNX order in a default-heap buffer of stride 4.
 ///
-/// Reshape, Flatten, Squeeze, Unsqueeze, Identity (which Dropout is), a Cast to float, a Pow by 1,
-/// a Max or Min of one input, and an If that passes a value through move no data. Nor does a
-/// Transpose, Slice, Split, Expand, Gather or Resize that leaves every element in place, a Pad that
-/// adds nothing, or a ReduceMean or ReduceMax over no axes. An output that only these separate from
-/// an input, or from another output, has the same buffer as it. An output computed from constants
-/// alone has a buffer of its own, which holds its values from the start.
+/// Reshape, Flatten, Squeeze, Unsqueeze, Identity (which Dropout is), a Cast that keeps the type
+/// (int32 and int64 are one here), a Pow by 1, a Max or Min of one input, and an If that passes a
+/// value through move no data. Nor does a Transpose, Slice, Split, Expand, Gather or Resize that
+/// leaves every element in place, a Pad that adds nothing, or a ReduceMean or ReduceMax over no
+/// axes. An output that only these separate from an input, or from another output, has the same
+/// buffer as it. An output computed from constants alone has a buffer of its own, which holds its
+/// values from the start.
 pub struct Tensor {
     buffer: Buffer,
     shape: Vec<usize>,
