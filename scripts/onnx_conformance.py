@@ -6,7 +6,8 @@ Needs the onnx package (1.24.0 was used), whose code holds the cases. The test
 (crates/compushady/tests/onnx_conformance.rs) reads the directory from COMPUSHADY_ONNX_CASES.
 Takes every case whose nodes are all supported operators, also those that spell a function out
 as several nodes. For each: <name>.onnx, the values of its inputs and outputs in order as 32-bit
-floats in <name>.input<i>.f32 and <name>.output<i>.f32, and <name>.shapes, a line for each output
+floats in <name>.input<i>.f32 and <name>.output<i>.f32, or, of int32 and int64, as 32-bit integers
+in files that end in .i32, and <name>.shapes, a line for each output
 with its position, its name and its dimensions. The last file is manifest.txt: the number of
 cases, then their names. Prints what was written and what was left out, by operator."""
 import collections
@@ -22,8 +23,10 @@ from onnx.backend.test.case.node import collect_testcases
 GRAPH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../crates/compushady/src/onnx/graph.rs")
 # The first input we give as a constant, with all after it: weights, bounds, shapes, scales. In a
 # model some can be computed (those of Gemm and Clip, say), which the module refuses.
-CONSTANTS_FROM = {"BatchNormalization": 1, "Clip": 1, "Conv": 1, "ConvTranspose": 1, "Dropout": 1, "Gemm": 1,
-                  "Pad": 1, "Resize": 1, "Range": 0, "ConstantOfShape": 0}
+CONSTANTS_FROM = {"BatchNormalization": 1, "Clip": 1, "Conv": 1, "ConvTranspose": 1, "CenterCropPad": 1, "Dropout": 1, "Gemm": 1,
+                  "Pad": 1, "Resize": 1, "Range": 0, "ConstantOfShape": 0, "Equal": 0, "Expand": 1,
+                  "ReduceL2": 1, "ReduceMax": 1, "ReduceMean": 1, "Reshape": 1, "Slice": 1, "Split": 1,
+                  "Squeeze": 1, "Unsqueeze": 1}
 
 
 def supported():
@@ -37,6 +40,13 @@ def floats(value):
     return isinstance(value, numpy.ndarray) and value.dtype == numpy.float32
 
 
+def integers(value):
+    """Those that a tensor of a session holds in its 32 bits."""
+    if not isinstance(value, numpy.ndarray) or value.dtype not in (numpy.int32, numpy.int64):
+        return False
+    return value.size == 0 or (value.min() >= -(1 << 31) and value.max() < 1 << 31)
+
+
 def array(value):
     """Some values are numpy's scalars, and those of the casts TensorProtos."""
     if isinstance(value, onnx.TensorProto):
@@ -44,7 +54,7 @@ def array(value):
     return numpy.asarray(value) if isinstance(value, numpy.generic) else value
 
 
-def write(case, directory, operators, moved):
+def write(case, operator, directory, operators, moved):
     """The reason the case is left out, or None. Counts in `moved` what the case has and the
     file does not."""
     model = onnx.ModelProto()
@@ -57,6 +67,10 @@ def write(case, directory, operators, moved):
     values, results = case.data_sets[0]
     parameters = {name for node in graph.node
                   for name in list(node.input)[CONSTANTS_FROM.get(node.op_type, len(node.input)):]}
+    # Of an operator that is spelled out: the case has its inputs, the nodes have others too.
+    parameters |= {info.name for info in list(graph.input)[CONSTANTS_FROM.get(operator, len(graph.input)):]}
+    # Only a constant one may be of integers.
+    exponents = {node.input[1] for node in graph.node if node.op_type == "Pow"}
     inputs = []
     constants = 0
     declared = list(graph.input)
@@ -64,12 +78,14 @@ def write(case, directory, operators, moved):
     del graph.input[:]
     for index, (info, value) in enumerate(zip(declared, values)):
         value = array(value)
+        kept = floats(value) or (integers(value) and info.name not in exponents)
         # Booleans in any place: the first input of a Where is its condition.
-        if info.name in parameters or (isinstance(value, numpy.ndarray) and not floats(value)
-                                       and (index > 0 or value.dtype == bool)):
+        if info.name in parameters or (isinstance(value, numpy.ndarray) and not kept
+                                         and (index > 0 or value.dtype == bool)):
             graph.initializer.append(numpy_helper.from_array(value, info.name))
             constants += 1
-        elif not floats(value):
+            continue
+        if not kept:
             return "input of %s" % getattr(value, "dtype", type(value).__name__)
         elif value.size == 0:
             return "an empty tensor"
@@ -84,11 +100,11 @@ def write(case, directory, operators, moved):
     del graph.output[:]
     for info, value in zip(declared, map(array, results)):
         # Dropout's mask and MaxPool's indices are not computed.
-        if floats(value):
+        if floats(value) or (integers(value) and graph.node[0].op_type != "MaxPool"):
             graph.output.append(info)
             outputs.append(value)
     if not outputs:
-        return "no output in float32"
+        return "no output of floats or integers"
     if any(value.size == 0 for value in outputs):
         return "an empty tensor"
     moved["inputs"] += constants
@@ -97,7 +113,8 @@ def write(case, directory, operators, moved):
     onnx.save(model, path + ".onnx")
     for kind, arrays in (("input", inputs), ("output", outputs)):
         for index, value in enumerate(arrays):
-            value.astype("<f4").tofile("%s.%s%d.f32" % (path, kind, index))
+            kind_of, suffix = ("<f4", "f32") if floats(value) else ("<i4", "i32")
+            value.astype(kind_of).tofile("%s.%s%d.%s" % (path, kind, index, suffix))
     with open(path + ".shapes", "w", newline="\n") as file:
         for index, (info, value) in enumerate(zip(graph.output, outputs)):
             print(index, info.name, *value.shape, file=file)
@@ -119,7 +136,7 @@ def main(directory):
         base, expanded, _ = case.name.partition("_expanded")
         name = whole.get(base, "?") + (" as its function" if expanded else "")
         total[name] += 1
-        reason = write(case, directory, operators, moved[name])
+        reason = write(case, whole.get(base), directory, operators, moved[name])
         if reason is None:
             written[name] += 1
             names.append(case.name)

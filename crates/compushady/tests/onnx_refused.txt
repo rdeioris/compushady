@@ -19,10 +19,13 @@ Max of 3 inputs
  test_max_example
 Min of 3 inputs
  test_min_example
-Pad by -1
+Pad by -
+ test_constant_pad_negative_pads
+ test_negative_pad_axes
  test_negative_pad_reflect
 Pad with mode wrap
  test_negative_pad_wrap
+ test_wrap_pad
 pooling with dilations
  test_averagepool_2d_dilations
  test_averagepool_2d_dilations_count_include_pad
@@ -93,24 +96,17 @@ tf_crop_and_resize
  test_resize_tf_crop_and_resize_axes_2_3
  test_resize_tf_crop_and_resize_axes_3_2
  test_resize_tf_crop_and_resize_extrapolation_value
-Gather of a tensor the model computes
- test_gather_0
- test_gather_1
- test_gather_negative_indices
- test_groupedmatmul_expanded
- test_groupedmatmul_transB_expanded
- test_groupedmatmul_transB_explicit_empty_bias_expanded
- test_groupedmatmul_transB_nonzero_-1_expanded
- test_groupedmatmul_transB_nonzero_2_expanded
- test_groupedmatmul_transB_with_bias_expanded
- test_groupedmatmul_with_bias_expanded
- test_groupedmatmul_with_unused_group_expanded
- test_groupedmatmul_without_bias_explicit_empty_input_expanded
- test_rotary_embedding_with_interleaved_rotary_dim_expanded
- test_rotary_embedding_with_rotary_dim_expanded
 an output with no elements
  test_rotary_embedding_3d_input_expanded
  test_rotary_embedding_expanded
  test_rotary_embedding_interleaved_expanded
  test_rotary_embedding_no_position_ids_expanded
  test_rotary_embedding_no_position_ids_interleaved_expanded
+the integers "x" as data
+ test_edge_pad
+ test_reflect_pad
+Pow of integers
+ test_pow_types_int32_float32
+ test_pow_types_int32_int32
+ test_pow_types_int64_float32
+ test_pow_types_int64_int64

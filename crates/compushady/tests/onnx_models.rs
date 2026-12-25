@@ -2,7 +2,7 @@
 //! into the directory `COMPUSHADY_ONNX_MODELS` names). Skipped without it.
 mod debug_common;
 
-use compushady::onnx::{Model, Options, Session};
+use compushady::onnx::{ElementType, Model, Options, Session};
 use compushady::*;
 use debug_common::*;
 
@@ -14,6 +14,14 @@ fn floats_of(path: &std::path::Path) -> Vec<f32> {
         .iter()
         .map(|c| f32::from_le_bytes(*c))
         .collect()
+}
+
+/// Of the files with the values of a tensor.
+fn suffix(element: ElementType) -> &'static str {
+    match element {
+        ElementType::Int32 => "i32",
+        _ => "f32",
+    }
 }
 
 fn top(values: &[f32]) -> usize {
@@ -182,17 +190,19 @@ fn own_models() {
             let on = format!("{:?} on {}", path.file_stem().unwrap(), device.info().name);
             println!("{on}: {} dispatches", session.kernel_labels().len());
             for (index, (name, tensor)) in session.inputs().enumerate() {
-                let values = floats_of(&path.with_extension(format!("input{index}.f32")));
+                let suffix = suffix(tensor.element_type());
+                let data = std::fs::read(path.with_extension(format!("input{index}.{suffix}")));
+                let data = data.unwrap();
                 let count = tensor.shape().iter().product::<usize>();
-                assert_eq!(values.len(), count, "{on}, input {name}");
+                assert_eq!(data.len(), 4 * count, "{on}, input {name}");
                 let staging = device
                     .create_buffer(BufferDesc {
-                        size: 4 * values.len() as u64,
+                        size: data.len() as u64,
                         heap_type: HeapType::Upload,
                         ..Default::default()
                     })
                     .unwrap();
-                staging.upload(&bytes(&values), 0).unwrap();
+                staging.upload(&data, 0).unwrap();
                 staging
                     .copy_to(tensor.buffer(), &CopyRegion::default())
                     .unwrap();
@@ -204,15 +214,32 @@ fn own_models() {
                 .unwrap()
                 .filter(|entry| {
                     let name = entry.as_ref().unwrap().file_name();
+                    let ends = |n: &'_ str| {
+                        let n = n.strip_prefix(&prefix)?;
+                        (n.strip_suffix(".f32").or(n.strip_suffix(".i32"))).map(str::to_string)
+                    };
                     name.to_str()
-                        .and_then(|n| n.strip_prefix(&prefix)?.strip_suffix(".f32"))
+                        .and_then(ends)
                         .is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
                 })
                 .count();
             assert_eq!(files, session.outputs().count(), "{on}: output files");
             for (index, (name, output)) in session.outputs().enumerate() {
-                let expected = floats_of(&path.with_extension(format!("output{index}.f32")));
                 let count = output.shape().iter().product::<usize>();
+                if output.element_type() == ElementType::Int32 {
+                    let file = path.with_extension(format!("output{index}.i32"));
+                    let expected = std::fs::read(file).unwrap();
+                    let actual = words_of(&device, output.buffer());
+                    assert_eq!(expected.len(), 4 * count, "{on}, output {name}");
+                    assert_eq!(
+                        actual[..count],
+                        *expected.as_chunks().0,
+                        "{on}, output {name}"
+                    );
+                    println!("{on}, output {name}: {count} integers, all equal");
+                    continue;
+                }
+                let expected = floats_of(&path.with_extension(format!("output{index}.f32")));
                 assert_eq!(expected.len(), count, "{on}, output {name}");
                 let actual = words_of(&device, output.buffer());
                 assert!(actual.len() >= count, "{on}, output {name}: too short");
