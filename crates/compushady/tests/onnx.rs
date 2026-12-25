@@ -2253,10 +2253,12 @@ fn casts_between_floats_and_integers() {
 
 #[test]
 fn remainders_of_every_sign() {
-    let (x, z) = (vec![7, -7, 7, -7, 6, 65536], vec![3, 3, -3, -3, -3, 65536]);
+    // The last three: divisors of zero give the dividend back, and the one quotient that overflows.
+    let x = vec![7, -7, 7, -7, 6, 65536, 7, -7, i32::MIN];
+    let z = vec![3, 3, -3, -3, -3, 65536, 0, 0, -1];
     let mut b = ModelBuilder::new(13);
-    b.input_of("x", 7, Some(&[6]))
-        .input_of("z", 7, Some(&[6]))
+    b.input_of("x", 7, Some(&[9]))
+        .input_of("z", 7, Some(&[9]))
         .input("f", &[4])
         .output_of("floor", 7, None)
         .output_of("trunc", 7, None)
@@ -2275,10 +2277,65 @@ fn remainders_of_every_sign() {
             ("f", F(vec![7.5, -7.5, 7.5, -6.0])),
         ],
         &[
-            ("floor", &[6], I(vec![1, 2, -2, -1, 0, 0])),
-            ("trunc", &[6], I(vec![1, -1, 1, -1, 0, 0])),
+            ("floor", &[9], I(vec![1, 2, -2, -1, 0, 0, 7, -7, 0])),
+            ("trunc", &[9], I(vec![1, -1, 1, -1, 0, 0, 7, -7, 0])),
             ("float", &[4], F(vec![1.5, -1.5, 1.5, -1.0])),
             ("round", &[4], F(vec![1.5, 1.5, -1.5, -1.0])),
         ],
     );
+}
+
+/// Against Rust's `%`, which is exact. No subnormal numbers: a GPU may flush them.
+#[test]
+fn remainders_of_floats_are_exact() {
+    let inf = f32::INFINITY;
+    let pairs: [(f32, f32); 21] = [
+        (5.0, 0.1),
+        (-5.0, 0.1),
+        (5.0, -0.1),
+        (-5.0, -0.1),
+        (1e8, 3.0),
+        (3e38, 1e-3),
+        (-3e38, 7e-3),
+        (1e30, 3e-30),
+        (49.0, 49.0),
+        (-49.0, 49.0),
+        (123.0, 41.0),
+        (1000.0, 7.0),
+        (16777215.0, 10.0),
+        (1.0, 3.0),
+        (3.0, 1.0),
+        (0.0, 3.0),
+        (-0.0, -3.0),
+        (7.0, inf),
+        (-7.0, inf),
+        (7.0, -inf),
+        (-7.0, -inf),
+    ];
+    let mut b = ModelBuilder::new(13);
+    b.input("a", &[21])
+        .input("b", &[21])
+        .output("trunc", &[21])
+        .output("floor", &[21]);
+    b.node("Mod", &["a", "b"], &["trunc"], &[Attr::Int("fmod", 1)]);
+    b.node("Mod", &["a", "b"], &["floor"], &[]);
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        let (x, y): (Vec<f32>, Vec<f32>) = pairs.into_iter().unzip();
+        upload(&device, session.input("a").unwrap().buffer(), &x);
+        upload(&device, session.input("b").unwrap().buffer(), &y);
+        session.run().unwrap();
+        for (name, floor) in [("trunc", false), ("floor", true)] {
+            let actual = floats(&device, session.output(name).unwrap().buffer());
+            for (&(a, b), actual) in pairs.iter().zip(actual) {
+                let mut expected = a % b;
+                if floor && expected != 0.0 && (expected < 0.0) != (b < 0.0) {
+                    expected += b;
+                }
+                assert_eq!(actual, expected, "{name} of {a} and {b}");
+            }
+        }
+        clean(&device);
+    }
 }

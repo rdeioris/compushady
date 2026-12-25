@@ -3750,5 +3750,18 @@ mod tests {
             b.ints("a", &[1], &[1]).ints("b", &[1], &[0]);
         });
         value_error(by_zero, "Mod_y");
+        for fmod in [0, 1] {
+            let least = mixed("Mod", &["a", "b"], &[Attr::Int("fmod", fmod)], |b| {
+                b.ints("a", &[1], &[i64::MIN]).ints("b", &[1], &[-1]);
+            });
+            assert_eq!(constant(&least.unwrap(), "y"), &Data::I64(vec![0]));
+            let floats = mixed("Mod", &["a", "b"], &[Attr::Int("fmod", fmod)], |b| {
+                b.floats("a", &[2], &[1e8, -5.0])
+                    .floats("b", &[2], &[3.0, 3.0]);
+            });
+            let second = if fmod == 0 { 1.0 } else { -2.0 };
+            let expected = Data::F32(vec![1.0, second]);
+            assert_eq!(constant(&floats.unwrap(), "y"), &expected);
+        }
     }
 }

@@ -134,14 +134,12 @@ fn integer(node: &Node, op: Arithmetic, a: i64, b: i64) -> Result<i64> {
         Arithmetic::Pow => u32::try_from(b).ok().and_then(|b| a.checked_pow(b)),
         Arithmetic::Max => Some(a.max(b)),
         Arithmetic::Min => Some(a.min(b)),
-        Arithmetic::Fmod => a.checked_rem(b),
+        // The one quotient that overflows, of the least integer by -1, leaves a remainder of 0.
+        Arithmetic::Fmod => (b != 0).then(|| a.wrapping_rem(b)),
         // The sum is of two numbers of opposite signs.
-        Arithmetic::Mod => (a.checked_rem(b)).map(|rest| {
-            if rest != 0 && (rest < 0) != (b < 0) {
-                rest + b
-            } else {
-                rest
-            }
+        Arithmetic::Mod => (b != 0).then(|| match a.wrapping_rem(b) {
+            rest if rest != 0 && (rest < 0) != (b < 0) => rest + b,
+            rest => rest,
         }),
     };
     result.ok_or_else(|| invalid(node, format!("{op:?} of the integers {a} and {b}")))

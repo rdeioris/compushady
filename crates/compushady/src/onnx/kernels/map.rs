@@ -141,10 +141,28 @@ const POWER: &str = "fn power(a: f32, b: f32) -> f32 {
 const REMAINDER: &str = "fn remainder(a: i32, b: i32) -> i32 { return a - a / b * b; }
 ";
 
-/// All of `a` when `b` is infinite, seen by its bits: a compiler may take no float for infinite.
+/// C's `fmod`, worked out on the bits: WGSL's `%` is `a - b * trunc(a / b)`, which rounds the
+/// quotient and is far off when it is large. The mantissa of `a` is reduced by that of `b` eight
+/// bits of the difference of their exponents at a time, as both stay below 2^24. Where there is no
+/// remainder to give (a zero `b`, an `a` that is not finite, a NaN), `%` makes the NaN. Seen by
+/// their bits, as a compiler may take no float for infinite.
 const FLOAT_REMAINDER: &str = "fn remainder(a: f32, b: f32) -> f32 {
-    if ((bitcast<u32>(b) & 0x7fffffffu) == 0x7f800000u) { return a; }
-    return a % b;
+    let x = bitcast<u32>(a) & 0x7fffffffu;
+    let y = bitcast<u32>(b) & 0x7fffffffu;
+    if (y == 0u || x >= 0x7f800000u || y > 0x7f800000u) { return a % b; }
+    if (x < y) { return a; }
+    let sign = bitcast<u32>(a) & 0x80000000u;
+    let ex = max(x >> 23u, 1u);
+    let ey = max(y >> 23u, 1u);
+    var mx = (x & 0x7fffffu) | (u32((x >> 23u) != 0u) << 23u);
+    let my = (y & 0x7fffffu) | (u32((y >> 23u) != 0u) << 23u);
+    mx %= my;
+    for (var d = ex - ey; d > 0u; d -= min(d, 8u)) {
+        mx = (mx << min(d, 8u)) % my;
+    }
+    if (mx == 0u) { return bitcast<f32>(sign); }
+    let s = min(countLeadingZeros(mx) - 8u, ey - 1u);
+    return bitcast<f32>(sign | ((mx << s) + ((ey - s - 1u) << 23u)));
 }
 ";
 
