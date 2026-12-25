@@ -167,6 +167,7 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     await assertRejects(() => session.runArrays({ step: Float32Array.of(2, 1) }), /step takes an Int32Array/);
     const texture = new cs.Texture2D(4, 4, cs.R8G8B8A8_UNORM);
     await assertRejects(() => new TextureToTensor(texture, session.inputs.get('step')), /floats/);
+    await assertRejects(() => new TensorToTexture(session.outputs.get('next'), texture), /floats/);
   });
 
   test('onnx: another device', STORAGE, async () => {

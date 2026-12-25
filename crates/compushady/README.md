@@ -2403,8 +2403,8 @@ window part on Android) and in Python as `compushady.utils`. File and device err
 
 The `onnx` feature runs ONNX vision models (classification, detection, segmentation) on compute
 shaders. A model is compiled for fixed shapes into generated WGSL kernels, recorded once. Inputs and
-outputs are ordinary buffers of 32-bit floats or integers in ONNX order, so a model runs between your
-own passes with no copy through the CPU.
+outputs are ordinary buffers of 32-bit floats or integers in ONNX order, so a model runs between
+your own passes with no copy through the CPU.
 
 ```rust,no_run
 # #[cfg(feature = "onnx")]
@@ -2427,20 +2427,21 @@ A YOLO-class detector runs the same way: export it without NonMaxSuppression, gi
 shape if the file leaves it free, and do the suppression on the CPU from the outputs.
 
 Supported: opsets 7 to 29, static shapes, 32-bit floats and integers, and these operators: Conv,
-ConvTranspose, MaxPool, AveragePool, GlobalAveragePool, Gemm, MatMul, Einsum (of one or two inputs),
-Softmax, ReduceMean, ReduceMax, ReduceL2, Add, Sub, Mul, Div, Mod, Pow, Max, Min, Where, Cast, Relu, Clip, Sigmoid, HardSigmoid, HardSwish, LeakyRelu,
-Tanh, Sqrt, Exp, Log, Erf, Reciprocal, Softplus, Resize (nearest, linear), Pad (constant, edge,
-reflect), Concat, Split, Slice, Gather, Transpose, Expand, Reshape, Flatten, Squeeze, Unsqueeze,
-BatchNormalization after a Conv or ConvTranspose, Dropout and Identity. Constant, ConstantOfShape,
-EyeLike, Shape, Equal, Range and the condition of an If are computed when the session is built: an
-Equal of a tensor the model computes, or such a condition of a Where or an If, is unsupported. Weights
-must be initializers or Constant nodes. The main limits:
+ConvTranspose, MaxPool, AveragePool, GlobalAveragePool, Gemm, MatMul, Einsum (of one or two inputs,
+summing at most 8 dimensions that cannot be joined), Softmax, ReduceMean, ReduceMax, ReduceL2, Add,
+Sub, Mul, Div, Mod, Pow, Max, Min, Where, Cast, Relu, Clip, Sigmoid, HardSigmoid, HardSwish,
+LeakyRelu, Tanh, Sqrt, Exp, Log, Erf, Reciprocal, Softplus, Resize (nearest, linear), Pad (constant,
+edge, reflect), Concat, Split, Slice, Gather, Transpose, Expand, Reshape, Flatten, Squeeze,
+Unsqueeze, BatchNormalization after a Conv or ConvTranspose, Dropout and Identity. Constant,
+ConstantOfShape, EyeLike, Shape, Equal, Range and the condition of an If are computed when the
+session is built: an Equal of a tensor the model computes, or such a condition of a Where or an If,
+is unsupported. Weights must be initializers or Constant nodes. The main limits:
 
 - int32 and int64 are both signed 32-bit integers on the GPU (`Tensor::element_type` tells them from
-  floats): a constant that does not fit is an error where the GPU would read it, what the GPU computes
-  wraps around, and an index
-  of a Gather that the GPU finds out of range takes the first slice or the last. They go through the
-  arithmetic (but Pow), Where, Cast, Concat, Gather and what only moves data (but Pad);
+  floats): a constant that does not fit is an error where the GPU would read it, what the GPU
+  computes wraps around, and an index of a Gather that the GPU finds out of range takes the first
+  slice or the last. They go through the arithmetic (but Pow), Where, Cast, Concat, Gather and what
+  only moves data (but Pad);
 
 - Conv and ConvTranspose are 1D or 2D and the pools 2D, with a batch size of 1 and explicit pads;
 - what depends on constants and shapes alone is computed on the CPU when the session is built (a Pad
@@ -2554,8 +2555,8 @@ the supported forms are listed in the test with the reason for their refusal.
 For models of your own, with inputs of fixed shapes,
 `python scripts/onnx_models.py --own DIR` writes beside each `.onnx` file in `DIR` the outputs
 onnxruntime computes from its `<model>.input<i>.f32` files (`.i32` for inputs of integers), and
-writes those that are missing: noise, or ones for integers. `COMPUSHADY_ONNX_OWN=<directory>`, an absolute path, makes `--test onnx_models` compare
-with them.
+writes those that are missing: noise, or ones for integers. `COMPUSHADY_ONNX_OWN=<directory>`, an
+absolute path, makes `--test onnx_models` compare with them.
 
 ## Cargo features
 

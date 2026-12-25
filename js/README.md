@@ -213,17 +213,19 @@ const list = new compushady.CommandList();
 before.record(list);
 session.record(list);
 await list.submit();
-const output = session.outputs.get('output0'); // output.buffer: a Buffer, output.shape and output.elementType: what is in it
+// output.buffer is a Buffer; output.shape and output.elementType say what is in it
+const output = session.outputs.get('output0');
 
 const readback = new compushady.Buffer(output.buffer.size, compushady.HEAP_READBACK);
 output.buffer.copyTo(readback);
-const values = new Float32Array((await readback.readback()).buffer); // output.shape says how to read them
+const Values = output.elementType === 'int32' ? Int32Array : Float32Array;
+const values = new Values((await readback.readback()).buffer); // output.shape says how to read them
 const [x, y] = before.texturePoint(320, 200);  // a point of the input in the picture's pixels
 ```
 
 - `session.inputs` and `session.outputs` are Maps by name, in the model's order.
-- Tensors of int32 and int64 are both 32-bit integers on the GPU. Their `elementType` is `'int32'`, and
-  `runArrays` takes and gives an `Int32Array` for them.
+- Tensors of int32 and int64 are both 32-bit integers on the GPU. Their `elementType` is `'int32'`,
+  and `runArrays` takes and gives an `Int32Array` for them.
 - `session.run()` queues a run on what the input buffers hold: a later copy or `readback` sees its
   results. `session.runSubmit()` also returns a `Fence` to await. Runs of one session share its
   buffers: each run overwrites the outputs of the one before, and `runArrays` the inputs too.
@@ -236,10 +238,10 @@ const [x, y] = before.texturePoint(320, 200);  // a point of the input in the pi
 - `new Session` throws for a model it cannot run, saying why, for example with the list of the operators
   that are missing. What only the browser finds, such as no memory for a buffer, rejects the first
   `await` instead.
-- Export detectors without NonMaxSuppression. Batches of more than one image, half floats and integer
-  (quantized) models are not supported: the docs of the
-  [Rust module](https://github.com/rdeioris/compushady/blob/main/crates/compushady/src/onnx/mod.rs)
-  list the operators and the limits.
+- Export detectors without NonMaxSuppression. Batches of more than one image, half floats and
+  quantized (int8) models are not supported: the docs of the [Rust
+  module](https://github.com/rdeioris/compushady/blob/main/crates/compushady/src/onnx/mod.rs) list
+  the operators and the limits.
 - `session.free()` gives the GPU memory of the weights and of the buffers between the nodes back at
   once, or as soon as the runs already queued end: the garbage collector does not know how large they
   are. The buffers of `inputs` and `outputs` stay as long as you use them.

@@ -38,8 +38,8 @@
 //! # Integers
 //!
 //! Tensors of int32 and int64 are both signed 32-bit integers on the GPU, which has no others in
-//! every backend: [`Tensor::element_type`] says which of the two kinds of numbers a buffer holds.
-//! A constant with a larger integer is an error where the GPU would read it, and what the GPU
+//! every backend: [`Tensor::element_type`] says which of the two kinds of numbers a buffer holds. A
+//! constant with a larger integer is an error where the GPU would read it, and what the GPU
 //! computes wraps around at 32 bits. Constants and shapes computed on the CPU have all 64.
 //!
 //! Integers go through Add, Sub, Mul, Div, Mod, Max, Min, Where, Cast, Concat, Gather (as the data
@@ -47,8 +47,8 @@
 //! Pow of integers are unsupported. A Cast is between floats and integers: a float loses its
 //! fraction, and one the GPU finds out of range becomes the nearest end of the range that a float
 //! holds (at most 2147483520), and a NaN gives no particular value. An index of a Gather that is
-//! out of range is an error in ONNX, and in a model of constant indices here too; one the GPU
-//! reads takes the first slice or the last.
+//! out of range is an error in ONNX, and in a model of constant indices here too; one the GPU reads
+//! takes the first slice or the last.
 //!
 //! # Computed when the session is built
 //!
@@ -60,11 +60,12 @@
 //! The conditions of Where and If must be constants too. Of an If only the branch it takes becomes
 //! part of the session, but both may only have supported operators, and no other If.
 //!
-//! The shapes, axes, sizes, scales and pads that operators take as inputs must be constants, which may be computed this way. The weights and biases of Conv, ConvTranspose and
-//! Gemm, the statistics of BatchNormalization and the bounds of Clip must be initializers or
-//! Constant nodes themselves. The other operators do not take a constant as data (a Conv of a
-//! constant image is unsupported); the elementwise ones of two or three inputs, Concat,
-//! Gather, MatMul and Einsum read a constant beside a computed tensor.
+//! The shapes, axes, sizes, scales and pads that operators take as inputs must be constants, which
+//! may be computed this way. The weights and biases of Conv, ConvTranspose and Gemm, the statistics
+//! of BatchNormalization and the bounds of Clip must be initializers or Constant nodes themselves.
+//! The other operators do not take a constant as data (a Conv of a constant image is unsupported);
+//! the elementwise ones of two or three inputs, Concat, Gather, MatMul and Einsum read a constant
+//! beside a computed tensor.
 //!
 //! At most 4194304 values are computed on the CPU for one model. Every value made counts, so
 //! the copy of an initializer through a Reshape or a Transpose counts too, and so do the tables of
@@ -105,7 +106,8 @@
 //!   reads. What an If returns is not such an output, also when a Conv in its branch computed it.
 //! - Gemm takes an `[N, K]` input, no `transA`, and a bias of one value or one for each output
 //!   column (`[N]` or `[1, N]`, with N columns in the output).
-//! - Max, Min and Einsum take at most two inputs.
+//! - Max, Min and Einsum take at most two inputs. Einsum sums over at most 8 dimensions, after
+//!   those that every input walks in the same order are joined into one.
 //! - What Max, Min and ReduceMax make of a NaN in a computed tensor depends on the GPU.
 //! - Pad takes no negative pads and no `wrap` mode, and reflects at most the size of the dimension
 //!   less one. The value it pads with must be a finite constant.
@@ -123,8 +125,9 @@
 //!   4194304 more: only a model that shares one constant among very many nodes needs more.
 //! - What one thread of the GPU walks is at most 1048576 values: a Softmax line, the block of a
 //!   reduction, a GlobalAveragePool plane, a MaxPool or AveragePool kernel, the taps of a Conv or
-//!   ConvTranspose, the inner size of a MatMul, what an Einsum sums, the columns of a Gemm. Nothing bounds the total
-//!   work of one dispatch: a large enough model can still make the driver reset the device.
+//!   ConvTranspose, the inner size of a MatMul, what an Einsum sums, the columns of a Gemm. Nothing
+//!   bounds the total work of one dispatch: a large enough model can still make the driver reset
+//!   the device.
 //!
 //! - A tensor has at most 32 dimensions, and a model at most 4096 dispatches.
 //!

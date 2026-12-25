@@ -64,8 +64,8 @@ export class Model {
 
 /** An input or an output of a `Session`: `name`, `shape`, `buffer`, a `Buffer` in ONNX order in the
  * default heap, and `elementType`, what it holds: `'float'` (32 bits), or `'int32'` also where the
- * model has int64. An output that only reshapes an input, or another output, has
- * the same memory as it. */
+ * model has int64. An output that only reshapes an input, or another output, has the same memory as
+ * it. */
 export class Tensor {
   constructor(session, isOutput, index, name) {
     this.name = name;
@@ -132,7 +132,8 @@ export class Session {
     return new Fence(live(this, 'session').runSubmit());
   }
   /** Run the model on an array for each input, by name, and resolve to an object with a new one for
-   * each output: a `Float32Array`, or an `Int32Array` where `elementType` is `'int32'`. The arrays are read before this returns, and calls may overlap. */
+   * each output: a `Float32Array`, or an `Int32Array` where `elementType` is `'int32'`. The arrays
+   * are read before this returns, and calls may overlap. */
   async runArrays(arrays) {
     live(this, 'session');
     const names = Object.keys(arrays);

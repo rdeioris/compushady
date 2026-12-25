@@ -8,7 +8,8 @@ Needs numpy and onnxruntime. The tests read the directory from COMPUSHADY_ONNX_M
 The second form downloads nothing: it writes the inputs and outputs of the models that are in the
 directory already, of any number of inputs of fixed shapes, of floats or integers. An input file
 that exists (<model>.input0.f32, and so on in the model's order; .i32 for int32 and int64) is used:
-noise, or ones for integers, is not what every model is for. The test `own_models` reads the directory from COMPUSHADY_ONNX_OWN."""
+noise, or ones for integers, is not what every model is for. The test `own_models` reads the
+directory from COMPUSHADY_ONNX_OWN."""
 import glob
 import hashlib
 import os

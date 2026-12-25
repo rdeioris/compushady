@@ -63,7 +63,9 @@ export declare class Session {
   /** `run` that returns a `Fence`: await it for completion. */
   runSubmit(): Fence;
   /** Run on an array for each input, by name: a `Float32Array`, or an `Int32Array` where
-   * `elementType` is `'int32'`, and so for the outputs. Calls may overlap. */
+   * `elementType` is `'int32'`, and so for the outputs. They are typed as `Float32Array`: a model
+   * with integer outputs passes the type argument, as `runArrays<{ next: Int32Array }>(...)`.
+   * Calls may overlap. */
   runArrays<Outputs extends Record<string, Float32Array | Int32Array> = Record<string, Float32Array>>(
     arrays: Record<string, Float32Array | Int32Array>,
   ): Promise<Outputs>;
