@@ -162,15 +162,28 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
             Unary::LeakyRelu { alpha } => {
                 set(format!("select({v}, {v} * {}, {v} < {})", l(alpha), l(0.0)))
             }
-            // WARP's tanh passes 1 (1.92 at 20). The other form cancels near 0, where tanh is good.
-            Unary::Tanh => set(format!(
-                "select(sign({v}) * ({} / ({} + exp({} * abs({v}))) - {}), tanh({v}), abs({v}) < {})",
-                l(2.0),
-                l(1.0),
-                l(-2.0),
-                l(1.0),
-                l(0.5)
-            )),
+            // Not WGSL's tanh: WARP's passes 1 (1.92 at 20) and Safari's is 1% off at 1e-6. The form
+            // with exp cancels near 0: there, the first terms of the series.
+            Unary::Tanh => {
+                let far = format!(
+                    "sign({v}) * ({} / ({} + exp({} * abs({v}))) - {})",
+                    l(2.0),
+                    l(1.0),
+                    l(-2.0),
+                    l(1.0)
+                );
+                let near = format!(
+                    "{v} * ({} - s * ({} - s * ({} - s * {})))",
+                    l(1.0),
+                    l(1.0 / 3.0),
+                    l(2.0 / 15.0),
+                    l(17.0 / 315.0)
+                );
+                out += &format!(
+                    "    {{ let s = {v} * {v}; {v} = select({far}, {near}, abs({v}) < {}); }}\n",
+                    l(0.25)
+                );
+            }
             Unary::Sqrt => set(format!("sqrt({v})")),
             Unary::Square => set(format!("{v} * {v}")),
             Unary::Exp => set(format!("exp({v})")),

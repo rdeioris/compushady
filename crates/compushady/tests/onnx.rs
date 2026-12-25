@@ -877,6 +877,26 @@ fn activations_far_from_zero() {
 }
 
 #[test]
+fn tanh_keeps_its_digits_near_zero() {
+    // Around 0.25 the kernel goes from one form to the other. Browsers' own tanh loses 1e-6.
+    let x = [
+        -0.5, -0.26, -0.25, -0.24, -0.1, -1e-3, -4.5e-5, -1e-6, 0.0, 1e-6, 4.5e-5, 0.01, 0.2, 0.251,
+    ];
+    let mut b = ModelBuilder::new(14);
+    b.input("x", &[14]).output("y", &[14]);
+    b.node("Tanh", &["x"], &["y"], &[]);
+    run(&b, Options::default, &x, "y", |actual, _| {
+        for (x, y) in x.iter().zip(actual) {
+            let expected = x.tanh();
+            assert!(
+                (y - expected).abs() <= 2e-6 * expected.abs(),
+                "tanh({x}) is {y} instead of {expected}"
+            );
+        }
+    });
+}
+
+#[test]
 fn constants_are_read_as_operands() {
     let x = ramp(12, 0.1);
     let c = ramp(3, 0.3);
