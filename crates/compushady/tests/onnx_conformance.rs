@@ -2,7 +2,7 @@
 //! them into the directory `COMPUSHADY_ONNX_CASES` names). Skipped without it.
 mod debug_common;
 
-use compushady::onnx::{Model, Options, Session};
+use compushady::onnx::{ElementType, Model, Options, Session};
 use compushady::*;
 use debug_common::*;
 use std::path::Path;
@@ -24,14 +24,14 @@ fn refused() -> Vec<(&'static str, &'static str)> {
     cases
 }
 
-fn values(path: &Path) -> Vec<f32> {
-    std::fs::read(path)
-        .unwrap_or_else(|e| panic!("{path:?}: {e}"))
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
+/// The values that `path` holds, of 4 bytes each. Its suffix is their type.
+fn values(path: &str, element: ElementType) -> Vec<[u8; 4]> {
+    let path = match element {
+        ElementType::Int32 => format!("{path}.i32"),
+        _ => format!("{path}.f32"),
+    };
+    let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    data.as_chunks::<4>().0.to_vec()
 }
 
 /// What onnx's own runner allows: relative 1e-3, absolute 1e-7. No actual value that is not
@@ -68,7 +68,8 @@ fn run(device: &Device, directory: &Path, name: &str) -> Ran {
         Err(error) => return Ran::Refused(error),
     };
     for (index, (input, tensor)) in session.inputs().enumerate() {
-        let data = values(&file(format!(".input{index}.f32")));
+        let path = file(format!(".input{index}"));
+        let data = values(path.to_str().unwrap(), tensor.element_type());
         if tensor.shape().iter().product::<usize>() != data.len() {
             return Ran::Wrong(format!(
                 "input {input:?} is {:?}, the case has {} values",
@@ -76,8 +77,8 @@ fn run(device: &Device, directory: &Path, name: &str) -> Ran {
                 data.len()
             ));
         }
-        let filled =
-            gpu_buffer(device, &bytes(&data), 4).copy_to(tensor.buffer(), &CopyRegion::default());
+        let filled = gpu_buffer(device, data.as_flattened(), 4)
+            .copy_to(tensor.buffer(), &CopyRegion::default());
         if let Err(error) = filled {
             return Ran::Wrong(format!("filling input {input:?}: {error:?}"));
         }
@@ -97,7 +98,8 @@ fn run(device: &Device, directory: &Path, name: &str) -> Ran {
     }
     let mut skipped = 0;
     for (index, (_, tensor)) in session.outputs().enumerate() {
-        let expected = values(&file(format!(".output{index}.f32")));
+        let path = file(format!(".output{index}"));
+        let expected = values(path.to_str().unwrap(), tensor.element_type());
         let actual = words_of(device, tensor.buffer());
         if actual.len() != expected.len() {
             return Ran::Wrong(format!(
@@ -108,7 +110,14 @@ fn run(device: &Device, directory: &Path, name: &str) -> Ran {
         }
         let mut wrong = Vec::new();
         for (at, (a, e)) in actual.into_iter().zip(expected).enumerate() {
-            let a = f32::from_le_bytes(a);
+            if tensor.element_type() == ElementType::Int32 {
+                if a != e {
+                    let (a, e) = (i32::from_le_bytes(a), i32::from_le_bytes(e));
+                    wrong.push(format!("value {at} is {a} instead of {e}"));
+                }
+                continue;
+            }
+            let (a, e) = (f32::from_le_bytes(a), f32::from_le_bytes(e));
             if !e.is_finite() {
                 skipped += 1;
             } else if !matches(a, e) {

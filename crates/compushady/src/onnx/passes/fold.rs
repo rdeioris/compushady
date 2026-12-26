@@ -117,6 +117,11 @@ fn float(op: Arithmetic, a: f32, b: f32) -> f32 {
         Arithmetic::Pow => a.powf(b),
         Arithmetic::Max => a.max(b),
         Arithmetic::Min => a.min(b),
+        Arithmetic::Fmod => a % b,
+        Arithmetic::Mod => match a % b {
+            rest if rest != 0.0 && (rest < 0.0) != (b < 0.0) => rest + b,
+            rest => rest,
+        },
     }
 }
 
@@ -129,6 +134,13 @@ fn integer(node: &Node, op: Arithmetic, a: i64, b: i64) -> Result<i64> {
         Arithmetic::Pow => u32::try_from(b).ok().and_then(|b| a.checked_pow(b)),
         Arithmetic::Max => Some(a.max(b)),
         Arithmetic::Min => Some(a.min(b)),
+        // The one quotient that overflows, of the least integer by -1, leaves a remainder of 0.
+        Arithmetic::Fmod => (b != 0).then(|| a.wrapping_rem(b)),
+        // The sum is of two numbers of opposite signs.
+        Arithmetic::Mod => (b != 0).then(|| match a.wrapping_rem(b) {
+            rest if rest != 0 && (rest < 0) != (b < 0) => rest + b,
+            rest => rest,
+        }),
     };
     result.ok_or_else(|| invalid(node, format!("{op:?} of the integers {a} and {b}")))
 }
@@ -429,7 +441,7 @@ pub(crate) fn cast(data: &Data, to: i32) -> Option<Data> {
 mod tests {
     use super::{evaluate, filled, gather, range, range_length};
     use crate::Error;
-    use crate::onnx::graph::{Arithmetic, Data, Graph, Node, Op, lower};
+    use crate::onnx::graph::{Arithmetic, Data, Element, Graph, Node, Op, lower};
     use crate::onnx::passes::shapes::infer;
     use crate::onnx::proto::{self, parse_model};
     use crate::onnx::testing::{Attr, ModelBuilder};
@@ -736,13 +748,16 @@ mod tests {
 
         let computed = |to: i32| {
             let mut b = ModelBuilder::new(13);
-            b.input("x", &[1, 4]).output("y", &[1, 4]);
+            b.input("x", &[1, 4])
+                .output_of("y", i64::from(to), Some(&[1, 4]));
             b.node("Cast", &["x"], &["y"], &[Attr::Int("to", i64::from(to))]);
             graph(&b)
         };
         let g = computed(proto::FLOAT).unwrap();
         assert!(matches!(g.nodes[0].op, Op::Identity));
-        unsupported_error(computed(proto::INT64), "Cast_y");
+        let g = computed(proto::INT64).unwrap();
+        assert!(matches!(g.nodes[0].op, Op::Convert { to: Element::I32 }));
+        unsupported_error(computed(proto::BOOL), "output \"y\"");
     }
 
     #[test]

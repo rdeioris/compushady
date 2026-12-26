@@ -2,6 +2,7 @@
 //! the kernels are WGSL, so another emitter can replace it.
 
 mod conv;
+mod gather;
 pub(crate) mod map;
 mod matrix;
 mod pad;
@@ -10,7 +11,7 @@ mod reduce;
 mod resize;
 
 use crate::onnx::graph::{
-    Activation, Arithmetic, Graph, Node, Op, Pool, Reduction, Unary, ValueId,
+    Activation, Arithmetic, Element, Graph, Node, Op, Pool, Reduction, Unary, ValueId,
 };
 use crate::{Error, Result};
 
@@ -29,7 +30,7 @@ pub(crate) struct Kernel {
     pub source: String,
     /// Read-only storage buffers, at bindings `0..reads.len()`.
     pub reads: Vec<Operand>,
-    /// The read-write storage buffer, an `array<f32>` at binding `reads.len()`.
+    /// The read-write storage buffer, at binding `reads.len()`.
     pub write: ValueId,
     pub groups: [u32; 3],
 }
@@ -38,6 +39,10 @@ pub(crate) struct Kernel {
 /// loops for seconds hangs the GPU until the driver resets the device. A million is a few
 /// milliseconds, and far above the lines, planes and layers of the detectors.
 const MOST_WALKED: usize = 1 << 20;
+
+/// The most loops an Einsum nests, one for each summed dimension that is not joined to its
+/// neighbour. Shader compilers take time that grows steeply with the depth: 20 loops took 14 s.
+const MOST_LOOPS: usize = 8;
 
 /// `acc`, the f32 sum of `value` over the loops that `open` and `close` write. Added in parts of
 /// 1024: a running sum grows far above its terms and drops their low digits (one part in a
@@ -162,15 +167,28 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
             Unary::LeakyRelu { alpha } => {
                 set(format!("select({v}, {v} * {}, {v} < {})", l(alpha), l(0.0)))
             }
-            // WARP's tanh passes 1 (1.92 at 20). The other form cancels near 0, where tanh is good.
-            Unary::Tanh => set(format!(
-                "select(sign({v}) * ({} / ({} + exp({} * abs({v}))) - {}), tanh({v}), abs({v}) < {})",
-                l(2.0),
-                l(1.0),
-                l(-2.0),
-                l(1.0),
-                l(0.5)
-            )),
+            // Not WGSL's tanh: WARP's passes 1 (1.92 at 20) and Safari's is 1% off at 1e-6. The form
+            // with exp cancels near 0: there, the first terms of the series.
+            Unary::Tanh => {
+                let far = format!(
+                    "sign({v}) * ({} / ({} + exp({} * abs({v}))) - {})",
+                    l(2.0),
+                    l(1.0),
+                    l(-2.0),
+                    l(1.0)
+                );
+                let near = format!(
+                    "{v} * ({} - s * ({} - s * ({} - s * {})))",
+                    l(1.0),
+                    l(1.0 / 3.0),
+                    l(2.0 / 15.0),
+                    l(17.0 / 315.0)
+                );
+                out += &format!(
+                    "    {{ let s = {v} * {v}; {v} = select({far}, {near}, abs({v}) < {}); }}\n",
+                    l(0.25)
+                );
+            }
             Unary::Sqrt => set(format!("sqrt({v})")),
             Unary::Square => set(format!("{v} * {v}")),
             Unary::Exp => set(format!("exp({v})")),
@@ -215,7 +233,11 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
                     Arithmetic::Sub => "-",
                     Arithmetic::Mul => "*",
                     Arithmetic::Div => "/",
-                    Arithmetic::Pow | Arithmetic::Max | Arithmetic::Min => {
+                    Arithmetic::Pow
+                    | Arithmetic::Max
+                    | Arithmetic::Min
+                    | Arithmetic::Mod
+                    | Arithmetic::Fmod => {
                         unreachable!("the shape pass makes no such step")
                     }
                 };
@@ -230,14 +252,28 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
     out
 }
 
+/// How WGSL names what the buffer of `value` holds.
+pub(crate) fn scalar(graph: &Graph, value: ValueId) -> &'static str {
+    match graph.element(value) {
+        Some(Element::I32) => "i32",
+        Some(Element::F32) => "f32",
+        None => unreachable!("the shape pass checked what the kernels read"),
+    }
+}
+
 /// The declarations of the buffers: `reads` as `name: type`, then `write` as an `array<f32>`.
 pub(crate) fn storage(reads: &[&str], write: &str) -> String {
+    storage_of(reads, write, "f32")
+}
+
+/// `storage` with what `write` is an array of.
+pub(crate) fn storage_of(reads: &[&str], write: &str, scalar: &str) -> String {
     let mut out = String::new();
     for (binding, read) in reads.iter().enumerate() {
         out += &format!("@group(0) @binding({binding}) var<storage, read> {read};\n");
     }
     out + &format!(
-        "@group(0) @binding({}) var<storage, read_write> {write}: array<f32>;\n",
+        "@group(0) @binding({}) var<storage, read_write> {write}: array<{scalar}>;\n",
         reads.len()
     )
 }
@@ -285,6 +321,10 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
         )),
         Op::GlobalAveragePool => Some(("a GlobalAveragePool plane", first[2] * first[3])),
         Op::MatMul => first.last().map(|k| ("the inner size of a MatMul", *k)),
+        Op::Product { sums, .. } => Some((
+            "what an Einsum sums for one value",
+            sums.iter().fold(1usize, |n, size| n.saturating_mul(*size)),
+        )),
         Op::Gemm { columns, .. } => Some(("the columns of a Gemm", *columns)),
         // Saturating, here and below: the sizes are the file's.
         Op::MaxPool(pool) => Some((
@@ -318,6 +358,15 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
             "ONNX node {:?}: {what} of {count} values, one thread walks at most {MOST_WALKED}",
             node.name
         )));
+    }
+    if let Op::Product { views, sums } = &node.op {
+        let loops = matrix::loops(graph.shape(node.outputs[0]).len(), views, sums);
+        if loops > MOST_LOOPS {
+            return Err(Error::Unsupported(format!(
+                "ONNX node {:?}: Einsum sums over {loops} dimensions that cannot be joined, at most {MOST_LOOPS}",
+                node.name
+            )));
+        }
     }
     let (kernel, strides, dilations, pads) = match &node.op {
         // A dispatch has a row of groups for each row of the batch.
@@ -411,6 +460,8 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         Op::Unary(_) => vec![map::unary(graph, node)],
         Op::Where => vec![map::choice(graph, node)],
         Op::View(_) => vec![map::view(graph, node)],
+        Op::Convert { .. } => vec![map::convert(graph, node)],
+        Op::Pick { axis } => vec![gather::pick(graph, node, *axis)],
         Op::Concat { axis } => {
             let rank = graph.shape(node.outputs[0]).len() as i64;
             let axis = usize::try_from(if *axis < 0 { axis + rank } else { *axis })
@@ -419,6 +470,7 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         }
         Op::Gemm { .. } => vec![matrix::gemm(graph, node)],
         Op::MatMul => vec![matrix::matmul(graph, node)],
+        Op::Product { views, sums } => vec![matrix::product(graph, node, views, sums)],
         Op::Softmax { .. } => vec![reduce::softmax(graph, node)],
         Op::Block { .. } => vec![reduce::block(graph, node)],
         Op::Sample { .. } => vec![resize::sample(graph, node)],
@@ -432,6 +484,7 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         | Op::BatchNormalization { .. }
         | Op::Shape { .. }
         | Op::Gather { .. }
+        | Op::Einsum { .. }
         | Op::Transpose { .. }
         | Op::Slice { .. }
         | Op::Split { .. }
@@ -1376,6 +1429,11 @@ pub(crate) mod tests {
                     b.input("x", &[1, long]).input("w", &[long, 1]);
                     b.node(op, &["x", "w"], &["y"], &[])
                 }
+                // What two letters sum together.
+                "Einsum" => {
+                    b.input("x", &[long / 17, 17]);
+                    b.node(op, &["x"], &["y"], &[Attr::Str("equation", "ij->")])
+                }
                 _ => {
                     b.input("x", &[1, long]);
                     b.floats("w", &[long, 1], &vec![0.0; long as usize]);
@@ -1384,7 +1442,7 @@ pub(crate) mod tests {
             };
             b
         };
-        // 17 divides 2^20 + 1: the block of the Mean is then one past the limit too.
+        // 17 divides 2^20 + 1: the blocks of the Mean and the Einsum are then one past the limit too.
         assert_eq!((MOST + 1) % 17, 0);
         for (op, what) in [
             ("Softmax", "a Softmax line"),
@@ -1392,9 +1450,14 @@ pub(crate) mod tests {
             ("GlobalAveragePool", "a GlobalAveragePool plane"),
             ("MatMul", "the inner size of a MatMul"),
             ("Gemm", "the columns of a Gemm"),
+            ("Einsum", "what an Einsum sums for one value"),
         ] {
-            // The Mean's block is a multiple of 17: the largest under the limit is just short.
-            let under = if op == "ReduceMean" { -16 } else { 0 };
+            // These blocks are multiples of 17: the largest under the limit is just short.
+            let under = if matches!(op, "ReduceMean" | "Einsum") {
+                -16
+            } else {
+                0
+            };
             emitted(&of(op, under)).unwrap();
             match emitted(&of(op, 1)) {
                 Err(Error::Unsupported(message)) => assert!(
@@ -1406,6 +1469,45 @@ pub(crate) mod tests {
                 Err(other) => panic!("{op}: {other}"),
                 Ok(()) => panic!("{op} was accepted"),
             }
+        }
+    }
+
+    #[test]
+    fn the_loops_of_an_einsum_are_bounded() {
+        let letters = "abcdefghijklmnopqrst";
+        let reversed: String = letters.chars().rev().collect();
+        // Both inputs of `rank` dimensions of 2, all of them summed.
+        let emitted = |rank: usize, second: &str| {
+            let equation = format!("{},{second}->", &letters[..rank]);
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &vec![2; rank])
+                .input("z", &vec![2; rank])
+                .output("y", &[-1]);
+            let equation = [Attr::Str("equation", &equation)];
+            b.node("Einsum", &["x", "z"], &["y"], &equation);
+            let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+            prepare(&mut graph, &[]).unwrap();
+            emit(&graph, &graph.nodes[0])
+        };
+        // Walked backwards by the other input, no dimension joins its neighbour.
+        for rank in [9, 20] {
+            match emitted(rank, &reversed[20 - rank..]) {
+                Err(Error::Unsupported(message)) => assert!(
+                    message.contains("Einsum_y") && message.contains("at most 8"),
+                    "{message}"
+                ),
+                Err(other) => panic!("{rank}: {other}"),
+                Ok(_) => panic!("{rank} loops were accepted"),
+            }
+        }
+        for kernel in emitted(8, &reversed[12..]).unwrap() {
+            assert_eq!(kernel.source.matches("for (var s").count(), 8);
+            validate(&kernel);
+        }
+        // In the same order they are one.
+        for kernel in emitted(20, letters).unwrap() {
+            assert_eq!(kernel.source.matches("for (var s").count(), 1);
+            validate(&kernel);
         }
     }
 

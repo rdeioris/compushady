@@ -22,6 +22,25 @@ pub(crate) enum Data {
     Bool(Vec<bool>),
 }
 
+/// What a buffer holds, 4 bytes an element. The integers of 32 and 64 bits are both `I32`: WGSL
+/// has no others. int32 and int64 are not told apart, so a model that mixes them is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Element {
+    F32,
+    I32,
+}
+
+impl Element {
+    /// Of a tensor whose elements the file says are of this ONNX type.
+    pub(crate) fn from_onnx(number: i32) -> Option<Element> {
+        match number {
+            proto::FLOAT => Some(Element::F32),
+            proto::INT32 | proto::INT64 => Some(Element::I32),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct Value {
     pub name: String,
     /// The shape the file gives a graph input, if it does (`None` for every other value).
@@ -29,6 +48,8 @@ pub(crate) struct Value {
     /// Known for constants at once, for the rest after `passes::shapes`.
     pub shape: Option<Vec<usize>>,
     pub data: Option<Data>,
+    /// Of what the caller or a node writes; `Graph::element` also knows that of constants.
+    pub element: Element,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -46,6 +67,11 @@ pub(crate) enum Arithmetic {
     Pow,
     Max,
     Min,
+    /// The remainder with the sign of the divisor. Of floats only since operator set 28; before it
+    /// they are not refused, as nothing else could be meant.
+    Mod,
+    /// The remainder with the sign of the dividend, C's `fmod`.
+    Fmod,
 }
 
 /// What a reduction makes of a block of values.
@@ -201,6 +227,16 @@ pub(crate) enum Op {
         to_end: bool,
     },
     MatMul,
+    /// As the file gives it, until the shape pass makes it a `Product` or a `View`.
+    Einsum {
+        equation: String,
+    },
+    /// The sum, over the dimensions `sums`, of the product of the inputs. Each is read through its
+    /// view of the output's dimensions and then those.
+    Product {
+        views: Vec<View>,
+        sums: Vec<usize>,
+    },
     /// As the file gives it, until the shape pass makes it a `Block` or an `Identity`.
     Reduce {
         reduction: Reduction,
@@ -235,8 +271,13 @@ pub(crate) enum Op {
         start: i64,
         end: Option<i64>,
     },
+    /// As the file gives it, until the shape pass makes it a `View` or a `Pick`.
     Gather {
         axis: i64,
+    },
+    /// The slices of input 0 along `axis` that the integers of input 1 say.
+    Pick {
+        axis: usize,
     },
     Transpose {
         perm: Option<Vec<i64>>,
@@ -270,9 +311,13 @@ pub(crate) enum Op {
         fill: Fill,
         begins: Vec<usize>,
     },
-    /// To an ONNX element type.
+    /// To an ONNX element type. The shape pass makes it a `Convert` or an `Identity`.
     Cast {
         to: i32,
+    },
+    /// From floats to integers, or back.
+    Convert {
+        to: Element,
     },
     /// The numbers from input 0 to before input 1, in steps of input 2.
     Range,
@@ -342,9 +387,21 @@ pub(crate) struct Graph {
     pub nodes: Vec<Node>,
     pub inputs: Vec<ValueId>,
     pub outputs: Vec<ValueId>,
+    /// What the file says each output holds, if it does.
+    pub declared: Vec<Option<Element>>,
 }
 
 impl Graph {
+    /// What the buffer of this value holds; `None` for constants that no kernel reads.
+    pub(crate) fn element(&self, value: ValueId) -> Option<Element> {
+        match &self.values[value].data {
+            Some(Data::F32(_)) => Some(Element::F32),
+            Some(Data::I64(_)) => Some(Element::I32),
+            Some(Data::U64(_) | Data::Bool(_)) => None,
+            None => Some(self.values[value].element),
+        }
+    }
+
     pub(crate) fn shape(&self, value: ValueId) -> &[usize] {
         self.values[value]
             .shape
@@ -371,6 +428,7 @@ const SUPPORTED: &[&str] = &[
     "Mul",
     "Div",
     "Pow",
+    "Mod",
     "Relu",
     "Clip",
     "Sigmoid",
@@ -391,6 +449,7 @@ const SUPPORTED: &[&str] = &[
     "Concat",
     "Softmax",
     "MatMul",
+    "Einsum",
     "ReduceMean",
     "ReduceMax",
     "ReduceL2",
@@ -480,7 +539,7 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Split" | "Squeeze" | "Unsqueeze" if opset < 13 => 1,
         "Split" | "Squeeze" | "Unsqueeze" | "Expand" | "Gather" => 2,
         "Conv" | "ConvTranspose" | "Range" | "Where" => 3,
-        "Add" | "Sub" | "Mul" | "Div" | "Pow" | "Equal" | "MatMul" | "Reshape" => 2,
+        "Add" | "Sub" | "Mul" | "Div" | "Pow" | "Mod" | "Equal" | "MatMul" | "Reshape" => 2,
         "ReduceMean" | "ReduceMax" | "ReduceL2" if opset >= 18 => 2,
         "Gemm" => 3,
         "Clip" if opset >= 11 => 3,
@@ -488,7 +547,7 @@ fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Resize" => 4,
         "BatchNormalization" => 5,
         "Constant" => 0,
-        "Concat" | "Max" | "Min" => usize::MAX,
+        "Concat" | "Max" | "Min" | "Einsum" => usize::MAX,
         _ => 1,
     };
     if node.inputs.len() > most {
@@ -781,6 +840,7 @@ impl Values<'_> {
             declared: None,
             shape: None,
             data: None,
+            element: Element::F32,
         });
         self.ids.insert(name.to_string(), self.values.len() - 1);
         self.values.len() - 1
@@ -890,9 +950,9 @@ fn is_readable(data_type: i32) -> bool {
     )
 }
 
-fn only_floats(value: &proto::ValueInfoProto, what: &str) -> Error {
+fn no_buffer(value: &proto::ValueInfoProto, what: &str) -> Error {
     Error::Unsupported(format!(
-        "ONNX {what} {:?}: element type {} (only 32-bit float {what}s are supported)",
+        "ONNX {what} {:?}: element type {} ({what}s of float, int32 and int64 are supported)",
         value.name,
         ElementType::from_onnx(value.elem_type)
     ))
@@ -1080,9 +1140,8 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         if constants.contains(input.name) {
             continue;
         }
-        if input.elem_type != proto::FLOAT {
-            return Err(only_floats(input, "input"));
-        }
+        let element = Element::from_onnx(input.elem_type);
+        let element = element.ok_or_else(|| no_buffer(input, "input"))?;
         if !written.insert(input.name) {
             return Err(Error::Value(format!(
                 "ONNX model has two inputs named {:?}",
@@ -1091,14 +1150,18 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         }
         let id = table.id_of(input.name);
         table.values[id].declared = super::info(input).shape;
+        table.values[id].element = element;
         inputs.push(id);
     }
 
+    let mut declared = Vec::new();
     for output in &model.graph.outputs {
-        // A type the file leaves out contradicts nothing: every output is computed as floats.
-        if output.elem_type != proto::FLOAT && output.elem_type != 0 {
-            return Err(only_floats(output, "output"));
+        // The file may leave the type out: the shape pass finds it.
+        let element = Element::from_onnx(output.elem_type);
+        if element.is_none() && output.elem_type != 0 {
+            return Err(no_buffer(output, "output"));
         }
+        declared.push(element);
     }
 
     outputs_of(nodes, &mut written)?;
@@ -1118,6 +1181,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         nodes,
         inputs,
         outputs,
+        declared,
     })
 }
 
@@ -1396,6 +1460,15 @@ fn lower_nodes(protos: &[NodeProto], opset: i64, table: &mut Values) -> Result<V
                     _ => (Op::Identity, first()?),
                 }
             }
+            "Mod" => {
+                let op = match attrs.int("fmod", 0)? {
+                    0 => Arithmetic::Mod,
+                    1 => Arithmetic::Fmod,
+                    other => return Err(invalid(node, format!("fmod is {other}"))),
+                };
+                let act = Vec::new();
+                (Op::Binary { op, act }, all.clone())
+            }
             "Where" => (Op::Where, all.clone()),
             "Equal" => (Op::Equal, all.clone()),
             "Sigmoid" => (Op::Unary(vec![Unary::Sigmoid]), first()?),
@@ -1487,6 +1560,15 @@ fn lower_nodes(protos: &[NodeProto], opset: i64, table: &mut Values) -> Result<V
                 first()?,
             ),
             "MatMul" => (Op::MatMul, all.clone()),
+            "Einsum" => {
+                // Required: an empty one says something else, that there is one scalar.
+                attrs
+                    .find("equation", AttributeType::String)?
+                    .ok_or_else(|| invalid(node, "no equation"))?;
+                let equation = attrs.text("equation", "")?.to_string();
+                first()?;
+                (Op::Einsum { equation }, all.clone())
+            }
             "ReduceMean" | "ReduceMax" | "ReduceL2" => (
                 Op::Reduce {
                     reduction: match node.op_type {
@@ -2224,13 +2306,13 @@ mod tests {
         b.input("x", &[1, 4]).output("y", &[1, 4]);
         b.node("Cosh", &["x"], &["a"], &[])
             .node("Cosh", &["a"], &["b"], &[])
-            .node("Einsum", &["b"], &["y"], &[]);
+            .node("Asin", &["b"], &["y"], &[]);
         let Err(Error::Unsupported(message)) = lowered(&b) else {
             panic!()
         };
         assert!(
             message.contains("Cosh (opset 12; nodes Cosh_a, Cosh_b)")
-                && message.contains("Einsum (opset 12; nodes Einsum_y)"),
+                && message.contains("Asin (opset 12; nodes Asin_y)"),
             "{message}"
         );
     }
@@ -2496,7 +2578,7 @@ mod tests {
     }
 
     #[test]
-    fn inputs_and_outputs_that_are_not_floats_are_unsupported() {
+    fn inputs_and_outputs_of_other_types_are_unsupported() {
         let relu = |input: i64, output: i64| {
             let mut b = ModelBuilder::new(13);
             b.input_of("x", input, Some(&[1, 4]))
@@ -2505,7 +2587,9 @@ mod tests {
             lowered(&b)
         };
         assert!(relu(1, 1).is_ok());
-        unsupported_error(relu(7, 1), &["input \"x\"", "int64"]);
+        // The shape pass refuses the operators that take no integers.
+        assert!(relu(7, 6).is_ok());
+        unsupported_error(relu(12, 1), &["input \"x\"", "uint32"]);
         unsupported_error(relu(10, 10), &["input \"x\"", "float16"]);
         unsupported_error(relu(1, 11), &["output \"y\"", "double"]);
         unsupported_error(relu(1, 9), &["output \"y\"", "bool"]);
@@ -2702,6 +2786,19 @@ mod tests {
             &[Attr::Typed(2, &Attr::Int("value", 1))],
         );
         value_error(lowered(&b), &["Constant_c", "value"]);
+    }
+
+    #[test]
+    fn an_einsum_needs_its_equation() {
+        let of = |attrs: &[Attr]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[]).output("y", &[]);
+            b.node("Einsum", &["x"], &["y"], attrs);
+            lowered(&b)
+        };
+        value_error(of(&[]), &["Einsum_y", "no equation"]);
+        // There, and empty: one scalar.
+        assert!(of(&[Attr::Str("equation", "")]).is_ok());
     }
 
     #[test]
@@ -3316,11 +3413,14 @@ mod tests {
     fn every_operator_but_concat_refuses_surplus_inputs() {
         for op in SUPPORTED {
             // More than any of them takes.
-            let result = with_inputs(19, op, 6, &[Attr::Int("axis", 0)]);
+            let attrs = [Attr::Int("axis", 0), Attr::Str("equation", "")];
+            let result = with_inputs(19, op, 6, &attrs);
             match *op {
                 "Concat" => assert!(result.is_ok()),
                 // Their number has no limit, but we take two.
                 "Max" | "Min" => unsupported_error(result, &["6 inputs"]),
+                // As many as its equation says, which the shape pass reads.
+                "Einsum" => assert!(result.is_ok()),
                 _ => value_error(result, &[&format!("{op}_y"), "inputs"]),
             }
         }

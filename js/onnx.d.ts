@@ -35,7 +35,9 @@ export declare class Tensor {
   private constructor();
   readonly name: string;
   readonly shape: number[];
-  /** 32-bit floats in ONNX order. */
+  /** What the buffer holds: 32-bit floats, or 32-bit integers also where the model has int64. */
+  readonly elementType: 'float' | 'int32';
+  /** In ONNX order. */
   readonly buffer: Buffer;
 }
 
@@ -60,8 +62,13 @@ export declare class Session {
   run(): void;
   /** `run` that returns a `Fence`: await it for completion. */
   runSubmit(): Fence;
-  /** Run on an array for each input, by name. Calls may overlap. */
-  runArrays(arrays: Record<string, Float32Array>): Promise<Record<string, Float32Array>>;
+  /** Run on an array for each input, by name: a `Float32Array`, or an `Int32Array` where
+   * `elementType` is `'int32'`, and so for the outputs. They are typed as `Float32Array`: a model
+   * with integer outputs passes the type argument, as `runArrays<{ next: Int32Array }>(...)`.
+   * Calls may overlap. */
+  runArrays<Outputs extends Record<string, Float32Array | Int32Array> = Record<string, Float32Array>>(
+    arrays: Record<string, Float32Array | Int32Array>,
+  ): Promise<Outputs>;
   /** Give the pipelines, the weights and the inner buffers back now. The buffers of `inputs` and
    * `outputs` stay. The session cannot be used afterwards. */
   free(): void;

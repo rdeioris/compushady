@@ -1,8 +1,8 @@
 //! ONNX vision models on compute shaders (spec docs/superpowers/specs/2026-12-22-onnx-design.md).
 //!
 //! A model is compiled for fixed shapes into generated WGSL kernels, recorded once.
-//! Inputs and outputs are ordinary buffers of 32-bit floats in ONNX order, so a model runs
-//! between an application's own passes with no copy through the CPU.
+//! Inputs and outputs are ordinary buffers of 32-bit floats or integers in ONNX order, so a model
+//! runs between an application's own passes with no copy through the CPU.
 //!
 //! ```no_run
 //! use compushady::*;
@@ -16,41 +16,56 @@
 //! # Ok::<(), compushady::Error>(())
 //! ```
 //!
-//! Supported: opsets 7 to 29, static shapes, 32-bit floats, and the operators of
-//! classification, detection, segmentation and audio networks:
+//! Supported: opsets 7 to 29, static shapes, 32-bit floats and integers (see below), and the
+//! operators of classification, detection, segmentation and audio networks:
 //!
 //! - convolution and pooling: Conv, ConvTranspose, MaxPool, AveragePool, GlobalAveragePool;
-//! - elementwise, with broadcasting: Add, Sub, Mul, Div, Pow, Max, Min, Where, Relu, Clip,
-//!   Sigmoid, HardSigmoid, HardSwish, LeakyRelu, Tanh, Sqrt, Exp, Log, Erf, Reciprocal, Softplus;
-//! - matrices and reductions: Gemm, MatMul, Softmax, ReduceMean, ReduceMax, ReduceL2;
+//! - elementwise, with broadcasting: Add, Sub, Mul, Div, Mod, Pow, Max, Min, Where, Cast, Relu,
+//!   Clip, Sigmoid, HardSigmoid, HardSwish, LeakyRelu, Tanh, Sqrt, Exp, Log, Erf, Reciprocal,
+//!   Softplus;
+//! - matrices and reductions: Gemm, MatMul, Einsum, Softmax, ReduceMean, ReduceMax, ReduceL2;
 //! - resampling: Resize, nearest and linear;
 //! - moving data: Concat, Split, Slice, Gather, Pad, Transpose, Expand, Reshape, Flatten, Squeeze,
 //!   Unsqueeze, Identity;
 //! - BatchNormalization and Dropout, as a trained model has them;
-//! - computed when the session is built: Constant, ConstantOfShape, EyeLike, Shape, Equal, Cast,
-//!   Range, and which branch an If takes.
+//! - computed when the session is built: Constant, ConstantOfShape, EyeLike, Shape, Equal, Range,
+//!   and which branch an If takes.
 //!
 //! [`Session::new`] lists every operator of a model that is not supported, except for a model
 //! with NonMaxSuppression (that error only says to export the model without it) or an operator
 //! set out of range.
+//!
+//! # Integers
+//!
+//! Tensors of int32 and int64 are both signed 32-bit integers on the GPU, which has no others in
+//! every backend: [`Tensor::element_type`] says which of the two kinds of numbers a buffer holds. A
+//! constant with a larger integer is an error where the GPU would read it, and what the GPU
+//! computes wraps around at 32 bits. Constants and shapes computed on the CPU have all 64.
+//!
+//! Integers go through Add, Sub, Mul, Div, Mod, Max, Min, Where, Cast, Concat, Gather (as the data
+//! and as the indices) and the operators that only move data; every other one takes floats. Pad and
+//! Pow of integers are unsupported. A Cast is between floats and integers: a float loses its
+//! fraction, and one the GPU finds out of range becomes the nearest end of the range that a float
+//! holds (at most 2147483520), and a NaN gives no particular value. An index of a Gather that is
+//! out of range is an error in ONNX, and in a model of constant indices here too; one the GPU reads
+//! takes the first slice or the last.
 //!
 //! # Computed when the session is built
 //!
 //! What depends on constants and shapes alone never reaches the GPU: Shape and EyeLike (of any
 //! tensor), Range, ConstantOfShape, and the elementwise and data-moving operators (Equal, Where,
 //! Cast, Concat, Gather, Reshape, Transpose, Slice and the like, except Pad) whose inputs are all
-//! constants. Of a tensor the model computes, a Cast can only be to float, a Gather must pick
-//! evenly spaced indices (one index is), and an Equal is unsupported.
+//! constants. An Equal of a tensor the model computes is unsupported.
 //!
 //! The conditions of Where and If must be constants too. Of an If only the branch it takes becomes
 //! part of the session, but both may only have supported operators, and no other If.
 //!
-//! The shapes, axes, sizes, scales, pads and indices that operators take as inputs must be
-//! constants, which may be computed this way. The weights and biases of Conv, ConvTranspose and
-//! Gemm, the statistics of BatchNormalization and the bounds of Clip must be initializers or
-//! Constant nodes themselves. The other operators do not take a constant as data (a Conv of a
-//! constant image is unsupported); the elementwise ones of two or three inputs, Concat and MatMul
-//! read a float constant beside a computed tensor.
+//! The shapes, axes, sizes, scales and pads that operators take as inputs must be constants, which
+//! may be computed this way. The weights and biases of Conv, ConvTranspose and Gemm, the statistics
+//! of BatchNormalization and the bounds of Clip must be initializers or Constant nodes themselves.
+//! The other operators do not take a constant as data (a Conv of a constant image is unsupported);
+//! the elementwise ones of two or three inputs, Concat, Gather, MatMul and Einsum read a constant
+//! beside a computed tensor.
 //!
 //! At most 4194304 values are computed on the CPU for one model. Every value made counts, so
 //! the copy of an initializer through a Reshape or a Transpose counts too, and so do the tables of
@@ -91,7 +106,8 @@
 //!   reads. What an If returns is not such an output, also when a Conv in its branch computed it.
 //! - Gemm takes an `[N, K]` input, no `transA`, and a bias of one value or one for each output
 //!   column (`[N]` or `[1, N]`, with N columns in the output).
-//! - Max and Min take at most two inputs.
+//! - Max, Min and Einsum take at most two inputs. Einsum sums over at most 8 dimensions, after
+//!   those that every input walks in the same order are joined into one.
 //! - What Max, Min and ReduceMax make of a NaN in a computed tensor depends on the GPU.
 //! - Pad takes no negative pads and no `wrap` mode, and reflects at most the size of the dimension
 //!   less one. The value it pads with must be a finite constant.
@@ -102,15 +118,16 @@
 //!   ONNX definition says; onnxruntime returns the input there.
 //! - A tensor with no elements cannot be computed on the GPU.
 //! - Weights in external data files are unsupported: the `.onnx` file must hold them.
-//! - An output of the model that is an initializer or a Constant is unsupported, and so is one of
-//!   integers computed when the session is built. Floats computed then are an output like others.
+//! - An output of the model that is an initializer or a Constant is unsupported. Floats
+//!   and integers computed when the session is built are an output like others.
 //! - Each node has its own copy of the weights it takes (those of Conv, ConvTranspose, Gemm and
 //!   BatchNormalization). Together they are at most 4 times the floats in the file's constants and
 //!   4194304 more: only a model that shares one constant among very many nodes needs more.
 //! - What one thread of the GPU walks is at most 1048576 values: a Softmax line, the block of a
 //!   reduction, a GlobalAveragePool plane, a MaxPool or AveragePool kernel, the taps of a Conv or
-//!   ConvTranspose, the inner size of a MatMul, the columns of a Gemm. Nothing bounds the total
-//!   work of one dispatch: a large enough model can still make the driver reset the device.
+//!   ConvTranspose, the inner size of a MatMul, what an Einsum sums, the columns of a Gemm. Nothing
+//!   bounds the total work of one dispatch: a large enough model can still make the driver reset
+//!   the device.
 //!
 //! - A tensor has at most 32 dimensions, and a model at most 4096 dispatches.
 //!
@@ -156,8 +173,9 @@ pub enum Dim {
     Free(String),
 }
 
-/// The type of a tensor's elements in a file. [`Session`] takes only [`Float32`](Self::Float32)
-/// inputs and outputs. It displays as ONNX's own name: `float`, `float16`, `int64`.
+/// The type of a tensor's elements. [`Session`] takes inputs and outputs of
+/// [`Float32`](Self::Float32), [`Int32`](Self::Int32) and [`Int64`](Self::Int64), and keeps the
+/// last two both in 32 bits. It displays as ONNX's own name: `float`, `float16`, `int64`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ElementType {

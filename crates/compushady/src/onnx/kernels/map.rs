@@ -2,8 +2,8 @@
 //! with broadcasting, the copies of Concat and those of views (Transpose, Slice, Split, Expand,
 //! Gather).
 
-use super::{Kernel, Operand, activation, constants, storage};
-use crate::onnx::graph::{Arithmetic, Graph, Node, Op, Unary, ValueId};
+use super::{Kernel, Operand, activation, constants, scalar, storage_of};
+use crate::onnx::graph::{Arithmetic, Element, Graph, Node, Op, Unary, ValueId};
 use crate::onnx::view::{View, collapse};
 
 /// Values a row of the dispatch: one dimension holds at most 65535 groups.
@@ -63,6 +63,8 @@ pub(crate) fn address(view: &View) -> String {
 }
 
 pub(crate) struct Map<'a> {
+    /// It knows what the buffers hold.
+    pub graph: &'a Graph,
     pub label: String,
     /// The sizes of the iteration: one thread each.
     pub dims: &'a [usize],
@@ -79,8 +81,9 @@ pub(crate) fn map(map: Map) -> Kernel {
     let mut views: Vec<View> = map.reads.iter().map(|(_, view)| view.clone()).collect();
     views.push(map.write.1);
     let dims = collapse(map.dims, &mut views);
-    let names: Vec<String> = (0..map.reads.len())
-        .map(|index| format!("r{index}: array<f32>"))
+    let reads = map.reads.iter().enumerate();
+    let names: Vec<String> = reads
+        .map(|(index, (id, _))| format!("r{index}: array<{}>", scalar(map.graph, *id)))
         .collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut values = String::new();
@@ -101,7 +104,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 }}
 ",
         header = constants(&[("N", count), ("ROW", ROW)], &[]),
-        decl = storage(&names, "y"),
+        decl = storage_of(&names, "y", scalar(map.graph, map.write.0)),
         functions = map.functions,
         coordinates = coordinates(&dims),
         expression = map.expression,
@@ -133,12 +136,59 @@ const POWER: &str = "fn power(a: f32, b: f32) -> f32 {
 }
 ";
 
+/// By way of the division, which WGSL defines for every two integers; Vulkan leaves the remainder of
+/// negative ones open.
+const REMAINDER: &str = "fn remainder(a: i32, b: i32) -> i32 { return a - a / b * b; }
+";
+
+/// C's `fmod`, worked out on the bits: WGSL's `%` is `a - b * trunc(a / b)`, which rounds the
+/// quotient and is far off when it is large. The mantissa of `a` is reduced by that of `b` eight
+/// bits of the difference of their exponents at a time, as both stay below 2^24. Where there is no
+/// remainder to give (a zero `b`, an `a` that is not finite, a NaN), `%` makes the NaN. Seen by
+/// their bits, as a compiler may take no float for infinite.
+const FLOAT_REMAINDER: &str = "fn remainder(a: f32, b: f32) -> f32 {
+    let x = bitcast<u32>(a) & 0x7fffffffu;
+    let y = bitcast<u32>(b) & 0x7fffffffu;
+    if (y == 0u || x >= 0x7f800000u || y > 0x7f800000u) { return a % b; }
+    if (x < y) { return a; }
+    let sign = bitcast<u32>(a) & 0x80000000u;
+    let ex = max(x >> 23u, 1u);
+    let ey = max(y >> 23u, 1u);
+    var mx = (x & 0x7fffffu) | (u32((x >> 23u) != 0u) << 23u);
+    let my = (y & 0x7fffffu) | (u32((y >> 23u) != 0u) << 23u);
+    mx %= my;
+    for (var d = ex - ey; d > 0u; d -= min(d, 8u)) {
+        mx = (mx << min(d, 8u)) % my;
+    }
+    if (mx == 0u) { return bitcast<f32>(sign); }
+    let s = min(countLeadingZeros(mx) - 8u, ey - 1u);
+    return bitcast<f32>(sign | ((mx << s) + ((ey - s - 1u) << 23u)));
+}
+";
+
+/// `remainder`, with the sign of `b`.
+fn modulo(scalar: &str, remainder: &str) -> String {
+    format!(
+        "{remainder}fn modulo(a: {scalar}, b: {scalar}) -> {scalar} {{
+    let rest = remainder(a, b);
+    if (rest != 0 && (rest < 0) != (b < 0)) {{ return rest + b; }}
+    return rest;
+}}
+"
+    )
+}
+
 pub(crate) fn binary(graph: &Graph, node: &Node) -> Kernel {
     let Op::Binary { op, act } = &node.op else {
         unreachable!()
     };
     let output = node.outputs[0];
     let shape = graph.shape(output);
+    let remainder = match graph.element(output) {
+        Some(Element::I32) => REMAINDER,
+        _ => FLOAT_REMAINDER,
+    };
+    let modulo = modulo(scalar(graph, output), remainder);
     let (name, functions, expression) = match op {
         Arithmetic::Add => ("Add", "", "a + b"),
         Arithmetic::Sub => ("Sub", "", "a - b"),
@@ -147,8 +197,11 @@ pub(crate) fn binary(graph: &Graph, node: &Node) -> Kernel {
         Arithmetic::Pow => ("Pow", POWER, "power(a, b)"),
         Arithmetic::Max => ("Max", "", "max(a, b)"),
         Arithmetic::Min => ("Min", "", "min(a, b)"),
+        Arithmetic::Mod => ("Mod", &modulo[..], "modulo(a, b)"),
+        Arithmetic::Fmod => ("Mod", remainder, "remainder(a, b)"),
     };
     map(Map {
+        graph,
         label: format!("{name} ({})", node.name),
         dims: shape,
         reads: node
@@ -167,6 +220,7 @@ pub(crate) fn choice(graph: &Graph, node: &Node) -> Kernel {
     let output = node.outputs[0];
     let shape = graph.shape(output);
     map(Map {
+        graph,
         label: format!("Where ({})", node.name),
         dims: shape,
         reads: node
@@ -187,6 +241,7 @@ pub(crate) fn unary(graph: &Graph, node: &Node) -> Kernel {
     };
     let shape = graph.shape(node.outputs[0]);
     map(Map {
+        graph,
         label: format!("Unary ({})", node.name),
         dims: shape,
         reads: vec![(node.inputs[0], View::of(shape))],
@@ -203,11 +258,28 @@ pub(crate) fn view(graph: &Graph, node: &Node) -> Kernel {
     };
     let shape = graph.shape(node.outputs[0]);
     map(Map {
+        graph,
         label: format!("Copy ({})", node.name),
         dims: shape,
         reads: vec![(node.inputs[0], view.clone())],
         functions: "",
         expression: "a",
+        act: &[],
+        write: (node.outputs[0], View::of(shape)),
+    })
+}
+
+/// A float to an integer drops its fraction; one that is out of range becomes the nearest end of
+/// the range that a float holds (at most 2147483520), and a NaN gives no particular value.
+pub(crate) fn convert(graph: &Graph, node: &Node) -> Kernel {
+    let shape = graph.shape(node.outputs[0]);
+    map(Map {
+        graph,
+        label: format!("Cast ({})", node.name),
+        dims: shape,
+        reads: vec![(node.inputs[0], View::of(shape))],
+        functions: "",
+        expression: &format!("{}(a)", scalar(graph, node.outputs[0])),
         act: &[],
         write: (node.outputs[0], View::of(shape)),
     })
@@ -224,6 +296,7 @@ pub(crate) fn concat(graph: &Graph, node: &Node, axis: usize) -> Vec<Kernel> {
             continue;
         }
         kernels.push(map(Map {
+            graph,
             label: format!("Concat part {part} ({})", node.name),
             dims: shape,
             reads: vec![(*input, View::of(shape))],

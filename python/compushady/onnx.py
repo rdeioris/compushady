@@ -2,7 +2,7 @@
 
 Part of compushady's native library (the ``onnx`` feature of ``compushady-capi``, on by default).
 The operators it runs are listed in the documentation of the Rust module ``compushady::onnx``.
-Shapes are fixed when a session is made, and tensors are 32-bit floats.
+Shapes are fixed when a session is made, and tensors are 32-bit floats or 32-bit integers.
 
     model = Model("yolo11n.onnx")
     session = Session(model)  # shapes={"images": (1, 3, 640, 640)} when the file leaves them open
@@ -57,7 +57,7 @@ class _Shape(ctypes.Structure):
 
 
 class _Tensor(ctypes.Structure):
-    _fields_ = [("name", _cstr), ("sizes", ctypes.POINTER(_u64)), ("rank", _u32)]
+    _fields_ = [("name", _cstr), ("sizes", ctypes.POINTER(_u64)), ("rank", _u32), ("element_type", _cstr)]
 
 
 class _TextureToTensorDesc(ctypes.Structure):
@@ -182,13 +182,15 @@ class Model(_Handle):
 
 
 class Tensor(object):
-    """An input or an output of a ``Session``: ``buffer`` (a ``Buffer`` of 32-bit floats in ONNX
-    order, in the default heap) and ``shape`` (a tuple of ints). An output that only reshapes an
+    """An input or an output of a ``Session``: ``buffer`` (a ``Buffer`` in the default heap, in ONNX
+    order), ``shape`` (a tuple of ints) and ``element_type``, what the buffer holds: "float", or
+    "int32" also where the model has int64. An output that only reshapes an
     input, or another output, has the same memory as it."""
 
-    def __init__(self, session, kind, index, name, shape):
+    def __init__(self, session, kind, index, name, shape, element_type):
         self.name = name
         self.shape = shape
+        self.element_type = element_type
         # What the helpers below pass to the library. Not the session itself: a session and its
         # tensors that held each other would keep their memory until the garbage collector ran.
         self._at = (session._handle, kind, index)
@@ -201,7 +203,7 @@ class Tensor(object):
         self.buffer = buffer
 
     def __repr__(self):
-        return "<Tensor {0!r} {1}>".format(self.name, self.shape)
+        return "<Tensor {0!r} {1} {2}>".format(self.name, self.element_type, self.shape)
 
 
 class _SessionHandle(_Handle):
@@ -252,7 +254,8 @@ class Session(object):
         tensors = collections.OrderedDict()
         for index, info in enumerate(_array(_lib.compushady_onnx_session_tensors, _Tensor, self._handle, kind)):
             name = _text(info.name)
-            tensors[name] = Tensor(self, kind, index, name, tuple(int(info.sizes[i]) for i in range(info.rank)))
+            shape = tuple(int(info.sizes[i]) for i in range(info.rank))
+            tensors[name] = Tensor(self, kind, index, name, shape, _text(info.element_type))
         return tensors
 
     @property
@@ -277,8 +280,9 @@ class Session(object):
 
     def run_numpy(self, inputs):
         """Run the model on numpy arrays, one for each input by name, and return a dict of new
-        float32 arrays. Every input must be there, in its exact shape, of floats of any size:
-        integers are refused, as a model wants its pixels scaled first. It copies through an
+        arrays, of float32 or int32. Every input must be there, in its exact shape. One of floats
+        takes floats of any size: integers are refused, as a model wants its pixels scaled first.
+        One of integers takes integers of any size that fit in 32 bits. It copies through an
         upload and a readback buffer for each tensor, made at the first call and kept."""
         numpy = _numpy()
         if set(inputs) != set(self.inputs):
@@ -286,11 +290,14 @@ class Session(object):
         arrays = []
         for name, tensor in self.inputs.items():
             array = numpy.asarray(inputs[name])
-            if array.dtype.kind != "f":
-                raise ValueError("the input {0!r} takes floats, not {1}".format(name, array.dtype))
+            integers = tensor.element_type == "int32"
+            if array.dtype.kind not in ("iu" if integers else "f"):
+                raise ValueError("the input {0!r} takes {1}, not {2}".format(name, "integers" if integers else "floats", array.dtype))
             if array.shape != tensor.shape:
                 raise ValueError("the input {0!r} is {1}, not {2}".format(name, tensor.shape, array.shape))
-            arrays.append(numpy.ascontiguousarray(array, dtype=numpy.float32))
+            if integers and array.size and (array.min() < -(1 << 31) or array.max() >= 1 << 31):
+                raise ValueError("the input {0!r} has integers of more than 32 bits".format(name))
+            arrays.append(numpy.asarray(array, dtype=numpy.int32 if integers else numpy.float32, order="C"))
         with self._lock:
             if self._staging is None:
                 self._staging = [
@@ -306,7 +313,7 @@ class Session(object):
             for tensor, staging in readbacks:
                 commands.copy(tensor.buffer, staging)
             commands.submit().wait()
-            return {tensor.name: staging.readback_numpy("float32", tensor.shape) for tensor, staging in readbacks}
+            return {tensor.name: staging.readback_numpy("int32" if tensor.element_type == "int32" else "float32", tensor.shape) for tensor, staging in readbacks}
 
 
 class TextureToTensor(_Handle):

@@ -151,6 +151,25 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     await assertRejects(() => session.runArrays({ a: A, b: A }), /3 values, not 6/);
   });
 
+  test('onnx: integers', STORAGE, async () => {
+    // y = table[step], next = step + step.
+    const session = new Session(new Model(onnxFile({
+      nodes: [node('Gather', ['table', 'step'], ['y']), node('Add', ['step', 'step'], ['next'])],
+      inputs: [['step', [2], 7]],
+      outputs: [['y', [2]], ['next', [2], 7]],
+      constants: [floats('table', [3], [1.5, 2.5, 3.5])],
+    })));
+    same([...session.inputs.values(), ...session.outputs.values()].map((t) => t.elementType), ['int32', 'float', 'int32'], 'types');
+    const { y, next } = await session.runArrays({ step: Int32Array.of(2, -3) });
+    assert(y instanceof Float32Array && next instanceof Int32Array, 'the types of the outputs');
+    close(y, [3.5, 1.5]);
+    same([...next], [4, -6], 'next');
+    await assertRejects(() => session.runArrays({ step: Float32Array.of(2, 1) }), /step takes an Int32Array/);
+    const texture = new cs.Texture2D(4, 4, cs.R8G8B8A8_UNORM);
+    await assertRejects(() => new TextureToTensor(texture, session.inputs.get('step')), /floats/);
+    await assertRejects(() => new TensorToTexture(session.outputs.get('next'), texture), /floats/);
+  });
+
   test('onnx: another device', STORAGE, async () => {
     const device = await cs.requestDevice();
     const session = new Session(new Model(twoOutputs()), { ...SHAPES, device });
@@ -308,6 +327,10 @@ const get = async (url) => {
   return response;
 };
 const values = async (url) => new Float32Array(await (await get(url)).arrayBuffer());
+/** The values of a tensor of a session: the suffix of the file is their type. */
+const valuesOf = async (file, tensor) => (tensor.elementType === 'int32'
+  ? new Int32Array(await (await get(`${file}.i32`)).arrayBuffer())
+  : values(`${file}.f32`));
 const text = async (url) => (await get(url)).text();
 
 // The detectors' scores: most are below 1e-3, where a check relative to 1 takes anything small.
@@ -420,18 +443,19 @@ function load(bytes) {
 
 async function runCase(file, session) {
   const inputs = [...session.inputs.keys()];
-  const arrays = await Promise.all(inputs.map((_, index) => values(`${file}.input${index}.f32`)));
+  const arrays = await Promise.all([...session.inputs.values()].map((tensor, index) => valuesOf(`${file}.input${index}`, tensor)));
   const outputs = await session.runArrays(Object.fromEntries(inputs.map((name, index) => [name, arrays[index]])));
   // One line an output: its index, its name, its sizes.
   const expected = (await text(`${file}.shapes`)).trimEnd().split('\n').map((line) => line.split(' ').slice(1).join(' '));
   const shapes = [...session.outputs.values()].map((t) => [t.name, ...t.shape].join(' '));
   if (shapes.join('\n') !== expected.join('\n')) throw new Error(`the outputs are ${shapes} instead of ${expected}`);
-  for (const [index, name] of [...session.outputs.keys()].entries()) {
-    const reference = await values(`${file}.output${index}.f32`);
+  for (const [index, [name, tensor]] of [...session.outputs].entries()) {
+    const reference = await valuesOf(`${file}.output${index}`, tensor);
     const actual = outputs[name];
     if (actual.length !== reference.length) throw new Error(`output ${index} has ${actual.length} values instead of ${reference.length}`);
     // An overflow is not defined in a shader: values that are not finite are not compared.
-    const at = reference.findIndex((e, i) => Number.isFinite(e) && !(Math.abs(actual[i] - e) <= 1e-7 + 1e-3 * Math.abs(e)));
+    const integers = tensor.elementType === 'int32';
+    const at = reference.findIndex((e, i) => integers ? actual[i] !== e : Number.isFinite(e) && !(Math.abs(actual[i] - e) <= 1e-7 + 1e-3 * Math.abs(e)));
     if (at >= 0) throw new Error(`output ${index}: value ${at} is ${actual[at]} instead of ${reference[at]}`);
   }
 }

@@ -6,9 +6,10 @@ and the outputs onnxruntime computes for it on the CPU.
 
 Needs numpy and onnxruntime. The tests read the directory from COMPUSHADY_ONNX_MODELS.
 The second form downloads nothing: it writes the inputs and outputs of the models that are in the
-directory already, of any number of float inputs of fixed shapes. An input file that exists
-(<model>.input0.f32, and so on in the model's order) is used: noise is not what every model is
-for. The test `own_models` reads the directory from COMPUSHADY_ONNX_OWN."""
+directory already, of any number of inputs of fixed shapes, of floats or integers. An input file
+that exists (<model>.input0.f32, and so on in the model's order; .i32 for int32 and int64) is used:
+noise, or ones for integers, is not what every model is for. The test `own_models` reads the
+directory from COMPUSHADY_ONNX_OWN."""
 import glob
 import hashlib
 import os
@@ -70,18 +71,29 @@ def own(directory):
         session = onnxruntime.InferenceSession(path, providers=["CPUExecutionProvider"])
         inputs = {}
         for index, declared in enumerate(session.get_inputs()):
-            file = f"{base}.input{index}.f32"
+            integers = {"tensor(int32)": "int32", "tensor(int64)": "int64"}.get(declared.type)
+            file = f"{base}.input{index}." + ("i32" if integers else "f32")
             if not os.path.exists(file):
-                print(file, "is missing: writing noise")
-                random.uniform(-1, 1, declared.shape).astype("<f4").tofile(file)
-            inputs[declared.name] = numpy.fromfile(file, "<f4").reshape(declared.shape)
+                print(file, "is missing: writing", "ones" if integers else "noise")
+                if integers:
+                    numpy.ones(declared.shape, "<i4").tofile(file)
+                else:
+                    random.uniform(-1, 1, declared.shape).astype("<f4").tofile(file)
+            data = numpy.fromfile(file, "<i4" if integers else "<f4").reshape(declared.shape)
+            inputs[declared.name] = data.astype(integers) if integers else data
         outputs = session.run(None, inputs)
-        for old in glob.glob(glob.escape(base) + ".output*.f32"):
-            # Only ours: <model>.output<number>.f32.
+        # Before any output file changes: the module's integers have 32 bits.
+        for declared, output in zip(session.get_outputs(), outputs):
+            if output.dtype.kind == "i" and numpy.any((output < -2**31) | (output >= 2**31)):
+                raise SystemExit(f"{os.path.basename(path)}: output {declared.name} has integers "
+                                 "that do not fit 32 bits")
+        for old in glob.glob(glob.escape(base) + ".output*.[fi]32"):
+            # Only ours: <model>.output<number>.f32 or .i32.
             if old[len(base) + len(".output"):-len(".f32")].isdecimal():
                 os.remove(old)
         for index, output in enumerate(outputs):
-            output.astype("<f4").tofile(f"{base}.output{index}.f32")
+            integers = output.dtype.kind == "i"
+            output.astype("<i4" if integers else "<f4").tofile(f"{base}.output{index}." + ("i32" if integers else "f32"))
         print(os.path.basename(base), "outputs", *(output.shape for output in outputs))
 
 

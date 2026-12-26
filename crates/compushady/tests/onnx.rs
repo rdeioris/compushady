@@ -7,12 +7,15 @@
 mod debug_common;
 
 use compushady::onnx::testing::{Attr, ModelBuilder};
-use compushady::onnx::{Model, Options, Session};
+use compushady::onnx::{ElementType, Model, Options, Session};
 use compushady::*;
 use debug_common::*;
 
 fn upload(device: &Device, target: &Buffer, values: &[f32]) {
-    let data = bytes(values);
+    upload_bytes(device, target, &bytes(values));
+}
+
+fn upload_bytes(device: &Device, target: &Buffer, data: &[u8]) {
     let staging = device
         .create_buffer(BufferDesc {
             size: data.len() as u64,
@@ -20,7 +23,7 @@ fn upload(device: &Device, target: &Buffer, values: &[f32]) {
             ..Default::default()
         })
         .unwrap();
-    staging.upload(&data, 0).unwrap();
+    staging.upload(data, 0).unwrap();
     staging.copy_to(target, &CopyRegion::default()).unwrap();
 }
 
@@ -874,6 +877,26 @@ fn activations_far_from_zero() {
             close(actual, &expected)
         });
     }
+}
+
+#[test]
+fn tanh_keeps_its_digits_near_zero() {
+    // Around 0.25 the kernel goes from one form to the other. Browsers' own tanh loses 1e-6.
+    let x = [
+        -0.5, -0.26, -0.25, -0.24, -0.1, -1e-3, -4.5e-5, -1e-6, 0.0, 1e-6, 4.5e-5, 0.01, 0.2, 0.251,
+    ];
+    let mut b = ModelBuilder::new(14);
+    b.input("x", &[14]).output("y", &[14]);
+    b.node("Tanh", &["x"], &["y"], &[]);
+    run(&b, Options::default, &x, "y", |actual, _| {
+        for (x, y) in x.iter().zip(actual) {
+            let expected = x.tanh();
+            assert!(
+                (y - expected).abs() <= 2e-6 * expected.abs(),
+                "tanh({x}) is {y} instead of {expected}"
+            );
+        }
+    });
 }
 
 #[test]
@@ -2084,4 +2107,468 @@ fn a_kernel_too_large_to_write_out() {
         let (expected, _) = reference_conv(&x, [4, 10, 11], &weights, &[0.0; 4], pad9, group);
         run(&b, Options::default, &x, "y", |y, _| close(y, &expected));
     }
+}
+
+/// The values of an input or an output, in the type its tensor says.
+#[derive(Debug, Clone, PartialEq)]
+enum Values {
+    F(Vec<f32>),
+    I(Vec<i32>),
+}
+use Values::{F, I};
+
+/// Runs a model whose inputs are of either type, and compares the outputs: integers exactly.
+#[track_caller]
+fn run_typed(b: &ModelBuilder, inputs: &[(&str, Values)], outputs: &[(&str, &[usize], Values)]) {
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        for (name, values) in inputs {
+            let tensor = session.input(name).unwrap();
+            let (data, element) = match values {
+                F(values) => (bytes(values), ElementType::Float32),
+                I(values) => (
+                    values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    ElementType::Int32,
+                ),
+            };
+            assert_eq!(tensor.element_type(), element, "{name}");
+            upload_bytes(&device, tensor.buffer(), &data);
+        }
+        session.run().unwrap();
+        for (name, shape, expected) in outputs {
+            let tensor = session.output(name).unwrap();
+            assert_eq!(tensor.shape(), *shape, "{name}");
+            let mut words = words_of(&device, tensor.buffer());
+            words.truncate(shape.iter().product());
+            match expected {
+                F(expected) => {
+                    assert_eq!(tensor.element_type(), ElementType::Float32, "{name}");
+                    let actual: Vec<f32> = words.into_iter().map(f32::from_le_bytes).collect();
+                    close(&actual, expected);
+                }
+                I(expected) => {
+                    assert_eq!(tensor.element_type(), ElementType::Int32, "{name}");
+                    let actual: Vec<i32> = words.into_iter().map(i32::from_le_bytes).collect();
+                    assert_eq!(&actual, expected, "{name}");
+                }
+            }
+        }
+        clean(&device);
+    }
+}
+
+type Integers = fn(i32, i32) -> i32;
+
+#[test]
+fn arithmetic_of_integers() {
+    let x = vec![7, -7, 7, -7, i32::MAX, 0];
+    let ops: [(&str, Integers); 6] = [
+        ("Add", i32::wrapping_add),
+        ("Sub", i32::wrapping_sub),
+        ("Mul", i32::wrapping_mul),
+        ("Div", |a, b| a / b),
+        ("Max", i32::max),
+        ("Min", i32::min),
+    ];
+    for (op, f) in ops {
+        let mut b = ModelBuilder::new(13);
+        b.input_of("x", 7, Some(&[3, 2]))
+            .input_of("z", 7, Some(&[2]))
+            .output_of("y", 7, None)
+            .output_of("c", 7, None);
+        b.ints("three", &[], &[3]);
+        b.node(op, &["x", "z"], &["y"], &[]);
+        b.node(op, &["three", "z"], &["c"], &[]);
+        let y = (0..6).map(|i| f(x[i], [2, -3][i % 2])).collect();
+        let c = vec![f(3, 2), f(3, -3)];
+        run_typed(
+            &b,
+            &[("x", I(x.clone())), ("z", I(vec![2, -3]))],
+            &[("y", &[3, 2], I(y)), ("c", &[2], I(c))],
+        );
+    }
+}
+
+#[test]
+fn views_joins_and_choices_of_integers() {
+    let mut b = ModelBuilder::new(13);
+    b.input_of("x", 6, Some(&[2, 3]));
+    for name in ["turned", "joined", "chosen", "same"] {
+        b.output_of(name, 6, None);
+    }
+    b.output_of("shape", 7, None);
+    // Not a float: as one, its bits are a signalling NaN, which a copy of floats could change.
+    let odd = 0x7f80_0001;
+    b.raw(
+        "c",
+        &[1, 3],
+        6,
+        &[10i32, 20, odd].map(i32::to_le_bytes).concat(),
+    );
+    b.bools("mask", &[3], &[true, false, false]);
+    b.node("Transpose", &["x"], &["turned"], &[]);
+    b.node("Concat", &["x", "c"], &["joined"], &[Attr::Int("axis", 0)]);
+    b.node("Where", &["mask", "x", "c"], &["chosen"], &[]);
+    b.node("Identity", &["x"], &["same"], &[]);
+    b.node("Shape", &["x"], &["shape"], &[]);
+    run_typed(
+        &b,
+        &[("x", I(vec![1, 2, odd, -4, 5, 6]))],
+        &[
+            ("turned", &[3, 2], I(vec![1, -4, 2, 5, odd, 6])),
+            ("joined", &[3, 3], I(vec![1, 2, odd, -4, 5, 6, 10, 20, odd])),
+            ("chosen", &[2, 3], I(vec![1, 20, odd, -4, 20, odd])),
+            ("same", &[2, 3], I(vec![1, 2, odd, -4, 5, 6])),
+            ("shape", &[2], I(vec![2, 3])),
+        ],
+    );
+}
+
+#[test]
+fn casts_between_floats_and_integers() {
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[7])
+        .input_of("i", 7, Some(&[3]))
+        .output_of("down", 7, None)
+        .output("up", &[3])
+        .output("steps", &[3]);
+    b.floats("half", &[], &[0.5]);
+    b.node("Cast", &["x"], &["down"], &[Attr::Int("to", 7)]);
+    b.node("Cast", &["i"], &["up"], &[Attr::Int("to", 1)]);
+    b.node("Mul", &["up", "half"], &["steps"], &[]);
+    run_typed(
+        &b,
+        &[
+            ("x", F(vec![1.9, -1.9, 0.0, -0.5, 1e6, 3e9, -3e9])),
+            ("i", I(vec![3, -5, 1 << 24])),
+        ],
+        &[
+            (
+                "down",
+                &[7],
+                I(vec![1, -1, 0, 0, 1_000_000, 2_147_483_520, i32::MIN]),
+            ),
+            ("up", &[3], F(vec![3.0, -5.0, 16_777_216.0])),
+            ("steps", &[3], F(vec![1.5, -2.5, 8_388_608.0])),
+        ],
+    );
+}
+
+#[test]
+fn remainders_of_every_sign() {
+    // The last three: divisors of zero give the dividend back, and the one quotient that overflows.
+    let x = vec![7, -7, 7, -7, 6, 65536, 7, -7, i32::MIN];
+    let z = vec![3, 3, -3, -3, -3, 65536, 0, 0, -1];
+    let mut b = ModelBuilder::new(13);
+    b.input_of("x", 7, Some(&[9]))
+        .input_of("z", 7, Some(&[9]))
+        .input("f", &[4])
+        .output_of("floor", 7, None)
+        .output_of("trunc", 7, None)
+        .output("float", &[4])
+        .output("round", &[4]);
+    b.floats("g", &[4], &[3.0, 3.0, -3.0, -2.5]);
+    b.node("Mod", &["x", "z"], &["floor"], &[]);
+    b.node("Mod", &["x", "z"], &["trunc"], &[Attr::Int("fmod", 1)]);
+    b.node("Mod", &["f", "g"], &["float"], &[Attr::Int("fmod", 1)]);
+    b.node("Mod", &["f", "g"], &["round"], &[]);
+    run_typed(
+        &b,
+        &[
+            ("x", I(x)),
+            ("z", I(z)),
+            ("f", F(vec![7.5, -7.5, 7.5, -6.0])),
+        ],
+        &[
+            ("floor", &[9], I(vec![1, 2, -2, -1, 0, 0, 7, -7, 0])),
+            ("trunc", &[9], I(vec![1, -1, 1, -1, 0, 0, 7, -7, 0])),
+            ("float", &[4], F(vec![1.5, -1.5, 1.5, -1.0])),
+            ("round", &[4], F(vec![1.5, 1.5, -1.5, -1.0])),
+        ],
+    );
+}
+
+/// Against Rust's `%`, which is exact. No subnormal numbers: a GPU may flush them.
+#[test]
+fn remainders_of_floats_are_exact() {
+    let inf = f32::INFINITY;
+    let pairs: [(f32, f32); 21] = [
+        (5.0, 0.1),
+        (-5.0, 0.1),
+        (5.0, -0.1),
+        (-5.0, -0.1),
+        (1e8, 3.0),
+        (3e38, 1e-3),
+        (-3e38, 7e-3),
+        (1e30, 3e-30),
+        (49.0, 49.0),
+        (-49.0, 49.0),
+        (123.0, 41.0),
+        (1000.0, 7.0),
+        (16777215.0, 10.0),
+        (1.0, 3.0),
+        (3.0, 1.0),
+        (0.0, 3.0),
+        (-0.0, -3.0),
+        (7.0, inf),
+        (-7.0, inf),
+        (7.0, -inf),
+        (-7.0, -inf),
+    ];
+    let mut b = ModelBuilder::new(13);
+    b.input("a", &[21])
+        .input("b", &[21])
+        .output("trunc", &[21])
+        .output("floor", &[21]);
+    b.node("Mod", &["a", "b"], &["trunc"], &[Attr::Int("fmod", 1)]);
+    b.node("Mod", &["a", "b"], &["floor"], &[]);
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        let (x, y): (Vec<f32>, Vec<f32>) = pairs.into_iter().unzip();
+        upload(&device, session.input("a").unwrap().buffer(), &x);
+        upload(&device, session.input("b").unwrap().buffer(), &y);
+        session.run().unwrap();
+        for (name, floor) in [("trunc", false), ("floor", true)] {
+            let actual = floats(&device, session.output(name).unwrap().buffer());
+            for (&(a, b), actual) in pairs.iter().zip(actual) {
+                let mut expected = a % b;
+                if floor && expected != 0.0 && (expected < 0.0) != (b < 0.0) {
+                    expected += b;
+                }
+                assert_eq!(actual, expected, "{name} of {a} and {b}");
+            }
+        }
+        clean(&device);
+    }
+}
+
+#[test]
+fn gather_by_indices_of_the_caller() {
+    let x = ramp(2 * 5 * 3, 0.1);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[2, 5, 3])
+        .input_of("i", 7, Some(&[2, 2]))
+        .input_of("s", 7, Some(&[]))
+        .output("inner", &[2, 2, 2, 3])
+        .output("last", &[2, 5, 2, 2])
+        .output("table", &[2, 2, 2])
+        .output("uneven", &[2, 3, 3])
+        .output_of("whole", 7, None)
+        .output("one", &[2, 3]);
+    b.floats("t", &[4, 2], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    b.ints("j", &[3], &[4, 0, -4])
+        .ints("n", &[3], &[10, 20, 30]);
+    b.node("Gather", &["x", "i"], &["inner"], &[Attr::Int("axis", 1)]);
+    b.node("Gather", &["x", "i"], &["last"], &[Attr::Int("axis", -1)]);
+    b.node("Gather", &["t", "i"], &["table"], &[]);
+    b.node("Gather", &["x", "j"], &["uneven"], &[Attr::Int("axis", 1)]);
+    b.node("Gather", &["n", "i"], &["whole"], &[]);
+    b.node("Gather", &["x", "s"], &["one"], &[Attr::Int("axis", 1)]);
+    let i = [2, 0, -1, 1i32];
+    // Where an index of an axis of `size` is.
+    let at = |k: usize, size: i32| i[k].rem_euclid(size) as usize;
+    let inner = (0..2 * 4 * 3).map(|o| x[(o / 12 * 5 + at(o / 3 % 4, 5)) * 3 + o % 3]);
+    let last = (0..10 * 4).map(|o| x[o / 4 * 3 + at(o % 4, 3)]);
+    let table = (0..4 * 2).map(|o| (at(o / 2, 4) * 2 + o % 2) as f32);
+    let uneven = (0..2 * 3 * 3).map(|o| x[(o / 9 * 5 + [4, 0, 1][o / 3 % 3]) * 3 + o % 3]);
+    let whole = (0..4).map(|o| [10, 20, 30][at(o, 3)]);
+    // Of the scalar index -2, the row 3 of 5.
+    let one = (0..2 * 3).map(|o| x[(o / 3 * 5 + 3) * 3 + o % 3]);
+    run_typed(
+        &b,
+        &[
+            ("x", F(x.clone())),
+            ("i", I(i.to_vec())),
+            ("s", I(vec![-2])),
+        ],
+        &[
+            ("inner", &[2, 2, 2, 3], F(inner.collect())),
+            ("last", &[2, 5, 2, 2], F(last.collect())),
+            ("table", &[2, 2, 2], F(table.collect())),
+            ("uneven", &[2, 3, 3], F(uneven.collect())),
+            ("whole", &[2, 2], I(whole.collect())),
+            ("one", &[2, 3], F(one.collect())),
+        ],
+    );
+}
+
+#[test]
+fn an_index_out_of_range_reads_the_nearest_slice() {
+    let mut b = ModelBuilder::new(13);
+    b.input_of("i", 7, Some(&[6])).output("y", &[6]);
+    b.floats("t", &[3], &[1.0, 2.0, 3.0]);
+    b.node("Gather", &["t", "i"], &["y"], &[]);
+    run_typed(
+        &b,
+        &[("i", I(vec![3, -4, i32::MAX, i32::MIN, 2, -3]))],
+        &[("y", &[6], F(vec![3.0, 1.0, 3.0, 1.0, 3.0, 1.0]))],
+    );
+}
+
+#[test]
+fn a_counter_that_picks_a_row_and_goes_round() {
+    // The state of a model that runs step by step: a table is read at the step, which is then
+    // increased and wraps.
+    let mut b = ModelBuilder::new(13);
+    b.input_of("step", 7, Some(&[1]))
+        .output("y", &[1, 2])
+        .output_of("next", 7, Some(&[1]));
+    b.floats("t", &[4, 2], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    b.ints("one", &[], &[1]).ints("four", &[], &[4]);
+    b.node("Gather", &["t", "step"], &["y"], &[]);
+    b.node("Add", &["step", "one"], &["more"], &[]);
+    b.node("Mod", &["more", "four"], &["next"], &[]);
+    for step in 0..4 {
+        let row = vec![step as f32 * 2.0, step as f32 * 2.0 + 1.0];
+        run_typed(
+            &b,
+            &[("step", I(vec![step]))],
+            &[
+                ("y", &[1, 2], F(row)),
+                ("next", &[1], I(vec![(step + 1) % 4])),
+            ],
+        );
+    }
+}
+
+/// An Einsum as its definition has it: `letters` with their sizes, those of the output first; the
+/// value of each input at a point.
+fn reference_einsum(sizes: &[usize], kept: usize, value: impl Fn(&[usize]) -> f32) -> Vec<f32> {
+    let count = |sizes: &[usize]| sizes.iter().product::<usize>();
+    let mut out = vec![0.0; count(&sizes[..kept])];
+    let inner = count(&sizes[kept..]);
+    for point in 0..count(sizes) {
+        let (mut at, mut rest) = (vec![0; sizes.len()], point);
+        for axis in (0..sizes.len()).rev() {
+            at[axis] = rest % sizes[axis];
+            rest /= sizes[axis];
+        }
+        out[point / inner] += value(&at);
+    }
+    out
+}
+
+#[test]
+fn einsum_of_attention() {
+    let (n, t, s, h, d) = (2, 3, 4, 2, 5);
+    let (q, k) = (ramp(n * t * h * d, 0.02), ramp(n * s * h * d, 0.03));
+    let weights = ramp(n * h * t * s, 0.01);
+    let shape = |sizes: [usize; 4]| sizes.map(|size| size as i64);
+    let mut b = ModelBuilder::new(13);
+    b.input("q", &shape([n, t, h, d]))
+        .input("k", &shape([n, s, h, d]))
+        .input("w", &shape([n, h, t, s]))
+        .output("scores", &shape([n, h, t, s]))
+        .output("mixed", &shape([n, t, h, d]));
+    let equation = |text| [Attr::Str("equation", text)];
+    b.node(
+        "Einsum",
+        &["q", "k"],
+        &["scores"],
+        &equation("bthd,bshd->bhts"),
+    );
+    b.node(
+        "Einsum",
+        &["w", "k"],
+        &["mixed"],
+        &equation("bhts, bshd -> bthd"),
+    );
+    let scores = reference_einsum(&[n, h, t, s, d], 4, |at| {
+        let [b, i, y, x, c] = *at else { panic!() };
+        q[((b * t + y) * h + i) * d + c] * k[((b * s + x) * h + i) * d + c]
+    });
+    let mixed = reference_einsum(&[n, t, h, d, s], 4, |at| {
+        let [b, y, i, c, x] = *at else { panic!() };
+        weights[((b * h + i) * t + y) * s + x] * k[((b * s + x) * h + i) * d + c]
+    });
+    run_typed(
+        &b,
+        &[
+            ("q", F(q.clone())),
+            ("k", F(k.clone())),
+            ("w", F(weights.clone())),
+        ],
+        &[
+            ("scores", &[n, h, t, s], F(scores)),
+            ("mixed", &[n, t, h, d], F(mixed)),
+        ],
+    );
+}
+
+/// A running sum of this many values grows far above them and drops their low digits.
+#[test]
+fn einsum_of_very_many_values() {
+    let x: Vec<f32> = (0..1024 * 1024u64)
+        .map(|i| 0.10 + 0.06 * (i * 7919 % 1000) as f32 / 1000.0)
+        .collect();
+    let exact: f64 = x.iter().map(|v| f64::from(*v)).sum();
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1024, 1024]).output("y", &[-1]);
+    b.node("Einsum", &["x"], &["y"], &[Attr::Str("equation", "ij->")]);
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        upload_bytes(&device, session.input("x").unwrap().buffer(), &bytes(&x));
+        session.run().unwrap();
+        let words = words_of(&device, session.output("y").unwrap().buffer());
+        let sum = f64::from(f32::from_le_bytes(words[0]));
+        assert!((sum - exact).abs() <= 1e-5 * exact, "{sum} for {exact}");
+        clean(&device);
+    }
+}
+
+#[test]
+fn einsum_of_one_input_and_of_a_constant() {
+    let x = ramp(3 * 3, 0.1);
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[3, 3]);
+    for name in ["turned", "diagonal", "trace", "total", "outer"] {
+        b.output(name, &[-1]);
+    }
+    // Dimensions of ... that broadcast: [5, 1] and [4].
+    let (e, f) = (ramp(5 * 2 * 3, 0.01), ramp(4 * 3, 0.07));
+    b.input("e", &[5, 1, 2, 3])
+        .input("f", &[4, 3])
+        .output("batched", &[-1]);
+    b.floats("c", &[2], &[2.0, -1.0]);
+    let equation = |text| [Attr::Str("equation", text)];
+    b.node("Einsum", &["x"], &["turned"], &equation("ij->ji"));
+    b.node("Einsum", &["x"], &["diagonal"], &equation("ii->i"));
+    b.node("Einsum", &["x"], &["trace"], &equation("ii"));
+    b.node("Einsum", &["x"], &["total"], &equation("ij->"));
+    b.node("Einsum", &["c", "x"], &["outer"], &equation("k,ij->ki"));
+    b.node(
+        "Einsum",
+        &["e", "f"],
+        &["batched"],
+        &equation("...ij,...j->...i"),
+    );
+    let batched = (0..5 * 4 * 2).map(|o| {
+        let (b, r, i) = (o / 8, o / 2 % 4, o % 2);
+        (0..3)
+            .map(|j| e[(b * 2 + i) * 3 + j] * f[r * 3 + j])
+            .sum::<f32>()
+    });
+    let row = |i: usize| x[i * 3..i * 3 + 3].iter().sum::<f32>();
+    let outer = (0..6).map(|o| [2.0, -1.0][o / 3] * row(o % 3));
+    let turned = (0..9).map(|o| x[o % 3 * 3 + o / 3]);
+    let trace = x[0] + x[4] + x[8];
+    run_typed(
+        &b,
+        &[
+            ("x", F(x.clone())),
+            ("e", F(e.clone())),
+            ("f", F(f.clone())),
+        ],
+        &[
+            ("turned", &[3, 3], F(turned.collect())),
+            ("diagonal", &[3], F(vec![x[0], x[4], x[8]])),
+            ("trace", &[], F(vec![trace])),
+            ("total", &[], F(vec![x.iter().sum()])),
+            ("outer", &[2, 3], F(outer.collect())),
+            ("batched", &[5, 4, 2], F(batched.collect())),
+        ],
+    );
 }

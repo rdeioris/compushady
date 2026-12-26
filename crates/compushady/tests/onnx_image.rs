@@ -711,6 +711,41 @@ fn refused_textures_to_tensors() {
     }
 }
 
+/// The same shape of floats is taken: it is the type that is refused.
+#[test]
+fn refused_integer_images() {
+    for device in devices() {
+        let rgba = device
+            .create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM))
+            .unwrap();
+        // 1 is float, 6 is int32.
+        for element in [1, 6] {
+            let dims = [1, 3, 8, 8];
+            let mut b = ModelBuilder::new(13);
+            b.input_of("x", element, Some(&dims))
+                .output_of("y", element, Some(&dims));
+            b.node("Identity", &["x"], &["y"], &[]);
+            let model = Model::load(&b.build()).unwrap();
+            let session = Session::new(&device, &model, Options::default()).unwrap();
+            let tensor = session.input("x").unwrap();
+            let from = TextureToTensor::new(&rgba, tensor, TextureToTensorDesc::default());
+            let to = TensorToTexture::new(tensor, &rgba, TensorToTextureDesc::default());
+            if element == 1 {
+                assert!(
+                    from.is_ok() && to.is_ok(),
+                    "{:?} {:?}",
+                    from.err(),
+                    to.err()
+                );
+            } else {
+                value(from, "of floats, this one is of int32");
+                value(to, "of floats, this one is of int32");
+            }
+        }
+        clean(&device);
+    }
+}
+
 #[test]
 fn tensors_to_textures() {
     let (w, h) = (11usize, 9usize);

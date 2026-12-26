@@ -257,6 +257,19 @@ class PublicObjectTests(unittest.TestCase):
                 self.refused(expected, call, buffer)
         commands.submit().wait()
 
+    def test_instances(self):
+        try:
+            tlas, instances, buffer = TLAS(max_instances=1), TlasInstances(1), Buffer(64)
+        except NotImplementedError as e:
+            raise unittest.SkipTest(str(e))
+        for name, call in (
+            ("build", lambda o: tlas.build([o])),
+            ("write", lambda o: instances.write([o])),
+            ("write_range", lambda o: instances.write_range(0, [o])),
+        ):
+            with self.subTest(name):
+                self.refused("Blas", call, buffer, tlas)
+
     def test_modules(self):
         try:
             from compushady.html import HtmlView

@@ -1,8 +1,8 @@
 //! Textures in and out of a model: one compute pass before it and one after it, recorded
 //! between the application's own.
 
-use super::Tensor;
 use super::kernels::{constants, literal};
+use super::{ElementType, Tensor};
 use crate::{
     CommandList, Compute, ComputeDesc, Device, Error, Format, Plane, Result, Texture, TextureDesc,
     TextureDimension, ViewDesc, shaders,
@@ -119,6 +119,12 @@ fn unsupported(what: String) -> Error {
 
 /// Channels, height and width of an image tensor.
 fn image_shape(tensor: &Tensor) -> Result<[u32; 3]> {
+    if tensor.element_type() != ElementType::Float32 {
+        return Err(Error::Value(format!(
+            "an image tensor is of floats, this one is of {}",
+            tensor.element_type()
+        )));
+    }
     let wrong = || {
         Error::Value(format!(
             "an image tensor is [1, C, H, W] or [C, H, W], this one is {:?}",

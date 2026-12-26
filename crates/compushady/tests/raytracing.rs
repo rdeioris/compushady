@@ -699,7 +699,14 @@ fn bindless_ray_tracing_pipeline() {
         assert!(rt.bind_srv(8, &blue).is_err(), "{}", backend.name());
         rt.dispatch_rays(3, 1, 1, &[]).unwrap();
         let r: Vec<f32> = read_bytes(&device, &out).chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-        assert_eq!(r, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0], "{}", backend.name());
+        if backend == BackendKind::D3D12 && !device.info().is_hardware {
+            // Windows' WARP (10.0.26100.10248) reads `ResourceDescriptorHeap` as zeros in miss and
+            // closest hit shaders, though not in the ray generation shader of the same dispatch,
+            // and it reads the same views from registers in all of them.
+            eprintln!("{}: heap reads of miss and hit shaders not compared on WARP", backend.name());
+        } else {
+            assert_eq!(r, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0], "{}", backend.name());
+        }
         // More initial SRVs than slots are refused.
         let many: Vec<&Resource> = (0..9).map(|_| &sky as &Resource).collect();
         let refused = device.create_raytracer(

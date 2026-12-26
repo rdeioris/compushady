@@ -3147,7 +3147,7 @@ def _instance_arrays(instances):
     """The C arrays of TLAS instances: (blases, transforms, ids, masks, hit_groups, flags, count)
     from (blas, transform (12 floats, row-major 3x4), id, mask, hit_group[, flags]) tuples."""
     count = len(instances)
-    blases = (_vp * max(count, 1))(*[i[0]._as_parameter_ for i in instances])
+    blases = (_vp * max(count, 1))(*[_blas_arg(i[0])._as_parameter_ for i in instances])
     transforms = (ctypes.c_float * max(count * 12, 1))(*[v for i in instances for v in i[1]])
     ids = (_u32 * max(count, 1))(*[i[2] for i in instances])
     masks = (ctypes.c_uint8 * max(count, 1))(*[i[3] for i in instances])
@@ -3281,7 +3281,7 @@ class Tlas(_Handle):
     def build(self, instances):
         """``instances``: (blas, transform (12 floats, row-major 3x4), id, mask, hit_group) tuples."""
         count = len(instances)
-        blases = (_vp * max(count, 1))(*[i[0]._as_parameter_ for i in instances])
+        blases = (_vp * max(count, 1))(*[_blas_arg(i[0])._as_parameter_ for i in instances])
         transforms = (ctypes.c_float * max(count * 12, 1))(*[v for i in instances for v in i[1]])
         ids = (_u32 * max(count, 1))(*[i[2] for i in instances])
         masks = (ctypes.c_uint8 * max(count, 1))(*[i[3] for i in instances])
