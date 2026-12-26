@@ -666,6 +666,42 @@ fn ps() -> @location(0) vec4<f32> { return push.color * f32(push.on); }`;
   assertEqual([...(await pixel(t, 2, 8)), ...(await pixel(t, 13, 8))], [...ON_RED, 0, 255, 0, 255], 'each draw has its own');
 });
 
+test('a WebGL2 program has only what its entry points use', async () => {
+  if (cs.getCurrentDevice().backend !== 'webgl2') return;
+  // `other` is read by another entry point alone: `tint` keeps its slot all the same.
+  const code = `
+struct Params { color: vec4<f32> }
+@group(0) @binding(0) var<uniform> other: Params;
+@group(0) @binding(1) var<uniform> tint: Params;
+fn only_vertex(id: u32) -> vec2<f32> { return vec2<f32>(f32(id >> 1u) * 4.0 - 1.0, f32(id & 1u) * 4.0 - 1.0); }
+fn only_fragment(c: vec4<f32>) -> vec4<f32> { return c.bgra; }
+fn unused_helper(x: f32) -> f32 { return x * 0.123; }
+@vertex fn vs(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(only_vertex(id), 0.0, 1.0); }
+@fragment fn ps() -> @location(0) vec4<f32> { return only_fragment(tint.color); }
+@fragment fn ps_other() -> @location(0) vec4<f32> { return other.color * unused_helper(1.0); }`;
+  const sources = [];
+  const { shaderSource } = WebGL2RenderingContext.prototype;
+  WebGL2RenderingContext.prototype.shaderSource = function (shader, source) { sources.push(source); return shaderSource.call(this, shader, source); };
+  let r;
+  try {
+    r = new cs.Rasterizer(cs.wgsl.compile(code, 'vs'), cs.wgsl.compile(code, 'ps'),
+      { rtvFormats: [cs.R8G8B8A8_UNORM], cbv: [rasterParams([0, 1, 0, 1]), rasterParams([1, 0, 0, 1])] });
+  } finally { WebGL2RenderingContext.prototype.shaderSource = shaderSource; }
+  const t = target();
+  const list = new cs.CommandList();
+  list.beginRender({ color: [{ view: t, load: BLACK }] });
+  list.draw(r, 3);
+  list.endRender();
+  await list.submit();
+  assertEqual(await pixel(t, 8, 8), [0, 0, 255, 255], 'the second constant buffer, red and blue swapped');
+  const [vs, ps] = [sources.find((s) => s.includes('gl_Position')), sources.find((s) => !s.includes('gl_Position'))];
+  // By what the functions do: their names do not reach the GLSL.
+  const [vertex, fragment, unused] = ['>> 1u', '.zyxw', '0.123'];
+  assert(vs.includes(vertex) && ps.includes(fragment), 'what a stage calls is there');
+  assert(!vs.includes(fragment) && !ps.includes(vertex), "the other stage's is not");
+  assert(!sources.some((s) => s.includes(unused)), 'nor what neither calls');
+});
+
 test('plain draws: indirect', async () => {
   const r = new cs.Rasterizer(cs.wgsl.compile(PLAIN_WGSL, 'vs'), cs.wgsl.compile(PLAIN_WGSL, 'color'),
     { rtvFormats: [cs.R8G8B8A8_UNORM], cbv: [plainParams(RED)] });
