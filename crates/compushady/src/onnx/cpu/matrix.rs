@@ -234,9 +234,11 @@ pub(super) fn reduce(call: &Call) -> Result<Vec<Value>> {
     } else {
         call.dimensions(1)?
     };
+    let noop = call.flag("noop_with_empty_axes", false)?;
+    let keeps = call.flag("keepdims", true)?;
     let axes = match given {
         Some(axes) if !axes.is_empty() => call.axes(&axes, rank)?,
-        _ if call.int("noop_with_empty_axes", 0)? != 0 => vec![],
+        _ if noop => vec![],
         _ => (0..rank).collect(),
     };
     let sizes = |reduced: bool| -> Vec<usize> {
@@ -264,12 +266,12 @@ pub(super) fn reduce(call: &Call) -> Result<Vec<Value>> {
     } else {
         (walk(&kept, 0, &steps), walk(&reduced, 0, &steps))
     };
-    let shape = match call.int("keepdims", 1)? {
-        0 => (0..rank)
+    let shape = match keeps {
+        false => (0..rank)
             .filter(|a| !axes.contains(a))
             .map(|a| kept[a])
             .collect(),
-        _ => kept,
+        true => kept,
     };
     match call.numbers(array)? {
         Numbers::Floats(v) => {
@@ -321,12 +323,26 @@ pub(super) fn batch_normalization(call: &Call) -> Result<Vec<Value>> {
         return Err(call.invalid("a scalar"));
     }
     // Before operator set 9 there could be statistics for each element of a sample.
-    if call.node.opset < 9 && call.int("spatial", 1)? == 0 {
+    if call.node.opset < 9 && !call.flag("spatial", true)? {
         return Err(call.unsupported("spatial = 0"));
     }
     let channels = shape.get(1).copied().unwrap_or(1);
     let after = count(shape.get(2..).unwrap_or_default()).unwrap_or(0);
     call.elements(shape)?;
+    // One type for all until operator set 14. Then the running statistics have their own, and
+    // from 15 on scale and bias need not have the one of X.
+    let kind = |index| call.array(index).map(Array::element_type);
+    let (scaled, running) = match call.node.opset {
+        ..14 => (kind(0)?, kind(0)?),
+        14 => (kind(0)?, kind(3)?),
+        _ => (kind(1)?, kind(3)?),
+    };
+    for (index, wanted) in [(1, scaled), (2, scaled), (3, running), (4, running)] {
+        let found = kind(index)?;
+        if found != wanted {
+            return Err(call.invalid(format!("input {index} is of {found}, needs {wanted}")));
+        }
+    }
     let mut statistics = Vec::new();
     for index in 1..5 {
         let statistic = call.array(index)?;
@@ -350,11 +366,9 @@ pub(super) fn batch_normalization(call: &Call) -> Result<Vec<Value>> {
             return Err(call.unsupported(format!("training in operator set {}", call.node.opset)));
         }
         ..14 => false,
-        _ => match call.int("training_mode", 0)? {
-            0 if more => return Err(call.invalid("statistics without training_mode")),
-            0 => false,
-            1 => true,
-            other => return Err(call.invalid(format!("training_mode = {other}"))),
+        _ => match call.flag("training_mode", false)? {
+            false if more => return Err(call.invalid("statistics without training_mode")),
+            training => training,
         },
     };
     let (mut mean, mut variance) = (statistics[2].clone(), statistics[3].clone());
@@ -511,12 +525,12 @@ mod tests {
 
     #[test]
     fn mat_mul_broadcasts_batches_and_wraps_integers() {
-        let a = value(&[2, 1, 1, 1], &[100i8, 2]);
-        let b = value(&[3, 1, 1], &[3i8, 1, 0]);
-        let (shape, product) = made::<i8>(13, "MatMul", &[a.clone(), b], &[]);
+        let a = value(&[2, 1, 1, 1], &[1i32 << 30, 2]);
+        let b = value(&[3, 1, 1], &[3i32, 1, 0]);
+        let (shape, product) = made::<i32>(13, "MatMul", &[a.clone(), b], &[]);
         assert_eq!(shape, [2, 3, 1, 1]);
-        assert_eq!(product, [44, 100, 0, 6, 2, 0]);
-        wrong(13, "MatMul", &[a, value(&[1, 1], &[1i32])], &[]);
+        assert_eq!(product, [-(1 << 30), 1 << 30, 0, 6, 2, 0]);
+        wrong(13, "MatMul", &[a, value(&[1, 1], &[1i64])], &[]);
         let bool = value(&[1], &[true]);
         wrong(13, "MatMul", &[bool.clone(), bool], &[]);
         wrong(13, "MatMul", &[texts(&[1]), texts(&[1])], &[]);
@@ -735,5 +749,71 @@ mod tests {
         inputs = [x, scale, bias, mean, variance];
         let each = [Attr::Int("spatial", 0)];
         refused(7, "BatchNormalization", &inputs, &each);
+    }
+
+    #[test]
+    fn flags_are_0_or_1() {
+        let x = value(&[2], &[1.0f32, 2.0]);
+        for flag in [2, -1] {
+            let keep = [Attr::Int("keepdims", flag)];
+            wrong(13, "ReduceMax", std::slice::from_ref(&x), &keep);
+            let noop = [Attr::Int("noop_with_empty_axes", flag)];
+            wrong(18, "ReduceMax", std::slice::from_ref(&x), &noop);
+            let spatial = [Attr::Int("spatial", flag)];
+            wrong(7, "BatchNormalization", &normalized(&[1.0, 2.0]), &spatial);
+        }
+    }
+
+    #[test]
+    fn keepdims_0_drops_the_reduced_dimensions() {
+        let x = value(&[2, 2], &[1.0f32, 2.0, 3.0, 4.0]);
+        let attributes = [Attr::Ints("axes", &[1]), Attr::Int("keepdims", 0)];
+        assert_eq!(
+            made::<f32>(13, "ReduceMax", std::slice::from_ref(&x), &attributes),
+            (vec![2], vec![2.0, 4.0])
+        );
+        let all = [Attr::Int("keepdims", 0)];
+        assert_eq!(
+            made::<f32>(13, "ReduceMax", &[x], &all),
+            (vec![], vec![4.0])
+        );
+    }
+
+    #[test]
+    fn batch_normalization_of_one_dimension() {
+        let one = |v: f32| value(&[1], &[v]);
+        let x = value(&[2], &[12.0f32, 18.0]);
+        let inputs = [x, one(1.0), one(0.0), one(10.0), one(4.0)];
+        let exact = [Attr::Float("epsilon", 0.0)];
+        assert_eq!(
+            made::<f32>(14, "BatchNormalization", &inputs, &exact),
+            (vec![2], vec![1.0, 4.0])
+        );
+    }
+
+    #[test]
+    fn batch_normalization_types() {
+        let float = || value(&[1], &[1.0f32]);
+        let double = || value(&[1], &[1.0f64]);
+        let x = || value(&[1, 1], &[1.0f32]);
+        // Whether this operator set takes these types for scale, bias, mean and variance.
+        let takes = |opset, doubles: [bool; 4]| {
+            let [s, b, m, v] = doubles.map(|d| if d { double() } else { float() });
+            match run(opset, "BatchNormalization", &[x(), s, b, m, v], &[]) {
+                Ok(_) => true,
+                Err(Error::Value(_)) => false,
+                Err(other) => panic!("{other}"),
+            }
+        };
+        for opset in [9, 14, 15] {
+            assert!(takes(opset, [false; 4]));
+            assert!(!takes(opset, [true, false, false, false]));
+            assert!(!takes(opset, [false, false, true, false]));
+        }
+        assert!(!takes(9, [false, false, true, true]));
+        assert!(takes(14, [false, false, true, true]));
+        assert!(!takes(14, [true, true, false, false]));
+        assert!(takes(15, [true, true, false, false]));
+        assert!(takes(15, [true, true, true, true]));
     }
 }

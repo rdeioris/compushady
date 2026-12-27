@@ -149,13 +149,7 @@ pub(super) fn arithmetic(call: &Call) -> Result<Vec<Value>> {
             .collect();
         return Err(call.invalid(format!("inputs of {types:?}")));
     }
-    let fmod = match op {
-        "Mod" => call.int("fmod", 0)?,
-        _ => 0,
-    };
-    if !matches!(fmod, 0 | 1) {
-        return Err(call.invalid(format!("fmod {fmod}, not 0 or 1")));
-    }
+    let fmod = op == "Mod" && call.flag("fmod", false)?;
     let shapes: Vec<&[usize]> = arrays.iter().map(|a| a.shape()).collect();
     let shape = call.broadcast(&shapes)?;
     call.elements(&shape)?;
@@ -165,7 +159,7 @@ pub(super) fn arithmetic(call: &Call) -> Result<Vec<Value>> {
     };
     let mut total = spread_to(arrays[0])?;
     for array in &arrays[1..] {
-        total = combine(call, fmod == 1, total, spread_to(array)?)?;
+        total = combine(call, fmod, total, spread_to(array)?)?;
     }
     Ok(vec![Array::of_numbers(element_type, shape, &total)?.into()])
 }

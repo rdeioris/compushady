@@ -5,8 +5,19 @@ use crate::Result;
 use crate::onnx::graph::few_dimensions;
 use crate::onnx::value::{Array, Numbers, Value};
 
-/// The dimensions of one term. Those of `...` are digits from the last: they broadcast by it.
-fn letters(call: &Call, term: &str, rank: Option<usize>, rest: &mut usize) -> Result<Vec<char>> {
+/// The private characters that stand for the dimensions of `...`, which are at most as many as a
+/// tensor has.
+fn hidden(count: usize) -> impl Iterator<Item = char> {
+    (0..count as u32).filter_map(|i| char::from_u32(0xE000 + i))
+}
+
+/// The dimensions of one term. `ellipsis` is how many `...` stands for, once a term has said it.
+fn letters(
+    call: &Call,
+    term: &str,
+    rank: Option<usize>,
+    ellipsis: &mut Option<usize>,
+) -> Result<Vec<char>> {
     let wrong = || call.invalid(format!("the term {term:?}"));
     let named = |part: &str| part.chars().all(|c| c.is_ascii_alphabetic());
     let Some((before, after)) = term.split_once("...") else {
@@ -19,22 +30,27 @@ fn letters(call: &Call, term: &str, rank: Option<usize>, rest: &mut usize) -> Re
     if !named(before) || !named(after) {
         return Err(wrong());
     }
-    let hidden = match rank {
-        Some(rank) => rank
-            .checked_sub(before.len() + after.len())
-            .ok_or_else(wrong)?,
-        None => *rest,
+    let count = match rank {
+        Some(rank) => {
+            let count = rank
+                .checked_sub(before.len() + after.len())
+                .ok_or_else(wrong)?;
+            if *ellipsis.get_or_insert(count) != count {
+                return Err(call.invalid("`...` for different numbers of dimensions"));
+            }
+            count
+        }
+        None => ellipsis.unwrap_or(0),
     };
-    *rest = (*rest).max(hidden);
-    let digits = (0..hidden as u32)
-        .rev()
-        .filter_map(|i| char::from_u32(0xE000 + i));
-    Ok(before.chars().chain(digits).chain(after.chars()).collect())
+    Ok(before
+        .chars()
+        .chain(hidden(count))
+        .chain(after.chars())
+        .collect())
 }
 
-pub(super) fn einsum(call: &Call) -> Result<Vec<Value>> {
-    let arrays = call.arrays()?;
-    call.numeric(&arrays)?;
+/// The terms of the inputs and that of the output.
+fn parse(call: &Call, arrays: &[&Array]) -> Result<(Vec<Vec<char>>, Vec<char>)> {
     let equation: String = call.text("equation", "")?.split_whitespace().collect();
     if equation.is_empty() {
         return Err(call.invalid("no equation"));
@@ -43,31 +59,31 @@ pub(super) fn einsum(call: &Call) -> Result<Vec<Value>> {
         Some((left, right)) => (left, Some(right)),
         None => (equation.as_str(), None),
     };
-    let mut rest = 0;
+    let mut ellipsis = None;
     let given: Vec<&str> = left.split(',').collect();
     if given.len() != arrays.len() {
         return Err(call.invalid(format!("{equation:?} of {} inputs", arrays.len())));
     }
     let mut terms = Vec::new();
-    for (term, array) in given.iter().zip(&arrays) {
+    for (term, array) in given.iter().zip(arrays) {
         if array.element_type() != arrays[0].element_type() {
             return Err(call.invalid("inputs of different types"));
         }
-        terms.push(letters(call, term, Some(array.shape().len()), &mut rest)?);
+        let rank = Some(array.shape().len());
+        terms.push(letters(call, term, rank, &mut ellipsis)?);
     }
     let out = match right {
-        Some(right) => letters(call, right, None, &mut rest)?,
+        Some(right) => letters(call, right, None, &mut ellipsis)?,
         None => {
             // The dimensions of `...`, then the letters that are there once, sorted.
             let mut all: Vec<char> = terms.concat();
             all.sort();
-            let hidden = (0..rest as u32)
-                .rev()
-                .filter_map(|i| char::from_u32(0xE000 + i));
             let once = all
                 .chunk_by(|a, b| a == b)
                 .filter(|same| same.len() == 1 && same[0].is_ascii_alphabetic());
-            hidden.chain(once.map(|same| same[0])).collect()
+            hidden(ellipsis.unwrap_or(0))
+                .chain(once.map(|same| same[0]))
+                .collect()
         }
     };
     // Before the searches in it: the text can be long.
@@ -76,6 +92,60 @@ pub(super) fn einsum(call: &Call) -> Result<Vec<Value>> {
     if twice || out.iter().any(|c| !terms.iter().any(|t| t.contains(c))) {
         return Err(call.invalid(format!("the output of {equation:?}")));
     }
+    Ok((terms, out))
+}
+
+/// For each element of the output the sum, over the `count` places of the summed letters, of the
+/// products of the elements that the inputs have there.
+fn sum(
+    numbers: &[Numbers],
+    firsts: &[Vec<usize>],
+    others: &[Vec<usize>],
+    total: usize,
+    count: usize,
+) -> Numbers {
+    if matches!(numbers[0], Numbers::Integers(_)) {
+        let factor = |i: usize, at: usize, s: usize| match &numbers[i] {
+            Numbers::Integers(v) => v[firsts[i][at] + others[i][s]],
+            Numbers::Floats(_) => unreachable!("they are of one type"),
+        };
+        Numbers::Integers(
+            (0..total)
+                .map(|at| {
+                    (0..count).fold(0i128, |sum, s| {
+                        sum.wrapping_add(
+                            (0..numbers.len()).fold(1i128, |p, i| p.wrapping_mul(factor(i, at, s))),
+                        )
+                    })
+                })
+                .collect(),
+        )
+    } else {
+        let factor = |i: usize, at: usize, s: usize| match &numbers[i] {
+            Numbers::Floats(v) => v[firsts[i][at] + others[i][s]],
+            Numbers::Integers(_) => unreachable!("they are of one type"),
+        };
+        Numbers::Floats(
+            (0..total)
+                .map(|at| {
+                    (0..count)
+                        .map(|s| {
+                            (0..numbers.len())
+                                .map(|i| factor(i, at, s))
+                                .product::<f64>()
+                        })
+                        // Not `sum`: that of nothing is -0.
+                        .fold(0.0, |sum, v| sum + v)
+                })
+                .collect(),
+        )
+    }
+}
+
+pub(super) fn einsum(call: &Call) -> Result<Vec<Value>> {
+    let arrays = call.arrays()?;
+    call.numeric(&arrays)?;
+    let (terms, out) = parse(call, &arrays)?;
     // All of them: those of the output first.
     let mut order = out.clone();
     for c in terms.concat() {
@@ -83,6 +153,12 @@ pub(super) fn einsum(call: &Call) -> Result<Vec<Value>> {
             order.push(c);
         }
     }
+    let summed_letters = order.len() - out.len();
+    few_dimensions(summed_letters, || "the summed letters".into())?;
+    // A step of every input for every letter: any number of inputs.
+    let each = order.len() as u64 * 8 + 24;
+    let steps_bytes = (arrays.len() as u64).saturating_mul(each);
+    call.bytes_fit(steps_bytes, order.len())?;
     let mut sizes = vec![None; order.len()];
     let mut moves = Vec::new();
     for (term, array) in terms.iter().zip(&arrays) {
@@ -90,8 +166,10 @@ pub(super) fn einsum(call: &Call) -> Result<Vec<Value>> {
         let dimensions = term.iter().zip(array.shape());
         for (i, ((c, size), stride)) in dimensions.zip(strides(array.shape())).enumerate() {
             let at = order.iter().position(|o| o == c).expect("all are listed");
-            let differ =
-                |other: usize| call.invalid(format!("{equation:?}: {c:?} is {size} and {other}"));
+            let differ = |other: usize| {
+                let equation = call.text("equation", "").unwrap_or_default();
+                call.invalid(format!("{equation:?}: {c:?} is {size} and {other}"))
+            };
             // The dimensions of a diagonal are of one size.
             if let Some(first) = term[..i].iter().position(|o| o == c)
                 && array.shape()[first] != *size
@@ -115,21 +193,21 @@ pub(super) fn einsum(call: &Call) -> Result<Vec<Value>> {
     let shape = shape.to_vec();
     let total = call.elements(&shape)?;
     // Without an output element nothing is summed.
-    let terms = if total == 0 {
+    let count = if total == 0 {
         0
     } else {
         call.elements(summed)?
     };
     // The copies of all inputs, and the places of each: any number of them.
-    let bytes = arrays.iter().fold(0u64, |bytes, a| {
-        let places = (total as u64).saturating_add(terms as u64);
+    let bytes = arrays.iter().fold(steps_bytes, |bytes, a| {
+        let places = (total as u64).saturating_add(count as u64);
         let copy = (a.len() as u64).saturating_mul(16);
         bytes.saturating_add(copy.saturating_add(places.saturating_mul(8)))
     });
     call.bytes_fit(bytes, &shape)?;
     // With nothing to sum or nowhere to put it, the inputs can be empty: their strides need not
     // fit, and they are not walked.
-    let walked = if total == 0 || terms == 0 {
+    let walked = if total == 0 || count == 0 {
         0
     } else {
         moves.len()
@@ -146,43 +224,7 @@ pub(super) fn einsum(call: &Call) -> Result<Vec<Value>> {
         .iter()
         .map(|a| call.numbers(a))
         .collect::<Result<Vec<_>>>()?;
-    let integers = matches!(numbers[0], Numbers::Integers(_));
-    let made = if integers {
-        let factor = |i: usize, at: usize, s: usize| match &numbers[i] {
-            Numbers::Integers(v) => v[firsts[i][at] + others[i][s]],
-            Numbers::Floats(_) => unreachable!("they are of one type"),
-        };
-        Numbers::Integers(
-            (0..total)
-                .map(|at| {
-                    (0..terms).fold(0i128, |sum, s| {
-                        sum.wrapping_add(
-                            (0..numbers.len()).fold(1i128, |p, i| p.wrapping_mul(factor(i, at, s))),
-                        )
-                    })
-                })
-                .collect(),
-        )
-    } else {
-        let factor = |i: usize, at: usize, s: usize| match &numbers[i] {
-            Numbers::Floats(v) => v[firsts[i][at] + others[i][s]],
-            Numbers::Integers(_) => unreachable!("they are of one type"),
-        };
-        Numbers::Floats(
-            (0..total)
-                .map(|at| {
-                    (0..terms)
-                        .map(|s| {
-                            (0..numbers.len())
-                                .map(|i| factor(i, at, s))
-                                .product::<f64>()
-                        })
-                        // Not `sum`: that of nothing is -0.
-                        .fold(0.0, |sum, v| sum + v)
-                })
-                .collect(),
-        )
-    };
+    let made = sum(&numbers, &firsts, &others, total, count);
     Ok(vec![
         Array::of_numbers(arrays[0].element_type(), shape, &made)?.into(),
     ])
@@ -247,7 +289,13 @@ mod tests {
     #[test]
     fn the_dimensions_of_an_ellipsis_broadcast() {
         let a = value(&[2, 1, 1], &[1.0f32, 2.0]);
-        let b = value(&[3, 1], &[1.0f32, 10.0, 100.0]);
+        let b = value(&[1, 3, 1], &[1.0f32, 10.0, 100.0]);
+        // They have to be as many in every term.
+        let fewer = value(&[3, 1], &[1.0f32, 10.0, 100.0]);
+        for equation in ["...i,...i->...", "...i,...i", "...i,i...->"] {
+            wrong(equation, &[a.clone(), fewer.clone()]);
+        }
+        wrong("...i,...->", &[value(&[2], &[1.0f32, 2.0]), a.clone()]);
         let both = [a, b];
         let (shape, product) = made("...i,...i->...", &both);
         assert_eq!(shape, [2, 3]);
@@ -321,5 +369,24 @@ mod tests {
         let equation = [Attr::Str("equation", &equation)];
         let out = run_in(1 << 16, 13, "Einsum", &inputs, &equation, 1);
         assert!(out.unwrap_err().to_string().contains("memory"));
+    }
+
+    #[test]
+    fn an_output_without_the_ellipsis_sums_it() {
+        assert_eq!(made("...i->i", &[square()]), (vec![2], vec![4.0, 6.0]));
+    }
+
+    #[test]
+    fn the_steps_of_all_inputs_are_asked_for() {
+        // 32 letters and 1000 scalars: each input has a step for every letter.
+        let letters = "abcdefghijklmnopqrstuvwxyzABCDEF";
+        let mut inputs = vec![value(&[1; 32], &[2.0f32])];
+        inputs.resize(1001, value(&[], &[1.0f32]));
+        let equation = format!("{letters}{}->{letters}", ",".repeat(1000));
+        let attributes = [Attr::Str("equation", &equation)];
+        let run = |memory| run_in(memory, 13, "Einsum", &inputs, &attributes, 1);
+        assert!(run(1 << 17).unwrap_err().to_string().contains("memory"));
+        let made = run(1 << 20).unwrap();
+        assert_eq!(made[0].array().unwrap().to_vec::<f32>().unwrap(), [2.0]);
     }
 }

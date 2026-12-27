@@ -221,7 +221,7 @@ pub(super) fn reshape(call: &Call) -> Result<Vec<Value>> {
         .dimensions(1)?
         .ok_or_else(|| call.invalid("no shape"))?;
     let wrong = || call.invalid(format!("{:?} to {given:?}", array.shape()));
-    let keeps_zeros = call.int("allowzero", 0)? != 0;
+    let keeps_zeros = call.flag("allowzero", false)?;
     let mut shape = Vec::new();
     let mut open = None;
     for (axis, size) in given.iter().enumerate() {

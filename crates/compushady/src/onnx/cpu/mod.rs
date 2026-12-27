@@ -249,6 +249,15 @@ impl<'a> Call<'a> {
             .map_or(default, |a| a.int))
     }
 
+    /// An attribute of 0 or 1.
+    pub fn flag(&self, name: &str, default: bool) -> Result<bool> {
+        match self.int(name, default.into())? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(self.invalid(format!("{name} {other}, not 0 or 1"))),
+        }
+    }
+
     pub fn float(&self, name: &str, default: f32) -> Result<f64> {
         let found = self.attribute(name, proto::AttributeType::Float)?;
         Ok(f64::from(found.map_or(default, |a| a.float)))
