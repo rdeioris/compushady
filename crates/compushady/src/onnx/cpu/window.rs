@@ -104,28 +104,29 @@ impl Window {
                 continue;
             }
             let [before, after] = self.pads[axis];
-            let room = size
+            let padded = size
                 .checked_add(before + after)
-                .ok_or_else(|| call.unsupported(format!("an input of {input:?}")))?
-                .checked_sub(reach);
-            let room = room.ok_or_else(|| {
-                call.invalid(format!(
-                    "a kernel of {:?} does not fit into {input:?}",
-                    self.kernel
-                ))
-            })?;
+                .ok_or_else(|| call.unsupported(format!("an input of {input:?}")))?;
+            // Less than 0 for an input shorter than the kernel, which `ceil` can still give a
+            // window.
+            let room = padded as i128 - reach as i128;
+            let step = stride as i128;
             // VALID is floor, with or without ceil_mode.
             let ceil = ceil && self.auto == AutoPad::NotSet;
-            let mut count = if ceil {
-                room.div_ceil(stride)
-            } else {
-                room / stride
-            } + 1;
+            let up = if ceil { step - 1 } else { 0 };
+            let mut count = (room + up).div_euclid(step) + 1;
             // The last one must start inside the input or the padding before it.
-            if ceil && (count - 1) * stride >= size + before {
+            if ceil && (count - 1) * step >= (size + before) as i128 {
                 count -= 1;
             }
-            steps.push(count);
+            if count < 1 {
+                return Err(call.invalid(format!(
+                    "a kernel of {:?} does not fit into {input:?}",
+                    self.kernel
+                )));
+            }
+            // At most `padded`.
+            steps.push(count as usize);
         }
         Ok(steps)
     }
@@ -300,6 +301,13 @@ pub(super) fn conv(call: &Call) -> Result<Vec<Value>> {
         .fold(1usize, |n, k| n.saturating_mul(*k));
     let places = count(&steps).unwrap_or(0);
     let mut out = vec![0.0; total];
+    // With weights or an input of nothing only the bias is left, and the other sizes can be huge.
+    if x.is_empty() || w.is_empty() {
+        for (at, values) in out.chunks_mut(places).enumerate() {
+            values.fill(bias[at % made]);
+        }
+        return call.result(array, shape, out);
+    }
     window.slide(call, rest, &steps, |place, inside| {
         for (at, bias) in (0..batch * made).map(|at| (at, bias[at % made])) {
             let (n, m) = (at / made, at % made);
@@ -505,8 +513,10 @@ pub(super) fn max_pool(call: &Call) -> Result<Vec<Value>> {
     if empty {
         return Err(call.unsupported("a window over padding alone"));
     }
-    // The indices count the columns first when asked to.
-    call.copies_fit(array, size_of::<usize>())?;
+    // The indices count the columns first when asked to. The picked places and the indices are
+    // held together with the order, 8 bytes each.
+    let held = (size as u64).saturating_add(2 * picked.len() as u64);
+    call.bytes_fit(held.saturating_mul(8), array.shape())?;
     let order: Vec<usize> = match by_columns {
         false => (0..size).collect(),
         true => {
@@ -745,6 +755,13 @@ mod tests {
         assert_eq!(values, [2., 2.]);
         let (_, values) = made("AveragePool", &[counting(&[1, 1, 2])], &attributes);
         assert_eq!(values, [1.5, 1.5]);
+        // 2^40 taps, of which 4 are inside.
+        let square = [
+            Attr::Ints("kernel_shape", &[1 << 20, 1 << 20]),
+            Attr::Str("auto_pad", "SAME_UPPER"),
+        ];
+        let (_, values) = made("MaxPool", &[counting(&[1, 1, 2, 2])], &square);
+        assert_eq!(values, [4.; 4]);
         for kernel in [&[1i64 << 62][..], &[i64::MAX], &[-1], &[0]] {
             let attributes = [
                 Attr::Ints("kernel_shape", kernel),
@@ -938,10 +955,110 @@ mod tests {
         refused("Conv", &inputs, &[]);
         let inputs = [empty(&[0, 0, 2]), empty(&[HUGE, 0, 1])];
         assert_eq!(made("Conv", &inputs, &[]).0, [0, HUGE, 2]);
-        // Weights of nothing can have any kernel.
-        let inputs = [empty(&[1, 0, 1]), empty(&[0, 1, 1 << 20]), ones(&[1])];
-        let (shape, values) = made("ConvTranspose", &inputs, &[]);
-        assert_eq!((shape, values), (vec![1, 1, 1 << 20], vec![1.; 1 << 20]));
+        // Weights of nothing can have any kernel: here of 2^40 taps, cut to one element.
+        let inputs = [
+            empty(&[1, 0, 1, 1]),
+            empty(&[0, 1, 1 << 20, 1 << 20]),
+            ones(&[1]),
+        ];
+        const HALF: i64 = 1 << 19;
+        let pads = [Attr::Ints("pads", &[HALF, HALF, HALF - 1, HALF - 1])];
+        let (shape, values) = made("ConvTranspose", &inputs, &pads);
+        assert_eq!((shape, values), (vec![1, 1, 1, 1], vec![1.]));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_conv_of_no_channels_is_its_bias() {
+        // The sizes of the input multiply to more than a usize.
+        let inputs = [
+            floats(&[1, 0, 1 << 42, 1 << 23], &[]),
+            floats(&[1, 0, 1, 1], &[]),
+            floats(&[1], &[3.]),
+        ];
+        let strides = [Attr::Ints("strides", &[1 << 23, 1 << 23])];
+        let (shape, values) = made("Conv", &inputs, &strides);
+        assert_eq!(shape, [1, 1, 1 << 19, 1]);
+        assert_eq!(values, vec![3.; 1 << 19]);
+    }
+
+    #[test]
+    fn with_ceil_mode_an_input_shorter_than_the_kernel_has_one_window() {
+        for (size, kernel, stride, average) in [(1, 2, 2, 1.0), (2, 3, 2, 1.5), (2, 4, 3, 1.5)] {
+            let kernel = [kernel];
+            let stride = [stride];
+            let attributes = [
+                Attr::Ints("kernel_shape", &kernel),
+                Attr::Ints("strides", &stride),
+                Attr::Int("ceil_mode", 1),
+            ];
+            let x = counting(&[1, 1, size]);
+            let (_, values) = made("MaxPool", std::slice::from_ref(&x), &attributes);
+            assert_eq!(values, [size as f32]);
+            let (_, values) = made("AveragePool", &[x], &attributes);
+            assert_eq!(values, [average]);
+        }
+        // Short by a whole stride: there is none.
+        let attributes = [
+            Attr::Ints("kernel_shape", &[4]),
+            Attr::Ints("strides", &[2]),
+            Attr::Int("ceil_mode", 1),
+        ];
+        let said = refused("MaxPool", &[counting(&[1, 1, 2])], &attributes);
+        assert!(said.contains("does not fit"), "{said}");
+    }
+
+    #[test]
+    fn channels_of_a_group_that_overflow_are_an_error() {
+        let inputs = [floats(&[1, 0, 1], &[]), floats(&[0, 4, 1], &[])];
+        let group = [Attr::Int("group", 1 << 62)];
+        refused("Conv", &inputs, &group);
+        refused("ConvTranspose", &inputs, &group);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_transposed_conv_larger_than_a_usize_is_an_error() {
+        let inputs = [floats(&[0, 1, 1 << 62], &[]), ones(&[1, 1, 1])];
+        let said = refused("ConvTranspose", &inputs, &[Attr::Ints("strides", &[8])]);
+        assert!(said.contains("an input of"), "{said}");
+    }
+
+    #[test]
+    fn the_lists_of_a_window_need_room() {
+        let said = |memory, op, inputs: &[Value], attributes: &[Attr]| match run_in(
+            memory, 22, op, inputs, attributes, 1,
+        ) {
+            Ok(_) => panic!("{op} fits into {memory} bytes"),
+            Err(error) => error.to_string(),
+        };
+        // The offsets of the taps of a window as large as the input: 32 bytes each, where its
+        // numbers take 8.
+        let attributes = [Attr::Ints("kernel_shape", &[1000])];
+        let found = said(16_000, "MaxPool", &[ones(&[1, 1, 1000])], &attributes);
+        assert!(found.contains("memory"), "{found}");
+        // The picked places, the indices and the order of the elements: 24 bytes each.
+        let attributes = [
+            Attr::Ints("kernel_shape", &[1]),
+            Attr::Int("storage_order", 1),
+        ];
+        let found = said(20_000, "MaxPool", &[ones(&[1, 1, 1000])], &attributes);
+        assert!(found.contains("memory"), "{found}");
+        // The taps of a transposed Conv: 16 bytes each, where the weights take 8.
+        let inputs = [ones(&[1, 1, 1]), ones(&[1, 1, 1000])];
+        let pads = [Attr::Ints("pads", &[500, 499])];
+        let found = said(12_000, "ConvTranspose", &inputs, &pads);
+        assert!(found.contains("memory"), "{found}");
+    }
+
+    #[test]
+    fn a_transposed_conv_of_groups_and_a_dilation() {
+        let x = floats(&[1, 2, 2], &[1., 2., 3., 4.]);
+        let w = floats(&[2, 1, 2], &[1., 10., 100., 1000.]);
+        let attributes = [Attr::Int("group", 2), Attr::Ints("dilations", &[2])];
+        let (shape, values) = made("ConvTranspose", &[x, w], &attributes);
+        assert_eq!(shape, [1, 2, 4]);
+        assert_eq!(values, [1., 2., 10., 20., 300., 400., 3000., 4000.]);
     }
 
     #[test]

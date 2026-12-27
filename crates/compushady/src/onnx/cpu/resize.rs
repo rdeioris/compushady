@@ -14,6 +14,12 @@ struct Axis {
     region: [f64; 2],
 }
 
+/// The elements of an axis before the fraction of one is cut off, computed in f32 as onnxruntime
+/// and a Session do: 10 times a scale of 0.7 is 7, and in f64 a little less.
+fn scaled(from: usize, part: f64, scale: f64) -> f64 {
+    f64::from(from as f32 * part as f32 * scale as f32)
+}
+
 struct Modes<'a> {
     mode: &'a str,
     nearest: &'a str,
@@ -92,7 +98,9 @@ fn taps(axis: &Axis, at: usize, modes: &Modes) -> Option<Vec<(usize, f64)>> {
         "pytorch_half_pixel" if to == 1.0 => 0.0,
         "tf_half_pixel_for_nn" => (at + 0.5) / axis.scale,
         "half_pixel_symmetric" => {
-            from / 2.0 * (1.0 - to / (axis.scale * from)) + (at + 0.5) / axis.scale - 0.5
+            // How much of the elements there would be, without the cut, is in the output.
+            let adjustment = to / scaled(axis.from, 1.0, axis.scale);
+            from / 2.0 * (1.0 - adjustment) + (at + 0.5) / axis.scale - 0.5
         }
         _ => (at + 0.5) / axis.scale - 0.5,
     };
@@ -147,7 +155,29 @@ fn footprint(modes: &Modes, scale: f64) -> u64 {
 pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     let rank = array.shape().len();
-    let old = call.node.opset < 11;
+    let opset = call.node.opset;
+    let old = opset < 11;
+    // What a later operator set added.
+    for (since, names) in [
+        (
+            11,
+            &[
+                "coordinate_transformation_mode",
+                "nearest_mode",
+                "cubic_coeff_a",
+                "exclude_outside",
+                "extrapolation_value",
+            ][..],
+        ),
+        (18, &["antialias", "axes", "keep_aspect_ratio_policy"]),
+    ] {
+        let given = |name: &&&str| call.node.attributes.iter().any(|a| a.name == **name);
+        if let Some(name) = names.iter().find(given)
+            && opset < since
+        {
+            return Err(call.invalid(format!("{name} is of operator set {since}")));
+        }
+    }
     let axes = match call.list("axes")? {
         Some(axes) => call.axes(axes, rank)?,
         None => (0..rank).collect(),
@@ -168,6 +198,9 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
         exclude_outside: call.flag("exclude_outside", false)?,
         cubic: call.float("cubic_coeff_a", -0.75)?,
     };
+    if modes.antialias && modes.mode == "nearest" {
+        return Err(call.unsupported("antialias with nearest"));
+    }
     let policy = call.text("keep_aspect_ratio_policy", "stretch")?;
     let known = [
         (policy, &["stretch", "not_larger", "not_smaller"][..]),
@@ -195,6 +228,18 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
     ];
     if let Some((unknown, _)) = known.iter().find(|(given, all)| !all.contains(given)) {
         return Err(call.invalid(format!("unknown mode {unknown:?}")));
+    }
+    // Two of them are not of every operator set.
+    let of_this_set = match modes.coordinates {
+        "tf_half_pixel_for_nn" => (11..13).contains(&opset),
+        "half_pixel_symmetric" => opset >= 19,
+        _ => true,
+    };
+    if !of_this_set {
+        return Err(call.invalid(format!(
+            "{} is not of operator set {opset}",
+            modes.coordinates
+        )));
     }
     // An empty list is one that is left out.
     let floats = |index: usize| -> Result<Option<Vec<f64>>> {
@@ -239,7 +284,7 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
                 } else {
                     1.0
                 };
-                Ok((size(from(i) as f64 * part * scales[i])?, scales[i]))
+                Ok((size(scaled(from(i), part, scales[i]))?, scales[i]))
             };
             (0..axes.len()).map(to).collect::<Result<_>>()?
         }
@@ -383,8 +428,12 @@ mod tests {
 
     /// A vector resized with these modes.
     fn line(values: &[f32], scale: f32, attributes: &[Attr]) -> Vec<f32> {
+        line_at(19, values, scale, attributes)
+    }
+
+    fn line_at(opset: i64, values: &[f32], scale: f32, attributes: &[Attr]) -> Vec<f32> {
         let x = floats(&[values.len()], values);
-        let out = run(19, "Resize", &by(&x, &[scale]), attributes).unwrap();
+        let out = run(opset, "Resize", &by(&x, &[scale]), attributes).unwrap();
         out.to_vec().unwrap()
     }
 
@@ -414,16 +463,22 @@ mod tests {
 
     #[test]
     fn each_nearest_mode() {
-        // The places are -0.25, 0.25, 0.75 and so on; with asymmetric 0, 0.5, 1, 1.5.
+        // With asymmetric the places are 0, 0.25, 0.5, 0.75, 1 and so on.
         let x = [1., 2., 3.];
         for (nearest, expected) in [
-            ("round_prefer_floor", [1., 1., 2., 2., 3., 3.]),
-            ("round_prefer_ceil", [1., 2., 2., 3., 3., 3.]),
-            ("floor", [1., 1., 2., 2., 3., 3.]),
-            ("ceil", [1., 2., 2., 3., 3., 3.]),
+            (
+                "round_prefer_floor",
+                [1., 1., 1., 2., 2., 2., 2., 3., 3., 3., 3., 3.],
+            ),
+            (
+                "round_prefer_ceil",
+                [1., 1., 2., 2., 2., 2., 3., 3., 3., 3., 3., 3.],
+            ),
+            ("floor", [1., 1., 1., 1., 2., 2., 2., 2., 3., 3., 3., 3.]),
+            ("ceil", [1., 2., 2., 2., 2., 3., 3., 3., 3., 3., 3., 3.]),
         ] {
             let attributes = [from("asymmetric"), Attr::Str("nearest_mode", nearest)];
-            assert_eq!(line(&x, 2.0, &attributes), expected, "{nearest}");
+            assert_eq!(line(&x, 4.0, &attributes), expected, "{nearest}");
         }
     }
 
@@ -435,12 +490,13 @@ mod tests {
             ("pytorch_half_pixel", &[0., 2.5, 7.5, 10.]),
             ("align_corners", &[0., 10. / 3., 20. / 3., 10.]),
             ("asymmetric", &[0., 5., 10., 10.]),
-            ("tf_half_pixel_for_nn", &[2.5, 7.5, 10., 10.]),
             ("half_pixel_symmetric", &[0., 2.5, 7.5, 10.]),
             ("tf_crop_and_resize", &[0., 10. / 3., 20. / 3., 10.]),
         ] {
             close(&line(&x, 2.0, &[mode("linear"), from(name)]), expected);
         }
+        let attributes = [mode("linear"), from("tf_half_pixel_for_nn")];
+        close(&line_at(12, &x, 2.0, &attributes), &[2.5, 7.5, 10., 10.]);
         // 2.6 elements become 2, around the middle.
         let attributes = [mode("linear"), from("half_pixel_symmetric")];
         close(&line(&x, 1.3, &attributes), &[1.153846, 8.846154]);
@@ -455,7 +511,7 @@ mod tests {
         }
         // At a scale of 1 its places are still moved.
         let attributes = [mode("linear"), from("tf_half_pixel_for_nn")];
-        close(&line(&x, 1.0, &attributes), &[5., 10.]);
+        close(&line_at(11, &x, 1.0, &attributes), &[5., 10.]);
     }
 
     #[test]
@@ -482,7 +538,7 @@ mod tests {
             from("tf_half_pixel_for_nn"),
             Attr::Int("exclude_outside", 1),
         ];
-        assert_eq!(line(&x, 2.0, &attributes), [0., 8., 8., 8.]);
+        assert_eq!(line_at(12, &x, 2.0, &attributes), [0., 8., 8., 8.]);
     }
 
     #[test]
@@ -630,6 +686,101 @@ mod tests {
         ];
         let inputs = [x, floats(&[2], &[0.0, 1e30]), floats(&[1], &[1e-30])];
         refused(&inputs, &attributes);
+    }
+
+    #[test]
+    fn sizes_from_scales_are_cut_in_f32() {
+        // As onnxruntime, ONNX's shape inference and a Session cut them: in f64 the first is 6.
+        for (size, scale, expected) in [(10, 0.7, 7), (20, 0.35, 7), (10, 2.3, 23), (5, 1.4, 7)] {
+            let x = floats(&[size], &vec![0.0; size]);
+            for attributes in [&[][..], &[mode("linear"), from("half_pixel_symmetric")]] {
+                let out = run(19, "Resize", &by(&x, &[scale]), attributes).unwrap();
+                assert_eq!(out.shape(), [expected], "{size} times {scale}");
+            }
+        }
+        // The part of a region too: 0.7 of 10.
+        let x = floats(&[10], &[0.0; 10]);
+        let inputs = [x, floats(&[2], &[0.0, 0.7]), floats(&[1], &[1.0])];
+        let out = run(19, "Resize", &inputs, &[from("tf_crop_and_resize")]).unwrap();
+        assert_eq!(out.shape(), [7]);
+        // The product is 7, so the middle of the 7 is that of the input.
+        let x: Vec<f32> = (0..10).map(|v| v as f32).collect();
+        let attributes = [mode("linear"), from("half_pixel_symmetric")];
+        close(&line(&x, 0.7, &attributes)[3..4], &[4.5]);
+    }
+
+    #[test]
+    fn what_an_operator_set_does_not_have_is_an_error() {
+        let x = floats(&[2], &[1., 2.]);
+        let taken = |opset, attribute: Attr| {
+            let made = run_in(
+                1 << 20,
+                opset,
+                "Resize",
+                &by_opset(&x, opset),
+                &[attribute],
+                1,
+            );
+            match made {
+                Ok(_) => true,
+                Err(crate::Error::Value(_)) => false,
+                Err(other) => panic!("{other}"),
+            }
+        };
+        for (name, sets) in [
+            ("tf_half_pixel_for_nn", [true, false, false]),
+            ("half_pixel_symmetric", [false, false, true]),
+            ("tf_crop_and_resize", [true, true, true]),
+        ] {
+            let found = [12, 13, 19].map(|opset| taken(opset, from(name)));
+            assert_eq!(found, sets, "{name}");
+        }
+        for attribute in [
+            || Attr::Int("antialias", 0),
+            || Attr::Ints("axes", &[0]),
+            || Attr::Str("keep_aspect_ratio_policy", "stretch"),
+        ] {
+            assert_eq!(
+                [17, 18].map(|opset| taken(opset, attribute())),
+                [false, true]
+            );
+        }
+        for attribute in [
+            || from("asymmetric"),
+            || Attr::Str("nearest_mode", "floor"),
+            || Attr::Float("cubic_coeff_a", -0.75),
+            || Attr::Int("exclude_outside", 0),
+            || Attr::Float("extrapolation_value", 0.0),
+        ] {
+            assert_eq!(
+                [10, 11].map(|opset| taken(opset, attribute())),
+                [false, true]
+            );
+        }
+    }
+
+    /// The inputs of a Resize by 2 as the operator set takes them.
+    fn by_opset(x: &Value, opset: i64) -> Vec<Value> {
+        let scales = floats(&[1], &[2.0]);
+        match opset {
+            10 => vec![x.clone(), scales],
+            _ => vec![x.clone(), none(), scales],
+        }
+    }
+
+    #[test]
+    fn antialias_is_not_done_for_nearest() {
+        let x = floats(&[4], &[0.; 4]);
+        for attributes in [
+            &[Attr::Int("antialias", 1)][..],
+            &[mode("nearest"), Attr::Int("antialias", 1)],
+        ] {
+            let found = run_in(1 << 20, 19, "Resize", &by(&x, &[0.5]), attributes, 1);
+            assert!(
+                matches!(found, Err(crate::Error::Unsupported(_))),
+                "{found:?}"
+            );
+        }
     }
 
     #[test]
