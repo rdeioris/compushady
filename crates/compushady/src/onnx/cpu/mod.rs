@@ -5,6 +5,7 @@
 //! every size are computed as f64 and integers as i128, then rounded or wrapped to their type.
 
 mod data;
+mod elementwise;
 
 use std::cell::Cell;
 
@@ -328,6 +329,13 @@ type Kernel = fn(&Call) -> Result<Vec<Value>>;
 /// The function of an operator of ONNX's own domain. If is the runner's.
 pub(crate) fn kernel(op: &str) -> Option<Kernel> {
     Some(match op {
+        "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Pow" | "Max" | "Min" => elementwise::arithmetic,
+        "Equal" => elementwise::equal,
+        "Where" => elementwise::choose,
+        "Clip" => elementwise::clip,
+        "Cast" => elementwise::cast,
+        "Relu" | "Sigmoid" | "HardSigmoid" | "HardSwish" | "LeakyRelu" | "Tanh" | "Sqrt"
+        | "Exp" | "Log" | "Erf" | "Reciprocal" | "Softplus" => elementwise::unary,
         "Identity" => data::identity,
         "Dropout" => data::dropout,
         "Constant" => data::constant,

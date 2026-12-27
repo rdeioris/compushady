@@ -45,6 +45,21 @@ pub(crate) struct Graph {
 /// [`Session`](super::Session) it needs no device, and shapes may depend on what is computed.
 ///
 /// It is written to be right, not fast: one thread, and loops as simple as the operators allow.
+///
+/// ```
+/// # use compushady::onnx::{Array, Model, Runner, RunnerOptions};
+/// # fn main() -> compushady::Result<()> {
+/// # let mut b = compushady::onnx::testing::ModelBuilder::new(13);
+/// # b.input("x", &[-1, 2]).output("y", &[-1, 2]);
+/// # b.node("Relu", &["x"], &["y"], &[]);
+/// # let bytes = b.build();
+/// let runner = Runner::new(&Model::load(&bytes)?, RunnerOptions::default())?;
+/// let x = Array::new(&[1, 2], &[-1.0f32, 2.0])?;
+/// let outputs = runner.run(&[("x", x.into())])?;
+/// assert_eq!(outputs[0].1.array().unwrap().to_vec::<f32>()?, [0.0, 2.0]);
+/// # Ok(())
+/// # }
+/// ```
 pub struct Runner {
     graph: Graph,
     inputs: Vec<ValueInfo>,
@@ -685,5 +700,126 @@ mod data_tests {
                 assert!(error.to_string().contains("takes float"), "{error}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onnx::testing::{Attr, ModelBuilder};
+
+    fn runner(b: &ModelBuilder) -> Result<Runner> {
+        Runner::new(&Model::load(&b.build())?, RunnerOptions::default())
+    }
+
+    fn floats(values: &[f32]) -> Value {
+        Array::new(&[values.len()], values).unwrap().into()
+    }
+
+    fn message<T>(result: Result<T>) -> String {
+        result.map(|_| ()).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn every_missing_operator_is_named() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[-1]).output("z", &[-1]);
+        b.node("Hardmax", &["x"], &["y"], &[]);
+        b.node_in("elsewhere", "Relu", &["y"], &["z"], &[]);
+        let message = message(runner(&b));
+        assert!(
+            message.contains("Hardmax (opset 13; nodes Hardmax_y)"),
+            "{message}"
+        );
+        assert!(message.contains("elsewhere.Relu"), "{message}");
+    }
+
+    #[test]
+    fn inputs_are_checked() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2]).output("y", &[2]);
+        b.node("Relu", &["x"], &["y"], &[]);
+        let runner = runner(&b).unwrap();
+        assert!(message(runner.run(&[])).contains("must be given once"));
+        let x = floats(&[1.0, 2.0]);
+        assert!(message(runner.run(&[("x", x.clone()), ("x", x.clone())])).contains("once"));
+        assert!(message(runner.run(&[("x", x), ("z", floats(&[]))])).contains("no input \"z\""));
+        assert!(message(runner.run(&[("x", floats(&[1.0; 3]))])).contains("not float [3]"));
+        let ints = Array::new(&[2], &[1i64, 2]).unwrap();
+        assert!(message(runner.run(&[("x", ints.into())])).contains("not int64 [2]"));
+    }
+
+    #[test]
+    fn shapes_may_change_from_run_to_run() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[-1]).output("y", &[-1]);
+        b.node("Add", &["x", "x"], &["y"], &[]);
+        let runner = runner(&b).unwrap();
+        for values in [&[1.0f32, 2.0][..], &[3.0], &[]] {
+            let y = runner.run(&[("x", floats(values))]).unwrap();
+            let doubled: Vec<f32> = values.iter().map(|v| v * 2.0).collect();
+            assert_eq!(y, [("y".to_string(), floats(&doubled))]);
+        }
+    }
+
+    #[test]
+    fn a_branch_sees_the_values_around_it() {
+        let branch = |op| {
+            let mut b = ModelBuilder::new(13);
+            b.output("inside", &[-1]);
+            // `twice` is read nowhere else: it must live until here.
+            b.node(op, &["twice", "x"], &["inside"], &[]);
+            b
+        };
+        let (then, other) = (branch("Add"), branch("Sub"));
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[-1]).output("y", &[-1]);
+        b.node("Add", &["x", "x"], &["twice"], &[]);
+        b.node("Constant", &[], &["one"], &[Attr::Ints("value_ints", &[1])]);
+        b.node("Equal", &["one", "one"], &["yes"], &[]);
+        let graphs = [
+            Attr::Graph("then_branch", &then),
+            Attr::Graph("else_branch", &other),
+        ];
+        b.node("If", &["yes"], &["y"], &graphs);
+        let y = runner(&b)
+            .unwrap()
+            .run(&[("x", floats(&[1.0, 2.0]))])
+            .unwrap();
+        assert_eq!(y[0].1, floats(&[3.0, 6.0]));
+    }
+
+    #[test]
+    fn memory_is_bounded() {
+        let mut b = ModelBuilder::new(13);
+        b.ints("shape", &[2], &[1 << 20, 1 << 20]);
+        b.input("x", &[1]).output("y", &[-1, -1]);
+        b.node("Expand", &["x", "shape"], &["y"], &[]);
+        assert!(message(runner(&b).unwrap().run(&[("x", floats(&[1.0]))])).contains("memory"));
+        // What is not read any more does not count: forty values of 4 KB each, in 100 KB.
+        let mut b = ModelBuilder::new(13);
+        b.input("v0", &[-1]).output("v40", &[-1]);
+        let names: Vec<String> = (0..=40).map(|i| format!("v{i}")).collect();
+        for pair in names.windows(2) {
+            b.node("Relu", &[&pair[0]], &[&pair[1]], &[]);
+        }
+        let model = Model::load(&b.build()).unwrap();
+        let input = [("v0", floats(&[1.0; 1000]))];
+        let run = |bytes| Runner::new(&model, RunnerOptions::default().memory(bytes))?.run(&input);
+        assert!(run(100_000).is_ok());
+        assert!(message(run(10_000)).contains("memory"));
+    }
+
+    #[test]
+    fn a_value_written_twice_or_never_is_an_error() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[-1]).output("y", &[-1]);
+        b.node("Relu", &["x"], &["y"], &[]);
+        b.node("Exp", &["x"], &["y"], &[]);
+        assert!(message(runner(&b)).contains("twice"));
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[-1]).output("y", &[-1]);
+        b.node("Add", &["x", "lost"], &["y"], &[]);
+        assert!(message(runner(&b).unwrap().run(&[("x", floats(&[1.0]))])).contains("\"lost\""));
     }
 }
