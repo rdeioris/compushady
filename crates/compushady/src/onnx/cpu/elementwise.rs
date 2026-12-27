@@ -17,15 +17,6 @@ fn spread_numbers(numbers: Numbers, from: &[usize], to: &[usize]) -> Numbers {
     }
 }
 
-/// Refuses bools and strings, which no operator of numbers takes.
-fn numeric(call: &Call, arrays: &[&Array]) -> Result<()> {
-    let odd = |a: &&Array| matches!(a.element_type(), ElementType::Bool | ElementType::String);
-    match arrays.iter().copied().find(odd) {
-        Some(array) => Err(call.invalid(format!("an input of {}", array.element_type()))),
-        None => Ok(()),
-    }
-}
-
 /// `a` to the power `b`, wrapped to 64 bits: enough for every type we store it in.
 fn power(a: i128, b: i128) -> i128 {
     match b {
@@ -148,7 +139,7 @@ pub(super) fn arithmetic(call: &Call) -> Result<Vec<Value>> {
     if !matches!(op, "Max" | "Min") && arrays.len() != 2 {
         return Err(call.invalid(format!("{} inputs, takes 2", arrays.len())));
     }
-    numeric(call, &arrays)?;
+    call.numeric(&arrays)?;
     let element_type = arrays[0].element_type();
     // Only a Pow may have an exponent of another type.
     if op != "Pow" && arrays.iter().any(|a| a.element_type() != element_type) {
@@ -242,7 +233,7 @@ pub(super) fn choose(call: &Call) -> Result<Vec<Value>> {
 
 pub(super) fn clip(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
-    numeric(call, &[array])?;
+    call.numeric(&[array])?;
     call.elements(array.shape())?;
     let numbers = call.numbers(array)?;
     // Integers came with operator set 12: before 11, the bounds of attributes would pass them by.
@@ -351,7 +342,7 @@ fn erf(x: f64) -> f64 {
 
 pub(super) fn unary(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
-    numeric(call, &[array])?;
+    call.numeric(&[array])?;
     call.elements(array.shape())?;
     // Relu alone takes integers, since operator set 14.
     if call.node.op == "Relu"

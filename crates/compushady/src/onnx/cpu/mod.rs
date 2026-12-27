@@ -114,6 +114,15 @@ impl<'a> Call<'a> {
         }
     }
 
+    /// Refuses bools and strings, which no operator of numbers takes.
+    pub fn numeric(&self, arrays: &[&Array]) -> Result<()> {
+        let odd = |a: &&Array| matches!(a.element_type(), ElementType::Bool | ElementType::String);
+        match arrays.iter().copied().find(odd) {
+            Some(array) => Err(self.invalid(format!("an input of {}", array.element_type()))),
+            None => Ok(()),
+        }
+    }
+
     /// [`Array::numbers`], if there is room for them.
     pub fn numbers(&self, array: &Array) -> Result<Numbers> {
         let size = match array.element_type() {
