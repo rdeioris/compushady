@@ -19,7 +19,7 @@
 - Commits: short human subjects, no `Co-Authored-By` or other Claude lines, linear history.
 - The RTX 3070 of this PC must not be opened. The `Runner` and the suite open no device. Other tests run only on WARP (`COMPUSHADY_TEST_BACKEND=d3d12 COMPUSHADY_BACKEND=d3d12 COMPUSHADY_D3D12_WARP=1`, `--test-threads=1`), always with a filter or a `--test` name.
 - `CARGO_TARGET_DIR=X:/claude-onnx-target`, `CARGO_BUILD_JOBS=6`. The cases are in `X:/claude-onnx-cases9`.
-- Linux: `roberto@192.168.173.111`, in `/var/tmp/roberto-compushady-onnx` (cases in `cases9`), builds with `nice` and `-j 4`. This step needs no GPU there, so no lock.
+- Linux: the Linux box, in its test folder (cases in `cases9`), builds with `nice` and `-j 4`. This step needs no GPU there, so no lock.
 - Format only the files a task touches: `rustfmt --edition 2024 --config skip_children=true FILE...`.
 
 ## The draft
@@ -51,6 +51,7 @@ Not covered: the Mac, wasm32.
 - **Not in this step, and an error:** integers in Gemm, external data, an If inside of an If, model-local functions.
 - **Time is not bounded.** The memory limit bounds each tensor, not how long a pool with a huge kernel takes. Step 11 adds a limit together with Loop.
 - `Runner` is not in Python, C or JavaScript yet (step 14).
+- The growth of the browser file is measured in step 10, as the Runner is not in it before.
 
 ---
 
