@@ -5,7 +5,7 @@ use crate::Result;
 use crate::onnx::ElementType;
 use crate::onnx::value::{Array, Numbers, Value};
 
-/// `count` numbers of `from`, broadcast.
+/// The numbers of a tensor of shape `from`, broadcast to `to`.
 fn spread_numbers(numbers: Numbers, from: &[usize], to: &[usize]) -> Numbers {
     if from == to {
         return numbers;
@@ -14,6 +14,15 @@ fn spread_numbers(numbers: Numbers, from: &[usize], to: &[usize]) -> Numbers {
     match numbers {
         Numbers::Floats(v) => Numbers::Floats(at.into_iter().map(|i| v[i]).collect()),
         Numbers::Integers(v) => Numbers::Integers(at.into_iter().map(|i| v[i]).collect()),
+    }
+}
+
+/// Refuses bools and strings, which no operator of numbers takes.
+fn numeric(call: &Call, arrays: &[&Array]) -> Result<()> {
+    let odd = |a: &&Array| matches!(a.element_type(), ElementType::Bool | ElementType::String);
+    match arrays.iter().copied().find(odd) {
+        Some(array) => Err(call.invalid(format!("an input of {}", array.element_type()))),
+        None => Ok(()),
     }
 }
 
@@ -52,10 +61,10 @@ pub(super) fn arithmetic(call: &Call) -> Result<Vec<Value>> {
     if !matches!(op, "Max" | "Min") && arrays.len() != 2 {
         return Err(call.invalid(format!("{} inputs, takes 2", arrays.len())));
     }
+    numeric(call, &arrays)?;
     let element_type = arrays[0].element_type();
     // Only a Pow may have an exponent of another type.
-    let odd = arrays.iter().find(|a| a.element_type() != element_type);
-    if element_type == ElementType::Bool || (op != "Pow" && odd.is_some()) {
+    if op != "Pow" && arrays.iter().any(|a| a.element_type() != element_type) {
         let types: Vec<_> = arrays
             .iter()
             .map(|a| a.element_type().to_string())
@@ -85,7 +94,9 @@ pub(super) fn arithmetic(call: &Call) -> Result<Vec<Value>> {
                     // The sign of the divisor, as Python's.
                     "Mod" => {
                         let rest = a % b;
-                        if rest != 0.0 && (rest < 0.0) != (b < 0.0) {
+                        if rest == 0.0 {
+                            0f64.copysign(b)
+                        } else if (rest < 0.0) != (b < 0.0) {
                             rest + b
                         } else {
                             rest
@@ -106,7 +117,13 @@ pub(super) fn arithmetic(call: &Call) -> Result<Vec<Value>> {
                     .collect(),
             ),
             (Numbers::Integers(a), Numbers::Integers(b)) => {
-                if matches!(op, "Div" | "Mod") && b.contains(&0) {
+                // A negative power of 0 is a division by it too.
+                let by_zero = match op {
+                    "Div" | "Mod" => b.contains(&0),
+                    "Pow" => a.iter().zip(&b).any(|(a, b)| *a == 0 && *b < 0),
+                    _ => false,
+                };
+                if by_zero {
                     return Err(call.invalid("an integer divided by 0"));
                 }
                 let f = |a: i128, b: i128| match op {
@@ -175,7 +192,9 @@ pub(super) fn choose(call: &Call) -> Result<Vec<Value>> {
     let total = call.elements(&shape)?;
     let condition_at = spread(condition.shape(), &shape);
     let condition = condition.to_vec::<bool>()?;
-    // Both in one tensor: the second comes after the first.
+    // Both in one tensor: the second comes after the first. That copies the strings once.
+    let text = [a, b].into_iter().filter_map(Array::strings).flatten();
+    call.strings_fit(text)?;
     let both = super::data::joined(&[a, b]);
     let (at_a, at_b) = (spread(a.shape(), &shape), spread(b.shape(), &shape));
     let offsets: Vec<usize> = (0..total)
@@ -187,12 +206,18 @@ pub(super) fn choose(call: &Call) -> Result<Vec<Value>> {
             }
         })
         .collect();
-    Ok(vec![both.take(shape, &offsets, None).into()])
+    Ok(vec![call.take(&both, shape, &offsets, None)?.into()])
 }
 
 pub(super) fn clip(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
+    numeric(call, &[array])?;
     call.elements(array.shape())?;
+    let numbers = array.numbers()?;
+    // Integers came with operator set 12: before 11, the bounds of attributes would pass them by.
+    if call.node.opset < 11 && matches!(numbers, Numbers::Integers(_)) {
+        return Err(call.invalid(format!("an input of {}", array.element_type())));
+    }
     let bound = |index: usize| -> Result<Option<Numbers>> {
         let Some(bound) = call.optional(index)? else {
             return Ok(None);
@@ -212,17 +237,18 @@ pub(super) fn clip(call: &Call) -> Result<Vec<Value>> {
     } else {
         (bound(1)?, bound(2)?)
     };
-    let clipped = match array.numbers()? {
+    let clipped = match numbers {
         Numbers::Floats(mut v) => {
             for value in &mut v {
-                // A NaN stays one, and the upper bound wins over the lower one.
+                // As Max and then Min: a NaN stays one, also that of a bound, and the upper
+                // bound wins over the lower one.
                 if let Some(Numbers::Floats(low)) = &low
-                    && *value < low[0]
+                    && (*value < low[0] || low[0].is_nan())
                 {
                     *value = low[0];
                 }
                 if let Some(Numbers::Floats(high)) = &high
-                    && *value > high[0]
+                    && (*value > high[0] || high[0].is_nan())
                 {
                     *value = high[0];
                 }
@@ -248,7 +274,9 @@ pub(super) fn clip(call: &Call) -> Result<Vec<Value>> {
 
 pub(super) fn cast(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
-    let to = ElementType::from_onnx(call.int("to", 0)? as i32);
+    let to = call.int("to", 0)?;
+    let to = i32::try_from(to).map_err(|_| call.invalid(format!("a cast to type {to}")))?;
+    let to = ElementType::from_onnx(to);
     if to == ElementType::Other(0) {
         return Err(call.invalid("no attribute to"));
     }
@@ -261,7 +289,7 @@ pub(super) fn cast(call: &Call) -> Result<Vec<Value>> {
     ])
 }
 
-/// The error function, to about the last digit of a f64 that a f32 can see.
+/// The error function, right to 1e-13.
 fn erf(x: f64) -> f64 {
     let a = x.abs();
     if a.is_nan() {
@@ -291,12 +319,16 @@ fn erf(x: f64) -> f64 {
 
 pub(super) fn unary(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
+    numeric(call, &[array])?;
     call.elements(array.shape())?;
     // Relu alone takes integers, since operator set 14.
-    if let ("Relu", Numbers::Integers(v)) = (call.node.op.as_str(), array.numbers()?) {
+    if call.node.op == "Relu"
+        && let Numbers::Integers(v) = array.numbers()?
+    {
         let v = Numbers::Integers(v.into_iter().map(|v| v.max(0)).collect());
+        let shape = array.shape().to_vec();
         return Ok(vec![
-            Array::of_numbers(array.element_type(), array.shape().to_vec(), &v)?.into(),
+            Array::of_numbers(array.element_type(), shape, &v)?.into(),
         ]);
     }
     let floats = call.floats(0)?;
@@ -340,6 +372,10 @@ pub(super) fn unary(call: &Call) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
+    use crate::onnx::cpu::tests::{run, run_in};
+    use crate::onnx::testing::Attr;
+    use crate::onnx::value::Scalar;
 
     #[test]
     fn erf_to_the_last_digits() {
@@ -370,5 +406,222 @@ mod tests {
         );
         // Wraps instead of failing.
         assert_eq!(power(2, 64), 0);
+    }
+
+    fn value<T: Scalar>(elements: &[T]) -> Value {
+        Array::new(&[elements.len()], elements).unwrap().into()
+    }
+
+    fn texts(elements: &[&str]) -> Value {
+        let strings = elements.iter().map(|s| s.to_string()).collect();
+        Array::from_strings(&[elements.len()], strings)
+            .unwrap()
+            .into()
+    }
+
+    /// The only output of a node of operator set 13, as the elements of `T`.
+    fn made<T: Scalar>(op: &str, inputs: &[Value]) -> Vec<T> {
+        run(13, op, inputs, &[]).unwrap().to_vec().unwrap()
+    }
+
+    /// The error of a node that the model or the inputs are to blame for.
+    fn wrong(opset: i64, op: &str, inputs: &[Value], attributes: &[Attr]) -> String {
+        match run(opset, op, inputs, attributes) {
+            Err(Error::Value(what)) => what,
+            other => panic!("{op}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn integers_wrap_at_their_size() {
+        let a = value(&[127i8, -128]);
+        let b = value(&[1i8, -1]);
+        assert_eq!(made::<i8>("Add", &[a.clone(), b.clone()]), [-128, 127]);
+        assert_eq!(made::<i8>("Sub", &[b, a]), [-126, 127]);
+        let big = value(&[u64::MAX]);
+        assert_eq!(made::<u64>("Mul", &[big.clone(), big]), [1]);
+        let (three, forty) = (value(&[3i32]), value(&[40i32]));
+        assert_eq!(made::<i32>("Pow", &[three, forty]), [3i32.wrapping_pow(40)]);
+    }
+
+    #[test]
+    fn the_smallest_integer_by_minus_one() {
+        let inputs = [value(&[i64::MIN]), value(&[-1i64])];
+        assert_eq!(made::<i64>("Div", &inputs), [i64::MIN]);
+        assert_eq!(made::<i64>("Mod", &inputs), [0]);
+        let fmod = [Attr::Int("fmod", 1)];
+        let rest = run(13, "Mod", &inputs, &fmod).unwrap();
+        assert_eq!(rest.to_vec::<i64>().unwrap(), [0]);
+        let inputs = [value(&[i8::MIN]), value(&[-1i8])];
+        assert_eq!(made::<i8>("Div", &inputs), [-128]);
+    }
+
+    #[test]
+    fn an_integer_divided_by_zero_is_an_error() {
+        let inputs = [value(&[1u8, 2]), value(&[1u8, 0])];
+        for op in ["Div", "Mod"] {
+            assert!(wrong(13, op, &inputs, &[]).contains("by 0"));
+        }
+        // And so is what a negative power makes of it.
+        let inputs = [value(&[0i32]), value(&[-1i32])];
+        assert!(wrong(13, "Pow", &inputs, &[]).contains("by 0"));
+        let floats = [value(&[1.0f32, -1.0]), value(&[0.0f32, 0.0])];
+        let infinite = [f32::INFINITY, f32::NEG_INFINITY];
+        assert_eq!(made::<f32>("Div", &floats), infinite);
+    }
+
+    #[test]
+    fn mod_has_a_sign() {
+        let a = [7, -7, 7, -7, 6];
+        let b = [3, 3, -3, -3, -3];
+        let ints = [value(&a), value(&b)];
+        assert_eq!(made::<i32>("Mod", &ints), [1, 2, -2, -1, 0]);
+        let fmod = [Attr::Int("fmod", 1)];
+        let rest = run(13, "Mod", &ints, &fmod).unwrap();
+        assert_eq!(rest.to_vec::<i32>().unwrap(), [1, -1, 1, -1, 0]);
+        let floats = [value(&a.map(|v| v as f32)), value(&b.map(|v| v as f32))];
+        let rest = made::<f32>("Mod", &floats);
+        assert_eq!(rest, [1.0, 2.0, -2.0, -1.0, 0.0]);
+        // A zero has the divisor's too.
+        assert!(rest[4].is_sign_negative());
+        let rest = run(13, "Mod", &floats, &fmod).unwrap();
+        assert!(rest.to_vec::<f32>().unwrap()[4].is_sign_positive());
+    }
+
+    #[test]
+    fn max_and_min_keep_a_nan() {
+        let a = value(&[f32::NAN, 1.0, 2.0]);
+        let b = value(&[0.0, f32::NAN, 3.0]);
+        let c = value(&[0.0f32, 0.0, 1.0]);
+        for (op, last) in [("Max", 3.0), ("Min", 1.0)] {
+            let found = made::<f32>(op, &[a.clone(), b.clone(), c.clone()]);
+            assert!(found[0].is_nan() && found[1].is_nan(), "{found:?}");
+            assert_eq!(found[2], last);
+        }
+    }
+
+    #[test]
+    fn only_pow_takes_two_types() {
+        let (floats, ints) = (value(&[4.0f32]), value(&[2i64]));
+        for op in ["Add", "Sub", "Mul", "Div", "Mod", "Max", "Min", "Equal"] {
+            wrong(13, op, &[floats.clone(), ints.clone()], &[]);
+        }
+        let inputs = [floats.clone(), ints.clone()];
+        assert_eq!(made::<f32>("Pow", &inputs), [16.0]);
+        let root = [ints, value(&[0.5f32])];
+        assert_eq!(made::<i64>("Pow", &root), [1]);
+        // Neither of them is a bool or a string.
+        for odd in [value(&[true]), texts(&["2"])] {
+            wrong(13, "Pow", &[floats.clone(), odd.clone()], &[]);
+            wrong(13, "Pow", &[odd, floats.clone()], &[]);
+        }
+    }
+
+    #[test]
+    fn operators_refuse_bools_and_strings() {
+        for odd in [value(&[true]), texts(&["1"])] {
+            let two = [odd.clone(), odd.clone()];
+            for op in ["Add", "Sub", "Mul", "Div", "Mod", "Pow", "Max", "Min"] {
+                wrong(13, op, &two, &[]);
+            }
+            for op in [
+                "Clip",
+                "Relu",
+                "Sigmoid",
+                "HardSigmoid",
+                "HardSwish",
+                "LeakyRelu",
+                "Tanh",
+                "Sqrt",
+                "Exp",
+                "Log",
+                "Erf",
+                "Reciprocal",
+                "Softplus",
+            ] {
+                wrong(14, op, std::slice::from_ref(&odd), &[]);
+            }
+        }
+        // Relu alone takes integers.
+        let ints = [value(&[-2i32, 2])];
+        assert_eq!(made::<i32>("Relu", &ints), [0, 2]);
+        wrong(13, "Sigmoid", &ints, &[]);
+    }
+
+    #[test]
+    fn equal_and_where_of_strings() {
+        let (a, b) = (texts(&["a", "b"]), texts(&["a", "c"]));
+        assert_eq!(
+            made::<bool>("Equal", &[a.clone(), b.clone()]),
+            [true, false]
+        );
+        let condition = value(&[false, true]);
+        let inputs = [condition.clone(), a.clone(), b];
+        let chosen = run(13, "Where", &inputs, &[]).unwrap();
+        assert_eq!(chosen.strings().unwrap(), ["a", "b"]);
+        wrong(13, "Where", &[condition, a, value(&[1i32])], &[]);
+        let ints = [value(&[1i32]), value(&[1i32]), value(&[2i32])];
+        wrong(13, "Where", &ints, &[]);
+    }
+
+    #[test]
+    fn copies_of_strings_need_room() {
+        let long = "x".repeat(1000);
+        let condition = Array::new(&[100], &[true; 100]).unwrap().into();
+        let inputs = [condition, texts(&[&long]), texts(&[""])];
+        let error = run_in(10_000, 13, "Where", &inputs, &[], 1).unwrap_err();
+        // Asked by the kernel, not found out afterwards.
+        assert!(error.to_string().contains("a tensor of"), "{error}");
+    }
+
+    #[test]
+    fn clip_between_bounds() {
+        let x = value(&[0.0f32, 5.0, f32::NAN]);
+        // The upper one wins.
+        let crossed = [x.clone(), value(&[3.0f32]), value(&[2.0f32])];
+        let found = made::<f32>("Clip", &crossed);
+        assert_eq!(found[..2], [2.0, 2.0]);
+        assert!(found[2].is_nan());
+        let ints = [value(&[0i32, 5]), value(&[3i32]), value(&[2i32])];
+        assert_eq!(made::<i32>("Clip", &ints), [2, 2]);
+        // A bound that is a NaN is kept, as by Max and Min.
+        let nan = [x.clone(), value(&[f32::NAN]), value(&[2.0f32])];
+        assert!(made::<f32>("Clip", &nan).iter().all(|v| v.is_nan()));
+        // Before operator set 11 they are attributes.
+        let bounds = [Attr::Float("min", 3.0), Attr::Float("max", 2.0)];
+        let found = run(10, "Clip", std::slice::from_ref(&x), &bounds).unwrap();
+        assert_eq!(found.to_vec::<f32>().unwrap()[..2], [2.0, 2.0]);
+        wrong(11, "Clip", std::slice::from_ref(&x), &bounds);
+        wrong(10, "Clip", &crossed, &[]);
+        // And the operator takes floats only.
+        wrong(10, "Clip", &[value(&[5i32])], &bounds);
+    }
+
+    #[test]
+    fn cast_drops_the_fraction() {
+        let cast = |x: Value, to: i64| run(13, "Cast", &[x], &[Attr::Int("to", to)]);
+        let x = value(&[-1.9f32, -0.5, 0.0, 1.9, f32::NAN]);
+        let ints = cast(x.clone(), 6).unwrap();
+        assert_eq!(ints.to_vec::<i32>().unwrap(), [-1, 0, 0, 1, 0]);
+        // Anything but 0 is true.
+        let bools = cast(x.clone(), 9).unwrap();
+        assert_eq!(
+            bools.to_vec::<bool>().unwrap(),
+            [true, true, false, true, true]
+        );
+        // Not the low 32 bits of it, which say float.
+        for to in [0, (1 << 32) + 1] {
+            assert!(cast(x.clone(), to).is_err(), "{to}");
+        }
+        assert!(matches!(cast(x, 8), Err(Error::Unsupported(_))));
+        assert!(matches!(cast(texts(&["1"]), 1), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn softplus_of_large_numbers() {
+        let x = [value(&[1000.0f64, -1000.0, f64::INFINITY, 0.0])];
+        let found = made::<f64>("Softplus", &x);
+        assert_eq!(found, [1000.0, 0.0, f64::INFINITY, 2f64.ln()]);
+        assert!(made::<f64>("Softplus", &[value(&[f64::NAN])])[0].is_nan());
     }
 }
