@@ -8,6 +8,8 @@ mod data;
 mod einsum;
 mod elementwise;
 mod matrix;
+mod resize;
+mod window;
 
 use std::cell::Cell;
 
@@ -384,12 +386,18 @@ pub(crate) fn kernel(op: &str) -> Option<Kernel> {
         "Cast" => elementwise::cast,
         "Relu" | "Sigmoid" | "HardSigmoid" | "HardSwish" | "LeakyRelu" | "Tanh" | "Sqrt"
         | "Exp" | "Log" | "Erf" | "Reciprocal" | "Softplus" => elementwise::unary,
+        "Conv" => window::conv,
+        "ConvTranspose" => window::conv_transpose,
+        "MaxPool" => window::max_pool,
+        "AveragePool" => window::average_pool,
+        "GlobalAveragePool" => window::global_average_pool,
         "Gemm" => matrix::gemm,
         "MatMul" => matrix::mat_mul,
         "Einsum" => einsum::einsum,
         "Softmax" => matrix::softmax,
         "ReduceMean" | "ReduceMax" | "ReduceL2" => matrix::reduce,
         "BatchNormalization" => matrix::batch_normalization,
+        "Resize" => resize::resize,
         "Identity" => data::identity,
         "Dropout" => data::dropout,
         "Constant" => data::constant,
