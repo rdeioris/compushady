@@ -1,7 +1,7 @@
 //! Operators that move data, and those that make it out of nothing. All but Range take elements of
 //! any type, which they copy as they are.
 
-use super::{Call, strides, walk};
+use super::{Call, signed, strides, walk};
 use crate::Result;
 use crate::onnx::ElementType;
 use crate::onnx::graph::few_dimensions;
@@ -301,10 +301,6 @@ pub(super) fn unsqueeze(call: &Call) -> Result<Vec<Value>> {
         false => *sizes.next().expect("one for each other axis"),
     });
     Ok(vec![array.reshaped(shape.collect()).into()])
-}
-
-fn signed(strides: Vec<usize>) -> Vec<isize> {
-    strides.into_iter().map(|s| s as isize).collect()
 }
 
 pub(super) fn transpose(call: &Call) -> Result<Vec<Value>> {

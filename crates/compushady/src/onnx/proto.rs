@@ -168,27 +168,36 @@ impl TensorProto<'_> {
                 self.name
             )));
         }
+        // Each Vec of elements is made as long as it gets: the memory of a run is counted by it.
         if element_type == ElementType::String {
-            let strings = self.strings.iter().map(|s| Ok(text(s)?.to_string()));
-            return Array::from_strings(&shape, strings.collect::<Result<_>>()?);
+            let mut strings = Vec::with_capacity(self.strings.len());
+            for s in &self.strings {
+                strings.push(text(s)?.to_string());
+            }
+            return Array::from_strings(&shape, strings);
         }
         if !self.raw.is_empty() {
             return Array::from_bytes(element_type, &shape, self.raw.to_vec());
         }
         // A field holds the types that fit it, each number by its low bytes.
         fn low(values: &[i64], size: usize) -> Vec<u8> {
-            values
-                .iter()
-                .flat_map(|v| v.to_le_bytes().into_iter().take(size))
-                .collect()
+            let mut bytes = Vec::with_capacity(values.len() * size);
+            bytes.extend(
+                values
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes().into_iter().take(size)),
+            );
+            bytes
         }
         let size = element_size(element_type).unwrap_or(1);
         let bytes = match element_type {
             ElementType::Float32 | ElementType::Other(14) => {
-                self.floats.iter().flat_map(|v| v.to_le_bytes()).collect()
+                let floats = self.floats.iter().map(|v| v.to_le_bytes());
+                floats.collect::<Vec<_>>().into_flattened()
             }
             ElementType::Float64 | ElementType::Other(15) => {
-                self.doubles.iter().flat_map(|v| v.to_le_bytes()).collect()
+                let doubles = self.doubles.iter().map(|v| v.to_le_bytes());
+                doubles.collect::<Vec<_>>().into_flattened()
             }
             ElementType::Int64 => low(&self.int64s, size),
             ElementType::Uint32 | ElementType::Uint64 => low(&self.uint64s, size),
@@ -712,6 +721,26 @@ mod tests {
         t.extend_from_slice(&1.0f32.to_le_bytes());
         t.extend_from_slice(&2.0f32.to_le_bytes());
         assert_eq!(parse_tensor(&t).unwrap().f32s().unwrap(), vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn typed_fields_take_no_more_than_their_elements() {
+        let tensor = |data_type| TensorProto {
+            dims: vec![1000],
+            data_type,
+            floats: vec![0.0; 1000],
+            doubles: vec![0.0; 1000],
+            int32s: vec![0; 1000],
+            int64s: vec![0; 1000],
+            uint64s: vec![0; 1000],
+            strings: vec![b"a"; 1000],
+            ..Default::default()
+        };
+        // float, double, float16, int64, uint32 and string.
+        for data_type in [1, 11, 10, 7, 12, 8] {
+            let made = tensor(data_type).array().unwrap();
+            assert!(made.spare() < 8, "{data_type}: {}", made.spare());
+        }
     }
 
     #[test]

@@ -127,12 +127,9 @@ impl<'a> Call<'a> {
 
     /// [`Array::numbers`], if there is room for them.
     pub fn numbers(&self, array: &Array) -> Result<Numbers> {
-        let size = match array.element_type() {
-            ElementType::Float16
-            | ElementType::BFloat16
-            | ElementType::Float32
-            | ElementType::Float64 => size_of::<f64>(),
-            _ => size_of::<i128>(),
+        let size = match array.element_type().is_float() {
+            true => size_of::<f64>(),
+            false => size_of::<i128>(),
         };
         self.copies_fit(array, size)?;
         array.numbers()
@@ -341,6 +338,11 @@ pub(crate) fn strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
+/// Those of [`strides`] as [`walk`] takes them.
+pub(crate) fn signed(strides: Vec<usize>) -> Vec<isize> {
+    strides.into_iter().map(|s| s as isize).collect()
+}
+
 /// For each element of a tensor of `shape`, in order, `first` plus its position times `strides`.
 pub(crate) fn walk(shape: &[usize], first: isize, strides: &[isize]) -> Vec<usize> {
     let total = count(shape).unwrap_or(0);
@@ -374,50 +376,67 @@ pub(crate) fn spread(from: &[usize], to: &[usize]) -> Vec<usize> {
     walk(to, 0, &all)
 }
 
+/// A tensor of no elements.
+fn nothing(element_type: ElementType, shape: Vec<usize>) -> Result<Value> {
+    Ok(Array::of_numbers(element_type, shape, &Numbers::Integers(Vec::new()))?.into())
+}
+
 type Kernel = fn(&Call) -> Result<Vec<Value>>;
 
-/// The function of an operator of ONNX's own domain. If is the runner's.
-pub(crate) fn kernel(op: &str) -> Option<Kernel> {
-    Some(match op {
-        "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Pow" | "Max" | "Min" => elementwise::arithmetic,
-        "Equal" => elementwise::equal,
-        "Where" => elementwise::choose,
-        "Clip" => elementwise::clip,
-        "Cast" => elementwise::cast,
-        "Relu" | "Sigmoid" | "HardSigmoid" | "HardSwish" | "LeakyRelu" | "Tanh" | "Sqrt"
+/// Makes [`kernel`] and, for the tests, the list of the operators it has.
+macro_rules! kernels {
+    ($($($op:literal)|+ => $kernel:path,)+) => {
+        /// The function of an operator of ONNX's own domain. If is the runner's.
+        pub(crate) fn kernel(op: &str) -> Option<Kernel> {
+            Some(match op {
+                $($($op)|+ => $kernel,)+
+                _ => return None,
+            })
+        }
+
+        #[cfg(test)]
+        const OPERATORS: &[&str] = &[$($($op),+),+];
+    };
+}
+
+kernels! {
+    "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Pow" | "Max" | "Min" => elementwise::arithmetic,
+    "Equal" => elementwise::equal,
+    "Where" => elementwise::choose,
+    "Clip" => elementwise::clip,
+    "Cast" => elementwise::cast,
+    "Relu" | "Sigmoid" | "HardSigmoid" | "HardSwish" | "LeakyRelu" | "Tanh" | "Sqrt"
         | "Exp" | "Log" | "Erf" | "Reciprocal" | "Softplus" => elementwise::unary,
-        "Conv" => window::conv,
-        "ConvTranspose" => window::conv_transpose,
-        "MaxPool" => window::max_pool,
-        "AveragePool" => window::average_pool,
-        "GlobalAveragePool" => window::global_average_pool,
-        "Gemm" => matrix::gemm,
-        "MatMul" => matrix::mat_mul,
-        "Einsum" => einsum::einsum,
-        "Softmax" => matrix::softmax,
-        "ReduceMean" | "ReduceMax" | "ReduceL2" => matrix::reduce,
-        "BatchNormalization" => matrix::batch_normalization,
-        "Resize" => resize::resize,
-        "Identity" => data::identity,
-        "Dropout" => data::dropout,
-        "Constant" => data::constant,
-        "ConstantOfShape" => data::constant_of_shape,
-        "Shape" => data::shape,
-        "Range" => data::range,
-        "EyeLike" => data::eye_like,
-        "Reshape" => data::reshape,
-        "Flatten" => data::flatten,
-        "Squeeze" => data::squeeze,
-        "Unsqueeze" => data::unsqueeze,
-        "Transpose" => data::transpose,
-        "Expand" => data::expand,
-        "Concat" => data::concat,
-        "Split" => data::split,
-        "Slice" => data::slice,
-        "Gather" => data::gather,
-        "Pad" => data::pad,
-        _ => return None,
-    })
+    "Conv" => window::conv,
+    "ConvTranspose" => window::conv_transpose,
+    "MaxPool" => window::max_pool,
+    "AveragePool" => window::average_pool,
+    "GlobalAveragePool" => window::global_average_pool,
+    "Gemm" => matrix::gemm,
+    "MatMul" => matrix::mat_mul,
+    "Einsum" => einsum::einsum,
+    "Softmax" => matrix::softmax,
+    "ReduceMean" | "ReduceMax" | "ReduceL2" => matrix::reduce,
+    "BatchNormalization" => matrix::batch_normalization,
+    "Resize" => resize::resize,
+    "Identity" => data::identity,
+    "Dropout" => data::dropout,
+    "Constant" => data::constant,
+    "ConstantOfShape" => data::constant_of_shape,
+    "Shape" => data::shape,
+    "Range" => data::range,
+    "EyeLike" => data::eye_like,
+    "Reshape" => data::reshape,
+    "Flatten" => data::flatten,
+    "Squeeze" => data::squeeze,
+    "Unsqueeze" => data::unsqueeze,
+    "Transpose" => data::transpose,
+    "Expand" => data::expand,
+    "Concat" => data::concat,
+    "Split" => data::split,
+    "Slice" => data::slice,
+    "Gather" => data::gather,
+    "Pad" => data::pad,
 }
 
 #[cfg(test)]
@@ -482,6 +501,15 @@ pub(crate) mod tests {
             inputs: Vec::new(),
             room: &room,
         });
+    }
+
+    #[test]
+    fn a_runner_and_a_session_have_the_same_operators() {
+        let mut here = [OPERATORS, &["If"]].concat();
+        let mut there = crate::onnx::graph::SUPPORTED.to_vec();
+        here.sort_unstable();
+        there.sort_unstable();
+        assert_eq!(here, there);
     }
 
     #[test]

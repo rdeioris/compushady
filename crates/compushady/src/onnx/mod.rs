@@ -105,6 +105,10 @@
 //! mode of theirs (Resize with cubic, for one) but those below. It is written to give the right
 //! numbers and not to be fast: use a [`Session`] where the model fits one.
 //!
+//! One result differs from a Session's: for a window over the end that `ceil_mode` adds to an
+//! AveragePool with `count_include_pad`, a Runner counts the whole kernel, as the test suite of
+//! ONNX 1.24 has it, and a Session does not.
+//!
 //! What a Runner does not do is an `Unsupported` error that says what it is:
 //!
 //! - Elements of float8, complex and string types, and of those of 2, 4 and 6 bits, are only moved,
@@ -124,9 +128,10 @@
 //!   files are unsupported.
 //! - A tensor has at most 32 dimensions.
 //!
-//! The values of one run take at most [`RunnerOptions::memory`] bytes. The working copies of a
-//! node, of up to 16 bytes an element, are each checked against what is left of it, but come on top
-//! of it. Nothing bounds the time of a run: a small file can ask for hours of it.
+//! The values of one run take at most [`RunnerOptions::memory`] bytes: more is an `Unsupported`
+//! error too. The working copies of a node, of up to 16 bytes an element (of strings, their length
+//! and 24 bytes), are each checked against what is left of it, but come on top of it. Nothing
+//! bounds the time of a run: a small file can ask for hours of it.
 //!
 //! # Limits
 //!
@@ -232,11 +237,18 @@ pub enum ElementType {
     Bool,
     String,
     /// Another type, by its number in ONNX's `TensorProto.DataType`. 0 is a type the file does
-    /// not give, or a value that is no tensor.
+    /// not give, or a value that is no tensor. A number may get a variant of its own later: name a
+    /// type with [`from_onnx`](Self::from_onnx), not with this.
     Other(i32),
 }
 
 impl ElementType {
+    /// Whether it is one of the floats that are computed with.
+    pub(crate) fn is_float(self) -> bool {
+        use ElementType::*;
+        matches!(self, Float16 | BFloat16 | Float32 | Float64)
+    }
+
     /// The type of this number in `TensorProto.DataType`.
     pub fn from_onnx(number: i32) -> ElementType {
         match number {

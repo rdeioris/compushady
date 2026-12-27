@@ -1,6 +1,6 @@
 //! Products of matrices, sums along axes, and normalisations.
 
-use super::{Call, spread, strides, walk};
+use super::{Call, nothing, signed, spread, strides, walk};
 use crate::Result;
 use crate::onnx::ElementType;
 use crate::onnx::value::{Array, Numbers, Value, count};
@@ -129,10 +129,7 @@ pub(super) fn mat_mul(call: &Call) -> Result<Vec<Value>> {
     let total = call.elements(&shape)?;
     // A result of no elements can have any number of batches and rows: they are not walked.
     if total == 0 {
-        let none = Numbers::Integers(Vec::new());
-        return Ok(vec![
-            Array::of_numbers(a.element_type(), shape, &none)?.into(),
-        ]);
+        return Ok(vec![nothing(a.element_type(), shape)?]);
     }
     let places = spread(batch_a, &batch)
         .into_iter()
@@ -253,10 +250,7 @@ pub(super) fn reduce(call: &Call) -> Result<Vec<Value>> {
             .collect()
     };
     // Every result walks the elements it is made of, from a first one.
-    let steps: Vec<isize> = strides(array.shape())
-        .into_iter()
-        .map(|s| s as isize)
-        .collect();
+    let steps = signed(strides(array.shape()));
     let (kept, reduced) = (sizes(false), sizes(true));
     let total = call.elements(&kept)?;
     call.elements(array.shape())?;

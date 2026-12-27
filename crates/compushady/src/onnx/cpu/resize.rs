@@ -1,6 +1,6 @@
 //! Resize, one axis after the other, in every mode ONNX has.
 
-use super::{Call, strides, walk};
+use super::{Call, signed, strides, walk};
 use crate::Result;
 use crate::onnx::ElementType;
 use crate::onnx::value::{Array, Numbers, Value};
@@ -131,7 +131,7 @@ fn taps(axis: &Axis, at: usize, modes: &Modes) -> Option<Vec<(usize, f64)>> {
 /// One pass along an axis of a tensor of `shape`, which becomes `next`: `f` makes each element
 /// from the offset of the first one of its line and from its place along the axis.
 fn pass<T>(shape: &[usize], next: &[usize], axis: usize, f: impl Fn(usize, usize) -> T) -> Vec<T> {
-    let mut firsts: Vec<isize> = strides(shape).into_iter().map(|s| s as isize).collect();
+    let mut firsts = signed(strides(shape));
     firsts[axis] = 0;
     let after: usize = next[axis + 1..].iter().product();
     let firsts = walk(next, 0, &firsts).into_iter().enumerate();
@@ -156,6 +156,9 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     let rank = array.shape().len();
     let opset = call.node.opset;
+    if opset < 10 {
+        return Err(call.invalid("Resize is of operator set 10"));
+    }
     let old = opset < 11;
     // What a later operator set added.
     for (since, names) in [
@@ -318,10 +321,7 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
         return Err(wrong("no elements"));
     }
     let kind = array.element_type();
-    let integers = !matches!(
-        kind,
-        ElementType::Float16 | ElementType::BFloat16 | ElementType::Float32 | ElementType::Float64
-    );
+    let integers = !kind.is_float();
     // Integers are rounded to the nearest, halves to even, and stop at the ends of their range.
     let rounded = |v: f64| if integers { v.round_ties_even() } else { v };
     let outside = call.float("extrapolation_value", 0.0)?;
@@ -410,6 +410,18 @@ mod tests {
 
     fn none() -> Value {
         floats(&[0], &[])
+    }
+
+    #[test]
+    fn resize_is_from_operator_set_10() {
+        let x = floats(&[1, 1, 1, 1], &[1.0]);
+        let inputs = [x, floats(&[4], &[1.0, 1.0, 2.0, 2.0])];
+        for opset in 7..10 {
+            let error = run_in(1 << 20, opset, "Resize", &inputs, &[], 1).unwrap_err();
+            assert!(matches!(error, crate::Error::Value(_)), "{error}");
+            assert!(error.to_string().contains("operator set 10"), "{error}");
+        }
+        assert!(run_in(1 << 20, 10, "Resize", &inputs, &[], 1).is_ok());
     }
 
     fn sizes(values: &[i64]) -> Value {

@@ -1,6 +1,6 @@
 //! Convolutions and pools, of any number of dimensions.
 
-use super::{Call, strides, walk};
+use super::{Call, nothing, strides, walk};
 use crate::Result;
 use crate::onnx::ElementType;
 use crate::onnx::value::{Array, Numbers, Value, count};
@@ -215,10 +215,7 @@ fn groups(call: &Call, channels: [usize; 2]) -> Result<usize> {
 /// Refuses element types that no convolution or average is of.
 fn of_floats(call: &Call, array: &Array) -> Result<()> {
     match array.element_type() {
-        ElementType::Float16
-        | ElementType::BFloat16
-        | ElementType::Float32
-        | ElementType::Float64 => Ok(()),
+        kind if kind.is_float() => Ok(()),
         other => Err(call.invalid(format!("an input of {other}"))),
     }
 }
@@ -264,11 +261,6 @@ fn bias(call: &Call, channels: usize) -> Result<Vec<f64>> {
         None => Ok(vec![0.0; channels]),
         Some(_) => call.floats(2),
     }
-}
-
-/// A tensor of no elements.
-fn nothing(element_type: ElementType, shape: Vec<usize>) -> Result<Value> {
-    Ok(Array::of_numbers(element_type, shape, &Numbers::Integers(Vec::new()))?.into())
 }
 
 pub(super) fn conv(call: &Call) -> Result<Vec<Value>> {
@@ -533,7 +525,7 @@ pub(super) fn max_pool(call: &Call) -> Result<Vec<Value>> {
         .collect();
     let indices = Array::new(&shape, &indices)?;
     Ok(vec![
-        array.take(shape, &picked, None).into(),
+        call.take(array, shape, &picked, None)?.into(),
         indices.into(),
     ])
 }

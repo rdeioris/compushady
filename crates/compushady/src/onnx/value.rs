@@ -10,6 +10,7 @@ use crate::{Error, Result};
 #[non_exhaustive]
 pub enum Value {
     Array(Array),
+    /// Values in order. This form is provisional: an empty sequence has no element type yet.
     Sequence(Vec<Value>),
     /// An optional value that is not there. One that is there is the value itself.
     Nothing,
@@ -51,6 +52,9 @@ pub(crate) enum Data {
 }
 
 /// A tensor in the memory of the CPU, of any of ONNX's element types. A clone shares the elements.
+///
+/// Two are equal when their types, their shapes and the bytes of their elements are: a NaN equals
+/// the same NaN, and 0.0 differs from -0.0.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Array {
     element_type: ElementType,
@@ -220,8 +224,13 @@ impl Array {
     }
 
     /// A tensor of any type but strings: `bytes` are its elements in ONNX order, little endian.
-    /// Those of 2 and 4 bits have a byte each.
+    /// Those of 2 and 4 bits have a byte each. An [`ElementType::Other`] of a type that has a
+    /// variant is that variant.
     pub fn from_bytes(element_type: ElementType, shape: &[usize], bytes: Vec<u8>) -> Result<Array> {
+        let element_type = match element_type {
+            ElementType::Other(number) => ElementType::from_onnx(number),
+            known => known,
+        };
         check_sizes(shape)?;
         let size = element_size(element_type).ok_or_else(|| {
             Error::Value(format!("ONNX elements of {element_type} are not bytes"))
@@ -292,6 +301,15 @@ impl Array {
         match &*self.data {
             Data::Strings(strings) => Some(strings),
             Data::Bytes(_) => None,
+        }
+    }
+
+    /// What its elements have allocated beyond their number.
+    #[cfg(test)]
+    pub(crate) fn spare(&self) -> usize {
+        match &*self.data {
+            Data::Bytes(bytes) => bytes.capacity() - bytes.len(),
+            Data::Strings(strings) => strings.capacity() - strings.len(),
         }
     }
 
@@ -393,7 +411,12 @@ impl Array {
         shape: Vec<usize>,
         numbers: &Numbers,
     ) -> Result<Array> {
-        let mut bytes = Vec::new();
+        let count = match numbers {
+            Numbers::Floats(v) => v.len(),
+            Numbers::Integers(v) => v.len(),
+        };
+        // Exactly: the memory of a run is counted by the length.
+        let mut bytes = Vec::with_capacity(count * element_size(element_type).unwrap_or(0));
         macro_rules! integers {
             ($type:ty) => {
                 match numbers {
@@ -495,6 +518,27 @@ mod tests {
         assert!(Array::from_bytes(ElementType::Int8, &[1 << 33, 1 << 33], vec![]).is_err());
         assert!(Array::new(&[1], &[1i32]).unwrap().to_vec::<f32>().is_err());
         assert_eq!(Array::new(&[0, 5], &[0i64; 0]).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_number_of_a_type_with_a_variant_is_that_type() {
+        let bytes = 1f32.to_le_bytes().to_vec();
+        let made = Array::from_bytes(ElementType::Other(1), &[1], bytes).unwrap();
+        assert_eq!(made.element_type(), ElementType::Float32);
+        assert_eq!(made.to_vec::<f32>().unwrap(), [1.0]);
+        // Strings are no bytes, and a type without a variant stays a number.
+        assert!(Array::from_bytes(ElementType::Other(8), &[0], vec![]).is_err());
+        let made = Array::from_bytes(ElementType::Other(17), &[1], vec![0]).unwrap();
+        assert_eq!(made.element_type(), ElementType::Other(17));
+    }
+
+    #[test]
+    fn numbers_take_no_more_than_their_bytes() {
+        let numbers = Numbers::Floats(vec![0.0; 1000]);
+        for element_type in [ElementType::Float32, ElementType::Int64, ElementType::Bool] {
+            let made = Array::of_numbers(element_type, vec![1000], &numbers).unwrap();
+            assert!(made.spare() < 8, "{element_type}: {}", made.spare());
+        }
     }
 
     #[test]

@@ -10,23 +10,29 @@ use super::{Dim, ElementType, Model, ValueInfo, graph};
 use crate::{Error, Result};
 
 /// How to run a model.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RunnerOptions {
     memory: u64,
 }
 
 impl Default for RunnerOptions {
     fn default() -> Self {
-        RunnerOptions { memory: 4 << 30 }
+        let memory = if usize::BITS == 32 {
+            512 << 20
+        } else {
+            4 << 30
+        };
+        RunnerOptions { memory }
     }
 }
 
 impl RunnerOptions {
     /// The most bytes the values of one run may take together, those of the inputs and the weights
-    /// not counted: a model that asks for more is an error. A value that shares its elements with
-    /// another, as that of an Identity or a Reshape does, counts too. The working copies of a node,
-    /// of up to 16 bytes an element, are each checked against what is left, but come on top: the
-    /// process can take more than this. 4 GiB unless given.
+    /// not counted: a model that asks for more is an [`Error::Unsupported`]. A value that shares its
+    /// elements with another, as that of an Identity or a Reshape does, counts too. The working
+    /// copies of a node, of up to 16 bytes an element (of strings, their length and 24 bytes), are
+    /// each checked against what is left, but come on top: the process can take more than this.
+    /// 4 GiB unless given, 512 MiB where `usize` has 32 bits.
     pub fn memory(mut self, bytes: u64) -> Self {
         self.memory = bytes;
         self
@@ -38,6 +44,8 @@ pub(crate) struct Graph {
     nodes: Vec<Node>,
     constants: HashMap<String, Value>,
     inputs: Vec<String>,
+    /// The names in `inputs`.
+    input_names: HashSet<String>,
     outputs: Vec<String>,
     /// For each node, the values of this graph that nothing reads after it.
     done: Vec<Vec<String>>,
@@ -47,6 +55,7 @@ pub(crate) struct Graph {
 /// [`Session`](super::Session) it needs no device, and shapes may depend on what is computed.
 ///
 /// It is written to be right, not fast: one thread, and loops as simple as the operators allow.
+/// Several threads can run it at once.
 ///
 /// ```
 /// # use compushady::onnx::{Array, Model, Runner, RunnerOptions};
@@ -67,6 +76,13 @@ pub struct Runner {
     inputs: Vec<ValueInfo>,
     options: RunnerOptions,
 }
+
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<Runner>();
+    shared::<Value>();
+    shared::<Array>();
+};
 
 /// The values of a graph and, for that of a branch, of those around it.
 struct Scope<'a> {
@@ -208,6 +224,7 @@ impl Graph {
         Ok(Graph {
             nodes,
             constants,
+            input_names: inputs.iter().cloned().collect(),
             inputs,
             outputs,
             done,
@@ -266,7 +283,7 @@ impl Graph {
             for name in done {
                 // The inputs were not counted.
                 if let Some(value) = scope.values.remove(name.as_str())
-                    && !self.inputs.contains(name)
+                    && !self.input_names.contains(name)
                 {
                     room.left.set(room.left.get() + value.bytes());
                 }
@@ -279,7 +296,7 @@ impl Graph {
         let outputs = self.outputs.iter().map(output).collect();
         // What the graph still holds goes with it. A branch's caller counts its outputs again.
         for (name, value) in &scope.values {
-            if !self.inputs.iter().any(|input| input == name) {
+            if !self.input_names.contains(*name) {
                 room.left.set(room.left.get() + value.bytes());
             }
         }
@@ -303,9 +320,7 @@ fn branch(call: &Call, scope: &Scope) -> Result<Vec<Value>> {
     let taken = call
         .attribute(name, proto::AttributeType::Graph)?
         .and_then(|a| a.graph.as_ref());
-    // Of a graph inside of another one we do not read those.
-    let taken =
-        taken.ok_or_else(|| call.unsupported(format!("no {name}, or an If inside of an If")))?;
+    let taken = taken.ok_or_else(|| call.invalid(format!("no {name}")))?;
     if taken.outputs.len() != call.node.outputs.len() {
         return Err(call.invalid(format!(
             "{} outputs, and {name} has {}",
@@ -345,16 +360,17 @@ impl Runner {
             }
         }
         if !missing.is_empty() {
-            let list: Vec<String> = missing
-                .iter()
-                .map(|((op, opset), nodes)| {
-                    format!("{op} (opset {opset}; nodes {})", nodes.join(", "))
-                })
-                .collect();
-            return Err(Error::Unsupported(format!(
-                "ONNX operators not supported: {}",
-                list.join("; ")
-            )));
+            return Err(graph::not_supported(&missing));
+        }
+        // The parser reads one level of graphs: an If in a branch would have none.
+        for node in parsed.graph.nodes.iter().filter(|n| n.op_type == "If") {
+            for attribute in &node.attributes {
+                let inner = attribute.g.as_ref().map_or(&[][..], |g| &g.nodes);
+                if inner.iter().any(|n| n.op_type == "If") {
+                    let what = format!("an If inside {}", attribute.name);
+                    return Err(at_node(Error::Unsupported(what), &node.name, node.op_type));
+                }
+            }
         }
         Ok(Runner {
             graph: Graph::new(&parsed.graph, opset)?,
@@ -364,18 +380,21 @@ impl Runner {
     }
 
     /// Runs the model once. `inputs` are by name, in any order; the outputs come with their names,
-    /// in the model's order.
+    /// in the model's order. A run that takes more than [`RunnerOptions::memory`] is an
+    /// [`Error::Unsupported`].
     pub fn run(&self, inputs: &[(&str, Value)]) -> Result<Vec<(String, Value)>> {
-        if let Some((name, _)) = inputs
-            .iter()
-            .find(|(name, _)| self.inputs.iter().all(|i| i.name != *name))
-        {
-            return Err(Error::Value(format!("ONNX model has no input {name:?}")));
+        // By name, `None` for one given more than once.
+        let mut given = HashMap::new();
+        for (name, value) in inputs {
+            if !self.graph.input_names.contains(*name) {
+                return Err(Error::Value(format!("ONNX model has no input {name:?}")));
+            }
+            let again = |found: &mut Option<&Value>| *found = None;
+            given.entry(*name).and_modify(again).or_insert(Some(value));
         }
         let mut values = Vec::new();
         for info in &self.inputs {
-            let mut given = inputs.iter().filter(|(name, _)| *name == info.name);
-            let (Some((_, value)), None) = (given.next(), given.next()) else {
+            let Some(&Some(value)) = given.get(info.name.as_str()) else {
                 return Err(Error::Value(format!(
                     "ONNX input {:?} must be given once",
                     info.name
@@ -828,6 +847,60 @@ mod tests {
         let run = |bytes| Runner::new(&model, RunnerOptions::default().memory(bytes))?.run(&input);
         assert!(run(100_000).is_ok());
         assert!(message(run(10_000)).contains("memory"));
+    }
+
+    #[test]
+    fn many_inputs() {
+        const COUNT: usize = 20_000;
+        let names: Vec<String> = (0..COUNT).map(|i| format!("i{i}")).collect();
+        let made: Vec<String> = (0..COUNT).map(|i| format!("o{i}")).collect();
+        let mut b = ModelBuilder::new(13);
+        for (from, to) in names.iter().zip(&made) {
+            b.input(from, &[1]).output(to, &[1]);
+            b.node("Identity", &[from], &[to], &[]);
+        }
+        let runner = runner(&b).unwrap();
+        let one = floats(&[1.0]);
+        let mut inputs: Vec<(&str, Value)> =
+            names.iter().map(|n| (n.as_str(), one.clone())).collect();
+        let start = std::time::Instant::now();
+        assert_eq!(runner.run(&inputs).unwrap().len(), COUNT);
+        println!("{COUNT} inputs ran in {:?}", start.elapsed());
+        inputs.push(("i7", one.clone()));
+        assert!(message(runner.run(&inputs)).contains("\"i7\" must be given once"));
+        // An unknown one is said first.
+        inputs.push(("z", one));
+        assert!(message(runner.run(&inputs)).contains("no input \"z\""));
+        inputs.truncate(COUNT - 1);
+        let missing = format!("\"i{}\" must be given once", COUNT - 1);
+        assert!(message(runner.run(&inputs)).contains(&missing));
+    }
+
+    #[test]
+    fn an_if_inside_of_an_if_is_refused_before_it_runs() {
+        let mut innermost = ModelBuilder::new(13);
+        innermost.output("deep", &[-1]);
+        innermost.node("Identity", &["x"], &["deep"], &[]);
+        let branches = |branch| {
+            [
+                Attr::Graph("then_branch", branch),
+                Attr::Graph("else_branch", branch),
+            ]
+        };
+        let mut inner = ModelBuilder::new(13);
+        inner.output("inside", &[-1]);
+        inner.node("If", &["yes"], &["inside"], &branches(&innermost));
+        let mut b = ModelBuilder::new(13);
+        b.bools("yes", &[], &[true]);
+        b.input("x", &[-1]).output("y", &[-1]);
+        b.node("If", &["yes"], &["y"], &branches(&inner));
+        let error = runner(&b).map(|_| ()).unwrap_err();
+        assert!(matches!(error, Error::Unsupported(_)), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("\"If_y\" (If): an If inside then_branch"),
+            "{message}"
+        );
     }
 
     #[test]

@@ -416,7 +416,7 @@ impl Graph {
 pub(super) const OLDEST_OPSET: i64 = 7;
 pub(super) const NEWEST_OPSET: i64 = 29;
 
-const SUPPORTED: &[&str] = &[
+pub(super) const SUPPORTED: &[&str] = &[
     "Conv",
     "ConvTranspose",
     "MaxPool",
@@ -1083,6 +1083,15 @@ fn constant_nodes(nodes: &[NodeProto], opset: i64, table: &mut Values) -> Result
     Ok(())
 }
 
+/// The error that lists, for each operator we do not have and its version, the nodes of it.
+pub(super) fn not_supported(missing: &BTreeMap<(String, i64), Vec<&str>>) -> Error {
+    let list: Vec<String> = missing
+        .iter()
+        .map(|((op, opset), nodes)| format!("{op} (opset {opset}; nodes {})", nodes.join(", ")))
+        .collect();
+    Error::Unsupported(format!("ONNX operators not supported: {}", list.join("; ")))
+}
+
 pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
     let opset = model.opset;
     if opset < OLDEST_OPSET {
@@ -1110,14 +1119,7 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         ));
     }
     if !unsupported.is_empty() {
-        let list: Vec<String> = unsupported
-            .iter()
-            .map(|((op, opset), nodes)| format!("{op} (opset {opset}; nodes {})", nodes.join(", ")))
-            .collect();
-        return Err(Error::Unsupported(format!(
-            "ONNX operators not supported: {}",
-            list.join("; ")
-        )));
+        return Err(not_supported(&unsupported));
     }
 
     // A constant of a type we do not read only matters if something reads it.

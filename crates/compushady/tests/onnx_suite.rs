@@ -3,7 +3,7 @@
 
 use compushady::Error;
 use compushady::onnx::{Array, ElementType, Model, Runner, RunnerOptions, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -183,16 +183,25 @@ fn run(directory: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn suite() {
+/// The directory of the cases and its manifest; `None`, and said, when it is not named.
+fn cases() -> Option<(PathBuf, String)> {
     let Ok(directory) = std::env::var("COMPUSHADY_ONNX_SUITE") else {
         println!("skipped: COMPUSHADY_ONNX_SUITE is not set");
-        return;
+        return None;
     };
-    let directory = Path::new(&directory);
+    let directory = PathBuf::from(directory);
     // The script writes the manifest last: a set it did not finish has none.
     let manifest = std::fs::read_to_string(directory.join("manifest.txt"))
         .unwrap_or_else(|e| panic!("{directory:?} has no manifest, run the script again: {e}"));
+    Some((directory, manifest))
+}
+
+#[test]
+fn suite() {
+    let Some((directory, manifest)) = cases() else {
+        return;
+    };
+    let directory = &directory;
     let mut names = manifest.lines();
     let count: usize = names.next().unwrap().parse().unwrap();
     let names: Vec<&str> = names.collect();
@@ -251,12 +260,9 @@ fn suite() {
 /// A file from elsewhere may be anything: whatever its bytes are, it must run or be an error.
 #[test]
 fn damaged_files() {
-    let Ok(directory) = std::env::var("COMPUSHADY_ONNX_SUITE") else {
-        println!("skipped: COMPUSHADY_ONNX_SUITE is not set");
+    let Some((directory, manifest)) = cases() else {
         return;
     };
-    let directory = Path::new(&directory);
-    let manifest = std::fs::read_to_string(directory.join("manifest.txt")).unwrap();
     let (mut seed, mut built, mut ran) = (0x9E37_79B9_7F4A_7C15u64, 0, 0);
     for name in manifest.lines().skip(1) {
         let whole = std::fs::read(directory.join(format!("{name}.onnx"))).unwrap();
@@ -290,5 +296,6 @@ fn damaged_files() {
         }
     }
     println!("{built} damaged models were built, {ran} of them ran to the end");
-    assert!(built > 1000 && ran > 1500);
+    assert!(built > 5000, "only {built} were built");
+    assert!(ran > 1500, "only {ran} ran");
 }
