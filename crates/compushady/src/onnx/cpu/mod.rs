@@ -5,7 +5,9 @@
 //! every size are computed as f64 and integers as i128, then rounded or wrapped to their type.
 
 mod data;
+mod einsum;
 mod elementwise;
+mod matrix;
 
 use std::cell::Cell;
 
@@ -364,6 +366,12 @@ pub(crate) fn kernel(op: &str) -> Option<Kernel> {
         "Cast" => elementwise::cast,
         "Relu" | "Sigmoid" | "HardSigmoid" | "HardSwish" | "LeakyRelu" | "Tanh" | "Sqrt"
         | "Exp" | "Log" | "Erf" | "Reciprocal" | "Softplus" => elementwise::unary,
+        "Gemm" => matrix::gemm,
+        "MatMul" => matrix::mat_mul,
+        "Einsum" => einsum::einsum,
+        "Softmax" => matrix::softmax,
+        "ReduceMean" | "ReduceMax" | "ReduceL2" => matrix::reduce,
+        "BatchNormalization" => matrix::batch_normalization,
         "Identity" => data::identity,
         "Dropout" => data::dropout,
         "Constant" => data::constant,
