@@ -247,3 +247,46 @@ fn suite() {
     );
     assert_eq!(passed, PASSED, "the number of cases that pass changed");
 }
+
+/// A file from elsewhere may be anything: whatever its bytes are, it must run or be an error.
+#[test]
+fn damaged_files() {
+    let Ok(directory) = std::env::var("COMPUSHADY_ONNX_SUITE") else {
+        println!("skipped: COMPUSHADY_ONNX_SUITE is not set");
+        return;
+    };
+    let directory = Path::new(&directory);
+    let manifest = std::fs::read_to_string(directory.join("manifest.txt")).unwrap();
+    let (mut seed, mut ran) = (0x9E37_79B9_7F4A_7C15u64, 0);
+    for name in manifest.lines().skip(1) {
+        let whole = std::fs::read(directory.join(format!("{name}.onnx"))).unwrap();
+        let options = || RunnerOptions::default().memory(1 << 24);
+        let runs = Model::load(&whole).and_then(|model| Runner::new(&model, options()));
+        if runs.is_err() || whole.len() > 20000 {
+            continue;
+        }
+        let data = std::fs::read(directory.join(format!("{name}.case"))).unwrap();
+        // After the first word and the tolerances.
+        let inputs = File(&data[24..]).named();
+        let inputs: Vec<(&str, Value)> = inputs
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.clone()))
+            .collect();
+        for _ in 0..20 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let mut bytes = whole.clone();
+            let at = seed as usize % bytes.len();
+            bytes[at] = [0, 127, 255, bytes[at] ^ 1, (seed >> 40) as u8][(seed >> 60) as usize % 5];
+            let result = std::panic::catch_unwind(|| {
+                let runner = Model::load(&bytes).and_then(|m| Runner::new(&m, options()));
+                runner.map(|runner| drop(runner.run(&inputs))).is_ok()
+            });
+            let changed = || format!("{name} with byte {at} as {}", bytes[at]);
+            ran += usize::from(result.unwrap_or_else(|_| panic!("{} panics", changed())));
+        }
+    }
+    println!("{ran} damaged models ran or were refused at a node");
+    assert!(ran > 1000);
+}

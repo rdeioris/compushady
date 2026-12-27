@@ -97,7 +97,38 @@
 //! # }
 //! ```
 //!
+//! # On the CPU
+//!
+//! [`Runner`] runs a model on the CPU, without a device. It takes and returns [`Value`]s in memory,
+//! and the shapes may differ from run to run. It has the operators above and no others, in operator
+//! sets 7 to 29, for any batch size, any number of spatial dimensions and every element type and
+//! mode of theirs (Resize with cubic, for one) but those below. It is written to give the right
+//! numbers and not to be fast: use a [`Session`] where the model fits one.
+//!
+//! What a Runner does not do is an `Unsupported` error that says what it is:
+//!
+//! - Elements of float8 and complex types and strings are only moved, and strings compared by
+//!   Equal: there is no computing with them, and no Cast to or from them. Tensors of 2, 4 and 6 bits
+//!   are not read from the file.
+//! - Gemm of integers is unsupported.
+//! - BatchNormalization with a `spatial` of 0 (before operator set 9), or in training mode before
+//!   operator set 14, is unsupported.
+//! - A Dropout in training mode with a ratio other than 0 is unsupported: it needs random numbers.
+//! - A MaxPool window that covers padding alone is unsupported, as is one of an AveragePool without
+//!   `count_include_pad`.
+//! - The side of a kernel, a stride, a dilation or a pad of a convolution or a pool is less than
+//!   16777216, and a dilated kernel reaches over at most 1073741824 elements.
+//! - Resize with `antialias` and nearest is unsupported.
+//! - An If inside of an If, model-local functions, sparse tensors and weights in external data
+//!   files are unsupported.
+//! - A tensor has at most 32 dimensions.
+//!
+//! The values of one run take at most [`RunnerOptions::memory`] bytes. Nothing bounds its time: a
+//! small file can ask for hours of it.
+//!
 //! # Limits
+//!
+//! These are the limits of a [`Session`].
 //!
 //! - Conv and ConvTranspose are 1D or 2D, the pools 2D. All take a batch size of 1 only.
 //! - `auto_pad` other than NOTSET, dilations of a pool and `output_shape` of a ConvTranspose are
