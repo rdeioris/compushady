@@ -4,6 +4,7 @@
 use super::{Call, strides, walk};
 use crate::Result;
 use crate::onnx::ElementType;
+use crate::onnx::graph::few_dimensions;
 use crate::onnx::proto::AttributeType;
 use crate::onnx::value::{Array, Numbers, Value, count};
 
@@ -86,7 +87,9 @@ fn filled(call: &Call, element: &Array, shape: Vec<usize>, total: usize) -> Resu
 }
 
 pub(super) fn constant_of_shape(call: &Call) -> Result<Vec<Value>> {
-    let given = call.ints(0)?.ok_or_else(|| call.invalid("no shape"))?;
+    let given = call
+        .dimensions(0)?
+        .ok_or_else(|| call.invalid("no shape"))?;
     let shape = sizes(call, &given)?;
     let total = call.elements(&shape)?;
     let zero = Array::new(&[1], &[0f32])?;
@@ -117,6 +120,20 @@ pub(super) fn shape(call: &Call) -> Result<Vec<Value>> {
 
 pub(super) fn range(call: &Call) -> Result<Vec<Value>> {
     let element_type = call.array(0)?.element_type();
+    // The type that floats of 16 bits are computed in, since operator set 27.
+    let stash = call.attribute("stash_type", AttributeType::Int)?;
+    if stash.is_some() && call.node.opset < 27 {
+        return Err(call.invalid(format!(
+            "operator set {} has no attribute stash_type",
+            call.node.opset
+        )));
+    }
+    let stash = stash.map_or(1, |a| a.int);
+    // TensorProto's FLOAT and DOUBLE.
+    if !matches!(stash, 1 | 11) {
+        return Err(call.invalid(format!("stash_type {stash}")));
+    }
+    let single = stash == 1 && matches!(element_type, ElementType::Float16 | ElementType::BFloat16);
     let mut numbers = Vec::new();
     for index in 0..3 {
         let array = call.array(index)?;
@@ -132,13 +149,20 @@ pub(super) fn range(call: &Call) -> Result<Vec<Value>> {
             Numbers::Floats(step),
         ] => {
             let (first, step) = (first[0], step[0]);
-            let total = ((limit[0] - first) / step).ceil();
+            let total = match single {
+                true => f64::from(((limit[0] as f32 - first as f32) / step as f32).ceil()),
+                false => ((limit[0] - first) / step).ceil(),
+            };
             // A NaN is that of a step of 0 from the limit.
             if total.is_nan() || total >= 1e18 || step == 0.0 {
                 return Err(call.invalid(format!("from {first} to {} by {step}", limit[0])));
             }
             let total = call.elements(&[total.max(0.0) as usize])?;
-            Numbers::Floats((0..total).map(|i| first + i as f64 * step).collect())
+            let at = |i: usize| match single {
+                true => f64::from(first as f32 + i as f32 * step as f32),
+                false => first + i as f64 * step,
+            };
+            Numbers::Floats((0..total).map(at).collect())
         }
         [
             Numbers::Integers(first),
@@ -190,7 +214,9 @@ pub(super) fn eye_like(call: &Call) -> Result<Vec<Value>> {
 
 pub(super) fn reshape(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
-    let given = call.ints(1)?.ok_or_else(|| call.invalid("no shape"))?;
+    let given = call
+        .dimensions(1)?
+        .ok_or_else(|| call.invalid("no shape"))?;
     let wrong = || call.invalid(format!("{:?} to {given:?}", array.shape()));
     let keeps_zeros = call.int("allowzero", 0)? != 0;
     let mut shape = Vec::new();
@@ -241,7 +267,7 @@ fn given_axes(call: &Call) -> Result<Option<Vec<i64>>> {
     if call.node.opset < 13 {
         return Ok(call.list("axes")?.map(<[i64]>::to_vec));
     }
-    call.ints(1)
+    call.dimensions(1)
 }
 
 pub(super) fn squeeze(call: &Call) -> Result<Vec<Value>> {
@@ -264,6 +290,7 @@ pub(super) fn unsqueeze(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     let axes = given_axes(call)?.ok_or_else(|| call.invalid("no axes"))?;
     let rank = array.shape().len() + axes.len();
+    few_dimensions(rank, || "the output".into())?;
     let axes = call.axes(&axes, rank)?;
     let mut sizes = array.shape().iter();
     let shape = (0..rank).map(|axis| match axes.contains(&axis) {
@@ -297,7 +324,9 @@ pub(super) fn transpose(call: &Call) -> Result<Vec<Value>> {
 
 pub(super) fn expand(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
-    let given = call.ints(1)?.ok_or_else(|| call.invalid("no shape"))?;
+    let given = call
+        .dimensions(1)?
+        .ok_or_else(|| call.invalid("no shape"))?;
     let shape = call.broadcast(&[array.shape(), &sizes(call, &given)?])?;
     call.elements(&shape)?;
     let offsets = super::spread(array.shape(), &shape);
@@ -370,11 +399,17 @@ pub(super) fn split(call: &Call) -> Result<Vec<Value>> {
         ..13 => call.list("split")?.map(<[i64]>::to_vec),
         _ => call.ints(1)?,
     };
+    let num_outputs = call.attribute("num_outputs", AttributeType::Int)?;
+    // Since operator set 18 it is one or the other.
+    if call.node.opset >= 18 && given.is_some() == num_outputs.is_some() {
+        return Err(call.invalid("needs split or num_outputs, not both"));
+    }
     let parts = match given {
         Some(given) => sizes(call, &given)?,
         None => {
             // The last part is the smaller one, since operator set 18.
-            let parts = usize::try_from(call.int("num_outputs", outputs as i64)?).unwrap_or(0);
+            let parts = num_outputs.map_or(outputs as i64, |a| a.int);
+            let parts = usize::try_from(parts).unwrap_or(0);
             if parts != outputs || parts == 0 || (call.node.opset < 18 && size % parts != 0) {
                 return Err(call.invalid(format!("{size} into {parts} parts, {outputs} outputs")));
             }
@@ -410,7 +445,7 @@ pub(super) fn slice(call: &Call) -> Result<Vec<Value>> {
     let old = call.node.opset < 10;
     let list = |name, index| match old {
         true => Ok(call.list(name)?.map(<[i64]>::to_vec)),
-        false => call.ints(index),
+        false => call.dimensions(index),
     };
     let missing = || call.invalid("no starts or ends");
     let starts = list("starts", 1)?.ok_or_else(missing)?;
@@ -419,7 +454,7 @@ pub(super) fn slice(call: &Call) -> Result<Vec<Value>> {
         Some(axes) => call.axes(&axes, rank)?,
         None => (0..starts.len()).collect(),
     };
-    let steps = if old { None } else { call.ints(4)? };
+    let steps = if old { None } else { call.dimensions(4)? };
     let steps = steps.unwrap_or_else(|| vec![1; starts.len()]);
     let same = [ends.len(), axes.len(), steps.len()]
         .iter()
@@ -503,7 +538,7 @@ pub(super) fn pad(call: &Call) -> Result<Vec<Value>> {
         call.ints(1)?
     };
     let given = given.ok_or_else(|| call.invalid("no pads"))?;
-    let axes = match if old { None } else { call.ints(3)? } {
+    let axes = match if old { None } else { call.dimensions(3)? } {
         Some(axes) => call.axes(&axes, rank)?,
         None => (0..rank).collect(),
     };
@@ -886,5 +921,38 @@ mod tests {
     fn eye_like_of_a_dtype_beyond_int32() {
         let dtype = [Attr::Int("dtype", (1 << 32) + 1)];
         assert!(run(13, "EyeLike", &[counting(&[2, 2])], &dtype).is_err());
+    }
+
+    #[test]
+    fn split_takes_sizes_or_a_number_of_outputs() {
+        let split = |inputs: &[Value], attributes: &[Attr]| {
+            run_in(1 << 20, 18, "Split", inputs, attributes, 2).map(|_| ())
+        };
+        let x = || counting(&[4]);
+        let two = [Attr::Int("num_outputs", 2)];
+        assert!(split(&[x(), ints(&[1, 3])], &[]).is_ok());
+        assert!(split(&[x()], &two).is_ok());
+        assert!(split(&[x(), ints(&[1, 3])], &two).is_err());
+        assert!(split(&[x()], &[]).is_err());
+    }
+
+    #[test]
+    fn range_of_half_floats_computes_in_its_stash_type() {
+        // float16: the smallest number below 0, 2 and 1. 2 + 2^-24 is 2 as a float, not as a double.
+        let half = |bits: u16| {
+            let made = Array::from_bytes(ElementType::Float16, &[], bits.to_le_bytes().to_vec());
+            Value::from(made.unwrap())
+        };
+        let range = |opset, attributes: &[Attr]| {
+            let given = [half(0x8001), half(0x4000), half(0x3c00)];
+            run(opset, "Range", &given, attributes).map(|a| a.shape()[0])
+        };
+        assert_eq!(range(27, &[]).unwrap(), 2);
+        assert_eq!(range(27, &[Attr::Int("stash_type", 1)]).unwrap(), 2);
+        assert_eq!(range(27, &[Attr::Int("stash_type", 11)]).unwrap(), 3);
+        for stash in [0, 7, 10, (1 << 32) + 1] {
+            assert!(range(27, &[Attr::Int("stash_type", stash)]).is_err());
+        }
+        assert!(range(26, &[Attr::Int("stash_type", 1)]).is_err());
     }
 }

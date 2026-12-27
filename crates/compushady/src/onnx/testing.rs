@@ -205,6 +205,12 @@ impl ModelBuilder {
         self
     }
 
+    /// A sparse initializer, empty: only that there is one.
+    pub fn sparse_initializer(&mut self) -> &mut Self {
+        bytes_field(&mut self.graph, 15, &[]);
+        self
+    }
+
     pub fn node(
         &mut self,
         op: &str,

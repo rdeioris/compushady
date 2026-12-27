@@ -8,6 +8,7 @@ mod data;
 
 use std::cell::Cell;
 
+use super::graph::few_dimensions;
 use super::value::{Array, Numbers, Value, count};
 use super::{ElementType, proto};
 use crate::{Error, Result};
@@ -67,6 +68,7 @@ impl<'a> Call<'a> {
     /// The number of elements of a tensor this node is about to make, if there is room for it and
     /// for the numbers it is computed with. Every kernel asks before it allocates.
     pub fn elements(&self, shape: &[usize]) -> Result<usize> {
+        few_dimensions(shape.len(), || "a tensor".into())?;
         // ONNX sizes are int64, and no Vec is larger than isize::MAX bytes.
         let sized = shape.iter().all(|d| *d as u64 <= i64::MAX as u64);
         let found = count(shape).filter(|n| {
@@ -159,6 +161,15 @@ impl<'a> Call<'a> {
         }
     }
 
+    /// [`ints`](Self::ints) that are one for each dimension: not more than a tensor has.
+    pub fn dimensions(&self, index: usize) -> Result<Option<Vec<i64>>> {
+        // Before the elements are copied.
+        if let Some(array) = self.optional(index)? {
+            few_dimensions(array.len(), || format!("input {index}"))?;
+        }
+        self.ints(index)
+    }
+
     /// One number, of an input that may be of any type.
     pub fn single(&self, index: usize) -> Result<Option<f64>> {
         let Some(array) = self.optional(index)? else {
@@ -232,6 +243,7 @@ impl<'a> Call<'a> {
 
     /// Different axes, in the order given.
     pub fn axes(&self, axes: &[i64], rank: usize) -> Result<Vec<usize>> {
+        few_dimensions(axes.len(), || "axes".into())?;
         let mut found = Vec::new();
         for axis in axes {
             let axis = self.axis(*axis, rank)?;

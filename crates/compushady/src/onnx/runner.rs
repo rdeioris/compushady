@@ -23,7 +23,8 @@ impl Default for RunnerOptions {
 
 impl RunnerOptions {
     /// The most bytes the values of one run may take together, those of the inputs and the weights
-    /// not counted: a model that asks for more is an error. 4 GiB unless given.
+    /// not counted: a model that asks for more is an error. A value that shares its elements with
+    /// another, as that of an Identity or a Reshape does, counts too. 4 GiB unless given.
     pub fn memory(mut self, bytes: u64) -> Self {
         self.memory = bytes;
         self
@@ -74,7 +75,41 @@ fn reads(node: &Node) -> Vec<&str> {
     names
 }
 
-fn node(node: &NodeProto, opset: i64) -> Result<Node> {
+/// The error with the node it is of before it, unless one is named already: that of a branch is
+/// closer to what is wrong than its If.
+fn at_node(error: Error, name: &str, op: &str) -> Error {
+    let named = |what: String| match what.starts_with("ONNX node ") {
+        true => what,
+        false => format!("ONNX node {name:?} ({op}): {what}"),
+    };
+    match error {
+        Error::Value(what) => Error::Value(named(what)),
+        Error::Unsupported(what) => Error::Unsupported(named(what)),
+        other => other,
+    }
+}
+
+/// Refuses a value with a tensor of too many dimensions.
+fn few_in(value: &Value, what: &str) -> Result<()> {
+    match value {
+        Value::Array(array) => graph::few_dimensions(array.shape().len(), || what.to_string()),
+        Value::Sequence(values) => values.iter().try_for_each(|v| few_in(v, what)),
+        Value::Nothing => Ok(()),
+    }
+}
+
+/// The tensor of an attribute.
+fn attribute_tensor(name: &str, tensor: &proto::TensorProto) -> Result<Array> {
+    let array = tensor.array()?;
+    graph::few_dimensions(array.shape().len(), || format!("attribute {name}"))?;
+    Ok(array)
+}
+
+fn node(from: &NodeProto, opset: i64) -> Result<Node> {
+    read_node(from, opset).map_err(|e| at_node(e, &from.name, from.op_type))
+}
+
+fn read_node(node: &NodeProto, opset: i64) -> Result<Node> {
     graph::check_form(node, opset)?;
     let mut attributes = Vec::new();
     for a in &node.attributes {
@@ -86,7 +121,9 @@ fn node(node: &NodeProto, opset: i64) -> Result<Node> {
             floats: a.floats.clone(),
             ints: a.ints.clone(),
             text: a.s.to_vec(),
-            tensor: a.t.as_ref().map(proto::TensorProto::array).transpose()?,
+            tensor: (a.t.as_ref())
+                .map(|t| attribute_tensor(a.name, t))
+                .transpose()?,
             graph: a.g.as_deref().map(|g| Graph::new(g, opset)).transpose()?,
         });
     }
@@ -102,12 +139,14 @@ fn node(node: &NodeProto, opset: i64) -> Result<Node> {
 
 impl Graph {
     fn new(from: &GraphProto, opset: i64) -> Result<Graph> {
+        if from.sparse {
+            return Err(Error::Unsupported("ONNX sparse initializers".into()));
+        }
         let mut constants = HashMap::new();
         for tensor in &from.initializers {
-            if constants
-                .insert(tensor.name.to_string(), tensor.array()?.into())
-                .is_some()
-            {
+            let array = Value::from(tensor.array()?);
+            few_in(&array, &format!("ONNX initializer {:?}", tensor.name))?;
+            if constants.insert(tensor.name.to_string(), array).is_some() {
                 return Err(Error::Value(format!(
                     "ONNX model has two initializers named {:?}",
                     tensor.name
@@ -178,10 +217,12 @@ impl Graph {
                 });
             }
             let call = Call { node, inputs, room };
+            let at = |error| at_node(error, &node.name, &node.op);
             let made = match cpu::kernel(&node.op) {
-                Some(kernel) => kernel(&call)?,
-                None => branch(&call, &scope)?,
-            };
+                Some(kernel) => kernel(&call),
+                None => branch(&call, &scope),
+            }
+            .map_err(at)?;
             let wanted = node
                 .outputs
                 .iter()
@@ -198,9 +239,9 @@ impl Graph {
             {
                 let bytes = value.bytes();
                 let left = room.left.get().checked_sub(bytes).ok_or_else(|| {
-                    Error::Unsupported(format!(
+                    at(Error::Unsupported(format!(
                         "ONNX value {name:?}: the run takes more memory than it may"
-                    ))
+                    )))
                 })?;
                 room.left.set(left);
                 scope.values.insert(name, value);
@@ -321,9 +362,8 @@ impl Runner {
                     info.name
                 )));
             };
-            if let Value::Array(array) = value {
-                check(info, array)?;
-            }
+            few_in(value, &format!("ONNX input {:?}", info.name))?;
+            check(info, value)?;
             values.push(value.clone());
         }
         let room = Room {
@@ -335,7 +375,24 @@ impl Runner {
 }
 
 /// Refuses an input of another type or shape than the model says.
-fn check(info: &ValueInfo, array: &Array) -> Result<()> {
+fn check(info: &ValueInfo, value: &Value) -> Result<()> {
+    // The file gives a type or a shape to tensors alone.
+    let tensor = info.element_type != ElementType::Other(0) || info.shape.is_some();
+    let takes = || {
+        format!(
+            "ONNX input {:?} takes {} {:?}",
+            info.name, info.element_type, info.shape
+        )
+    };
+    let Value::Array(array) = value else {
+        return match tensor {
+            true => Err(Error::Value(format!(
+                "{}, not another kind of value",
+                takes()
+            ))),
+            false => Ok(()),
+        };
+    };
     let fits = |shape: &Vec<Dim>| {
         shape.len() == array.shape().len()
             && shape.iter().zip(array.shape()).all(|(d, size)| match d {
@@ -348,10 +405,8 @@ fn check(info: &ValueInfo, array: &Array) -> Result<()> {
         return Ok(());
     }
     Err(Error::Value(format!(
-        "ONNX input {:?} takes {} {:?}, not {} {:?}",
-        info.name,
-        info.element_type,
-        info.shape,
+        "{}, not {} {:?}",
+        takes(),
         array.element_type(),
         array.shape()
     )))
@@ -370,6 +425,10 @@ mod data_tests {
 
     /// An If over `yes`, whose branches both are an Identity of `from`.
     fn pick(b: &mut ModelBuilder, from: &str, to: &str) {
+        pick_of(b, "yes", from, to);
+    }
+
+    fn pick_of(b: &mut ModelBuilder, condition: &str, from: &str, to: &str) {
         let inner = format!("inner_{to}");
         let mut branch = ModelBuilder::new(13);
         branch.output(&inner, &[-1]);
@@ -378,7 +437,7 @@ mod data_tests {
             Attr::Graph("then_branch", &branch),
             Attr::Graph("else_branch", &branch),
         ];
-        b.node("If", &["yes"], &[to], &graphs);
+        b.node("If", &[condition], &[to], &graphs);
     }
 
     #[test]
@@ -444,6 +503,187 @@ mod data_tests {
             b.input("x", &[-1]).output("w", &[2]);
             let error = run(&b, 1 << 20).unwrap_err();
             assert!(matches!(error, Error::Unsupported(_)), "{error}");
+        }
+    }
+
+    /// The kind and the text of the error of building and running `b`.
+    fn failure(b: &ModelBuilder) -> (bool, String) {
+        match run(b, 3_000_000).map(|_| ()).unwrap_err() {
+            Error::Unsupported(what) => (true, what),
+            Error::Value(what) => (false, what),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn refused_rank(b: &ModelBuilder, node: &str) {
+        let (unsupported, what) = failure(b);
+        assert!(unsupported && what.contains("dimensions"), "{what}");
+        assert!(what.contains(node), "{node}: {what}");
+    }
+
+    #[test]
+    fn a_rank_from_the_data_is_bounded() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[-1]);
+        b.ints("length", &[1], &[100_000]).ints("one", &[1], &[1]);
+        b.floats("y", &[1], &[1.0]);
+        b.node("ConstantOfShape", &["length"], &["zeros"], &[]);
+        b.node("Shape", &["zeros"], &["long"], &[]);
+        b.node("Expand", &["one", "long"], &["ones"], &[]);
+        for i in 0..300 {
+            let name = format!("r{i}");
+            b.output(&name, &[-1]);
+            b.node("Reshape", &["y", "ones"], &[&name], &[]);
+        }
+        refused_rank(&b, "Reshape_r0");
+    }
+
+    #[test]
+    fn no_operator_makes_more_dimensions() {
+        let node = |op: &str, inputs: &[&str]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[-1]).output("y", &[-1]);
+            b.ints("ones", &[33], &[1; 33]);
+            b.ints("axes", &[32], &(0..32).collect::<Vec<i64>>());
+            b.raw("deep", &[1; 17], 7, &0i64.to_le_bytes());
+            b.node(op, inputs, &["y"], &[]);
+            b
+        };
+        refused_rank(&node("Expand", &["x", "ones"]), "Expand_y");
+        refused_rank(&node("ConstantOfShape", &["ones"]), "ConstantOfShape_y");
+        refused_rank(&node("Unsqueeze", &["x", "axes"]), "Unsqueeze_y");
+        refused_rank(&node("Unsqueeze", &["x", "ones"]), "Unsqueeze_y");
+        refused_rank(&node("Squeeze", &["x", "ones"]), "Squeeze_y");
+        refused_rank(&node("Reshape", &["x", "ones"]), "Reshape_y");
+        // 17 dimensions of indices in each.
+        let mut b = node("Gather", &["x", "deep"]);
+        b.output("z", &[-1]);
+        b.node("Gather", &["y", "deep"], &["z"], &[]);
+        refused_rank(&b, "Gather_z");
+    }
+
+    #[test]
+    fn what_comes_in_has_at_most_as_many_dimensions() {
+        let one = 1.0f32.to_le_bytes();
+        let identity = || {
+            let mut b = ModelBuilder::new(13);
+            b.input_of("x", 0, None).output("y", &[-1]);
+            b.node("Identity", &["x"], &["y"], &[]);
+            b
+        };
+        let mut b = identity();
+        b.raw("w", &[1; 33], 1, &one);
+        refused_rank(&b, "\"w\"");
+        let mut b = identity();
+        b.constant("c", &[1; 33], 1, &one);
+        refused_rank(&b, "Constant_c");
+        // The inputs of a run, also those inside of a sequence.
+        let deep = Value::from(Array::new(&[1; 33], &[1.0f32]).unwrap());
+        let runner = Runner::new(
+            &Model::load(&identity().build()).unwrap(),
+            RunnerOptions::default(),
+        )
+        .unwrap();
+        for x in [deep.clone(), Value::Sequence(vec![deep])] {
+            let error = runner.run(&[("x", x)]).unwrap_err();
+            assert!(matches!(error, Error::Unsupported(_)), "{error}");
+            assert!(error.to_string().contains("\"x\""), "{error}");
+        }
+    }
+
+    /// One node named in the error, and once.
+    fn names(b: &ModelBuilder, unsupported: bool, node: &str) {
+        let (kind, what) = failure(b);
+        assert_eq!(kind, unsupported, "{what}");
+        assert!(what.starts_with(&format!("ONNX node {node}")), "{what}");
+        assert_eq!(what.matches("ONNX node").count(), 1, "{what}");
+    }
+
+    #[test]
+    fn errors_name_the_node() {
+        let graph = || {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[-1]).output("y", &[-1]);
+            b
+        };
+        let mut b = graph();
+        b.floats("square", &[1, 1], &[1.0]);
+        b.node("EyeLike", &["square"], &["y"], &[Attr::Int("dtype", 17)]);
+        names(&b, true, "\"EyeLike_y\" (EyeLike)");
+
+        let mut b = graph();
+        b.raw("one", &[], 17, &[1]);
+        b.node("Range", &["one", "one", "one"], &["y"], &[]);
+        names(&b, true, "\"Range_y\" (Range)");
+
+        let mut b = graph();
+        b.floats("half", &[], &[0.5]);
+        pick_of(&mut b, "half", "x", "y");
+        names(&b, false, "\"If_y\" (If)");
+
+        let mut b = graph();
+        b.floats("half", &[], &[0.5]);
+        b.node("Dropout", &["x", "half", "half"], &["y"], &[]);
+        names(&b, false, "\"Dropout_y\" (Dropout)");
+
+        let mut b = graph();
+        b.constant("y", &[2], 22, &[0x21]);
+        names(&b, true, "\"Constant_y\" (Constant)");
+
+        // Out of a branch, the node inside of it.
+        let mut branch = ModelBuilder::new(13);
+        branch.output("inside", &[-1]);
+        branch.node("EyeLike", &["x"], &["inside"], &[]);
+        let graphs = [
+            Attr::Graph("then_branch", &branch),
+            Attr::Graph("else_branch", &branch),
+        ];
+        let mut b = graph();
+        b.bools("yes", &[], &[true]);
+        b.node("If", &["yes"], &["y"], &graphs);
+        names(&b, false, "\"EyeLike_inside\" (EyeLike)");
+    }
+
+    #[test]
+    fn sparse_initializers_are_unsupported() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[-1]).output("y", &[-1]);
+        b.sparse_initializer();
+        b.node("Identity", &["x"], &["y"], &[]);
+        let (unsupported, what) = failure(&b);
+        assert!(unsupported && what.contains("sparse"), "{what}");
+
+        // Those of a branch too.
+        let mut branch = ModelBuilder::new(13);
+        branch.output("inside", &[-1]);
+        branch.sparse_initializer();
+        let graphs = [
+            Attr::Graph("then_branch", &branch),
+            Attr::Graph("else_branch", &branch),
+        ];
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[-1]).output("y", &[-1]);
+        b.bools("yes", &[], &[true]);
+        b.node("If", &["yes"], &["y"], &graphs);
+        let (unsupported, what) = failure(&b);
+        assert!(unsupported && what.contains("sparse"), "{what}");
+    }
+
+    #[test]
+    fn a_tensor_input_takes_a_tensor() {
+        let tensor = Value::from(Array::new(&[1], &[1.0f32]).unwrap());
+        let values = [Value::Nothing, Value::Sequence(vec![tensor])];
+        // Declared with a type and a shape, or with a type alone.
+        for dims in [Some(&[1][..]), None] {
+            let mut b = ModelBuilder::new(13);
+            b.input_of("x", 1, dims).output("y", &[-1]);
+            b.node("Identity", &["x"], &["y"], &[]);
+            let model = Model::load(&b.build()).unwrap();
+            let runner = Runner::new(&model, RunnerOptions::default()).unwrap();
+            for x in &values {
+                let error = runner.run(&[("x", x.clone())]).unwrap_err();
+                assert!(error.to_string().contains("takes float"), "{error}");
+            }
         }
     }
 }

@@ -511,6 +511,8 @@ pub(crate) struct GraphProto<'a> {
     pub initializers: Vec<TensorProto<'a>>,
     pub inputs: Vec<ValueInfoProto<'a>>,
     pub outputs: Vec<ValueInfoProto<'a>>,
+    /// It has sparse initializers, which we do not read.
+    pub sparse: bool,
 }
 
 fn parse_graph(data: &[u8], inner: bool) -> Result<GraphProto<'_>> {
@@ -522,6 +524,7 @@ fn parse_graph(data: &[u8], inner: bool) -> Result<GraphProto<'_>> {
             (5, Field::Bytes(b)) => g.initializers.push(parse_tensor(b)?),
             (11, Field::Bytes(b)) => g.inputs.push(parse_value_info(b)?),
             (12, Field::Bytes(b)) => g.outputs.push(parse_value_info(b)?),
+            (15, Field::Bytes(_)) => g.sparse = true,
             _ => {}
         }
     }
