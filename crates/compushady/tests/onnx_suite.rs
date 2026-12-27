@@ -1,0 +1,249 @@
+//! The ONNX project's own test suite, unmodified, on the CPU (scripts/onnx_suite.py writes it into
+//! the directory `COMPUSHADY_ONNX_SUITE` names). Skipped without it. No device is opened.
+
+use compushady::Error;
+use compushady::onnx::{Array, ElementType, Model, Runner, RunnerOptions, Value};
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// How many cases of onnx 1.24.0 pass. A change that makes more of them pass raises it.
+const PASSED: usize = 129;
+
+/// The cases that do not pass for another reason than an operator we do not have, each with a part
+/// of what the test says of it. In the file a line that starts with a space is a case, under the
+/// line of its reason.
+fn open_cases() -> Vec<(&'static str, &'static str)> {
+    let mut reason = "";
+    let mut cases = Vec::new();
+    for line in include_str!("onnx_suite_open.txt")
+        .lines()
+        .filter(|line| !line.is_empty())
+    {
+        match line.strip_prefix(' ') {
+            Some(case) => cases.push((case, reason)),
+            None => reason = line,
+        }
+    }
+    cases
+}
+
+/// Reads the format that scripts/onnx_suite.py describes.
+struct File<'a>(&'a [u8]);
+
+impl<'a> File<'a> {
+    fn bytes(&mut self, count: usize) -> &'a [u8] {
+        let (bytes, rest) = self.0.split_at(count);
+        self.0 = rest;
+        bytes
+    }
+    fn u32(&mut self) -> u32 {
+        u32::from_le_bytes(self.bytes(4).try_into().unwrap())
+    }
+    fn u64(&mut self) -> u64 {
+        u64::from_le_bytes(self.bytes(8).try_into().unwrap())
+    }
+    fn f64(&mut self) -> f64 {
+        f64::from_bits(self.u64())
+    }
+    fn text(&mut self) -> String {
+        let length = self.u32() as usize;
+        String::from_utf8(self.bytes(length).to_vec()).unwrap()
+    }
+    fn value(&mut self) -> Value {
+        match self.bytes(1)[0] {
+            0 => Value::Nothing,
+            1 => {
+                let element_type = ElementType::from_onnx(self.u32() as i32);
+                let shape: Vec<usize> = (0..self.u32()).map(|_| self.u64() as usize).collect();
+                if element_type == ElementType::String {
+                    let strings = (0..shape.iter().product()).map(|_| self.text()).collect();
+                    return Array::from_strings(&shape, strings).unwrap().into();
+                }
+                let length = self.u64() as usize;
+                let bytes = self.bytes(length).to_vec();
+                Array::from_bytes(element_type, &shape, bytes)
+                    .unwrap()
+                    .into()
+            }
+            2 => Value::Sequence((0..self.u32()).map(|_| self.value()).collect()),
+            kind => panic!("a value of kind {kind}"),
+        }
+    }
+    fn named(&mut self) -> Vec<(String, Value)> {
+        (0..self.u32())
+            .map(|_| (self.text(), self.value()))
+            .collect()
+    }
+}
+
+/// The elements of a type that floats of 64 bits hold; `None` for others.
+fn floats(array: &Array) -> Option<Vec<f64>> {
+    let half = |exponent: i32, mantissa: i32| {
+        let one = |b: &[u8]| {
+            let bits = i32::from(u16::from_le_bytes([b[0], b[1]]));
+            let power = bits >> mantissa & ((1 << exponent) - 1);
+            let fraction = f64::from(bits & ((1 << mantissa) - 1)) / f64::from(1 << mantissa);
+            let bias = (1 << (exponent - 1)) - 1;
+            let sign = if bits >> 15 == 1 { -1.0 } else { 1.0 };
+            sign * match power {
+                0 => fraction * 2f64.powi(1 - bias),
+                p if p == (1 << exponent) - 1 => {
+                    if fraction == 0.0 {
+                        f64::INFINITY
+                    } else {
+                        f64::NAN
+                    }
+                }
+                p => (1.0 + fraction) * 2f64.powi(p - bias),
+            }
+        };
+        array.bytes().unwrap().chunks(2).map(one).collect()
+    };
+    Some(match array.element_type() {
+        ElementType::Float64 => array.to_vec().unwrap(),
+        ElementType::Float32 => array
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f64::from)
+            .collect(),
+        ElementType::Float16 => half(5, 10),
+        ElementType::BFloat16 => half(8, 7),
+        _ => return None,
+    })
+}
+
+/// What is wrong with `actual`, if anything: as onnx's own runner compares them.
+fn compare(actual: &Value, expected: &Value, relative: f64, absolute: f64) -> Result<(), String> {
+    let (a, e) = match (actual, expected) {
+        (Value::Array(a), Value::Array(e)) => (a, e),
+        (Value::Sequence(a), Value::Sequence(e)) if a.len() == e.len() => {
+            return a
+                .iter()
+                .zip(e)
+                .try_for_each(|(a, e)| compare(a, e, relative, absolute));
+        }
+        (Value::Nothing, Value::Nothing) => return Ok(()),
+        _ => return Err("another kind of value".into()),
+    };
+    if (a.element_type(), a.shape()) != (e.element_type(), e.shape()) {
+        return Err(format!(
+            "{} {:?} instead of {} {:?}",
+            a.element_type(),
+            a.shape(),
+            e.element_type(),
+            e.shape()
+        ));
+    }
+    let (Some(x), Some(y)) = (floats(a), floats(e)) else {
+        return if a == e {
+            Ok(())
+        } else {
+            Err(format!("wrong values of {}", a.element_type()))
+        };
+    };
+    let close = |x: f64, y: f64| {
+        x == y
+            || (x.is_nan() && y.is_nan())
+            || (x - y).abs() <= absolute + relative * y.abs() && y.is_finite()
+    };
+    match x.iter().zip(&y).position(|(x, y)| !close(*x, *y)) {
+        Some(at) => Err(format!("value {at} is {:?} instead of {:?}", x[at], y[at])),
+        None => Ok(()),
+    }
+}
+
+/// `Ok`, what the runner refused, or what is wrong.
+fn run(directory: &Path, name: &str) -> Result<(), String> {
+    let data = std::fs::read(directory.join(format!("{name}.case"))).unwrap();
+    let mut file = File(&data);
+    assert_eq!(file.bytes(8), b"ONNXCASE", "{name}");
+    let (relative, absolute) = (file.f64(), file.f64());
+    let (inputs, expected) = (file.named(), file.named());
+    assert!(file.0.is_empty(), "{name} has more than its outputs");
+    let model = std::fs::read(directory.join(format!("{name}.onnx"))).unwrap();
+    let said = |error: Error| match error {
+        Error::Unsupported(what) => format!("unsupported: {what}"),
+        other => format!("error: {other}"),
+    };
+    let model = Model::load(&model).map_err(said)?;
+    let runner = Runner::new(&model, RunnerOptions::default()).map_err(said)?;
+    let inputs: Vec<(&str, Value)> = inputs
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.clone()))
+        .collect();
+    let outputs = runner.run(&inputs).map_err(said)?;
+    assert_eq!(outputs.len(), expected.len(), "{name}");
+    for ((name, actual), (wanted, expected)) in outputs.iter().zip(&expected) {
+        assert_eq!(name, wanted);
+        compare(actual, expected, relative, absolute)
+            .map_err(|e| format!("output {name:?}: {e}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn suite() {
+    let Ok(directory) = std::env::var("COMPUSHADY_ONNX_SUITE") else {
+        println!("skipped: COMPUSHADY_ONNX_SUITE is not set");
+        return;
+    };
+    let directory = Path::new(&directory);
+    // The script writes the manifest last: a set it did not finish has none.
+    let manifest = std::fs::read_to_string(directory.join("manifest.txt"))
+        .unwrap_or_else(|e| panic!("{directory:?} has no manifest, run the script again: {e}"));
+    let mut names = manifest.lines();
+    let count: usize = names.next().unwrap().parse().unwrap();
+    let names: Vec<&str> = names.collect();
+    assert!(count > 0 && names.len() == count, "the manifest is cut");
+    let open = open_cases();
+    let stale: Vec<_> = open
+        .iter()
+        .filter(|(case, _)| !names.contains(case))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "listed as open, but there is no such case: {stale:?}"
+    );
+
+    // No device: the cases share nothing, and a panic is a failure of its case like others.
+    let (next, results) = (AtomicUsize::new(0), Mutex::new(vec![Ok(()); names.len()]));
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get().min(6)) {
+            scope.spawn(|| {
+                while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let at = names.iter().position(|n| n == name).unwrap();
+                    let ran = std::panic::catch_unwind(|| run(directory, name));
+                    results.lock().unwrap()[at] = ran.unwrap_or_else(|_| Err("a panic".into()));
+                }
+            });
+        }
+    });
+    let (mut passed, mut missing, mut listed, mut wrong) = (0, 0, 0, Vec::new());
+    for (name, result) in names.iter().zip(results.into_inner().unwrap()) {
+        let reason = open
+            .iter()
+            .find(|(case, _)| case == name)
+            .map(|(_, reason)| *reason);
+        match (result, reason) {
+            (Ok(()), None) => passed += 1,
+            (Ok(()), Some(_)) => wrong.push(format!("{name}: listed as open, but it passes")),
+            (Err(what), Some(reason)) if what.contains(reason) => listed += 1,
+            (Err(what), None) if what.starts_with("unsupported: ONNX operators not supported") => {
+                missing += 1
+            }
+            (Err(what), _) => wrong.push(format!("{name}: {what}")),
+        }
+    }
+    println!(
+        "{count} cases: {passed} pass, {missing} need operators we do not have, {listed} are open as listed"
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} cases:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    assert_eq!(passed, PASSED, "the number of cases that pass changed");
+}

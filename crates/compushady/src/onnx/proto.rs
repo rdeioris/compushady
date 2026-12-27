@@ -3,6 +3,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use super::ElementType;
+use super::value::{Array, element_size};
 use crate::{Error, Result};
 
 fn malformed(what: &str) -> Error {
@@ -11,8 +13,7 @@ fn malformed(what: &str) -> Error {
 
 pub(crate) enum Field<'a> {
     Varint(u64),
-    // No message we read has such a field: only the wire format's test looks at the value.
-    Fixed64(#[allow(dead_code)] u64),
+    Fixed64(u64),
     Bytes(&'a [u8]),
     Fixed32(u32),
 }
@@ -129,6 +130,8 @@ pub(crate) struct TensorProto<'a> {
     int64s: Vec<i64>,
     /// Of uint32 and uint64, the bits of each.
     uint64s: Vec<i64>,
+    doubles: Vec<f64>,
+    strings: Vec<&'a [u8]>,
     pub external: bool,
 }
 
@@ -143,6 +146,54 @@ impl TensorProto<'_> {
                 .ok_or_else(|| malformed("a tensor is too large"))?;
         }
         Ok(count)
+    }
+
+    /// The tensor as it is, of any type but those of 2 and 4 bits.
+    pub(crate) fn array(&self) -> Result<Array> {
+        if self.external {
+            return Err(Error::Unsupported(format!(
+                "ONNX tensor {:?}: weights in external data files",
+                self.name
+            )));
+        }
+        let shape: Vec<usize> = (self.dims.iter())
+            .map(|d| usize::try_from(*d).map_err(|_| malformed("a tensor dimension is negative")))
+            .collect::<Result<_>>()?;
+        let element_type = ElementType::from_onnx(self.data_type);
+        let packed = matches!(element_type, ElementType::Other(21 | 22 | 25 | 26));
+        if packed || (element_type != ElementType::String && element_size(element_type).is_none()) {
+            return Err(Error::Unsupported(format!(
+                "ONNX tensor {:?}: element type {element_type}",
+                self.name
+            )));
+        }
+        if element_type == ElementType::String {
+            let strings = self.strings.iter().map(|s| Ok(text(s)?.to_string()));
+            return Array::from_strings(&shape, strings.collect::<Result<_>>()?);
+        }
+        if !self.raw.is_empty() {
+            return Array::from_bytes(element_type, &shape, self.raw.to_vec());
+        }
+        // A field holds the types that fit it, each number by its low bytes.
+        fn low(values: &[i64], size: usize) -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes().into_iter().take(size))
+                .collect()
+        }
+        let size = element_size(element_type).unwrap_or(1);
+        let bytes = match element_type {
+            ElementType::Float32 | ElementType::Other(14) => {
+                self.floats.iter().flat_map(|v| v.to_le_bytes()).collect()
+            }
+            ElementType::Float64 | ElementType::Other(15) => {
+                self.doubles.iter().flat_map(|v| v.to_le_bytes()).collect()
+            }
+            ElementType::Int64 => low(&self.int64s, size),
+            ElementType::Uint32 | ElementType::Uint64 => low(&self.uint64s, size),
+            _ => low(&self.int32s, size),
+        };
+        Array::from_bytes(element_type, &shape, bytes)
     }
 
     pub(crate) fn f32s(&self) -> Result<Vec<f32>> {
@@ -278,7 +329,12 @@ pub(crate) fn parse_tensor(data: &[u8]) -> Result<TensorProto<'_>> {
             (2, Field::Varint(v)) => t.data_type = v as i32,
             (4, f) => push_floats(&mut t.floats, f)?,
             (5, f) => push_ints(&mut t.int32s, f)?,
+            (6, Field::Bytes(b)) => t.strings.push(b),
             (7, f) => push_ints(&mut t.int64s, f)?,
+            (10, Field::Fixed64(bits)) => t.doubles.push(f64::from_bits(bits)),
+            (10, Field::Bytes(b)) if b.len() % 8 == 0 => t
+                .doubles
+                .extend(b.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c))),
             (8, Field::Bytes(b)) => t.name = text(b)?,
             (9, Field::Bytes(b)) => t.raw = b,
             (11, f) => push_ints(&mut t.uint64s, f)?,

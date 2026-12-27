@@ -413,8 +413,8 @@ impl Graph {
 /// The operator sets whose definitions of the operators below were compared with what `lower`
 /// reads: every change between the two is handled, refused, or only adds element types. To
 /// raise the last one, read what changed in the operators' definitions.
-const OLDEST_OPSET: i64 = 7;
-const NEWEST_OPSET: i64 = 29;
+pub(super) const OLDEST_OPSET: i64 = 7;
+pub(super) const NEWEST_OPSET: i64 = 29;
 
 const SUPPORTED: &[&str] = &[
     "Conv",
@@ -529,7 +529,7 @@ fn invalid(node: &NodeProto, what: impl std::fmt::Display) -> Error {
 /// it does not have yet or no longer: they would be honoured, or dropped, without a word. An
 /// attribute that is not listed here is not refused, whatever the operator: exporters add
 /// harmless ones.
-fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
+pub(super) fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
     let most = match node.op_type {
         "Slice" if opset < 10 => 1,
         "Pad" if opset < 11 => 1,

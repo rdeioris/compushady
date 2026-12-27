@@ -1,0 +1,25 @@
+no version of the default operator set
+ test_adagrad
+ test_adagrad_multiple
+ test_adam
+ test_adam_multiple
+ test_ai_onnx_ml_array_feature_extractor
+ test_ai_onnx_ml_binarizer
+ test_ai_onnx_ml_label_encoder_string_int
+ test_ai_onnx_ml_label_encoder_string_int_no_default
+ test_ai_onnx_ml_label_encoder_tensor_mapping
+ test_ai_onnx_ml_label_encoder_tensor_value_only_mapping
+ test_ai_onnx_ml_tree_ensemble_set_membership
+ test_ai_onnx_ml_tree_ensemble_single_tree
+ test_momentum
+ test_momentum_multiple
+ test_nesterov_momentum
+random numbers of a Dropout
+ test_training_dropout
+ test_training_dropout_default
+ test_training_dropout_default_mask
+ test_training_dropout_mask
+ONNX operator set 1
+ test_not_2d
+ test_not_3d
+ test_not_4d

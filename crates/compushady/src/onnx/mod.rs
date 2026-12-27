@@ -99,6 +99,7 @@
 //!
 //! # Limits
 //!
+//!
 //! - Conv and ConvTranspose are 1D or 2D, the pools 2D. All take a batch size of 1 only.
 //! - `auto_pad` other than NOTSET, dilations of a pool and `output_shape` of a ConvTranspose are
 //!   unsupported.
@@ -147,21 +148,26 @@
 //! buffers up to the device's limits, and dispatches long enough to lose the device. Run models you
 //! do not trust in a process, and on a device, that you can afford to lose.
 
+mod cpu;
 mod graph;
 mod image;
 mod kernels;
 mod passes;
 mod proto;
+mod runner;
 mod session;
 #[doc(hidden)]
 pub mod testing;
+mod value;
 mod view;
 
 pub use image::{
     ChannelOrder, Fit, Placement, TensorToTexture, TensorToTextureDesc, TextureToTensor,
     TextureToTensorDesc, YuvMatrix,
 };
+pub use runner::{Runner, RunnerOptions};
 pub use session::{Options, Session, Tensor};
+pub use value::{Array, Scalar, Value};
 
 use crate::Result;
 
@@ -199,7 +205,8 @@ pub enum ElementType {
 }
 
 impl ElementType {
-    pub(crate) fn from_onnx(number: i32) -> ElementType {
+    /// The type of this number in `TensorProto.DataType`.
+    pub fn from_onnx(number: i32) -> ElementType {
         match number {
             proto::FLOAT => ElementType::Float32,
             2 => ElementType::Uint8,
