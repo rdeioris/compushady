@@ -148,7 +148,7 @@ impl TensorProto<'_> {
         Ok(count)
     }
 
-    /// The tensor as it is, of any type but those of 2 and 4 bits.
+    /// The tensor as it is, of any type but those of less than a byte.
     pub(crate) fn array(&self) -> Result<Array> {
         if self.external {
             return Err(Error::Unsupported(format!(
@@ -160,7 +160,8 @@ impl TensorProto<'_> {
             .map(|d| usize::try_from(*d).map_err(|_| malformed("a tensor dimension is negative")))
             .collect::<Result<_>>()?;
         let element_type = ElementType::from_onnx(self.data_type);
-        let packed = matches!(element_type, ElementType::Other(21 | 22 | 23 | 25 | 26));
+        // Those of 2 and 4 bits are packed in both storages, those of 6 in raw_data alone.
+        let packed = matches!(element_type, ElementType::Other(21 | 22 | 23 | 25..=28));
         if packed || (element_type != ElementType::String && element_size(element_type).is_none()) {
             return Err(Error::Unsupported(format!(
                 "ONNX tensor {:?}: element type {element_type}",
@@ -733,6 +734,16 @@ mod tests {
             // One value short of the shape.
             let t = [0x08, 0x02, 0x10, data_type, 0x5A, 0x01, 0x05];
             assert!(parse_tensor(&t).unwrap().u64s().is_err());
+        }
+    }
+
+    #[test]
+    fn floats_of_6_bits_are_unsupported() {
+        for data_type in [27, 28] {
+            // dims [2], int32_data: one element in each entry, unlike in raw_data.
+            let t = [0x08, 0x02, 0x10, data_type, 0x2A, 0x02, 0x21, 0x3F];
+            let error = parse_tensor(&t).unwrap().array().unwrap_err();
+            assert!(matches!(error, Error::Unsupported(_)), "{error}");
         }
     }
 

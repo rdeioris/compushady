@@ -512,6 +512,22 @@ mod data_tests {
     }
 
     #[test]
+    fn weights_of_floats_of_6_bits_are_unsupported() {
+        // FLOAT6E2M3 and FLOAT6E3M2: four in three bytes, in an initializer or a Constant.
+        for data_type in [27, 28] {
+            let mut weight = ModelBuilder::new(27);
+            weight.raw("w", &[4], data_type, &[0; 3]);
+            let mut constant = ModelBuilder::new(27);
+            constant.constant("w", &[4], data_type, &[0; 3]);
+            for mut b in [weight, constant] {
+                b.input("x", &[-1]).output("w", &[4]);
+                let (unsupported, what) = failure(&b);
+                assert!(unsupported, "{what}");
+            }
+        }
+    }
+
+    #[test]
     fn packed_weights_are_unsupported() {
         // Two of each in one byte: int4, uint4, float4e2m1, int2, uint2.
         for data_type in [21, 22, 23, 25, 26] {

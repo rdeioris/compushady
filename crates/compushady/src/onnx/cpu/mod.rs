@@ -100,10 +100,15 @@ impl<'a> Call<'a> {
     /// Asks for the room of a copy of an input's elements, `size` bytes each. An input can have
     /// more of them than the output, or than an output that has none.
     pub fn copies_fit(&self, array: &Array, size: usize) -> Result<()> {
-        let bytes = (array.len() as u64).checked_mul(size as u64);
-        match bytes.is_some_and(|b| b <= self.room.left.get().min(isize::MAX as u64)) {
+        let bytes = (array.len() as u64).saturating_mul(size as u64);
+        self.bytes_fit(bytes, array.shape())
+    }
+
+    /// Asks for the room of this many bytes of copies of tensors of the shapes in `of`.
+    pub fn bytes_fit(&self, bytes: u64, of: impl std::fmt::Debug) -> Result<()> {
+        match bytes <= self.room.left.get().min(isize::MAX as u64) {
             true => Ok(()),
-            false => Err(self.too_large(array.shape())),
+            false => Err(self.too_large(of)),
         }
     }
 

@@ -220,14 +220,12 @@ pub(super) fn choose(call: &Call) -> Result<Vec<Value>> {
     let condition_at = spread(condition.shape(), &shape);
     call.copies_fit(condition, 1)?;
     let condition = condition.to_vec::<bool>()?;
-    // Both in one tensor: the second comes after the first. That copies the strings once.
+    // Both in one tensor: the second comes after the first. That copies them once.
     let text = [a, b].into_iter().filter_map(Array::strings).flatten();
     call.strings_fit(text)?;
-    for array in [a, b] {
-        if let Some(bytes) = array.bytes() {
-            call.copies_fit(array, bytes.len().checked_div(array.len()).unwrap_or(0))?;
-        }
-    }
+    let bytes = [a, b].into_iter().filter_map(Array::bytes);
+    let bytes = bytes.map(|b| b.len() as u64).sum();
+    call.bytes_fit(bytes, [a.shape(), b.shape()])?;
     let both = super::data::joined(&[a, b]);
     let (at_a, at_b) = (spread(a.shape(), &shape), spread(b.shape(), &shape));
     let offsets: Vec<usize> = (0..total)
@@ -309,8 +307,8 @@ pub(super) fn clip(call: &Call) -> Result<Vec<Value>> {
 pub(super) fn cast(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     let to = call.int("to", 0)?;
-    // TensorProto.DataType defines 1 to 26.
-    if !(1..=26).contains(&to) {
+    // TensorProto.DataType defines 1 to 28.
+    if !(1..=28).contains(&to) {
         return Err(call.invalid(format!("a cast to type {to}, or no attribute to")));
     }
     let to = ElementType::from_onnx(to as i32);
@@ -554,6 +552,10 @@ mod tests {
         assert_eq!(made[0].array().unwrap().shape(), [1000, 0], "{op}");
     }
 
+    fn long_column() -> Value {
+        column::<f32>(1000)
+    }
+
     #[test]
     fn inputs_of_an_empty_output_need_room() {
         let floats = [column::<f32>(1000), row_of_none::<f32>()];
@@ -566,6 +568,10 @@ mod tests {
         let yes = value(&[true]);
         needs_room_for_its_inputs("Where", &[yes.clone(), long.clone(), none.clone()]);
         needs_room_for_its_inputs("Where", &[yes, none.clone(), long]);
+        // The two are copied into one buffer: room for each of them is not enough.
+        let inputs = [row_of_none::<bool>(), long_column(), long_column()];
+        let error = run_in(6000, 13, "Where", &inputs, &[], 1).unwrap_err();
+        assert!(error.to_string().contains("memory"), "{error}");
         let condition = column::<bool>(1000);
         needs_room_for_its_inputs("Where", &[condition, none.clone(), none]);
     }
@@ -692,12 +698,12 @@ mod tests {
             [true, true, false, true, true]
         );
         // Not the low 32 bits of it, which say float.
-        for to in [-1, 0, 27, 999, (1 << 32) + 1] {
+        for to in [-1, 0, 29, 999, (1 << 32) + 1] {
             let made = cast(x.clone(), to);
             assert!(matches!(made, Err(Error::Value(_))), "{to}: {made:?}");
         }
-        // Strings, complex numbers, float8 and int2 are ONNX's.
-        for to in [8, 14, 17, 26] {
+        // Strings, complex numbers, float8, int2 and the floats of 6 bits are ONNX's.
+        for to in [8, 14, 17, 26, 27, 28] {
             let made = cast(x.clone(), to);
             assert!(matches!(made, Err(Error::Unsupported(_))), "{to}: {made:?}");
         }

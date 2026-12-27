@@ -111,8 +111,8 @@ pub(crate) fn element_size(element_type: ElementType) -> Option<usize> {
         // complex64 and complex128.
         ElementType::Other(14) => 8,
         ElementType::Other(15) => 16,
-        // The float8 kinds, and the integers and floats of 4 and 2 bits, a byte each.
-        ElementType::Other(17..=26) => 1,
+        // The float8 kinds, and the integers and floats of 6, 4 and 2 bits, a byte each.
+        ElementType::Other(17..=28) => 1,
         ElementType::Other(_) | ElementType::String => return None,
     })
 }
