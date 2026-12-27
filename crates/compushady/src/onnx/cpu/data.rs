@@ -81,8 +81,8 @@ fn sizes(call: &Call, given: &[i64]) -> Result<Vec<usize>> {
 }
 
 /// A tensor of one element, `total` times.
-fn filled(element: &Array, shape: Vec<usize>, total: usize) -> Array {
-    element.take(shape, &vec![0; total], None)
+fn filled(call: &Call, element: &Array, shape: Vec<usize>, total: usize) -> Result<Array> {
+    call.take(element, shape, &vec![0; total], None)
 }
 
 pub(super) fn constant_of_shape(call: &Call) -> Result<Vec<Value>> {
@@ -95,7 +95,7 @@ pub(super) fn constant_of_shape(call: &Call) -> Result<Vec<Value>> {
     if element.len() != 1 {
         return Err(call.invalid(format!("a value of {:?}", element.shape())));
     }
-    Ok(vec![filled(element, shape, total).into()])
+    Ok(vec![filled(call, element, shape, total)?.into()])
 }
 
 pub(super) fn shape(call: &Call) -> Result<Vec<Value>> {
@@ -173,7 +173,9 @@ pub(super) fn eye_like(call: &Call) -> Result<Vec<Value>> {
     };
     call.elements(array.shape())?;
     let to = match call.attribute("dtype", AttributeType::Int)? {
-        Some(a) => ElementType::from_onnx(a.int as i32),
+        Some(a) => ElementType::from_onnx(
+            i32::try_from(a.int).map_err(|_| call.invalid(format!("dtype {}", a.int)))?,
+        ),
         None => array.element_type(),
     };
     let k = i128::from(call.int("k", 0)?);
@@ -228,7 +230,8 @@ pub(super) fn flatten(call: &Call) -> Result<Vec<Value>> {
     };
     let (before, after) = array.shape().split_at(axis);
     // The rest of a shape with a 0 can be too large to multiply.
-    let sizes = count(before).zip(count(after));
+    let size = |part| count(part).filter(|n| *n as u64 <= i64::MAX as u64);
+    let sizes = size(before).zip(size(after));
     let (before, after) = sizes.ok_or_else(|| call.invalid("the shape is too large"))?;
     Ok(vec![array.reshaped(vec![before, after]).into()])
 }
@@ -289,7 +292,7 @@ pub(super) fn transpose(call: &Call) -> Result<Vec<Value>> {
     let shape: Vec<usize> = order.iter().map(|a| array.shape()[*a]).collect();
     let steps: Vec<isize> = order.iter().map(|a| from[*a]).collect();
     let offsets = walk(&shape, 0, &steps);
-    Ok(vec![array.take(shape, &offsets, None).into()])
+    Ok(vec![call.take(array, shape, &offsets, None)?.into()])
 }
 
 pub(super) fn expand(call: &Call) -> Result<Vec<Value>> {
@@ -298,7 +301,7 @@ pub(super) fn expand(call: &Call) -> Result<Vec<Value>> {
     let shape = call.broadcast(&[array.shape(), &sizes(call, &given)?])?;
     call.elements(&shape)?;
     let offsets = super::spread(array.shape(), &shape);
-    Ok(vec![array.take(shape, &offsets, None).into()])
+    Ok(vec![call.take(array, shape, &offsets, None)?.into()])
 }
 
 /// The elements of tensors of one type, one tensor after the other, in one dimension.
@@ -331,21 +334,31 @@ pub(super) fn concat(call: &Call) -> Result<Vec<Value>> {
             let shapes: Vec<_> = arrays.iter().map(|a| a.shape()).collect();
             return Err(call.invalid(format!("inputs of {shapes:?} along axis {axis}")));
         }
-        shape[axis] += array.shape()[axis];
+        shape[axis] = shape[axis]
+            .checked_add(array.shape()[axis])
+            .ok_or_else(|| call.invalid("the shape is too large"))?;
     }
     let total = call.elements(&shape)?;
-    let after: usize = shape[axis + 1..].iter().product();
-    let before: usize = shape[..axis].iter().product();
     let mut offsets = Vec::with_capacity(total);
-    for row in 0..before {
-        let mut start = 0;
-        for array in &arrays {
-            let block = array.shape()[axis] * after;
-            offsets.extend(start + row * block..start + (row + 1) * block);
-            start += array.len();
+    // Without elements, the other sizes can be too large to multiply.
+    if total > 0 {
+        let after: usize = shape[axis + 1..].iter().product();
+        let before: usize = shape[..axis].iter().product();
+        for row in 0..before {
+            let mut start = 0;
+            for array in &arrays {
+                let block = array.shape()[axis] * after;
+                offsets.extend(start + row * block..start + (row + 1) * block);
+                start += array.len();
+            }
         }
     }
-    Ok(vec![joined(&arrays).take(shape, &offsets, None).into()])
+    // Joining copies the strings once before they are taken.
+    let text = arrays.iter().filter_map(|a| a.strings()).flatten();
+    call.strings_fit(text)?;
+    Ok(vec![
+        call.take(&joined(&arrays), shape, &offsets, None)?.into(),
+    ])
 }
 
 pub(super) fn split(call: &Call) -> Result<Vec<Value>> {
@@ -362,12 +375,12 @@ pub(super) fn split(call: &Call) -> Result<Vec<Value>> {
         None => {
             // The last part is the smaller one, since operator set 18.
             let parts = usize::try_from(call.int("num_outputs", outputs as i64)?).unwrap_or(0);
-            if parts != outputs || (call.node.opset < 18 && size % outputs.max(1) != 0) {
+            if parts != outputs || parts == 0 || (call.node.opset < 18 && size % parts != 0) {
                 return Err(call.invalid(format!("{size} into {parts} parts, {outputs} outputs")));
             }
             let part = size.div_ceil(parts);
             (0..parts)
-                .map(|i| part.min(size.saturating_sub(i * part)))
+                .map(|i| part.min(size.saturating_sub(i.saturating_mul(part))))
                 .collect()
         }
     };
@@ -378,19 +391,17 @@ pub(super) fn split(call: &Call) -> Result<Vec<Value>> {
     }
     call.elements(array.shape())?;
     let steps = strides(array.shape());
-    let mut start = 0;
+    let mut start: usize = 0;
     let made = parts.into_iter().map(|part| {
         let mut shape = array.shape().to_vec();
         shape[axis] = part;
-        let offsets = walk(
-            &shape,
-            (start * steps[axis]) as isize,
-            &signed(steps.clone()),
-        );
+        // Of an empty tensor the product can be anything: nothing is read there.
+        let first = start.saturating_mul(steps[axis]) as isize;
+        let offsets = walk(&shape, first, &signed(steps.clone()));
         start += part;
-        array.take(shape, &offsets, None).into()
+        Ok(call.take(array, shape, &offsets, None)?.into())
     });
-    Ok(made.collect())
+    made.collect()
 }
 
 pub(super) fn slice(call: &Call) -> Result<Vec<Value>> {
@@ -420,7 +431,7 @@ pub(super) fn slice(call: &Call) -> Result<Vec<Value>> {
     }
     let mut shape = array.shape().to_vec();
     let mut moves = signed(strides(array.shape()));
-    let mut first = 0;
+    let mut first = 0isize;
     for (i, axis) in axes.into_iter().enumerate() {
         let size = shape[axis] as i64;
         let from_end = |v: i64| if v < 0 { v.saturating_add(size) } else { v };
@@ -429,25 +440,27 @@ pub(super) fn slice(call: &Call) -> Result<Vec<Value>> {
         } else {
             (-1, size - 1)
         };
-        let start = from_end(starts[i]).clamp(low.max(0), high);
+        // Not a clamp: on an empty axis a negative step has its high below 0.
+        let start = from_end(starts[i]).max(0).min(high);
         let end = from_end(ends[i]).clamp(low, high);
         let span = i128::from(end - start) * i128::from(steps[i].signum());
         let step = i128::from(steps[i]).abs();
         let taken = (span.max(0) + step - 1) / step;
         shape[axis] = taken as usize;
+        // These saturate only in an empty tensor, where nothing is read.
         if taken > 0 {
-            first += start as isize * moves[axis];
+            first = first.saturating_add((start as isize).saturating_mul(moves[axis]));
         }
         // A step over the whole axis takes one element: it is never made.
         moves[axis] = if taken > 1 {
-            moves[axis] * steps[i] as isize
+            moves[axis].saturating_mul(steps[i] as isize)
         } else {
             0
         };
     }
     call.elements(&shape)?;
     let offsets = walk(&shape, first, &moves);
-    Ok(vec![array.take(shape, &offsets, None).into()])
+    Ok(vec![call.take(array, shape, &offsets, None)?.into()])
 }
 
 pub(super) fn gather(call: &Call) -> Result<Vec<Value>> {
@@ -477,7 +490,7 @@ pub(super) fn gather(call: &Call) -> Result<Vec<Value>> {
             }
         }
     }
-    Ok(vec![array.take(shape, &offsets, None).into()])
+    Ok(vec![call.take(array, shape, &offsets, None)?.into()])
 }
 
 pub(super) fn pad(call: &Call) -> Result<Vec<Value>> {
@@ -514,7 +527,10 @@ pub(super) fn pad(call: &Call) -> Result<Vec<Value>> {
                 .map_err(|_| call.invalid(format!("pads {given:?} of {:?}", array.shape())))?,
         );
     }
-    call.elements(&shape)?;
+    // Without elements, one axis can still be too long to list its places.
+    if call.elements(&shape)? == 0 {
+        return Ok(vec![call.take(array, shape, &[], None)?.into()]);
+    }
     // For each place along an axis, the one it is copied from.
     let mut from: Vec<Vec<Option<usize>>> = Vec::new();
     for ((size, [before, after]), padded) in array.shape().iter().zip(&pads).zip(&shape) {
@@ -541,34 +557,334 @@ pub(super) fn pad(call: &Call) -> Result<Vec<Value>> {
         };
         from.push((0..*padded).map(source).collect());
     }
-    let steps = strides(array.shape());
-    let mut offsets = vec![Some(0usize)];
-    for (axis, from) in from.iter().enumerate() {
-        let next = offsets.iter().flat_map(|offset| {
-            from.iter()
-                .map(|at| Some((*offset)? + (*at)? * steps[axis]))
-        });
-        offsets = next.collect();
-    }
-    let offsets: Vec<usize> = offsets
-        .into_iter()
-        .map(|o| o.unwrap_or(usize::MAX))
-        .collect();
-    let value = match old {
-        true => Some(Numbers::Floats(vec![call.float("value", 0.0)?])),
-        false => call.optional(2)?.map(Array::numbers).transpose()?,
+    // Elements out of none are all the value, and strides of no elements mean nothing.
+    let offsets = if array.len() == 0 {
+        vec![usize::MAX; count(&shape).expect("there is room for them")]
+    } else {
+        let steps = strides(array.shape());
+        let mut offsets = vec![Some(0usize)];
+        for (axis, from) in from.iter().enumerate() {
+            let next = offsets.iter().flat_map(|offset| {
+                from.iter()
+                    .map(|at| Some((*offset)? + (*at)? * steps[axis]))
+            });
+            offsets = next.collect();
+        }
+        offsets
+            .into_iter()
+            .map(|o| o.unwrap_or(usize::MAX))
+            .collect()
     };
-    let fill = match (&value, if old { None } else { call.optional(2)? }) {
-        (_, Some(given)) if given.element_type() != array.element_type() || given.len() != 1 => {
+    let fill = if old {
+        let value = Numbers::Floats(vec![call.float("value", 0.0)?]);
+        // Strings have no numbers: their value is the empty one.
+        match array.strings() {
+            Some(_) => None,
+            None => Some(Array::of_numbers(array.element_type(), vec![1], &value)?),
+        }
+    } else {
+        let given = call.optional(2)?;
+        if let Some(given) = given
+            && (given.element_type() != array.element_type() || given.len() != 1)
+        {
             return Err(call.invalid(format!(
                 "pads with {} {:?}",
                 given.element_type(),
                 given.shape()
             )));
         }
-        (_, Some(given)) => Some(given.clone()),
-        (Some(value), None) => Some(Array::of_numbers(array.element_type(), vec![1], value)?),
-        (None, None) => None,
+        given.cloned()
     };
-    Ok(vec![array.take(shape, &offsets, fill.as_ref()).into()])
+    Ok(vec![
+        call.take(array, shape, &offsets, fill.as_ref())?.into(),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::onnx::cpu::tests::{run, run_in};
+    use crate::onnx::testing::Attr;
+    use crate::onnx::{Array, ElementType, Value};
+
+    /// Too large to multiply by another such size.
+    const HUGE: usize = 1 << (usize::BITS - 4);
+
+    fn floats(shape: &[usize], values: &[f32]) -> Value {
+        Array::new(shape, values).unwrap().into()
+    }
+
+    fn ints(values: &[i64]) -> Value {
+        Array::new(&[values.len()], values).unwrap().into()
+    }
+
+    /// 0, 1, 2 and so on, in this shape.
+    fn counting(shape: &[usize]) -> Value {
+        let n = shape.iter().product();
+        floats(shape, &(0..n).map(|i| i as f32).collect::<Vec<_>>())
+    }
+
+    fn empty(shape: &[usize]) -> Value {
+        floats(shape, &[])
+    }
+
+    fn values(array: &Array) -> Vec<f32> {
+        array.to_vec().unwrap()
+    }
+
+    fn strings(values: &[&str]) -> Value {
+        let values: Vec<String> = values.iter().map(|s| s.to_string()).collect();
+        Array::from_strings(&[values.len()], values).unwrap().into()
+    }
+
+    fn slice(data: Value, start: i64, end: i64, step: i64) -> Vec<f32> {
+        let given = [
+            data,
+            ints(&[start]),
+            ints(&[end]),
+            ints(&[-1]),
+            ints(&[step]),
+        ];
+        values(&run(13, "Slice", &given, &[]).unwrap())
+    }
+
+    #[test]
+    fn slice_takes_the_whole_range_of_int64() {
+        let x = || counting(&[5]);
+        const MIN: i64 = i64::MIN;
+        const MAX: i64 = i64::MAX;
+        assert_eq!(slice(x(), MIN, MAX, 1), [0.0, 1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(slice(x(), MAX, MIN, -1), [4.0, 3.0, 2.0, 1.0, 0.0]);
+        assert_eq!(slice(x(), 1, MAX, MAX), [1.0]);
+        assert_eq!(slice(x(), -1, MIN, MIN), [4.0]);
+        assert_eq!(slice(x(), MAX, MAX, 1), [0.0f32; 0]);
+        // ONNX clamps the start of a negative step to the first element, unlike numpy.
+        assert_eq!(slice(x(), MIN, MIN, -1), [0.0]);
+        assert_eq!(slice(x(), -2, MAX, 1), [3.0, 4.0]);
+    }
+
+    #[test]
+    fn slice_of_nothing() {
+        for step in [1, -1, i64::MIN, i64::MAX] {
+            assert_eq!(slice(empty(&[0]), 0, 10, step), [0.0f32; 0]);
+            assert_eq!(slice(empty(&[2, 0]), i64::MAX, i64::MIN, step), [0.0f32; 0]);
+        }
+        // Strides that do not fit, in a tensor of no elements.
+        let x = empty(&[0, HUGE, HUGE]);
+        let given = [x, ints(&[100]), ints(&[200]), ints(&[1])];
+        assert_eq!(
+            run(13, "Slice", &given, &[]).unwrap().shape(),
+            [0, 100, HUGE]
+        );
+    }
+
+    #[test]
+    fn gather_takes_indices_from_the_end() {
+        let gather = |index| run(13, "Gather", &[counting(&[3]), ints(&[index])], &[]);
+        assert_eq!(values(&gather(-1).unwrap()), [2.0]);
+        assert_eq!(values(&gather(-3).unwrap()), [0.0]);
+        for index in [3, -4, i64::MIN, i64::MAX] {
+            assert!(gather(index).is_err(), "{index}");
+        }
+    }
+
+    #[test]
+    fn every_axis_takes_negatives() {
+        let x = || counting(&[2, 3]);
+        let last = [Attr::Int("axis", -1)];
+        let made = run(13, "Gather", &[x(), ints(&[1])], &last).unwrap();
+        assert_eq!(values(&made), [1.0, 4.0]);
+        let made = run(13, "Concat", &[x(), x()], &last).unwrap();
+        assert_eq!(made.shape(), [2, 6]);
+        let made = run(13, "Flatten", &[x()], &last).unwrap();
+        assert_eq!(made.shape(), [2, 3]);
+        let made = run_in(1 << 20, 13, "Split", &[x()], &last, 3).unwrap();
+        assert_eq!(made[2], floats(&[2, 1], &[2.0, 5.0]));
+        let made = run(13, "Unsqueeze", &[x(), ints(&[-1])], &[]).unwrap();
+        assert_eq!(made.shape(), [2, 3, 1]);
+        let made = run(13, "Squeeze", &[made.into(), ints(&[-1])], &[]).unwrap();
+        assert_eq!(made.shape(), [2, 3]);
+        let perm = [Attr::Ints("perm", &[-1, -2])];
+        let made = run(13, "Transpose", &[x()], &perm).unwrap();
+        assert_eq!(values(&made), [0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
+        let made = run(15, "Shape", &[x()], &[Attr::Int("start", -1)]).unwrap();
+        assert_eq!(made.to_vec::<i64>().unwrap(), [3]);
+        let bounds = [Attr::Int("start", i64::MIN), Attr::Int("end", i64::MAX)];
+        let made = run(15, "Shape", &[x()], &bounds).unwrap();
+        assert_eq!(made.to_vec::<i64>().unwrap(), [2, 3]);
+        let given = [x(), ints(&[0]), ints(&[1]), ints(&[-1])];
+        assert_eq!(values(&run(13, "Slice", &given, &[]).unwrap()), [0.0, 3.0]);
+        // Pads before and after the last axis alone.
+        let given = [x(), ints(&[0, 1]), Value::Nothing, ints(&[-1])];
+        assert!(run(18, "Pad", &given[..2], &[]).is_err());
+        let given = [x(), ints(&[0, 1]), floats(&[], &[9.0]), ints(&[-1])];
+        let made = run(18, "Pad", &given, &[]).unwrap();
+        assert_eq!(made.shape(), [2, 4]);
+    }
+
+    #[test]
+    fn range_counts() {
+        let range = |first: i64, limit: i64, step: i64| {
+            let one = |v| Value::from(Array::new(&[], &[v]).unwrap());
+            run(11, "Range", &[one(first), one(limit), one(step)], &[])
+                .map(|a| a.to_vec::<i64>().unwrap())
+        };
+        assert_eq!(range(1, 8, 3).unwrap(), [1, 4, 7]);
+        assert_eq!(range(8, 1, -3).unwrap(), [8, 5, 2]);
+        assert_eq!(range(0, -1, 5).unwrap(), [0i64; 0]);
+        assert_eq!(range(0, 1, -5).unwrap(), [0i64; 0]);
+        assert_eq!(range(i64::MIN, i64::MAX, i64::MAX).unwrap().len(), 3);
+        assert!(range(0, 1, 0).is_err());
+        assert!(range(i64::MIN, i64::MAX, 1).is_err());
+        let range = |first: f32, limit: f32, step: f32| {
+            let one = |v| floats(&[], &[v]);
+            run(11, "Range", &[one(first), one(limit), one(step)], &[])
+        };
+        assert_eq!(values(&range(0.0, 1.0, 0.5).unwrap()), [0.0, 0.5]);
+        for (first, limit, step) in [
+            (0.0, 1.0, 0.0),
+            (1.0, 1.0, 0.0),
+            (f32::NAN, 1.0, 1.0),
+            (0.0, f32::INFINITY, 1.0),
+            (0.0, 1e30, 1.0),
+        ] {
+            assert!(range(first, limit, step).is_err(), "{first} {limit} {step}");
+        }
+    }
+
+    fn pad(mode: &str, pads: &[i64], size: usize) -> crate::Result<Vec<f32>> {
+        let given = [counting(&[size]), ints(pads)];
+        run(13, "Pad", &given, &[Attr::Str("mode", mode)]).map(|a| values(&a))
+    }
+
+    #[test]
+    fn negative_pads_take_away_before_the_others_repeat() {
+        assert_eq!(pad("edge", &[-2, 2], 5).unwrap(), [2.0, 3.0, 4.0, 4.0, 4.0]);
+        assert_eq!(pad("wrap", &[2, -3], 5).unwrap(), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(pad("reflect", &[-3, 2], 5).unwrap(), [3.0, 4.0, 3.0, 4.0]);
+        assert_eq!(pad("constant", &[-4, 1], 5).unwrap(), [4.0, 0.0]);
+        assert_eq!(pad("constant", &[-4, -1], 5).unwrap(), [0.0f32; 0]);
+        // Nothing is left to repeat.
+        assert!(pad("edge", &[-5, 1], 5).is_err());
+        assert!(pad("reflect", &[1, 0], 0).is_err());
+        assert!(pad("constant", &[-4, -4], 5).is_err());
+        for huge in [i64::MIN, i64::MAX, 1 << 48] {
+            assert!(pad("constant", &[huge, 0], 5).is_err());
+        }
+    }
+
+    #[test]
+    fn pad_of_empty_tensors() {
+        // No elements, but one axis that is huge after padding.
+        let x = empty(&[0, 1]);
+        let long = 1 << (usize::BITS * 3 / 4);
+        let made = run(13, "Pad", &[x, ints(&[0, 0, 0, long])], &[]);
+        assert_eq!(made.unwrap().shape(), [0, 1 + long as usize]);
+        let x = empty(&[HUGE, HUGE, 0]);
+        let made = run(13, "Pad", &[x, ints(&[0; 6])], &[]);
+        assert_eq!(made.unwrap().shape(), [HUGE, HUGE, 0]);
+        // Elements out of none, with strides that do not fit.
+        let big = 1 << (usize::BITS * 5 / 8);
+        let x = empty(&[2, 0, big, big]);
+        let pads = ints(&[0, 1, 1 - big as i64, 1 - big as i64, 0, 0, 0, 0]);
+        let made = run(13, "Pad", &[x, pads], &[]);
+        assert_eq!(values(&made.unwrap()), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn pad_of_strings() {
+        let pads = ints(&[1, 0]);
+        let made = run(19, "Pad", &[strings(&["a"]), pads.clone()], &[]).unwrap();
+        assert_eq!(made.strings().unwrap(), ["", "a"]);
+        let given = [strings(&["a"]), pads, strings(&["z"])];
+        let made = run(19, "Pad", &given, &[]).unwrap();
+        assert_eq!(made.strings().unwrap(), ["z", "a"]);
+    }
+
+    #[test]
+    fn pad_with_a_value_it_cannot_compute_with() {
+        // float8, one byte each: copied as they are.
+        let bytes =
+            |b: &[u8]| Array::from_bytes(ElementType::Other(17), &[b.len()], b.to_vec()).unwrap();
+        let given = [bytes(&[1]).into(), ints(&[0, 1]), bytes(&[2]).into()];
+        let made = run(19, "Pad", &given, &[]).unwrap();
+        assert_eq!(made, bytes(&[1, 2]));
+    }
+
+    #[test]
+    fn empty_tensors_of_huge_sizes_move() {
+        let x = || empty(&[0, HUGE, HUGE]);
+        let made = run(13, "Transpose", &[x()], &[]).unwrap();
+        assert_eq!(made.shape(), [HUGE, HUGE, 0]);
+        let shape = ints(&[0, HUGE as i64, HUGE as i64]);
+        let made = run(13, "Expand", &[x(), shape], &[]).unwrap();
+        assert_eq!(made.shape(), [0, HUGE, HUGE]);
+        let axis = [Attr::Int("axis", 0)];
+        let made = run(13, "Concat", &[x(), x()], &axis).unwrap();
+        assert_eq!(made.shape(), [0, HUGE, HUGE]);
+        let y = || empty(&[HUGE, HUGE, 0]);
+        let made = run(13, "Concat", &[y(), y()], &[Attr::Int("axis", 2)]).unwrap();
+        assert_eq!(made.shape(), [HUGE, HUGE, 0]);
+        let made = run(13, "Gather", &[y(), ints(&[0])], &axis).unwrap();
+        assert_eq!(made.shape(), [1, HUGE, 0]);
+        let made = run_in(
+            1 << 20,
+            13,
+            "Split",
+            &[empty(&[2, 0, HUGE, HUGE])],
+            &axis,
+            2,
+        );
+        assert_eq!(made.unwrap()[1], empty(&[1, 0, HUGE, HUGE]));
+        // Too large to multiply, and a product that ONNX cannot say.
+        let made = run(13, "Flatten", &[y()], &[Attr::Int("axis", 2)]);
+        assert!(made.is_err());
+        let z = empty(&[1 << (usize::BITS - 2), 2, 0]);
+        let made = run(13, "Flatten", &[z], &[Attr::Int("axis", 2)]);
+        assert!(made.is_err());
+        // The 0 copies a size: the open one is 0 / HUGE.
+        let made = run(13, "Reshape", &[x(), ints(&[-1, 0])], &[]).unwrap();
+        assert_eq!(made.shape(), [0, HUGE]);
+        // Too large to multiply: nothing to divide by.
+        let shape = ints(&[-1, HUGE as i64, HUGE as i64]);
+        assert!(run(13, "Reshape", &[x(), shape], &[]).is_err());
+    }
+
+    #[test]
+    fn concat_of_sizes_beyond_int64_is_an_error() {
+        let x = || empty(&[0, isize::MAX as usize]);
+        let axis = [Attr::Int("axis", 1)];
+        assert!(run(13, "Concat", &[x(), x()], &axis).is_err());
+        assert!(run(13, "Concat", &[x(), x(), x()], &axis).is_err());
+    }
+
+    #[test]
+    fn split_into_no_parts_is_an_error() {
+        let attributes = [Attr::Int("num_outputs", 0)];
+        assert!(run_in(1 << 20, 18, "Split", &[counting(&[4])], &attributes, 0).is_err());
+    }
+
+    #[test]
+    fn copies_of_a_string_need_room() {
+        let long = "x".repeat(1000);
+        let x = || strings(&[&long]);
+        let fails = |op: &str, inputs: &[Value], attributes: &[Attr]| {
+            // Room for the elements, not for their text.
+            let made = run_in(10_000, 19, op, inputs, attributes, 1);
+            let message = made.unwrap_err().to_string();
+            assert!(
+                message.contains("memory this run may take"),
+                "{op}: {message}"
+            );
+        };
+        fails("Expand", &[x(), ints(&[100])], &[]);
+        fails("Gather", &[x(), ints(&[0; 100])], &[]);
+        fails("Concat", &vec![x(); 100], &[Attr::Int("axis", 0)]);
+        fails("Pad", &[x(), ints(&[100, 0])], &[Attr::Str("mode", "edge")]);
+    }
+
+    #[test]
+    fn eye_like_of_a_dtype_beyond_int32() {
+        let dtype = [Attr::Int("dtype", (1 << 32) + 1)];
+        assert!(run(13, "EyeLike", &[counting(&[2, 2])], &dtype).is_err());
+    }
 }

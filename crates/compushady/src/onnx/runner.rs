@@ -218,7 +218,14 @@ impl Graph {
             let found = scope.get(name).cloned();
             found.ok_or_else(|| Error::Value(format!("ONNX output {name:?} is written by nothing")))
         };
-        self.outputs.iter().map(output).collect()
+        let outputs = self.outputs.iter().map(output).collect();
+        // What the graph still holds goes with it. A branch's caller counts its outputs again.
+        for (name, value) in &scope.values {
+            if !self.inputs.iter().any(|input| input == name) {
+                room.left.set(room.left.get() + value.bytes());
+            }
+        }
+        outputs
     }
 }
 
@@ -239,6 +246,13 @@ fn branch(call: &Call, scope: &Scope) -> Result<Vec<Value>> {
     // Of a graph inside of another one we do not read those.
     let taken =
         taken.ok_or_else(|| call.unsupported(format!("no {name}, or an If inside of an If")))?;
+    if taken.outputs.len() != call.node.outputs.len() {
+        return Err(call.invalid(format!(
+            "{} outputs, and {name} has {}",
+            call.node.outputs.len(),
+            taken.outputs.len()
+        )));
+    }
     taken.run(vec![], Some(scope), call.room)
 }
 
@@ -341,4 +355,83 @@ fn check(info: &ValueInfo, array: &Array) -> Result<()> {
         array.element_type(),
         array.shape()
     )))
+}
+
+#[cfg(test)]
+mod data_tests {
+    use super::*;
+    use crate::onnx::testing::{Attr, ModelBuilder};
+
+    fn run(b: &ModelBuilder, memory: u64) -> Result<Vec<(String, Value)>> {
+        let x = Array::new(&[1000], &[1.0f32; 1000])?;
+        let options = RunnerOptions::default().memory(memory);
+        Runner::new(&Model::load(&b.build())?, options)?.run(&[("x", x.into())])
+    }
+
+    /// An If over `yes`, whose branches both are an Identity of `from`.
+    fn pick(b: &mut ModelBuilder, from: &str, to: &str) {
+        let inner = format!("inner_{to}");
+        let mut branch = ModelBuilder::new(13);
+        branch.output(&inner, &[-1]);
+        branch.node("Identity", &[from], &[&inner], &[]);
+        let graphs = [
+            Attr::Graph("then_branch", &branch),
+            Attr::Graph("else_branch", &branch),
+        ];
+        b.node("If", &["yes"], &[to], &graphs);
+    }
+
+    #[test]
+    fn a_value_is_free_after_its_last_reader() {
+        // x is the caller's: not counted. Each value of the chain takes 4000 bytes.
+        let chain = |outputs: &[&str]| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[-1]);
+            for name in outputs {
+                b.output(name, &[-1]);
+            }
+            b.node("Identity", &["x"], &["a"], &[]);
+            b.node("Identity", &["a"], &["b"], &[]);
+            b.node("Identity", &["b"], &["c"], &[]);
+            b.node("Identity", &["c"], &["d"], &[]);
+            b
+        };
+        // Two at a time.
+        assert!(run(&chain(&["d"]), 8000).is_ok());
+        assert!(run(&chain(&["d"]), 7999).is_err());
+        // An output lives to the end.
+        assert!(run(&chain(&["a", "d"]), 12000).is_ok());
+        assert!(run(&chain(&["a", "d"]), 11999).is_err());
+    }
+
+    #[test]
+    fn the_values_of_a_branch_are_counted_once() {
+        let mut b = ModelBuilder::new(13);
+        b.bools("yes", &[], &[true]);
+        b.input("x", &[-1]).output("v20", &[-1]);
+        let names: Vec<String> = (0..=20).map(|i| format!("v{i}")).collect();
+        b.node("Identity", &["x"], &["v0"], &[]);
+        for pair in names.windows(2) {
+            pick(&mut b, &pair[0], &pair[1]);
+        }
+        // The one that is read, the one in the branch and the one the If makes of it.
+        assert!(run(&b, 12_000).is_ok());
+    }
+
+    #[test]
+    fn an_if_has_as_many_outputs_as_its_branches() {
+        let mut branch = ModelBuilder::new(13);
+        branch.output("one", &[-1]).output("two", &[-1]);
+        branch.node("Identity", &["x"], &["one"], &[]);
+        branch.node("Identity", &["x"], &["two"], &[]);
+        let graphs = [
+            Attr::Graph("then_branch", &branch),
+            Attr::Graph("else_branch", &branch),
+        ];
+        let mut b = ModelBuilder::new(13);
+        b.bools("yes", &[], &[true]);
+        b.input("x", &[-1]).output("y", &[-1]);
+        b.node("If", &["yes"], &["y"], &graphs);
+        assert!(run(&b, 1 << 20).is_err());
+    }
 }

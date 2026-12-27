@@ -125,6 +125,33 @@ pub(crate) fn count(shape: &[usize]) -> Option<usize> {
     shape.iter().try_fold(1usize, |n, d| n.checked_mul(*d))
 }
 
+/// ONNX's sizes are int64: no dimension is larger.
+fn check_sizes(shape: &[usize]) -> Result<()> {
+    if shape.iter().any(|d| *d as u64 > i64::MAX as u64) {
+        return Err(Error::Value(format!(
+            "ONNX tensor {shape:?}: a dimension is beyond int64"
+        )));
+    }
+    Ok(())
+}
+
+/// An integer as an f64 that rounds to any shorter float as the integer itself would: of the two
+/// f64 around one that is not exact, the odd one.
+fn to_odd(value: i128) -> f64 {
+    let near = value as f64;
+    let beyond = value - near as i128;
+    if beyond == 0 || near.to_bits() & 1 == 1 {
+        return near;
+    }
+    // One step towards the integer: away from 0 if it is farther from 0.
+    let bits = near.to_bits();
+    f64::from_bits(if (beyond > 0) == (value > 0) {
+        bits + 1
+    } else {
+        bits - 1
+    })
+}
+
 /// The numbers of an array as the CPU kernels compute with them: floats of any size as f64, and
 /// integers of any size, and booleans, as i128.
 #[derive(Debug, Clone, PartialEq)]
@@ -195,6 +222,7 @@ impl Array {
     /// A tensor of any type but strings: `bytes` are its elements in ONNX order, little endian.
     /// Those of 2 and 4 bits have a byte each.
     pub fn from_bytes(element_type: ElementType, shape: &[usize], bytes: Vec<u8>) -> Result<Array> {
+        check_sizes(shape)?;
         let size = element_size(element_type).ok_or_else(|| {
             Error::Value(format!("ONNX elements of {element_type} are not bytes"))
         })?;
@@ -213,6 +241,7 @@ impl Array {
 
     /// A tensor of strings.
     pub fn from_strings(shape: &[usize], strings: Vec<String>) -> Result<Array> {
+        check_sizes(shape)?;
         if count(shape) != Some(strings.len()) {
             return Err(Error::Value(format!(
                 "ONNX tensor {shape:?} from {} strings",
@@ -280,16 +309,19 @@ impl Array {
         }
     }
 
-    /// The elements at `offsets`, in that order. `usize::MAX` is the element of `fill`.
+    /// The elements at `offsets`, in that order. `usize::MAX` is the element of `fill`, or without
+    /// one a 0 or an empty string.
     pub(crate) fn take(&self, shape: Vec<usize>, offsets: &[usize], fill: Option<&Array>) -> Array {
         debug_assert_eq!(count(&shape), Some(offsets.len()));
         let data = match &*self.data {
             Data::Strings(from) => Data::Strings(
                 offsets
                     .iter()
-                    .map(|at| match fill.and_then(Array::strings) {
-                        Some(fill) if *at == usize::MAX => fill[0].clone(),
-                        _ => from[*at].clone(),
+                    .map(|at| match *at {
+                        usize::MAX => fill
+                            .and_then(Array::strings)
+                            .map_or_else(String::new, |fill| fill[0].clone()),
+                        at => from[at].clone(),
                     })
                     .collect(),
             ),
@@ -372,11 +404,15 @@ impl Array {
         }
         let mut floats = |write: &dyn Fn(f64, &mut Vec<u8>)| match numbers {
             Numbers::Floats(v) => v.iter().for_each(|v| write(*v, &mut bytes)),
-            Numbers::Integers(v) => v.iter().for_each(|v| write(*v as f64, &mut bytes)),
+            Numbers::Integers(v) => v.iter().for_each(|v| write(to_odd(*v), &mut bytes)),
         };
         match element_type {
             ElementType::Float32 => floats(&|v, bytes| (v as f32).write(bytes)),
-            ElementType::Float64 => floats(&|v, bytes| v.write(bytes)),
+            // Rounded to the nearest one, not to the odd one.
+            ElementType::Float64 => match numbers {
+                Numbers::Floats(v) => v.iter().for_each(|v| v.write(&mut bytes)),
+                Numbers::Integers(v) => v.iter().for_each(|v| (*v as f64).write(&mut bytes)),
+            },
             ElementType::Float16 => floats(&|v, bytes| encode(v, 5, 10).write(bytes)),
             ElementType::BFloat16 => floats(&|v, bytes| encode(v, 8, 7).write(bytes)),
             ElementType::Int8 => integers!(i8),
@@ -459,5 +495,39 @@ mod tests {
         assert!(Array::from_bytes(ElementType::Int8, &[1 << 33, 1 << 33], vec![]).is_err());
         assert!(Array::new(&[1], &[1i32]).unwrap().to_vec::<f32>().is_err());
         assert_eq!(Array::new(&[0, 5], &[0i64; 0]).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_dimension_beyond_int64_is_an_error() {
+        let shape = [0, usize::MAX];
+        assert!(Array::from_bytes(ElementType::Int8, &shape, vec![]).is_err());
+        assert!(Array::from_strings(&shape, vec![]).is_err());
+        let huge = [isize::MAX as usize, isize::MAX as usize, 0];
+        assert_eq!(Array::new(&huge, &[0u8; 0]).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn integers_are_rounded_to_floats_once() {
+        // Through f64 first it would be a tie, and go down.
+        let n = (1i128 << 60) + (1 << 36) + 1;
+        let made = Array::of_numbers(ElementType::Float32, vec![1], &Numbers::Integers(vec![n]));
+        let up = 2f32.powi(60) + 2f32.powi(37);
+        assert_eq!(made.unwrap().to_vec::<f32>().unwrap(), [up]);
+        let n = (1i128 << 60) + (1 << 52) + 1;
+        let made = Array::of_numbers(ElementType::BFloat16, vec![1], &Numbers::Integers(vec![n]));
+        assert_eq!(
+            made.unwrap().numbers().unwrap(),
+            Numbers::Floats(vec![2f64.powi(60) + 2f64.powi(53)])
+        );
+    }
+
+    #[test]
+    fn values_too_large_are_infinity() {
+        for (exponent, mantissa) in [(5, 10), (8, 7)] {
+            let infinity = encode(f64::INFINITY, exponent, mantissa);
+            assert_eq!(encode(1e300, exponent, mantissa), infinity);
+            assert_eq!(encode(-f64::MAX, exponent, mantissa), infinity | 0x8000);
+            assert_eq!(encode(5e-324, exponent, mantissa), 0);
+        }
     }
 }

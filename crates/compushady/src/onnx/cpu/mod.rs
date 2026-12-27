@@ -67,13 +67,50 @@ impl<'a> Call<'a> {
     /// The number of elements of a tensor this node is about to make, if there is room for it and
     /// for the numbers it is computed with. Every kernel asks before it allocates.
     pub fn elements(&self, shape: &[usize]) -> Result<usize> {
-        let bytes = count(shape).and_then(|n| u64::try_from(n).ok()?.checked_mul(16));
-        match bytes {
-            Some(bytes) if bytes <= self.room.left.get() => Ok(count(shape).unwrap_or(0)),
-            _ => Err(self.unsupported(format!(
-                "a tensor of {shape:?} is more than the memory this run may take"
-            ))),
+        // ONNX sizes are int64, and no Vec is larger than isize::MAX bytes.
+        let sized = shape.iter().all(|d| *d as u64 <= i64::MAX as u64);
+        let found = count(shape).filter(|n| {
+            let bytes = (*n as u64).checked_mul(16);
+            sized && bytes.is_some_and(|b| b <= self.room.left.get().min(isize::MAX as u64))
+        });
+        found.ok_or_else(|| self.too_large(shape))
+    }
+
+    fn too_large(&self, shape: impl std::fmt::Debug) -> Error {
+        self.unsupported(format!(
+            "a tensor of {shape:?} is more than the memory this run may take"
+        ))
+    }
+
+    /// Asks for the room of copies of these strings: [`elements`](Self::elements) does not know
+    /// how long they are.
+    pub fn strings_fit<'s>(&self, strings: impl IntoIterator<Item = &'s String>) -> Result<()> {
+        let mut left = self.room.left.get().min(isize::MAX as u64);
+        for string in strings {
+            left = left
+                .checked_sub(string.len() as u64 + 24)
+                .ok_or_else(|| self.too_large("strings"))?;
         }
+        Ok(())
+    }
+
+    /// [`Array::take`], if there is room for the strings it copies.
+    pub fn take(
+        &self,
+        array: &Array,
+        shape: Vec<usize>,
+        offsets: &[usize],
+        fill: Option<&Array>,
+    ) -> Result<Array> {
+        if let Some(strings) = array.strings() {
+            let fill = fill.and_then(Array::strings).and_then(<[String]>::first);
+            let empty = String::new();
+            self.strings_fit(offsets.iter().map(|at| match *at {
+                usize::MAX => fill.unwrap_or(&empty),
+                at => &strings[at],
+            }))?;
+        }
+        Ok(array.take(shape, offsets, fill))
     }
 
     pub fn optional(&self, index: usize) -> Result<Option<&'a Array>> {
@@ -127,14 +164,17 @@ impl<'a> Call<'a> {
         let Some(array) = self.optional(index)? else {
             return Ok(None);
         };
-        match array.numbers()? {
-            Numbers::Floats(v) if v.len() == 1 => Ok(Some(v[0])),
-            Numbers::Integers(v) if v.len() == 1 => Ok(Some(v[0] as f64)),
-            _ => Err(self.invalid(format!(
+        // Before the elements are copied.
+        if array.len() != 1 {
+            return Err(self.invalid(format!(
                 "input {index} is {:?}, needs one value",
                 array.shape()
-            ))),
+            )));
         }
+        Ok(Some(match array.numbers()? {
+            Numbers::Floats(v) => v[0],
+            Numbers::Integers(v) => v[0] as f64,
+        }))
     }
 
     pub fn attribute(
@@ -230,9 +270,10 @@ impl<'a> Call<'a> {
 
 /// How far apart the elements next to each other in each dimension are.
 pub(crate) fn strides(shape: &[usize]) -> Vec<usize> {
-    let mut strides = vec![1; shape.len()];
+    let mut strides = vec![1usize; shape.len()];
     for axis in (1..shape.len()).rev() {
-        strides[axis - 1] = strides[axis] * shape[axis].max(1);
+        // Saturates only in an empty tensor, where nothing is read.
+        strides[axis - 1] = strides[axis].saturating_mul(shape[axis].max(1));
     }
     strides
 }
@@ -295,4 +336,123 @@ pub(crate) fn kernel(op: &str) -> Option<Kernel> {
         "Pad" => data::pad,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::onnx::testing::{Attr, ModelBuilder};
+    use crate::onnx::{Model, Runner, RunnerOptions};
+
+    /// The `outputs` values of one node of `op` over `inputs`, with `memory` bytes to run in.
+    pub(crate) fn run_in(
+        memory: u64,
+        opset: i64,
+        op: &str,
+        inputs: &[Value],
+        attributes: &[Attr],
+        outputs: usize,
+    ) -> Result<Vec<Value>> {
+        let mut b = ModelBuilder::new(opset);
+        let names: Vec<String> = (0..inputs.len()).map(|i| format!("i{i}")).collect();
+        let made: Vec<String> = (0..outputs).map(|i| format!("o{i}")).collect();
+        for name in &names {
+            // No type and no shape in the file: any value is taken.
+            b.input_of(name, 0, None);
+        }
+        for name in &made {
+            b.output_of(name, 0, None);
+        }
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let made: Vec<&str> = made.iter().map(String::as_str).collect();
+        b.node(op, &names, &made, attributes);
+        let options = RunnerOptions::default().memory(memory);
+        let runner = Runner::new(&Model::load(&b.build())?, options)?;
+        let inputs: Vec<(&str, Value)> = names.iter().copied().zip(inputs.to_vec()).collect();
+        Ok(runner.run(&inputs)?.into_iter().map(|(_, v)| v).collect())
+    }
+
+    /// The only output of a node.
+    pub(crate) fn run(
+        opset: i64,
+        op: &str,
+        inputs: &[Value],
+        attributes: &[Attr],
+    ) -> Result<Array> {
+        let made = run_in(4 << 30, opset, op, inputs, attributes, 1)?;
+        Ok(made[0].array().expect("a tensor").clone())
+    }
+
+    fn with_call(test: impl FnOnce(&Call)) {
+        let node = Node {
+            name: "n".into(),
+            op: "Op".into(),
+            opset: 13,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            attributes: Vec::new(),
+        };
+        let room = Room {
+            left: Cell::new(1000),
+        };
+        test(&Call {
+            node: &node,
+            inputs: Vec::new(),
+            room: &room,
+        });
+    }
+
+    #[test]
+    fn axes_count_from_the_end() {
+        with_call(|call| {
+            assert_eq!(call.axis(-3, 3).unwrap(), 0);
+            assert_eq!(call.axis(2, 3).unwrap(), 2);
+            for axis in [3, -4, i64::MIN, i64::MAX] {
+                assert!(call.axis(axis, 3).is_err(), "{axis}");
+            }
+            assert!(call.axis(0, 0).is_err());
+            assert_eq!(call.axes(&[-1, 0], 3).unwrap(), [2, 0]);
+            assert!(call.axes(&[1, -2], 3).is_err());
+        });
+    }
+
+    #[test]
+    fn a_tensor_needs_room() {
+        with_call(|call| {
+            assert_eq!(call.elements(&[62]).unwrap(), 62);
+            assert!(call.elements(&[63]).is_err());
+            assert_eq!(
+                call.elements(&[1 << (usize::BITS - 2), 0, 1000]).unwrap(),
+                0
+            );
+            assert!(call.elements(&[1 << (usize::BITS / 2); 2]).is_err());
+            assert!(call.elements(&[usize::MAX, 2]).is_err());
+            // A dimension ONNX cannot say.
+            assert!(call.elements(&[0, usize::MAX]).is_err());
+        });
+    }
+
+    #[test]
+    fn a_huge_memory_limit_is_no_panic() {
+        // More than a Vec can hold.
+        let shape = Array::new(&[1], &[(isize::MAX / 8) as i64]).unwrap();
+        let x = Array::new(&[1], &[1.0f32]).unwrap();
+        let made = run_in(u64::MAX, 13, "Expand", &[x.into(), shape.into()], &[], 1);
+        assert!(made.unwrap_err().to_string().contains("memory"));
+    }
+
+    #[test]
+    fn strides_of_an_empty_tensor_do_not_overflow() {
+        let huge = 1 << (usize::BITS - 2);
+        assert_eq!(strides(&[0, huge, huge])[1], huge);
+        assert_eq!(strides(&[2, 3, 4]), [12, 4, 1]);
+    }
+
+    #[test]
+    fn shapes_broadcast() {
+        with_call(|call| {
+            assert_eq!(call.broadcast(&[&[3, 1, 0], &[4, 1]]).unwrap(), [3, 4, 0]);
+            assert!(call.broadcast(&[&[0], &[2]]).is_err());
+        });
+    }
 }

@@ -99,7 +99,6 @@
 //!
 //! # Limits
 //!
-//!
 //! - Conv and ConvTranspose are 1D or 2D, the pools 2D. All take a batch size of 1 only.
 //! - `auto_pad` other than NOTSET, dilations of a pool and `output_shape` of a ConvTranspose are
 //!   unsupported.
