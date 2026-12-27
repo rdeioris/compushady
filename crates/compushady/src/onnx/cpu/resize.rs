@@ -2,7 +2,8 @@
 
 use super::{Call, strides, walk};
 use crate::Result;
-use crate::onnx::value::Value;
+use crate::onnx::ElementType;
+use crate::onnx::value::{Array, Numbers, Value};
 
 /// How one axis is resized.
 struct Axis {
@@ -82,12 +83,13 @@ fn taps(axis: &Axis, at: usize, modes: &Modes) -> Option<Vec<(usize, f64)>> {
                 } else {
                     at * (end - start) * (from - 1.0) / (to - 1.0)
                 };
-            if place < 0.0 || place > from - 1.0 {
+            // A NaN is outside too.
+            if !(0.0..=from - 1.0).contains(&place) {
                 return None;
             }
             place
         }
-        "pytorch_half_pixel" if to == 1.0 => -0.5,
+        "pytorch_half_pixel" if to == 1.0 => 0.0,
         "tf_half_pixel_for_nn" => (at + 0.5) / axis.scale,
         "half_pixel_symmetric" => {
             from / 2.0 * (1.0 - to / (axis.scale * from)) + (at + 0.5) / axis.scale - 0.5
@@ -99,7 +101,8 @@ fn taps(axis: &Axis, at: usize, modes: &Modes) -> Option<Vec<(usize, f64)>> {
     let ratio = if whole { 1.0 } else { place - place.floor() };
     let mut weights = weights(modes, ratio, axis.scale);
     let first = place.floor() as i64 - weights.len() as i64 / 2 + i64::from(!whole);
-    if modes.exclude_outside {
+    // A nearest element outside is that of the edge either way.
+    if modes.exclude_outside && modes.mode != "nearest" {
         for (i, weight) in weights.iter_mut().enumerate() {
             if !(0..axis.from as i64).contains(&(first + i as i64)) {
                 *weight = 0.0;
@@ -115,6 +118,30 @@ fn taps(axis: &Axis, at: usize, modes: &Modes) -> Option<Vec<(usize, f64)>> {
             .map(|(i, w)| ((first + i as i64).clamp(0, last) as usize, w))
             .collect(),
     )
+}
+
+/// One pass along an axis of a tensor of `shape`, which becomes `next`: `f` makes each element
+/// from the offset of the first one of its line and from its place along the axis.
+fn pass<T>(shape: &[usize], next: &[usize], axis: usize, f: impl Fn(usize, usize) -> T) -> Vec<T> {
+    let mut firsts: Vec<isize> = strides(shape).into_iter().map(|s| s as isize).collect();
+    firsts[axis] = 0;
+    let after: usize = next[axis + 1..].iter().product();
+    let firsts = walk(next, 0, &firsts).into_iter().enumerate();
+    firsts
+        .map(|(at, first)| f(first, at / after % next[axis]))
+        .collect()
+}
+
+/// How many elements of the input [`weights`] gives a weight to.
+fn footprint(modes: &Modes, scale: f64) -> u64 {
+    let shrink = if modes.antialias { scale.min(1.0) } else { 1.0 };
+    let half = match modes.mode {
+        "nearest" => return 2,
+        "linear" => 1.0,
+        _ => 2.0,
+    };
+    // A float too large for an integer stays at its end.
+    (-2.0 * (-half / shrink).floor()) as u64
 }
 
 pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
@@ -137,12 +164,18 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
         } else {
             call.text("coordinate_transformation_mode", "half_pixel")?
         },
-        antialias: call.int("antialias", 0)? != 0,
-        exclude_outside: call.int("exclude_outside", 0)? != 0,
+        antialias: call.flag("antialias", false)?,
+        exclude_outside: call.flag("exclude_outside", false)?,
         cubic: call.float("cubic_coeff_a", -0.75)?,
     };
+    let policy = call.text("keep_aspect_ratio_policy", "stretch")?;
     let known = [
-        (modes.mode, &["nearest", "linear", "cubic"][..]),
+        (policy, &["stretch", "not_larger", "not_smaller"][..]),
+        // Operator set 10 has no cubic.
+        (
+            modes.mode,
+            &["nearest", "linear", "cubic"][..if old { 2 } else { 3 }],
+        ),
         (
             modes.nearest,
             &["round_prefer_floor", "round_prefer_ceil", "floor", "ceil"],
@@ -176,8 +209,8 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
     } else {
         call.ints(3)?.filter(|s| !s.is_empty())
     };
-    let region =
-        if old { None } else { floats(1)? }.filter(|_| modes.coordinates == "tf_crop_and_resize");
+    let cropped = modes.coordinates == "tf_crop_and_resize";
+    let region = if old || !cropped { None } else { floats(1)? };
     let region = region.unwrap_or_else(|| [vec![0.0; axes.len()], vec![1.0; axes.len()]].concat());
     let wrong = |what: &str| {
         call.invalid(format!(
@@ -190,36 +223,77 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
         return Err(wrong("a region"));
     }
     let from = |i: usize| array.shape()[axes[i]];
+    // A size made of a float, without its fraction.
+    let size = |v: f64| match v.floor() {
+        v if v >= 0.0 && v < usize::MAX as f64 => Ok(v as usize),
+        v => Err(call.invalid(format!("a size of {v}"))),
+    };
     let resized: Vec<(usize, f64)> = match (scales, sizes) {
         (Some(scales), None)
             if scales.len() == axes.len() && scales.iter().all(|s| *s > 0.0 && s.is_finite()) =>
         {
-            (0..axes.len())
-                .map(|i| ((from(i) as f64 * scales[i]).floor() as usize, scales[i]))
-                .collect()
+            let to = |i: usize| {
+                // Of a region only its part of the input is scaled.
+                let part = if cropped {
+                    region[axes.len() + i] - region[i]
+                } else {
+                    1.0
+                };
+                Ok((size(from(i) as f64 * part * scales[i])?, scales[i]))
+            };
+            (0..axes.len()).map(to).collect::<Result<_>>()?
         }
         (None, Some(sizes)) if sizes.len() == axes.len() && sizes.iter().all(|s| *s >= 0) => {
             let ratio = |i: usize| sizes[i] as f64 / from(i) as f64;
             let ratios = (0..axes.len()).map(ratio);
-            let one = match call.text("keep_aspect_ratio_policy", "stretch")? {
-                "stretch" => None,
+            let one = match policy {
                 "not_larger" => Some(ratios.fold(f64::INFINITY, f64::min)),
                 "not_smaller" => Some(ratios.fold(0.0, f64::max)),
-                other => {
-                    return Err(call.invalid(format!("unknown keep_aspect_ratio_policy {other:?}")));
-                }
+                _ => None,
             };
             let to = |i: usize| match one {
-                Some(scale) => ((scale * from(i) as f64 + 0.5).floor() as usize, scale),
-                None => (sizes[i] as usize, ratio(i)),
+                Some(scale) => Ok((size(scale * from(i) as f64 + 0.5)?, scale)),
+                None => usize::try_from(sizes[i])
+                    .map(|to| (to, ratio(i)))
+                    .map_err(|_| call.unsupported(format!("a size of {}", sizes[i]))),
             };
-            (0..axes.len()).map(to).collect()
+            (0..axes.len()).map(to).collect::<Result<_>>()?
         }
         _ => return Err(wrong("needs either scales or sizes")),
     };
+    let mut made = array.shape().to_vec();
+    for (i, &(to, _)) in resized.iter().enumerate() {
+        made[axes[i]] = to;
+    }
+    // The other sizes of an empty result can be huge: nothing is walked.
+    if call.elements(&made)? == 0 {
+        return Ok(vec![call.take(array, made, &[], None)?.into()]);
+    }
+    if array.shape().contains(&0) {
+        return Err(wrong("no elements"));
+    }
+    let kind = array.element_type();
+    let integers = !matches!(
+        kind,
+        ElementType::Float16 | ElementType::BFloat16 | ElementType::Float32 | ElementType::Float64
+    );
+    // Integers are rounded to the nearest, halves to even, and stop at the ends of their range.
+    let rounded = |v: f64| if integers { v.round_ties_even() } else { v };
     let outside = call.float("extrapolation_value", 0.0)?;
+    // The nearest element is taken as it is, of any type; the others are sums of numbers.
+    let nearest = modes.mode == "nearest";
+    let (mut picked, mut values) = (Vec::new(), Vec::new());
+    if nearest {
+        call.copies_fit(array, size_of::<usize>())?;
+        picked = (0..array.len()).collect();
+    } else {
+        call.numeric(&[array])?;
+        values = match call.numbers(array)? {
+            Numbers::Floats(v) => v,
+            Numbers::Integers(v) => v.into_iter().map(|v| v as f64).collect(),
+        };
+    }
     let mut shape = array.shape().to_vec();
-    let mut values = call.floats(0)?;
     for i in (0..axes.len()).rev() {
         let (to, scale) = resized[i];
         let axis = Axis {
@@ -228,37 +302,344 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
             scale,
             region: [region[i], region[axes.len() + i]],
         };
-        // What a region changes, it does so also at a scale of 1.
+        // A region, and tf_half_pixel_for_nn, move the places also at a scale of 1.
         if to == axis.from
             && scale == 1.0
-            && modes.coordinates != "tf_crop_and_resize"
+            && !cropped
+            && modes.coordinates != "tf_half_pixel_for_nn"
             && !modes.exclude_outside
         {
             continue;
         }
         let mut next = shape.clone();
         next[axes[i]] = to;
-        let total = call.elements(&next)?;
-        if axis.from == 0 && total > 0 {
-            return Err(wrong("no elements"));
-        }
+        call.elements(&next)?;
+        // The weights of each place of the output.
+        let each = footprint(&modes, scale)
+            .saturating_mul(16)
+            .saturating_add(32);
+        call.bytes_fit((to as u64).saturating_mul(each), &next)?;
         let step = strides(&shape)[axes[i]];
         let taps: Vec<_> = (0..to).map(|at| taps(&axis, at, &modes)).collect();
-        let mut firsts: Vec<isize> = strides(&shape).into_iter().map(|s| s as isize).collect();
-        firsts[axes[i]] = 0;
-        let after: usize = next[axes[i] + 1..].iter().product();
-        let made = walk(&next, 0, &firsts)
-            .into_iter()
-            .enumerate()
-            .map(|(at, first)| match &taps[at / after % to] {
+        if nearest {
+            picked = pass(&shape, &next, axes[i], |first, at| match &taps[at] {
+                Some(taps) => picked[first + taps[0].0 * step],
+                None => usize::MAX,
+            });
+        } else {
+            values = pass(&shape, &next, axes[i], |first, at| match &taps[at] {
                 Some(taps) => taps
                     .iter()
                     .map(|(place, weight)| values[first + place * step] * weight)
                     .sum(),
                 None => outside,
             });
-        values = made.collect();
+        }
         shape = next;
     }
+    if nearest {
+        // Only a region leaves places with no element, and strings have no number for them.
+        let fill = if cropped && kind != ElementType::String {
+            let value = Numbers::Floats(vec![rounded(outside)]);
+            Some(Array::of_numbers(kind, vec![1], &value)?)
+        } else {
+            None
+        };
+        return Ok(vec![
+            call.take(array, shape, &picked, fill.as_ref())?.into(),
+        ]);
+    }
+    values.iter_mut().for_each(|v| *v = rounded(*v));
     call.result(array, shape, values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onnx::cpu::tests::{run, run_in};
+    use crate::onnx::testing::Attr;
+
+    fn floats(shape: &[usize], values: &[f32]) -> Value {
+        Array::new(shape, values).unwrap().into()
+    }
+
+    fn none() -> Value {
+        floats(&[0], &[])
+    }
+
+    fn sizes(values: &[i64]) -> Value {
+        Array::new(&[values.len()], values).unwrap().into()
+    }
+
+    /// The inputs of a Resize of `x` by `scales`.
+    fn by(x: &Value, scales: &[f32]) -> [Value; 3] {
+        [x.clone(), none(), floats(&[scales.len()], scales)]
+    }
+
+    /// The inputs of a Resize of `x` to `to`.
+    fn to(x: &Value, to: &[i64]) -> [Value; 4] {
+        [x.clone(), none(), none(), sizes(to)]
+    }
+
+    /// A vector resized with these modes.
+    fn line(values: &[f32], scale: f32, attributes: &[Attr]) -> Vec<f32> {
+        let x = floats(&[values.len()], values);
+        let out = run(19, "Resize", &by(&x, &[scale]), attributes).unwrap();
+        out.to_vec().unwrap()
+    }
+
+    fn close(found: &[f32], expected: &[f32]) {
+        let near = |(a, b): (&f32, &f32)| (a - b).abs() < 1e-5;
+        assert!(
+            found.len() == expected.len() && found.iter().zip(expected).all(near),
+            "{found:?} instead of {expected:?}"
+        );
+    }
+
+    /// What the node is refused with.
+    fn refused(inputs: &[Value], attributes: &[Attr]) -> String {
+        match run_in(1 << 20, 19, "Resize", inputs, attributes, 1) {
+            Ok(_) => panic!("Resize of {inputs:?} is not refused"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    const fn mode(name: &'static str) -> Attr<'static> {
+        Attr::Str("mode", name)
+    }
+
+    const fn from(name: &'static str) -> Attr<'static> {
+        Attr::Str("coordinate_transformation_mode", name)
+    }
+
+    #[test]
+    fn each_nearest_mode() {
+        // The places are -0.25, 0.25, 0.75 and so on; with asymmetric 0, 0.5, 1, 1.5.
+        let x = [1., 2., 3.];
+        for (nearest, expected) in [
+            ("round_prefer_floor", [1., 1., 2., 2., 3., 3.]),
+            ("round_prefer_ceil", [1., 2., 2., 3., 3., 3.]),
+            ("floor", [1., 1., 2., 2., 3., 3.]),
+            ("ceil", [1., 2., 2., 3., 3., 3.]),
+        ] {
+            let attributes = [from("asymmetric"), Attr::Str("nearest_mode", nearest)];
+            assert_eq!(line(&x, 2.0, &attributes), expected, "{nearest}");
+        }
+    }
+
+    #[test]
+    fn each_coordinate_transformation() {
+        let x = [0., 10.];
+        for (name, expected) in [
+            ("half_pixel", &[0., 2.5, 7.5, 10.][..]),
+            ("pytorch_half_pixel", &[0., 2.5, 7.5, 10.]),
+            ("align_corners", &[0., 10. / 3., 20. / 3., 10.]),
+            ("asymmetric", &[0., 5., 10., 10.]),
+            ("tf_half_pixel_for_nn", &[2.5, 7.5, 10., 10.]),
+            ("half_pixel_symmetric", &[0., 2.5, 7.5, 10.]),
+            ("tf_crop_and_resize", &[0., 10. / 3., 20. / 3., 10.]),
+        ] {
+            close(&line(&x, 2.0, &[mode("linear"), from(name)]), expected);
+        }
+        // 2.6 elements become 2, around the middle.
+        let attributes = [mode("linear"), from("half_pixel_symmetric")];
+        close(&line(&x, 1.3, &attributes), &[1.153846, 8.846154]);
+        // One element of the output.
+        for (name, expected) in [
+            ("half_pixel", 15.),
+            ("pytorch_half_pixel", 0.),
+            ("align_corners", 0.),
+        ] {
+            let found = line(&[0., 10., 20., 30.], 0.25, &[mode("linear"), from(name)]);
+            close(&found, &[expected]);
+        }
+        // At a scale of 1 its places are still moved.
+        let attributes = [mode("linear"), from("tf_half_pixel_for_nn")];
+        close(&line(&x, 1.0, &attributes), &[5., 10.]);
+    }
+
+    #[test]
+    fn cubic_and_antialias_weigh_more_neighbours() {
+        let x = [0., 0., 8., 0.];
+        // A quarter from an element, with a of -0.75 its weight is 0.87890625, and that of the
+        // one three quarters away 0.26171875.
+        let found = line(&x, 2.0, &[mode("cubic")]);
+        close(&found[3..5], &[2.09375, 7.03125]);
+        let found = line(&x, 0.5, &[mode("linear"), Attr::Int("antialias", 1)]);
+        // Weights of 1, 3, 3 and 1 eighth.
+        close(&found, &[1., 3.]);
+        close(&line(&x, 0.5, &[mode("linear")]), &[0., 4.]);
+    }
+
+    #[test]
+    fn what_is_outside_can_be_left_out() {
+        let x = [0., 8.];
+        let attributes = [mode("cubic"), Attr::Int("exclude_outside", 1)];
+        let found = line(&x, 2.0, &attributes);
+        // At the first place the weights of the two inside: 0.87890625 and 0.26171875.
+        close(&found[..1], &[8. * -0.10546875 / (0.87890625 - 0.10546875)]);
+        let attributes = [
+            from("tf_half_pixel_for_nn"),
+            Attr::Int("exclude_outside", 1),
+        ];
+        assert_eq!(line(&x, 2.0, &attributes), [0., 8., 8., 8.]);
+    }
+
+    #[test]
+    fn a_region_is_cut_and_scaled() {
+        let x = floats(&[4], &[0., 1., 2., 3.]);
+        let region = floats(&[2], &[0.5, 1.5]);
+        let attributes = [
+            mode("linear"),
+            from("tf_crop_and_resize"),
+            Attr::Float("extrapolation_value", -1.0),
+        ];
+        let inputs = [x.clone(), region.clone(), none(), sizes(&[3])];
+        let out = run(19, "Resize", &inputs, &attributes).unwrap();
+        close(&out.to_vec::<f32>().unwrap(), &[1.5, 3., -1.]);
+        // With a scale only the region's part of the input is scaled.
+        let half = floats(&[2], &[0.0, 0.5]);
+        let inputs = [x.clone(), half, floats(&[1], &[1.0])];
+        let out = run(19, "Resize", &inputs, &attributes).unwrap();
+        close(&out.to_vec::<f32>().unwrap(), &[0., 1.5]);
+        // A NaN is outside, and a region that runs backwards has no size.
+        let nan = floats(&[2], &[f32::NAN, 1.0]);
+        let out = run(
+            19,
+            "Resize",
+            &[x.clone(), nan, none(), sizes(&[2])],
+            &attributes,
+        );
+        assert_eq!(out.unwrap().to_vec::<f32>().unwrap(), [-1., -1.]);
+        let back = floats(&[2], &[1.0, 0.0]);
+        refused(&[x.clone(), back, floats(&[1], &[1.0])], &attributes);
+        refused(&[x, floats(&[1], &[0.0]), none(), sizes(&[2])], &attributes);
+    }
+
+    #[test]
+    fn the_aspect_ratio_can_be_kept() {
+        let x = floats(&[1, 1, 2, 4], &[0.; 8]);
+        for (policy, expected) in [
+            ("stretch", [1, 1, 6, 6]),
+            ("not_larger", [1, 1, 3, 6]),
+            ("not_smaller", [1, 1, 6, 12]),
+        ] {
+            let attributes = [
+                Attr::Str("keep_aspect_ratio_policy", policy),
+                Attr::Ints("axes", &[2, -1]),
+            ];
+            let out = run(19, "Resize", &to(&x, &[6, 6]), &attributes).unwrap();
+            assert_eq!(out.shape(), expected, "{policy}");
+        }
+    }
+
+    #[test]
+    fn integers_are_rounded_and_nearest_takes_any_type() {
+        let x: Value = Array::new(&[2], &[0u8, 255]).unwrap().into();
+        let out = run(19, "Resize", &by(&x, &[2.0]), &[mode("linear")]).unwrap();
+        // 63.75 and 191.25.
+        assert_eq!(out.to_vec::<u8>().unwrap(), [0, 64, 191, 255]);
+        let out = run(19, "Resize", &by(&x, &[2.0]), &[mode("cubic")]).unwrap();
+        // It stops at the ends of the type.
+        assert_eq!(out.to_vec::<u8>().unwrap(), [0, 58, 197, 255]);
+        let big = (1i64 << 60) + 1;
+        let x: Value = Array::new(&[1], &[big]).unwrap().into();
+        let out = run(19, "Resize", &by(&x, &[2.0]), &[]).unwrap();
+        assert_eq!(out.to_vec::<i64>().unwrap(), [big; 2]);
+        let words = vec!["a".to_string(), "b".to_string()];
+        let x: Value = Array::from_strings(&[2], words).unwrap().into();
+        let out = run(19, "Resize", &by(&x, &[2.0]), &[]).unwrap();
+        assert_eq!(out.strings().unwrap(), ["a", "a", "b", "b"]);
+        refused(&by(&x, &[2.0]), &[mode("linear")]);
+        let x: Value = Array::new(&[2], &[false, true]).unwrap().into();
+        let out = run(19, "Resize", &by(&x, &[2.0]), &[]).unwrap();
+        assert_eq!(out.to_vec::<bool>().unwrap(), [false, false, true, true]);
+        refused(&by(&x, &[2.0]), &[mode("cubic")]);
+    }
+
+    #[test]
+    fn scales_or_sizes_and_not_both() {
+        let x = floats(&[2, 2], &[0.; 4]);
+        let both = [x.clone(), none(), floats(&[2], &[1., 1.]), sizes(&[2, 2])];
+        for inputs in [
+            &both[..],
+            std::slice::from_ref(&x),
+            &by(&x, &[2.0]),
+            &by(&x, &[2.0, 0.0]),
+            &by(&x, &[2.0, -1.0]),
+            &by(&x, &[2.0, f32::NAN]),
+            &by(&x, &[2.0, f32::INFINITY]),
+            &to(&x, &[2]),
+            &to(&x, &[2, -1]),
+        ] {
+            refused(inputs, &[]);
+        }
+    }
+
+    #[test]
+    fn unknown_modes_and_flags_are_errors() {
+        let x = floats(&[2], &[0.; 2]);
+        for attribute in [
+            mode("area"),
+            Attr::Str("nearest_mode", "round"),
+            from("corners"),
+            Attr::Str("keep_aspect_ratio_policy", "crop"),
+            Attr::Int("antialias", 2),
+            Attr::Int("exclude_outside", -1),
+            Attr::Ints("axes", &[1]),
+            Attr::Ints("axes", &[0, 0]),
+        ] {
+            refused(&by(&x, &[2.0]), &[attribute]);
+        }
+    }
+
+    #[test]
+    fn huge_and_tiny_sizes() {
+        const HUGE: usize = 1 << (usize::BITS - 3);
+        let x = floats(&[2], &[1., 2.]);
+        for inputs in [&by(&x, &[1e30])[..], &to(&x, &[i64::MAX])] {
+            refused(inputs, &[mode("linear")]);
+        }
+        // Nothing is left.
+        for inputs in [&by(&x, &[1e-30])[..], &to(&x, &[0])] {
+            let attributes = [mode("cubic"), Attr::Int("antialias", 1)];
+            let out = run(19, "Resize", inputs, &attributes).unwrap();
+            assert_eq!(out.shape(), [0]);
+        }
+        // Empty, with other sizes that are not walked.
+        let empty = floats(&[0, 2], &[]);
+        let wide = (1u64 << 40) as f32;
+        let out = run(19, "Resize", &by(&empty, &[1.0, wide]), &[]).unwrap();
+        assert_eq!(out.shape(), [0, (2u64 << 40) as usize]);
+        let out = run(
+            19,
+            "Resize",
+            &to(&empty, &[0, HUGE as i64]),
+            &[mode("linear")],
+        );
+        assert_eq!(out.unwrap().shape(), [0, HUGE]);
+        // Nothing to take the new elements from.
+        refused(&to(&empty, &[1, 2]), &[]);
+        let attributes = [Attr::Str("keep_aspect_ratio_policy", "not_smaller")];
+        refused(&to(&empty, &[1, 2]), &attributes);
+        // A region so wide that a filter would be as wide.
+        let attributes = [
+            mode("linear"),
+            from("tf_crop_and_resize"),
+            Attr::Int("antialias", 1),
+        ];
+        let inputs = [x, floats(&[2], &[0.0, 1e30]), floats(&[1], &[1e-30])];
+        refused(&inputs, &attributes);
+    }
+
+    #[test]
+    fn operator_set_10_is_asymmetric_and_floor() {
+        let x = floats(&[2], &[1., 2.]);
+        let inputs = [x, floats(&[1], &[2.0])];
+        let out = run(10, "Resize", &inputs, &[]).unwrap();
+        assert_eq!(out.to_vec::<f32>().unwrap(), [1., 1., 2., 2.]);
+        assert!(run(10, "Resize", &inputs, &[mode("cubic")]).is_err());
+        let out = run(10, "Resize", &inputs, &[mode("linear")]).unwrap();
+        assert_eq!(out.to_vec::<f32>().unwrap(), [1., 1.5, 2., 2.]);
+    }
 }
