@@ -1,0 +1,182 @@
+# compushady::onnx and the whole ONNX test suite — design
+
+Date: 2026-12-26. Status: approved. It extends `2026-12-22-onnx-design.md`, which
+ruled out a CPU fallback for its first version. This design adds one.
+
+## Goal
+
+Pass the ONNX project's own test suite, unmodified, on every platform. Operators the GPU cannot
+run, or that we have not written for it yet, run on the CPU. Models that fit the GPU today keep
+running there exactly as they do now.
+
+## Where we are
+
+The suite of `onnx` 1.24.0 (opset 29):
+
+| | Cases |
+|---|---|
+| Operator cases, of which 653 spell an operator out as simpler ones | 2228 |
+| Simple models | 23 |
+| Real models (downloaded) | 9 |
+| **Total** | **2260** |
+
+We pass 303. `scripts/onnx_conformance.py` picks 392 cases and changes them: it turns shapes, axes
+and bounds into constants, and drops outputs we do not compute. The test skips expected values that
+are not finite. So 303 is not yet a score on the real suite.
+
+What the operator cases need:
+
+| | Cases |
+|---|---|
+| Only float, int32, int64 and bool | 1553 |
+| Also other numbers: double, float16, bfloat16, 8-, 16- and unsigned integers, 2- and 4-bit integers, the float8 kinds | 620 |
+| Also strings, sequences or optional values | 55 |
+
+These overlap with the rows above: 151 operators are missing, 81 cases have control flow, 10 expect
+random numbers, 104 have empty tensors, 26 expect infinities or NaNs, and 26 use ONNX's other domains
+(`ai.onnx.ml`, `ai.onnx.preview`, `ai.onnx.preview.training`).
+
+## Decisions
+
+### A new type, `Runner`; `Session` stays as it is
+
+`Session` promises fixed shapes, one GPU buffer per tensor, and `record` into the caller's command
+list. None of that can hold when a node runs on the CPU, or when a size is known only halfway
+through a run. So the fallback is a second type:
+
+| | `Session` (today) | `Runner` (new) |
+|---|---|---|
+| Runs | on the GPU only | on the GPU where it can, else on the CPU |
+| An operator it lacks | an error that lists it | runs on the CPU, and the report says so |
+| Shapes | fixed when it is built | taken from the inputs of each run |
+| Inputs and outputs | GPU buffers | values: any type, sequences, optionals |
+| Recorded among other GPU work | yes | no |
+
+Nobody gets a slow CPU path without asking for one.
+
+Rejected: an option on `Session` (half of its methods would fail when it is on), and wrapping
+onnxruntime for the CPU part (a large C++ dependency, and a second set of rules).
+
+### The CPU side is complete; the GPU side is an optimisation
+
+Every operator gets a CPU version, for every type ONNX allows it. That is what makes the suite
+reachable, and it is the reference that GPU kernels are tested against. A `Runner` made without a
+device runs on the CPU alone.
+
+CPU kernels are plain Rust loops, written for correctness, with no threads or SIMD in this design.
+
+### Big operators are rewritten as small ones
+
+Attention, LayerNormalization, Gelu, SoftmaxCrossEntropyLoss and the like are defined by ONNX as
+graphs of simpler operators. We rewrite them that way in our own graph, once. They then work on the
+CPU and, where the simpler operators have kernels, on the GPU too, with no kernel of their own.
+
+## How a run works
+
+1. `Runner::new` reads the model, puts the bodies of model-local functions in place of their calls,
+   rewrites the big operators, and marks each node: *GPU candidate* (operator and types that
+   `Session` knows) or *CPU*.
+2. `run` takes the inputs, so every shape is known. It walks the nodes in order, on real values.
+3. A stretch of neighbouring GPU candidates is an **island**. When the run reaches one, its input
+   shapes are known, and the inputs that `Session` needs as constants (axes, shapes, bounds) are
+   values we hold. The island is compiled as a small `Session` with those built in.
+4. Compiled islands are kept, by input shapes and built-in values, so a second run of the same sizes
+   compiles nothing. An island that keeps missing the cache (8 times in a row) stays on the CPU,
+   because compiling costs far more than it saves.
+5. If `Session` refuses a node of an island, that node becomes CPU and the island is split there.
+6. A value is copied between CPU and GPU only when the other side reads it, and at most once.
+7. `If`, `Loop`, `Scan` and `SequenceMap` run their bodies the same way, and may see values of the
+   graph around them.
+
+**Where the GPU's answer may differ, the CPU is used.** int64 values go to the GPU only through
+operators that move data, and only if they fit 32 bits; int64 arithmetic stays on the CPU.
+
+**Not strict on the GPU:** what a shader does with infinities and NaNs depends on the driver, and an
+index the GPU computes that is out of range takes the nearest slice. A `Runner` without a
+device gives the strict result.
+
+## API
+
+```rust
+let options = onnx::RunnerOptions::default().device(&device);   // step 10; without it, the CPU
+let runner = onnx::Runner::new(&model, options)?;
+let images = onnx::Array::new(&[1, 3, 224, 224], &pixels)?;
+let outputs = runner.run(&[("images", images.into())])?;        // names and values
+for node in runner.report() { /* operator, name, Place::Gpu or Place::Cpu, why */ }
+```
+
+- `Value` is an `Array` (type, shape, elements), a sequence of values, or nothing (an empty optional).
+  Strings are arrays of strings.
+- Browsers cannot block, so there the run is asynchronous: `await runner.run({...})`. Inside, a run
+  is a state machine that stops when it needs a readback. Native code waits, JavaScript awaits.
+- Python: `Runner(model, device=None).run({"images": array})`, with numpy arrays,
+  lists for sequences and `None` for an empty optional. Python has no numpy type for the smallest
+  number types: those come as `Value` objects with their raw bytes. Sources stay 3.6-compatible.
+- C: `compushady_onnx_runner_*` and `compushady_onnx_value_*`.
+
+## Units
+
+| Unit | Does | GPU |
+|---|---|---|
+| `value` | Tensors of every type, sequences, optionals; conversions between number types | no |
+| `rewrite` | Function bodies in place of calls; big operators as small ones | no |
+| `cpu` | One function for each operator, one file per family | no |
+| `runner` | Walks the graph, finds and caches islands, moves values, reports | yes |
+
+`graph`, `passes`, `kernels` and `session` change only to add GPU operators. `proto` learns the
+types, functions and external data it skips today.
+
+## Tests
+
+- A new script writes the suite **unmodified**: the model, every input and every expected output, in
+  one simple file format for all types. Rust, Python and the browser read the same files.
+- Compared as ONNX's own runner does: same type, same shape, each case's own tolerances, and NaN and
+  infinity equal to themselves.
+- Every case runs twice: CPU only, and with the GPU allowed. Results are counted apart:
+  *passes on the CPU*, *passes with the GPU allowed*, *of which with every node on the GPU*. The
+  third number keeps the fallback from hiding missing kernels.
+- One list in the repository holds the cases that do not pass, each with its reason. A case on it
+  that starts to pass fails the test, as now. The project is done when the list holds only cases
+  that cannot be compared.
+- Today's `Session` tests and its 392 cases stay as they are.
+
+**Cases that cannot be compared:** the 6 Bernoulli cases and 4 of Dropout in training expect random
+numbers. We check their type and shape and list them. Lossy images may add to them (see the risks).
+
+## Steps
+
+Each is planned, reviewed and merged on its own, and leaves `main` working.
+
+| Step | Adds | Aims at |
+|---|---|---|
+| 9 | The unmodified suite; `value`, `cpu` for the 57 operators, a CPU-only `Runner`; first honest score | the score |
+| 10 | GPU islands: cache, copies, report; the browser's asynchronous run | same score with the GPU |
+| 11 | The other operators for float, int32, int64 and bool, with the rewrites, empty tensors, `If`, `Loop` and `Scan` | most of 1553 |
+| 12 | The other number types, and the quantized operators | most of 620 |
+| 13 | Strings, sequences, optionals, and the `ml`, preview and training domains | 55 and the rest |
+| 14 | Python, C and JavaScript for `Runner`; the 9 real models | the whole list |
+| 15 | GPU kernels for the operators that real models use most | the third number |
+
+Step 11 is by far the largest and will be split into several plans by family. Passing the suite and
+being fast are separate: after step 14 the suite passes, and step 15 onwards moves work to the GPU.
+
+## Costs and risks
+
+- **Size.** The suite needs about 150 more operators. The browser file grows for everyone who loads
+  `./onnx`; step 9 measures by how much, and the CPU part can be its own Cargo feature
+  (`onnx-cpu`, on by default) if that matters.
+- **Speed.** A model that jumps between CPU and GPU can be slower than either alone. The report
+  shows where; very small islands may need a rule to stay on the CPU, which step 10 decides by
+  measuring.
+- **Dependencies.** `ImageDecoder` (9 cases) reads seven kinds of file. `utils-image` has PNG, JPEG
+  and TIFF; BMP and PNM are small to write; JPEG 2000 and WebP need a decoder each. `RegexFullMatch`
+  (3 cases) needs a regular expression engine. Proposed: one optional Cargo feature for all of it,
+  off by default and on in the test runs. Decoders of lossy files may also differ slightly from the
+  expected pixels: those cases may end up on the list.
+- **Downloads.** The 9 real models are not in the package. Step 14 asks before fetching them.
+- **Files from elsewhere.** `Loop` lets a small file run for ever, and sizes known only at run time
+  let one ask for any amount of memory. `RunnerOptions` gets limits on both, with safe defaults.
+- **The suite moves.** Each ONNX release adds cases. We pin 1.24.0 and move on purpose.
+- **What passing does not mean.** The suite does not test every option of every operator, so a full
+  score is not a promise that every valid model runs. What the CPU version does not handle must be
+  an error, never a wrong answer.
