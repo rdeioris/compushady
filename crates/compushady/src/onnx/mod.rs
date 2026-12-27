@@ -107,9 +107,10 @@
 //!
 //! What a Runner does not do is an `Unsupported` error that says what it is:
 //!
-//! - Elements of float8 and complex types and strings are only moved, and strings compared by
-//!   Equal: there is no computing with them, and no Cast to or from them. Tensors of 2, 4 and 6 bits
-//!   are not read from the file.
+//! - Elements of float8, complex and string types, and of those of 2, 4 and 6 bits, are only moved,
+//!   and strings compared by Equal: there is no computing with them, and no Cast to or from them.
+//!   Tensors of 2, 4 and 6 bits are not read from the file.
+//! - A Constant with `value_strings` is unsupported.
 //! - Gemm of integers is unsupported.
 //! - BatchNormalization with a `spatial` of 0 (before operator set 9), or in training mode before
 //!   operator set 14, is unsupported.
@@ -123,8 +124,9 @@
 //!   files are unsupported.
 //! - A tensor has at most 32 dimensions.
 //!
-//! The values of one run take at most [`RunnerOptions::memory`] bytes. Nothing bounds its time: a
-//! small file can ask for hours of it.
+//! The values of one run take at most [`RunnerOptions::memory`] bytes. The working copies of a
+//! node, of up to 16 bytes an element, are each checked against what is left of it, but come on top
+//! of it. Nothing bounds the time of a run: a small file can ask for hours of it.
 //!
 //! # Limits
 //!

@@ -24,7 +24,9 @@ impl Default for RunnerOptions {
 impl RunnerOptions {
     /// The most bytes the values of one run may take together, those of the inputs and the weights
     /// not counted: a model that asks for more is an error. A value that shares its elements with
-    /// another, as that of an Identity or a Reshape does, counts too. 4 GiB unless given.
+    /// another, as that of an Identity or a Reshape does, counts too. The working copies of a node,
+    /// of up to 16 bytes an element, are each checked against what is left, but come on top: the
+    /// process can take more than this. 4 GiB unless given.
     pub fn memory(mut self, bytes: u64) -> Self {
         self.memory = bytes;
         self
