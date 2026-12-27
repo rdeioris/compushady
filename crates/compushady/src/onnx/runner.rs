@@ -434,4 +434,16 @@ mod data_tests {
         b.node("If", &["yes"], &["y"], &graphs);
         assert!(run(&b, 1 << 20).is_err());
     }
+
+    #[test]
+    fn packed_weights_are_unsupported() {
+        // Two of each in one byte: int4, uint4, float4e2m1, int2, uint2.
+        for data_type in [21, 22, 23, 25, 26] {
+            let mut b = ModelBuilder::new(21);
+            b.raw("w", &[2], data_type, &[0x21]);
+            b.input("x", &[-1]).output("w", &[2]);
+            let error = run(&b, 1 << 20).unwrap_err();
+            assert!(matches!(error, Error::Unsupported(_)), "{error}");
+        }
+    }
 }

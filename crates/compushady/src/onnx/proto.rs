@@ -160,7 +160,7 @@ impl TensorProto<'_> {
             .map(|d| usize::try_from(*d).map_err(|_| malformed("a tensor dimension is negative")))
             .collect::<Result<_>>()?;
         let element_type = ElementType::from_onnx(self.data_type);
-        let packed = matches!(element_type, ElementType::Other(21 | 22 | 25 | 26));
+        let packed = matches!(element_type, ElementType::Other(21 | 22 | 23 | 25 | 26));
         if packed || (element_type != ElementType::String && element_size(element_type).is_none()) {
             return Err(Error::Unsupported(format!(
                 "ONNX tensor {:?}: element type {element_type}",
