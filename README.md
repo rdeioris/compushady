@@ -2584,6 +2584,8 @@ x, y = before.texture_point(320, 200)   # a point of the input in the pixels of 
 * A broken file is a ValueError. A valid file you do not trust can still ask for a lot: a session makes
   a pipeline and a few buffers for each dispatch, so that even a small file can take minutes and
   gigabytes of memory, besides very large buffers and GPU work long enough to lose the device.
+* The Rust module also has a `Runner`, which runs a model on the CPU without a device. Python, C and
+  JavaScript do not have it yet.
 * In the browser: `compushady/onnx` of the
   [npm package](https://github.com/rdeioris/compushady/blob/main/js/README.md#onnx-models).
 * From C: `compushady_onnx_*` in
