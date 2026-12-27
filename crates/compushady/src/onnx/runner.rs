@@ -287,7 +287,9 @@ impl Graph {
 
 /// An If: the outputs of the branch it takes.
 fn branch(call: &Call, scope: &Scope) -> Result<Vec<Value>> {
-    let condition = call.array(0)?.to_vec::<bool>()?;
+    let condition = call.array(0)?;
+    call.copies_fit(condition, 1)?;
+    let condition = condition.to_vec::<bool>()?;
     let [condition] = condition[..] else {
         return Err(call.invalid(format!("a condition of {} values", condition.len())));
     };

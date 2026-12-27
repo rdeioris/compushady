@@ -97,6 +97,29 @@ impl<'a> Call<'a> {
         Ok(())
     }
 
+    /// Asks for the room of a copy of an input's elements, `size` bytes each. An input can have
+    /// more of them than the output, or than an output that has none.
+    pub fn copies_fit(&self, array: &Array, size: usize) -> Result<()> {
+        let bytes = (array.len() as u64).checked_mul(size as u64);
+        match bytes.is_some_and(|b| b <= self.room.left.get().min(isize::MAX as u64)) {
+            true => Ok(()),
+            false => Err(self.too_large(array.shape())),
+        }
+    }
+
+    /// [`Array::numbers`], if there is room for them.
+    pub fn numbers(&self, array: &Array) -> Result<Numbers> {
+        let size = match array.element_type() {
+            ElementType::Float16
+            | ElementType::BFloat16
+            | ElementType::Float32
+            | ElementType::Float64 => size_of::<f64>(),
+            _ => size_of::<i128>(),
+        };
+        self.copies_fit(array, size)?;
+        array.numbers()
+    }
+
     /// [`Array::take`], if there is room for the strings it copies.
     pub fn take(
         &self,
@@ -140,7 +163,7 @@ impl<'a> Call<'a> {
     /// The elements of an input that must be of floats.
     pub fn floats(&self, index: usize) -> Result<Vec<f64>> {
         let array = self.array(index)?;
-        match array.numbers()? {
+        match self.numbers(array)? {
             Numbers::Floats(floats) => Ok(floats),
             Numbers::Integers(_) => Err(self.invalid(format!(
                 "input {index} is of {}, needs floats",
@@ -154,7 +177,7 @@ impl<'a> Call<'a> {
         let Some(array) = self.optional(index)? else {
             return Ok(None);
         };
-        match (array.element_type(), array.numbers()?) {
+        match (array.element_type(), self.numbers(array)?) {
             (ElementType::Int32 | ElementType::Int64, Numbers::Integers(v)) => {
                 Ok(Some(v.into_iter().map(|v| v as i64).collect()))
             }
@@ -183,7 +206,7 @@ impl<'a> Call<'a> {
                 array.shape()
             )));
         }
-        Ok(Some(match array.numbers()? {
+        Ok(Some(match self.numbers(array)? {
             Numbers::Floats(v) => v[0],
             Numbers::Integers(v) => v[0] as f64,
         }))

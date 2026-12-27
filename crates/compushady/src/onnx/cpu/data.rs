@@ -16,7 +16,10 @@ pub(super) fn identity(call: &Call) -> Result<Vec<Value>> {
 pub(super) fn dropout(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     let training = match call.optional(2)? {
-        Some(mode) => mode.to_vec::<bool>()? == [true],
+        Some(mode) => {
+            call.copies_fit(mode, 1)?;
+            mode.to_vec::<bool>()? == [true]
+        }
         None => false,
     };
     if training && call.single(1)?.unwrap_or(0.5) != 0.0 {
@@ -140,7 +143,7 @@ pub(super) fn range(call: &Call) -> Result<Vec<Value>> {
         if array.element_type() != element_type || array.len() != 1 {
             return Err(call.invalid("needs three single values of one type"));
         }
-        numbers.push(array.numbers()?);
+        numbers.push(call.numbers(array)?);
     }
     let made = match numbers.as_slice() {
         [
@@ -680,6 +683,24 @@ mod tests {
             ints(&[step]),
         ];
         values(&run(13, "Slice", &given, &[]).unwrap())
+    }
+
+    #[test]
+    fn inputs_longer_than_the_output_need_room() {
+        let refused = |op, inputs: &[Value], outputs| {
+            let error = run_in(900, 13, op, inputs, &[], outputs).unwrap_err();
+            assert!(error.to_string().contains("memory"), "{op}: {error}");
+        };
+        let long = ints(&[0; 1000]);
+        let none = empty(&[0, 1]);
+        // Indices into an axis of a tensor without elements.
+        let data = floats(&[1, 0], &[]);
+        refused("Gather", &[data, long.clone()], 1);
+        // Lists that are only afterwards found to be too long.
+        refused("Split", &[counting(&[2]), long.clone()], 2);
+        refused("Pad", &[counting(&[2]), long], 1);
+        let mode = Array::new(&[1000], &[false; 1000]).unwrap().into();
+        refused("Dropout", &[none, floats(&[], &[0.5]), mode], 1);
     }
 
     #[test]

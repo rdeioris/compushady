@@ -55,6 +55,93 @@ fn power(a: i128, b: i128) -> i128 {
     }
 }
 
+/// The result of an operator of `arithmetic` on two floats. `fmod` is Mod's attribute.
+fn float_result(op: &str, fmod: bool, a: f64, b: f64) -> f64 {
+    match op {
+        "Add" => a + b,
+        "Sub" => a - b,
+        "Mul" => a * b,
+        "Div" => a / b,
+        "Pow" => a.powf(b),
+        "Mod" if fmod => a % b,
+        // The sign of the divisor, as Python's.
+        "Mod" => {
+            let rest = a % b;
+            if rest == 0.0 {
+                0f64.copysign(b)
+            } else if (rest < 0.0) != (b < 0.0) {
+                rest + b
+            } else {
+                rest
+            }
+        }
+        // A NaN stays one.
+        _ if a.is_nan() || b.is_nan() => f64::NAN,
+        "Max" => a.max(b),
+        _ => a.min(b),
+    }
+}
+
+/// [`float_result`] on two integers, none of them a divisor of 0.
+fn integer_result(op: &str, fmod: bool, a: i128, b: i128) -> i128 {
+    match op {
+        "Add" => a + b,
+        "Sub" => a - b,
+        // Two uint64 do not fit; the low bits are right.
+        "Mul" => a.wrapping_mul(b),
+        "Div" => a / b,
+        "Pow" => power(a, b),
+        "Mod" if fmod => a % b,
+        "Mod" => {
+            let rest = a % b;
+            if rest != 0 && (rest < 0) != (b < 0) {
+                rest + b
+            } else {
+                rest
+            }
+        }
+        "Max" => a.max(b),
+        _ => a.min(b),
+    }
+}
+
+/// Element by element, two tensors of one shape.
+fn combine(call: &Call, fmod: bool, a: Numbers, b: Numbers) -> Result<Numbers> {
+    let op = call.node.op.as_str();
+    let by_zero = || call.invalid("an integer divided by 0");
+    Ok(match (a, b) {
+        (Numbers::Floats(a), b) => {
+            let b = match b {
+                Numbers::Floats(b) => b,
+                Numbers::Integers(b) => b.into_iter().map(|b| b as f64).collect(),
+            };
+            let pairs = a.into_iter().zip(b);
+            Numbers::Floats(pairs.map(|(a, b)| float_result(op, fmod, a, b)).collect())
+        }
+        // Of an integer to a power that is a float.
+        (Numbers::Integers(a), Numbers::Floats(b)) => {
+            // A negative power of 0 is a division by it.
+            if a.iter().zip(&b).any(|(a, b)| *a == 0 && *b < 0.0) {
+                return Err(by_zero());
+            }
+            let pairs = a.into_iter().zip(b);
+            Numbers::Floats(pairs.map(|(a, b)| (a as f64).powf(b)).collect())
+        }
+        (Numbers::Integers(a), Numbers::Integers(b)) => {
+            let zero = match op {
+                "Div" | "Mod" => b.contains(&0),
+                "Pow" => a.iter().zip(&b).any(|(a, b)| *a == 0 && *b < 0),
+                _ => false,
+            };
+            if zero {
+                return Err(by_zero());
+            }
+            let pairs = a.into_iter().zip(b);
+            Numbers::Integers(pairs.map(|(a, b)| integer_result(op, fmod, a, b)).collect())
+        }
+    })
+}
+
 pub(super) fn arithmetic(call: &Call) -> Result<Vec<Value>> {
     let arrays = call.arrays()?;
     let op = call.node.op.as_str();
@@ -71,83 +158,23 @@ pub(super) fn arithmetic(call: &Call) -> Result<Vec<Value>> {
             .collect();
         return Err(call.invalid(format!("inputs of {types:?}")));
     }
+    let fmod = match op {
+        "Mod" => call.int("fmod", 0)?,
+        _ => 0,
+    };
+    if !matches!(fmod, 0 | 1) {
+        return Err(call.invalid(format!("fmod {fmod}, not 0 or 1")));
+    }
     let shapes: Vec<&[usize]> = arrays.iter().map(|a| a.shape()).collect();
     let shape = call.broadcast(&shapes)?;
     call.elements(&shape)?;
-    let truncated = call.int("fmod", 0)? != 0;
-    let mut total = spread_numbers(arrays[0].numbers()?, shapes[0], &shape);
+    let spread_to = |array: &Array| -> Result<Numbers> {
+        let numbers = call.numbers(array)?;
+        Ok(spread_numbers(numbers, array.shape(), &shape))
+    };
+    let mut total = spread_to(arrays[0])?;
     for array in &arrays[1..] {
-        let next = spread_numbers(array.numbers()?, array.shape(), &shape);
-        total = match (total, next) {
-            (Numbers::Floats(a), b) => {
-                let b = match b {
-                    Numbers::Floats(b) => b,
-                    Numbers::Integers(b) => b.into_iter().map(|b| b as f64).collect(),
-                };
-                let f = |a: f64, b: f64| match op {
-                    "Add" => a + b,
-                    "Sub" => a - b,
-                    "Mul" => a * b,
-                    "Div" => a / b,
-                    "Pow" => a.powf(b),
-                    "Mod" if truncated => a % b,
-                    // The sign of the divisor, as Python's.
-                    "Mod" => {
-                        let rest = a % b;
-                        if rest == 0.0 {
-                            0f64.copysign(b)
-                        } else if (rest < 0.0) != (b < 0.0) {
-                            rest + b
-                        } else {
-                            rest
-                        }
-                    }
-                    // A NaN stays one.
-                    _ if a.is_nan() || b.is_nan() => f64::NAN,
-                    "Max" => a.max(b),
-                    _ => a.min(b),
-                };
-                Numbers::Floats(a.into_iter().zip(b).map(|(a, b)| f(a, b)).collect())
-            }
-            // Of an integer to a power that is a float.
-            (Numbers::Integers(a), Numbers::Floats(b)) => Numbers::Floats(
-                a.into_iter()
-                    .zip(b)
-                    .map(|(a, b)| (a as f64).powf(b))
-                    .collect(),
-            ),
-            (Numbers::Integers(a), Numbers::Integers(b)) => {
-                // A negative power of 0 is a division by it too.
-                let by_zero = match op {
-                    "Div" | "Mod" => b.contains(&0),
-                    "Pow" => a.iter().zip(&b).any(|(a, b)| *a == 0 && *b < 0),
-                    _ => false,
-                };
-                if by_zero {
-                    return Err(call.invalid("an integer divided by 0"));
-                }
-                let f = |a: i128, b: i128| match op {
-                    "Add" => a + b,
-                    "Sub" => a - b,
-                    // Two uint64 do not fit; the low bits are right.
-                    "Mul" => a.wrapping_mul(b),
-                    "Div" => a / b,
-                    "Pow" => power(a, b),
-                    "Mod" if truncated => a % b,
-                    "Mod" => {
-                        let rest = a % b;
-                        if rest != 0 && (rest < 0) != (b < 0) {
-                            rest + b
-                        } else {
-                            rest
-                        }
-                    }
-                    "Max" => a.max(b),
-                    _ => a.min(b),
-                };
-                Numbers::Integers(a.into_iter().zip(b).map(|(a, b)| f(a, b)).collect())
-            }
-        };
+        total = combine(call, fmod == 1, total, spread_to(array)?)?;
     }
     Ok(vec![Array::of_numbers(element_type, shape, &total)?.into()])
 }
@@ -168,7 +195,7 @@ pub(super) fn equal(call: &Call) -> Result<Vec<Value>> {
     let same: Vec<bool> = if let (Some(a), Some(b)) = (a.strings(), b.strings()) {
         pairs.map(|(i, j)| a[i] == b[j]).collect()
     } else {
-        match (a.numbers()?, b.numbers()?) {
+        match (call.numbers(a)?, call.numbers(b)?) {
             (Numbers::Floats(a), Numbers::Floats(b)) => pairs.map(|(i, j)| a[i] == b[j]).collect(),
             (Numbers::Integers(a), Numbers::Integers(b)) => {
                 pairs.map(|(i, j)| a[i] == b[j]).collect()
@@ -191,10 +218,16 @@ pub(super) fn choose(call: &Call) -> Result<Vec<Value>> {
     let shape = call.broadcast(&[condition.shape(), a.shape(), b.shape()])?;
     let total = call.elements(&shape)?;
     let condition_at = spread(condition.shape(), &shape);
+    call.copies_fit(condition, 1)?;
     let condition = condition.to_vec::<bool>()?;
     // Both in one tensor: the second comes after the first. That copies the strings once.
     let text = [a, b].into_iter().filter_map(Array::strings).flatten();
     call.strings_fit(text)?;
+    for array in [a, b] {
+        if let Some(bytes) = array.bytes() {
+            call.copies_fit(array, bytes.len().checked_div(array.len()).unwrap_or(0))?;
+        }
+    }
     let both = super::data::joined(&[a, b]);
     let (at_a, at_b) = (spread(a.shape(), &shape), spread(b.shape(), &shape));
     let offsets: Vec<usize> = (0..total)
@@ -213,7 +246,7 @@ pub(super) fn clip(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     numeric(call, &[array])?;
     call.elements(array.shape())?;
-    let numbers = array.numbers()?;
+    let numbers = call.numbers(array)?;
     // Integers came with operator set 12: before 11, the bounds of attributes would pass them by.
     if call.node.opset < 11 && matches!(numbers, Numbers::Integers(_)) {
         return Err(call.invalid(format!("an input of {}", array.element_type())));
@@ -229,7 +262,7 @@ pub(super) fn clip(call: &Call) -> Result<Vec<Value>> {
                 bound.shape()
             )));
         }
-        Ok(Some(bound.numbers()?))
+        Ok(Some(call.numbers(bound)?))
     };
     let (low, high) = if call.node.opset < 11 {
         let given = |name, default| Ok(Some(Numbers::Floats(vec![call.float(name, default)?])));
@@ -240,8 +273,9 @@ pub(super) fn clip(call: &Call) -> Result<Vec<Value>> {
     let clipped = match numbers {
         Numbers::Floats(mut v) => {
             for value in &mut v {
-                // As Max and then Min: a NaN stays one, also that of a bound, and the upper
-                // bound wins over the lower one.
+                // ONNX defines it as min(max(x, low), high): the upper bound wins over the
+                // lower one. Our Max and Min keep a NaN, so a bound that is one gives NaN
+                // here too, though other runtimes may ignore it.
                 if let Some(Numbers::Floats(low)) = &low
                     && (*value < low[0] || low[0].is_nan())
                 {
@@ -275,17 +309,17 @@ pub(super) fn clip(call: &Call) -> Result<Vec<Value>> {
 pub(super) fn cast(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     let to = call.int("to", 0)?;
-    let to = i32::try_from(to).map_err(|_| call.invalid(format!("a cast to type {to}")))?;
-    let to = ElementType::from_onnx(to);
-    if to == ElementType::Other(0) {
-        return Err(call.invalid("no attribute to"));
+    // TensorProto.DataType defines 1 to 26.
+    if !(1..=26).contains(&to) {
+        return Err(call.invalid(format!("a cast to type {to}, or no attribute to")));
     }
+    let to = ElementType::from_onnx(to as i32);
     if to == array.element_type() {
         return Ok(vec![array.clone().into()]);
     }
     call.elements(array.shape())?;
     Ok(vec![
-        Array::of_numbers(to, array.shape().to_vec(), &array.numbers()?)?.into(),
+        Array::of_numbers(to, array.shape().to_vec(), &call.numbers(array)?)?.into(),
     ])
 }
 
@@ -323,7 +357,7 @@ pub(super) fn unary(call: &Call) -> Result<Vec<Value>> {
     call.elements(array.shape())?;
     // Relu alone takes integers, since operator set 14.
     if call.node.op == "Relu"
-        && let Numbers::Integers(v) = array.numbers()?
+        && let Numbers::Integers(v) = call.numbers(array)?
     {
         let v = Numbers::Integers(v.into_iter().map(|v| v.max(0)).collect());
         let shape = array.shape().to_vec();
@@ -465,6 +499,12 @@ mod tests {
         // And so is what a negative power makes of it.
         let inputs = [value(&[0i32]), value(&[-1i32])];
         assert!(wrong(13, "Pow", &inputs, &[]).contains("by 0"));
+        for exponent in [-1.0, -0.5, f32::NEG_INFINITY] {
+            let inputs = [value(&[0i32]), value(&[exponent])];
+            assert!(wrong(13, "Pow", &inputs, &[]).contains("by 0"));
+        }
+        let inputs = [value(&[0i32, 0]), value(&[0.0f32, 0.5])];
+        assert_eq!(made::<i32>("Pow", &inputs), [1, 0]);
         let floats = [value(&[1.0f32, -1.0]), value(&[0.0f32, 0.0])];
         let infinite = [f32::INFINITY, f32::NEG_INFINITY];
         assert_eq!(made::<f32>("Div", &floats), infinite);
@@ -486,6 +526,48 @@ mod tests {
         assert!(rest[4].is_sign_negative());
         let rest = run(13, "Mod", &floats, &fmod).unwrap();
         assert!(rest.to_vec::<f32>().unwrap()[4].is_sign_positive());
+    }
+
+    #[test]
+    fn fmod_is_0_or_1() {
+        let ints = [value(&[7i32]), value(&[-3i32])];
+        for fmod in [-1, 2, i64::MIN] {
+            let what = wrong(13, "Mod", &ints, &[Attr::Int("fmod", fmod)]);
+            assert!(what.contains("fmod"), "{what}");
+        }
+    }
+
+    /// A tensor of `n` in one column: with one of [1, 0] it broadcasts to no elements.
+    fn column<T: Scalar + Default>(n: usize) -> Value {
+        Array::new(&[n, 1], &vec![T::default(); n]).unwrap().into()
+    }
+
+    fn row_of_none<T: Scalar>() -> Value {
+        Array::new::<T>(&[1, 0], &[]).unwrap().into()
+    }
+
+    /// The node has no elements to make, but `inputs` of 1000 to convert or copy.
+    fn needs_room_for_its_inputs(op: &str, inputs: &[Value]) {
+        let error = run_in(900, 13, op, inputs, &[], 1).unwrap_err();
+        assert!(error.to_string().contains("memory"), "{op}: {error}");
+        let made = run_in(16_000, 13, op, inputs, &[], 1).unwrap();
+        assert_eq!(made[0].array().unwrap().shape(), [1000, 0], "{op}");
+    }
+
+    #[test]
+    fn inputs_of_an_empty_output_need_room() {
+        let floats = [column::<f32>(1000), row_of_none::<f32>()];
+        let ints = [column::<i64>(1000), row_of_none::<i64>()];
+        for inputs in [&floats, &ints] {
+            needs_room_for_its_inputs("Add", inputs);
+            needs_room_for_its_inputs("Equal", inputs);
+        }
+        let (long, none) = (column::<f32>(1000), row_of_none::<f32>());
+        let yes = value(&[true]);
+        needs_room_for_its_inputs("Where", &[yes.clone(), long.clone(), none.clone()]);
+        needs_room_for_its_inputs("Where", &[yes, none.clone(), long]);
+        let condition = column::<bool>(1000);
+        needs_room_for_its_inputs("Where", &[condition, none.clone(), none]);
     }
 
     #[test]
@@ -610,10 +692,15 @@ mod tests {
             [true, true, false, true, true]
         );
         // Not the low 32 bits of it, which say float.
-        for to in [0, (1 << 32) + 1] {
-            assert!(cast(x.clone(), to).is_err(), "{to}");
+        for to in [-1, 0, 27, 999, (1 << 32) + 1] {
+            let made = cast(x.clone(), to);
+            assert!(matches!(made, Err(Error::Value(_))), "{to}: {made:?}");
         }
-        assert!(matches!(cast(x, 8), Err(Error::Unsupported(_))));
+        // Strings, complex numbers, float8 and int2 are ONNX's.
+        for to in [8, 14, 17, 26] {
+            let made = cast(x.clone(), to);
+            assert!(matches!(made, Err(Error::Unsupported(_))), "{to}: {made:?}");
+        }
         assert!(matches!(cast(texts(&["1"]), 1), Err(Error::Unsupported(_))));
     }
 
