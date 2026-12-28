@@ -2,7 +2,7 @@
 import * as cs from '../compushady.js';
 import * as shaders from '../shaders/index.js';
 import * as wgslModule from '../shaders/wgsl.js';
-import { addConformanceTest, addModelTests, addTests } from './onnx_tests.js';
+import { addConformanceTest, addSuiteTest, addModelTests, addTests } from './onnx_tests.js';
 
 const tests = [];
 // `test(name, fn)`, or `test(name, STORAGE, fn)` for tests that need compute or storage buffers
@@ -1490,6 +1490,7 @@ export async function run(log, options = {}) {
   backend = options.backend;
   if (options.onnxModels) addModelTests(tools, options.onnxModels, log);
   if (options.onnxCases) addConformanceTest(tools, options.onnxCases, log);
+  if (options.onnxSuite) addSuiteTest(tools, options.onnxSuite, log);
   await cs.init({ backend });
   const device = cs.getCurrentDevice();
   log(`device: ${device.name} (${device.backend})`);

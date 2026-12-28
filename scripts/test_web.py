@@ -333,6 +333,7 @@ def main():
     parser.add_argument("--no-build", action="store_true", help="js layer: test the js/dist there is")
     parser.add_argument("--onnx-models", metavar="DIR", help="js layer: also run the models scripts/onnx_models.py wrote there")
     parser.add_argument("--onnx-cases", metavar="DIR", help="js layer: also run the cases scripts/onnx_conformance.py wrote there")
+    parser.add_argument("--onnx-suite", metavar="DIR", help="js layer: also run the whole suite scripts/onnx_suite.py wrote there")
     parser.add_argument("--filter", default="", help="js layer: only the tests with this in their name")
     parser.add_argument("extra", nargs="*", help="after --: arguments for wasm-bindgen-test-runner")
     args = parser.parse_args()
@@ -346,7 +347,7 @@ def main():
         if args.browser == "firefox" and driver is None:
             sys.exit("geckodriver not found on the PATH")
     query = {"backend": args.backend, "filter": args.filter}
-    for name, directory in (("onnx-models", args.onnx_models), ("onnx-cases", args.onnx_cases)):
+    for name, directory in (("onnx-models", args.onnx_models), ("onnx-cases", args.onnx_cases), ("onnx-suite", args.onnx_suite)):
         if directory:
             QuietHandler.mounts[name] = os.path.abspath(directory)
             query[name.replace("-", "_")] = "/" + name

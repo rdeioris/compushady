@@ -459,3 +459,72 @@ async function runCase(file, session) {
     if (at >= 0) throw new Error(`output ${index}: value ${at} is ${actual[at]} instead of ${reference[at]}`);
   }
 }
+
+/** The whole ONNX suite of scripts/onnx_suite.py, served at `base`, through a runner. */
+export function addSuiteTest({ test, assert }, base, log) {
+  test('onnx: the suite in a runner', async () => {
+    const names = (await (await fetch(`${base}/manifest.txt`)).text()).split('\n').filter(Boolean).slice(1);
+    const bytesOf = async (file) => new Uint8Array(await (await fetch(`${base}/${file}`)).arrayBuffer());
+    const TYPES = { 1: 'float', 2: 'uint8', 3: 'int8', 4: 'uint16', 5: 'int16', 6: 'int32', 7: 'int64', 9: 'bool', 10: 'float16', 11: 'double', 12: 'uint32', 13: 'uint64', 16: 'bfloat16' };
+    class Odd extends Error {}
+    function values(view, at) {
+      const u32 = () => { at += 4; return view.getUint32(at - 4, true); };
+      const u64 = () => { at += 8; return Number(view.getBigUint64(at - 8, true)); };
+      const named = [];
+      for (let n = u32(); n; n--) {
+        const length = u32();
+        const name = new TextDecoder().decode(new Uint8Array(view.buffer, at, length));
+        at += length;
+        if (view.getUint8(at++) !== 1) throw new Odd();
+        const type = u32();
+        const shape = Array.from({ length: u32() }, u64);
+        if (type === 8) throw new Odd();
+        const size = u64();
+        named.push({ name, type, shape, bytes: new Uint8Array(view.buffer.slice(at, at + size)) });
+        at += size;
+      }
+      return [named, at];
+    }
+    const device = cs.getCurrentDevice();
+    const counts = { cpu: 0, gpu: 0, whole: 0, odd: 0, refused: 0 };
+    const wrong = [];
+    for (const name of names) {
+      const view = new DataView((await bytesOf(`${name}.case`)).buffer);
+      const [relative, absolute] = [view.getFloat64(8, true), view.getFloat64(16, true)];
+      let inputs, expected, at, model;
+      try {
+        [inputs, at] = values(view, 24);
+        [expected] = values(view, at);
+      } catch (e) { if (!(e instanceof Odd)) throw e; counts.odd++; continue; }
+      const native = await import('../dist/compushady_wasm.js');
+      for (const place of ['cpu', 'gpu']) {
+        let runner;
+        try {
+          model = new native.OnnxModel(await bytesOf(`${name}.onnx`));
+          runner = place === 'cpu' ? new native.OnnxRunner(model) : native.OnnxRunner.onDevice(model, device.handle ?? device.native, 0);
+        } catch (e) { if (place === 'cpu') counts.refused++; else wrong.push(`${name}: ${e}`); break; }
+        const given = new native.OnnxValues();
+        for (const v of inputs) given.add(v.name, v.type, Float64Array.from(v.shape), v.bytes);
+        let made;
+        try { made = (await runner.run(given)).all(); } catch (e) { if (place === 'cpu') { counts.refused++; break; } wrong.push(`${name}: ${e}`); continue; }
+        let bad = null;
+        expected.forEach((e, i) => {
+          const [, type, shape, bytes] = made[i];
+          if (type !== TYPES[e.type] || String([...shape]) !== String(e.shape)) { bad = `${type} ${shape} for ${TYPES[e.type]} ${e.shape}`; return; }
+          const list = e.type === 1 ? Float32Array : e.type === 11 ? Float64Array : null;
+          if (!list) { if (e.type !== 10 && e.type !== 16 && bytes.some((b, k) => b !== e.bytes[k])) bad = 'other values'; return; }
+          const [a, b] = [new list(bytes.slice().buffer), new list(e.bytes.buffer)];
+          b.forEach((y, k) => { const x = a[k]; if (!(Object.is(x, y) || x === y || (Number.isFinite(y) && Math.abs(x - y) <= absolute + relative * Math.abs(y)))) bad = `value ${k} is ${x} instead of ${y}`; });
+        });
+        if (bad) { wrong.push(`${name} on the ${place}: ${bad}`); continue; }
+        counts[place]++;
+        const places = runner.report().map((node) => node[2]);
+        if (place === 'gpu' && places.includes('gpu') && !places.includes('cpu')) counts.whole++;
+        runner.free();
+      }
+      model?.free();
+    }
+    log(`onnx suite: ${JSON.stringify(counts)}, ${wrong.length} wrong`);
+    assert(!wrong.length, wrong.slice(0, 40).join('\n'));
+  });
+}

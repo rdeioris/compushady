@@ -40,7 +40,7 @@
     log('FAIL this browser has no WebGPU');
     finish('FAIL');
   } else {
-    run(log, { backend, onnxModels: query.get('onnx_models'), onnxCases: query.get('onnx_cases'), filter: query.get('filter') }).then(({ failed, summary }) => finish((failed ? 'FAIL ' : 'PASS ') + summary),
+    run(log, { backend, onnxModels: query.get('onnx_models'), onnxCases: query.get('onnx_cases'), onnxSuite: query.get('onnx_suite'), filter: query.get('filter') }).then(({ failed, summary }) => finish((failed ? 'FAIL ' : 'PASS ') + summary),
       (e) => { log(`FAIL ${e}\n${e.stack || ''}`); finish('FAIL'); });
   }
 </script>

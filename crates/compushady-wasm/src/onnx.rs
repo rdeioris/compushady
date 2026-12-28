@@ -213,3 +213,87 @@ impl OnnxTensorToTexture {
         self.inner.record(list.list()?).map_err(js_err)
     }
 }
+
+/// A model run node by node, on the CPU and on the device where it can.
+#[wasm_bindgen]
+pub struct OnnxRunner {
+    inner: std::rc::Rc<onnx::Runner>,
+}
+
+/// Values by name, on their way in or out: tensors as an element type's ONNX number, a shape and
+/// the bytes of the elements.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct OnnxValues {
+    values: Vec<(String, onnx::Value)>,
+}
+
+#[wasm_bindgen]
+impl OnnxValues {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> OnnxValues {
+        OnnxValues::default()
+    }
+
+    pub fn add(&mut self, name: String, element_type: i32, shape: &[f64], bytes: Vec<u8>) -> Result<(), JsValue> {
+        let shape = shape.iter().map(|size| uint(*size, "a dimension").map(|size| size as usize)).collect::<Result<Vec<_>, _>>()?;
+        let array = onnx::Array::from_bytes(onnx::ElementType::from_onnx(element_type), &shape, bytes).map_err(js_err)?;
+        self.values.push((name, array.into()));
+        Ok(())
+    }
+
+    /// An array of `[name, element type, shape, bytes]`; the last three are left out of a value
+    /// that is no tensor of numbers.
+    pub fn all(&self) -> js_sys::Array {
+        let one = |(name, value): &(String, onnx::Value)| {
+            let row = js_sys::Array::of1(&name.clone().into());
+            if let Some((array, bytes)) = value.array().and_then(|a| Some((a, a.bytes()?))) {
+                row.push(&array.element_type().to_string().into());
+                row.push(&dims(array.shape()).into());
+                row.push(&js_sys::Uint8Array::from(bytes));
+            }
+            row
+        };
+        self.values.iter().map(one).collect()
+    }
+}
+
+#[wasm_bindgen]
+impl OnnxRunner {
+    /// On the CPU alone.
+    #[wasm_bindgen(constructor)]
+    pub fn new(model: &OnnxModel) -> Result<OnnxRunner, JsValue> {
+        Ok(OnnxRunner { inner: onnx::Runner::new(&model.inner, onnx::RunnerOptions::default()).map_err(js_err)?.into() })
+    }
+
+    /// `gpu_work` as `RunnerOptions::gpu_work`.
+    #[wasm_bindgen(js_name = onDevice)]
+    pub fn on_device(model: &OnnxModel, device: &Device, gpu_work: Option<f64>) -> Result<OnnxRunner, JsValue> {
+        let mut options = onnx::RunnerOptions::default().device(&device.inner);
+        if let Some(work) = gpu_work {
+            options = options.gpu_work(uint(work, "gpu_work")?.into());
+        }
+        Ok(OnnxRunner { inner: onnx::Runner::new(&model.inner, options).map_err(js_err)?.into() })
+    }
+
+    /// Resolves to the outputs, as `OnnxValues`.
+    pub fn run(&self, inputs: OnnxValues) -> js_sys::Promise {
+        let runner = self.inner.clone();
+        wasm_bindgen_futures::future_to_promise(async move {
+            let inputs: Vec<(&str, onnx::Value)> = inputs.values.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+            let values = runner.run_async(&inputs).await.map_err(js_err)?;
+            Ok(OnnxValues { values }.into())
+        })
+    }
+
+    /// For each node `[operator, name, place, why]`.
+    pub fn report(&self) -> js_sys::Array {
+        let place = |place| match place {
+            onnx::Place::Cpu => "cpu",
+            onnx::Place::Gpu => "gpu",
+            _ => "nowhere",
+        };
+        let nodes = self.inner.report();
+        nodes.iter().map(|n| js_sys::Array::of4(&n.operator.clone().into(), &n.name.clone().into(), &place(n.place).into(), &n.why.clone().into())).collect()
+    }
+}
