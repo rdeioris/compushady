@@ -188,6 +188,7 @@
 mod cpu;
 mod graph;
 mod image;
+mod islands;
 mod kernels;
 mod passes;
 mod proto;
@@ -202,7 +203,7 @@ pub use image::{
     ChannelOrder, Fit, Placement, TensorToTexture, TensorToTextureDesc, TextureToTensor,
     TextureToTensorDesc, YuvMatrix,
 };
-pub use runner::{Runner, RunnerOptions};
+pub use runner::{NodeReport, Place, Runner, RunnerOptions};
 pub use session::{Options, Session, Tensor};
 pub use value::{Array, Scalar, Value};
 
@@ -247,6 +248,16 @@ impl ElementType {
     pub(crate) fn is_float(self) -> bool {
         use ElementType::*;
         matches!(self, Float16 | BFloat16 | Float32 | Float64)
+    }
+
+    /// Its number in `TensorProto.DataType`.
+    pub(crate) fn to_onnx(self) -> i32 {
+        match self {
+            ElementType::Other(number) => number,
+            known => (1..=16)
+                .find(|number| ElementType::from_onnx(*number) == known)
+                .expect("every named type has a number up to 16"),
+        }
     }
 
     /// The type of this number in `TensorProto.DataType`.

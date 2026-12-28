@@ -135,6 +135,19 @@ pub(crate) struct TensorProto<'a> {
     pub external: bool,
 }
 
+impl<'a> TensorProto<'a> {
+    /// An array as a tensor of a file; `None` for one of strings.
+    pub(crate) fn of(name: &'a str, array: &'a Array) -> Option<TensorProto<'a>> {
+        Some(TensorProto {
+            name,
+            dims: array.shape().iter().map(|d| *d as i64).collect(),
+            data_type: array.element_type().to_onnx(),
+            raw: array.bytes()?,
+            ..Default::default()
+        })
+    }
+}
+
 impl TensorProto<'_> {
     /// The number of elements; a negative or overflowing dimension is an error, not a wrapped size.
     fn count(&self) -> Result<usize> {
@@ -545,7 +558,7 @@ pub(crate) struct ModelProto<'a> {
     /// The version of the default (`""` or `ai.onnx`) operator set.
     pub opset: i64,
     /// The versions of the other operator domains, the first one given of each.
-    domains: HashMap<&'a str, i64>,
+    pub domains: HashMap<&'a str, i64>,
     pub graph: GraphProto<'a>,
 }
 

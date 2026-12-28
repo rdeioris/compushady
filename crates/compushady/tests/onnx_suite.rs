@@ -2,10 +2,12 @@
 //! the directory `COMPUSHADY_ONNX_SUITE` names). Skipped without it. No device is opened.
 
 use compushady::Error;
-use compushady::onnx::{Array, ElementType, Model, Runner, RunnerOptions, Value};
+use compushady::onnx::{Array, ElementType, Model, Place, Runner, RunnerOptions, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod debug_common;
 
 /// How many cases of onnx 1.24.0 pass. A change that makes more of them pass raises it.
 const PASSED: usize = 524;
@@ -155,7 +157,7 @@ fn compare(actual: &Value, expected: &Value, relative: f64, absolute: f64) -> Re
 }
 
 /// `Ok`, what the runner refused, or what is wrong.
-fn run(directory: &Path, name: &str) -> Result<(), String> {
+fn run(directory: &Path, name: &str, options: RunnerOptions) -> Result<bool, String> {
     let data = std::fs::read(directory.join(format!("{name}.case"))).unwrap();
     let mut file = File(&data);
     assert_eq!(file.bytes(8), b"ONNXCASE", "{name}");
@@ -168,7 +170,7 @@ fn run(directory: &Path, name: &str) -> Result<(), String> {
         other => format!("error: {other}"),
     };
     let model = Model::load(&model).map_err(said)?;
-    let runner = Runner::new(&model, RunnerOptions::default()).map_err(said)?;
+    let runner = Runner::new(&model, options).map_err(said)?;
     let inputs: Vec<(&str, Value)> = inputs
         .iter()
         .map(|(n, v)| (n.as_str(), v.clone()))
@@ -180,7 +182,9 @@ fn run(directory: &Path, name: &str) -> Result<(), String> {
         compare(actual, expected, relative, absolute)
             .map_err(|e| format!("output {name:?}: {e}"))?;
     }
-    Ok(())
+    let report = runner.report();
+    let mut places = report.iter().map(|node| node.place);
+    Ok(places.clone().any(|p| p == Place::Gpu) && places.all(|p| p != Place::Cpu))
 }
 
 /// The directory of the cases and its manifest; `None`, and said, when it is not named.
@@ -217,13 +221,17 @@ fn suite() {
     );
 
     // No device: the cases share nothing, and a panic is a failure of its case like others.
-    let (next, results) = (AtomicUsize::new(0), Mutex::new(vec![Ok(()); names.len()]));
+    let (next, results) = (
+        AtomicUsize::new(0),
+        Mutex::new(vec![Ok(false); names.len()]),
+    );
     std::thread::scope(|scope| {
         for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get().min(6)) {
             scope.spawn(|| {
                 while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let at = names.iter().position(|n| n == name).unwrap();
-                    let ran = std::panic::catch_unwind(|| run(directory, name));
+                    let ran =
+                        std::panic::catch_unwind(|| run(directory, name, RunnerOptions::default()));
                     results.lock().unwrap()[at] = ran.unwrap_or_else(|_| Err("a panic".into()));
                 }
             });
@@ -236,8 +244,8 @@ fn suite() {
             .find(|(case, _)| case == name)
             .map(|(_, reason)| *reason);
         match (result, reason) {
-            (Ok(()), None) => passed += 1,
-            (Ok(()), Some(_)) => wrong.push(format!("{name}: listed as open, but it passes")),
+            (Ok(_), None) => passed += 1,
+            (Ok(_), Some(_)) => wrong.push(format!("{name}: listed as open, but it passes")),
             (Err(what), Some(reason)) if what.contains(reason) => listed += 1,
             (Err(what), None) if what.starts_with("unsupported: ONNX operators not supported") => {
                 missing += 1
@@ -298,4 +306,278 @@ fn damaged_files() {
     println!("{built} damaged models were built, {ran} of them ran to the end");
     assert!(built > 5000, "only {built} were built");
     assert!(ran > 1500, "only {ran} ran");
+}
+
+/// The suite with a device: what passes on the CPU alone, and how much of it stays there.
+#[test]
+fn suite_on_the_gpu() {
+    let Some((directory, manifest)) = cases() else {
+        return;
+    };
+    for device in debug_common::devices() {
+        let began = std::time::Instant::now();
+        let (mut passed, mut whole, mut wrong) = (0, 0, Vec::new());
+        for name in manifest.lines().skip(1) {
+            let cpu = run(&directory, name, RunnerOptions::default());
+            if cpu.is_err() {
+                continue;
+            }
+            let options = RunnerOptions::default().device(&device).gpu_work(0);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(&directory, name, options)
+            })) {
+                Ok(Ok(all)) => {
+                    passed += 1;
+                    whole += usize::from(all);
+                }
+                Ok(Err(what)) => wrong.push(format!("{name}: {what}")),
+                Err(_) => wrong.push(format!("{name}: a panic")),
+            }
+        }
+        println!(
+            "{:?}: {passed} pass, {whole} with every node on the GPU, {} wrong, {:?}\n{}",
+            device.info().name,
+            wrong.len(),
+            began.elapsed(),
+            wrong.join("\n")
+        );
+        assert!(wrong.is_empty());
+    }
+}
+
+#[test]
+fn speeds() {
+    use compushady::onnx::testing::ModelBuilder;
+    let options = |d: &compushady::Device, w| RunnerOptions::default().device(d).gpu_work(w);
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    for device in debug_common::devices() {
+        println!("{}", device.info().name);
+        for side in [16usize, 64, 128, 256, 512, 1024] {
+            for op in ["Sigmoid", "MatMul"] {
+                if op == "MatMul" && side > 256 {
+                    continue;
+                }
+                let mut b = ModelBuilder::new(13);
+                b.input("x", &[side as i64, side as i64])
+                    .output("y", &[side as i64, side as i64]);
+                b.node(
+                    op,
+                    if op == "MatMul" {
+                        &["x", "x"][..]
+                    } else {
+                        &["x"][..]
+                    },
+                    &["y"],
+                    &[],
+                );
+                let model = Model::load(&b.build()).unwrap();
+                let x = Array::new(&[side, side], &vec![0.5f32; side * side]).unwrap();
+                let time = |options| {
+                    let runner = Runner::new(&model, options).unwrap();
+                    let t = std::time::Instant::now();
+                    runner.run(&[("x", x.clone().into())]).unwrap();
+                    let first = ms(t);
+                    let mut all: Vec<f64> = (0..9)
+                        .map(|_| {
+                            let t = std::time::Instant::now();
+                            runner.run(&[("x", x.clone().into())]).unwrap();
+                            ms(t)
+                        })
+                        .collect();
+                    all.sort_by(f64::total_cmp);
+                    (first, all[4])
+                };
+                let work = if op == "MatMul" {
+                    side * side * side
+                } else {
+                    side * side
+                };
+                let (c, g) = (time(RunnerOptions::default()), time(options(&device, 0)));
+                println!(
+                    "{op} work {work}: cpu {:.3} ms, gpu {:.3} ms (first {:.1})",
+                    c.1, g.1, g.0
+                );
+            }
+        }
+        let Ok(models) = std::env::var("COMPUSHADY_ONNX_MODELS9") else {
+            continue;
+        };
+        let models = PathBuf::from(models);
+        for name in std::fs::read_to_string(models.join("manifest.txt"))
+            .unwrap()
+            .lines()
+            .skip(1)
+        {
+            let model =
+                Model::load(&std::fs::read(models.join(format!("{name}.onnx"))).unwrap()).unwrap();
+            let case = std::fs::read(models.join(format!("{name}.case"))).unwrap();
+            let mut file = File(&case[24..]);
+            let (inputs, expected) = (file.named(), file.named());
+            let inputs: Vec<(&str, Value)> = inputs
+                .iter()
+                .map(|(n, v)| (n.as_str(), v.clone()))
+                .collect();
+            let runner = Runner::new(&model, options(&device, 1 << 18)).unwrap();
+            let mut times = vec![];
+            let mut out = vec![];
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                out = runner.run(&inputs).unwrap();
+                times.push(ms(t));
+            }
+            let bad = out
+                .iter()
+                .zip(&expected)
+                .find_map(|((_, a), (_, e))| compare(a, e, 1e-3, 1e-3).err());
+            let report = runner.report();
+            let on = |p| report.iter().filter(|n| n.place == p).count();
+            println!(
+                "{name}: {:.1?} ms, gpu {} cpu {}, {:?}",
+                times,
+                on(Place::Gpu),
+                on(Place::Cpu),
+                bad
+            );
+            for n in report.iter().filter(|n| n.place == Place::Cpu).take(12) {
+                println!(
+                    "   {} {}: {}",
+                    n.operator,
+                    n.name.chars().take(50).collect::<String>(),
+                    n.why
+                );
+            }
+        }
+    }
+}
+
+/// Models with a batch of 2, whose convolutions a session refuses one by one.
+#[test]
+fn refusals() {
+    let Ok(models) = std::env::var("COMPUSHADY_ONNX_MODELS9") else {
+        return;
+    };
+    let models = PathBuf::from(models);
+    for device in debug_common::devices() {
+        for name in std::fs::read_to_string(models.join("manifest.txt"))
+            .unwrap()
+            .lines()
+            .skip(1)
+        {
+            let model =
+                Model::load(&std::fs::read(models.join(format!("{name}.onnx"))).unwrap()).unwrap();
+            let case = std::fs::read(models.join(format!("{name}.case"))).unwrap();
+            let (input, value) = File(&case[24..]).named().remove(0);
+            let one = value.array().unwrap();
+            let mut shape = one.shape().to_vec();
+            if !matches!(
+                model.inputs()[0].shape.as_ref().unwrap()[0],
+                compushady::onnx::Dim::Free(_)
+            ) {
+                println!("{name}: fixed batch");
+                continue;
+            }
+            shape[0] = 2;
+            let two: Value =
+                Array::from_bytes(one.element_type(), &shape, one.bytes().unwrap().repeat(2))
+                    .unwrap()
+                    .into();
+            let time = |options: RunnerOptions| {
+                let runner = Runner::new(&model, options).unwrap();
+                let mut t = vec![];
+                for _ in 0..2 {
+                    let b = std::time::Instant::now();
+                    runner.run(&[(&input, two.clone())]).unwrap();
+                    t.push(b.elapsed().as_secs_f64());
+                }
+                let r = runner.report();
+                (
+                    t,
+                    r.iter().filter(|n| n.place == Place::Gpu).count(),
+                    r.iter()
+                        .find(|n| n.place == Place::Cpu)
+                        .map(|n| n.why.clone()),
+                )
+            };
+            println!("{name}: cpu {:.2?}", time(RunnerOptions::default()).0);
+            println!(
+                "   gpu {:.2?}",
+                time(RunnerOptions::default().device(&device))
+            );
+        }
+    }
+}
+
+#[test]
+fn damaged_on_the_gpu() {
+    let Some((directory, manifest)) = cases() else {
+        return;
+    };
+    let began = std::time::Instant::now();
+    for device in debug_common::devices() {
+        let (mut seed, mut ran, mut gpu, mut differ) = (0x9E37_79B9_7F4A_7C15u64, 0, 0, vec![]);
+        for name in manifest.lines().skip(1) {
+            if began.elapsed().as_secs() > 60 {
+                println!("stopped at {name}");
+                break;
+            }
+            let whole = std::fs::read(directory.join(format!("{name}.onnx"))).unwrap();
+            let cpu = || RunnerOptions::default().memory(1 << 24);
+            if whole.len() > 20000
+                || Model::load(&whole)
+                    .and_then(|m| Runner::new(&m, cpu()))
+                    .is_err()
+            {
+                continue;
+            }
+            let data = std::fs::read(directory.join(format!("{name}.case"))).unwrap();
+            let inputs = File(&data[24..]).named();
+            let inputs: Vec<(&str, Value)> = inputs
+                .iter()
+                .map(|(n, v)| (n.as_str(), v.clone()))
+                .collect();
+            for _ in 0..4 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let mut bytes = whole.clone();
+                let at = seed as usize % bytes.len();
+                bytes[at] =
+                    [0, 127, 255, bytes[at] ^ 1, (seed >> 40) as u8][(seed >> 60) as usize % 5];
+                let go = |o: RunnerOptions| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let r = Model::load(&bytes).and_then(|m| Runner::new(&m, o))?;
+                        let v = r.run(&inputs)?;
+                        Ok::<_, Error>((v, r.report().iter().any(|n| n.place == Place::Gpu)))
+                    }))
+                    .unwrap_or_else(|_| panic!("{name} byte {at} = {}", bytes[at]))
+                };
+                let (a, b) = (go(cpu()), go(cpu().device(&device).gpu_work(0)));
+                match (a, b) {
+                    (Ok((a, _)), Ok((b, g))) => {
+                        ran += 1;
+                        gpu += usize::from(g);
+                        if let Some(e) = a
+                            .iter()
+                            .zip(&b)
+                            .find_map(|(a, b)| compare(&b.1, &a.1, 1e-3, 1e-4).err())
+                        {
+                            differ.push(format!("{name} byte {at} = {}: {e}", bytes[at]));
+                        }
+                    }
+                    (Err(_), Err(_)) => {}
+                    (a, b) => differ.push(format!(
+                        "{name} byte {at} = {}: cpu {:?} gpu {:?}",
+                        bytes[at],
+                        a.err(),
+                        b.err()
+                    )),
+                }
+            }
+        }
+        println!(
+            "{ran} ran, {gpu} on the GPU, {} differ\n{}",
+            differ.len(),
+            differ.join("\n")
+        );
+    }
 }
