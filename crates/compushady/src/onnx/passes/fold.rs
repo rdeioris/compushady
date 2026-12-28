@@ -906,6 +906,7 @@ mod tests {
     #[test]
     fn constants_that_do_not_fit_are_refused_without_a_panic() {
         let node = |op| Node {
+            source: 0,
             name: "n".into(),
             op,
             inputs: vec![],

@@ -380,6 +380,8 @@ pub(crate) struct Node {
     pub op: Op,
     pub inputs: Vec<ValueId>,
     pub outputs: Vec<ValueId>,
+    /// The place of the file's node it comes from, among those of its graph.
+    pub source: usize,
 }
 
 pub(crate) struct Graph {
@@ -389,6 +391,8 @@ pub(crate) struct Graph {
     pub outputs: Vec<ValueId>,
     /// What the file says each output holds, if it does.
     pub declared: Vec<Option<Element>>,
+    /// The `source` of the node a pass is at: that of its error, if it fails.
+    pub at: Cell<Option<usize>>,
 }
 
 impl Graph {
@@ -1093,6 +1097,11 @@ pub(super) fn not_supported(missing: &BTreeMap<(String, i64), Vec<&str>>) -> Err
 }
 
 pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
+    lower_at(model, &Cell::new(None))
+}
+
+/// `lower`, which leaves in `at` the place of the node it fails on.
+pub(crate) fn lower_at(model: &ModelProto, at: &Cell<Option<usize>>) -> Result<Graph> {
     let opset = model.opset;
     if opset < OLDEST_OPSET {
         return Err(Error::Unsupported(format!(
@@ -1171,7 +1180,8 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
     let floats = float_count(&table.values);
     table.most_taken = floats.saturating_mul(MOST_TAKEN).saturating_add(MORE_TAKEN);
 
-    let nodes = lower_nodes(nodes, opset, &mut table)?;
+    let nodes = lower_nodes(nodes, opset, &mut table, at)?;
+    at.set(None);
     let outputs = model
         .graph
         .outputs
@@ -1184,11 +1194,12 @@ pub(crate) fn lower(model: &ModelProto) -> Result<Graph> {
         inputs,
         outputs,
         declared,
+        at: Cell::new(None),
     })
 }
 
 /// An If with the nodes of its two graphs, which can read the values around them.
-fn conditional(node: &NodeProto, opset: i64, table: &mut Values) -> Result<Node> {
+fn conditional(node: &NodeProto, opset: i64, table: &mut Values, source: usize) -> Result<Node> {
     let condition = match node.inputs[..] {
         [name] if !name.is_empty() => table.id_of(name),
         _ => return Err(invalid(node, "no condition")),
@@ -1228,7 +1239,8 @@ fn conditional(node: &NodeProto, opset: i64, table: &mut Values) -> Result<Node>
         // The branch's constants are part of the file, as those around it.
         let more = float_count(&table.values[before..]).saturating_mul(MOST_TAKEN);
         table.most_taken = table.most_taken.saturating_add(more);
-        let nodes = lower_nodes(&graph.nodes, opset, table)?;
+        let mut nodes = lower_nodes(&graph.nodes, opset, table, &Cell::new(None))?;
+        nodes.iter_mut().for_each(|n| n.source = source);
         let outputs = graph.outputs.iter().map(|o| table.id_of(o.name)).collect();
         for name in own {
             table.ids.remove(name);
@@ -1244,16 +1256,24 @@ fn conditional(node: &NodeProto, opset: i64, table: &mut Values) -> Result<Node>
         op,
         inputs: vec![condition],
         outputs: node.outputs.iter().map(|name| table.id_of(name)).collect(),
+        source,
     })
 }
 
 /// The nodes other than the Constant ones, which are in the table already.
-fn lower_nodes(protos: &[NodeProto], opset: i64, table: &mut Values) -> Result<Vec<Node>> {
+fn lower_nodes(
+    protos: &[NodeProto],
+    opset: i64,
+    table: &mut Values,
+    at: &Cell<Option<usize>>,
+) -> Result<Vec<Node>> {
     let mut nodes = Vec::new();
-    for node in protos.iter().filter(|n| n.op_type != "Constant") {
+    let others = protos.iter().enumerate();
+    for (source, node) in others.filter(|(_, n)| n.op_type != "Constant") {
+        at.set(Some(source));
         check_form(node, opset)?;
         if node.op_type == "If" {
-            nodes.push(conditional(node, opset, table)?);
+            nodes.push(conditional(node, opset, table, source)?);
             continue;
         }
         let attrs = Attrs(node);
@@ -1800,6 +1820,7 @@ fn lower_nodes(protos: &[NodeProto], opset: i64, table: &mut Values) -> Result<V
                         },
                         inputs: all.clone(),
                         outputs: vec![*output],
+                        source,
                     });
                 }
                 continue;
@@ -1813,6 +1834,7 @@ fn lower_nodes(protos: &[NodeProto], opset: i64, table: &mut Values) -> Result<V
             op,
             inputs,
             outputs: vec![outputs[0]],
+            source,
         });
     }
     Ok(nodes)

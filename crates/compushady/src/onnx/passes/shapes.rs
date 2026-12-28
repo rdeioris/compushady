@@ -216,6 +216,7 @@ fn taken(graph: &Graph, node: Node) -> Result<Vec<Node>> {
                 op: Op::Identity,
                 inputs: vec![value],
                 outputs: vec![output],
+                source: node.source,
             }),
     );
     Ok(nodes)
@@ -1560,6 +1561,7 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
     let mut waiting = std::mem::take(&mut graph.nodes);
     waiting.reverse();
     while let Some(mut node) = waiting.pop() {
+        graph.at.set(Some(node.source));
         if matches!(node.op, Op::If { .. }) {
             waiting.extend(taken(graph, node)?.into_iter().rev());
             continue;
@@ -1611,6 +1613,7 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
         kept.push(node);
     }
     graph.nodes = kept;
+    graph.at.set(None);
     check_outputs(graph, &computed)
 }
 

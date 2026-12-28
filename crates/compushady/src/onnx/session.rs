@@ -126,7 +126,15 @@ impl Session {
         }
         let mut graph = graph::lower(&proto::parse_model(&model.bytes)?)?;
         let storage = passes::prepare(&mut graph, &options.shapes)?;
+        Session::compile(device, &graph, &storage)
+    }
 
+    /// The session of a graph the passes have prepared, and the storage they gave it.
+    pub(crate) fn compile(
+        device: &Device,
+        graph: &graph::Graph,
+        storage: &[graph::ValueId],
+    ) -> Result<Session> {
         let limits = device.limits();
         let limit = limits.max_structured_buffer_range;
         let max_groups = limits.max_compute_workgroups_per_dimension;
@@ -165,7 +173,8 @@ impl Session {
         let mut shaders_by_source: HashMap<String, shaders::Shader> = HashMap::new();
         let mut steps = Vec::new();
         for node in &graph.nodes {
-            for kernel in kernels::emit(&graph, node)? {
+            graph.at.set(Some(node.source));
+            for kernel in kernels::emit(graph, node)? {
                 let mut reads = Vec::new();
                 for operand in &kernel.reads {
                     reads.push(match operand {

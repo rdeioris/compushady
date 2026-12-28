@@ -172,6 +172,7 @@ mod tests {
 
     fn read(equation: &str, shapes: &[&[usize]]) -> Result<Terms> {
         let node = Node {
+            source: 0,
             name: "e".into(),
             op: Op::Identity,
             inputs: vec![],
