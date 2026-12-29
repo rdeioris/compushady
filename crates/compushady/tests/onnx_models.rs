@@ -2,11 +2,13 @@
 //! into the directory `COMPUSHADY_ONNX_MODELS` names). Skipped without it.
 mod debug_common;
 
-use compushady::onnx::{ElementType, Model, Options, Session};
+use compushady::onnx::{Array, ElementType, Model, Options, Place, Runner, RunnerOptions, Session};
 use compushady::*;
 use debug_common::*;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-fn floats_of(path: &std::path::Path) -> Vec<f32> {
+fn floats_of(path: &Path) -> Vec<f32> {
     std::fs::read(path)
         .unwrap()
         .as_chunks::<4>()
@@ -47,28 +49,123 @@ fn scores_of(name: &str) -> Option<Scores> {
     }
 }
 
-fn check(name: &str, classifier: bool) {
-    let Ok(directory) = std::env::var("COMPUSHADY_ONNX_MODELS") else {
+/// A model of the directory, its input and the outputs that onnxruntime computed.
+struct Case {
+    name: String,
+    model: Model,
+    input_name: String,
+    shape: Vec<usize>,
+    input: Vec<f32>,
+    outputs: Vec<Vec<f32>>,
+}
+
+/// The directory of the models; `None`, and said, when it is not named.
+fn directory() -> Option<PathBuf> {
+    let directory = std::env::var("COMPUSHADY_ONNX_MODELS").ok();
+    if directory.is_none() {
         println!("skipped: COMPUSHADY_ONNX_MODELS is not set");
+    }
+    directory.map(PathBuf::from)
+}
+
+fn read(directory: &Path, name: &str) -> Case {
+    let file = |suffix: &str| directory.join(format!("{name}{suffix}"));
+    let model = Model::load(&std::fs::read(file(".onnx")).unwrap()).unwrap();
+    let outputs: Vec<_> = (0..)
+        .map(|index| file(&format!(".output{index}.f32")))
+        .take_while(|path| path.exists())
+        .map(|path| floats_of(&path))
+        .collect();
+    assert!(!outputs.is_empty(), "{name}: no reference file");
+    Case {
+        name: name.to_string(),
+        input_name: model.inputs()[0].name.clone(),
+        model,
+        shape: std::fs::read_to_string(file(".shape"))
+            .unwrap()
+            .split_whitespace()
+            .map(|d| d.parse().unwrap())
+            .collect(),
+        input: floats_of(&file(".input.f32")),
+        outputs,
+    }
+}
+
+impl Case {
+    fn session(&self, device: &Device) -> Session {
+        let options = Options::default().shape(&self.input_name, self.shape.clone());
+        Session::new(device, &self.model, options).unwrap()
+    }
+
+    /// Compares an output, the one of this index, with onnxruntime's.
+    fn compare(&self, on: &str, index: usize, shape: &[usize], actual: &[f32]) {
+        let expected = &self.outputs[index];
+        // f32::max ignores NaN, here and in the values computed.
+        assert!(
+            expected.iter().all(|v| v.is_finite()),
+            "{on}: a reference value that is not finite"
+        );
+        // A short output would pass the comparison below, which stops at the shorter side.
+        assert_eq!(
+            shape.iter().product::<usize>(),
+            expected.len(),
+            "{on} of {shape:?}"
+        );
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{on}: the output buffer is too small"
+        );
+        assert!(
+            actual.iter().all(|v| v.is_finite()),
+            "{on}: a value that is not finite"
+        );
+        let worst = |chosen: fn(usize) -> bool, scale: fn(f32) -> f32| {
+            actual
+                .iter()
+                .zip(expected)
+                .enumerate()
+                .filter(|(i, _)| chosen(*i))
+                .map(|(_, (a, e))| (a - e).abs() / scale(*e))
+                .fold(0.0, f32::max)
+        };
+        let absolute = worst(|_| true, |_| 1.0);
+        // Box coordinates reach the size of the image, scores stay below 1.
+        let relative = worst(|_| true, |e| e.abs().max(1.0));
+        println!("{on}: largest difference {absolute:e}, relative {relative:e}");
+        // Rounding gives about 1e-5; a wrong kernel is off by far more.
+        assert!(
+            relative <= 1e-3,
+            "{on}: largest relative difference {relative}"
+        );
+        // On noise many scores (nearly all those of YOLO11) are below 1e-3, where the check
+        // above takes any small value for right.
+        if let Some((scores, is_score)) = scores_of(&self.name).filter(|_| index == 0) {
+            assert_eq!(shape, scores, "{on}: where the scores are");
+            let relative = worst(is_score, |e| e.abs().max(1e-2));
+            println!("{on}: scores, largest difference relative to 0.01 {relative:e}");
+            assert!(
+                relative <= 1e-3,
+                "{on}: largest relative difference of a score {relative}"
+            );
+        }
+        if CLASSIFIERS.contains(&self.name.as_str()) {
+            assert_eq!(top(actual), top(expected), "{on}");
+        }
+    }
+}
+
+const CLASSIFIERS: [&str; 3] = ["mobilenetv2-12", "resnet50-v1-12", "squeezenet1.1-7"];
+const DETECTORS: [&str; 3] = ["yolo11n", "yolo11n-seg", "yolox_nano"];
+
+fn check(name: &str) {
+    let Some(directory) = directory() else {
         return;
     };
-    let file = |suffix: &str| std::path::Path::new(&directory).join(format!("{name}{suffix}"));
-    let model = Model::load(&std::fs::read(file(".onnx")).unwrap()).unwrap();
-    let input = floats_of(&file(".input.f32"));
-    let shape: Vec<usize> = std::fs::read_to_string(file(".shape"))
-        .unwrap()
-        .split_whitespace()
-        .map(|d| d.parse().unwrap())
-        .collect();
-    let input_name = model.inputs()[0].name.clone();
+    let case = read(&directory, name);
     for device in devices() {
-        let session = Session::new(
-            &device,
-            &model,
-            Options::default().shape(&input_name, shape.clone()),
-        )
-        .unwrap();
-        let data = bytes(&input);
+        let session = case.session(&device);
+        let data = bytes(&case.input);
         let staging = device
             .create_buffer(BufferDesc {
                 size: data.len() as u64,
@@ -79,7 +176,7 @@ fn check(name: &str, classifier: bool) {
         staging.upload(&data, 0).unwrap();
         staging
             .copy_to(
-                session.input(&input_name).unwrap().buffer(),
+                session.input(&case.input_name).unwrap().buffer(),
                 &CopyRegion::default(),
             )
             .unwrap();
@@ -93,78 +190,152 @@ fn check(name: &str, classifier: bool) {
             name != "yolo11n" || unary <= 10,
             "{on}: {unary} Unary kernels, a fusion is missing: {labels:#?}"
         );
-        let references = (0..)
-            .take_while(|index| file(&format!(".output{index}.f32")).exists())
-            .count();
-        assert!(references > 0, "{on}: no reference file");
         assert_eq!(
             session.outputs().count(),
-            references,
+            case.outputs.len(),
             "{on}: outputs of the session, reference files"
         );
         for (index, (output_name, output)) in session.outputs().enumerate() {
-            let expected = floats_of(&file(&format!(".output{index}.f32")));
             let on = format!("{on}, output {output_name}");
-            // f32::max ignores NaN, here and in the values computed.
-            assert!(
-                expected.iter().all(|v| v.is_finite()),
-                "{on}: a reference value that is not finite"
-            );
-            // A short output would pass the comparison below, which stops at the shorter side.
-            assert_eq!(
-                output.shape().iter().product::<usize>(),
-                expected.len(),
-                "{on} of {:?}",
-                output.shape()
-            );
             let actual: Vec<f32> = words_of(&device, output.buffer())
                 .into_iter()
                 .map(f32::from_le_bytes)
-                .take(expected.len())
+                .take(case.outputs[index].len())
                 .collect();
-            assert_eq!(
-                actual.len(),
-                expected.len(),
-                "{on}: the output buffer is too small"
-            );
-            assert!(
-                actual.iter().all(|v| v.is_finite()),
-                "{on}: a value that is not finite"
-            );
-            let worst = |chosen: fn(usize) -> bool, scale: fn(f32) -> f32| {
-                actual
-                    .iter()
-                    .zip(&expected)
-                    .enumerate()
-                    .filter(|(i, _)| chosen(*i))
-                    .map(|(_, (a, e))| (a - e).abs() / scale(*e))
-                    .fold(0.0, f32::max)
-            };
-            let absolute = worst(|_| true, |_| 1.0);
-            // Box coordinates reach the size of the image, scores stay below 1.
-            let relative = worst(|_| true, |e| e.abs().max(1.0));
-            println!("{on}: largest difference {absolute:e}, relative {relative:e}");
-            // Rounding gives about 1e-5; a wrong kernel is off by far more.
-            assert!(
-                relative <= 1e-3,
-                "{on}: largest relative difference {relative}"
-            );
-            // On noise many scores (nearly all those of YOLO11) are below 1e-3, where the check
-            // above takes any small value for right.
-            if let Some((shape, is_score)) = scores_of(name).filter(|_| index == 0) {
-                assert_eq!(output.shape(), shape, "{on}: where the scores are");
-                let relative = worst(is_score, |e| e.abs().max(1e-2));
-                println!("{on}: scores, largest difference relative to 0.01 {relative:e}");
-                assert!(
-                    relative <= 1e-3,
-                    "{on}: largest relative difference of a score {relative}"
-                );
-            }
-            if classifier {
-                assert_eq!(top(&actual), top(&expected), "{on}");
-            }
+            case.compare(&on, index, output.shape(), &actual);
         }
         clean(&device);
+    }
+}
+
+/// How long the first run of each takes, compiling included, and the median of the later ones.
+/// They take turns: the clocks of a GPU and what else it does change from one moment to the next.
+fn times<const N: usize>(mut runs: [&mut dyn FnMut(); N]) -> [(Duration, Duration); N] {
+    let mut all = [const { Vec::new() }; N];
+    for _ in 0..22 {
+        for (run, times) in runs.iter_mut().zip(&mut all) {
+            let start = Instant::now();
+            run();
+            times.push(start.elapsed());
+        }
+    }
+    all.map(|mut times| {
+        let first = times.remove(0);
+        times.sort();
+        (first, times[times.len() / 2])
+    })
+}
+
+/// A session with the buffers it is written and read through.
+struct Direct {
+    session: Session,
+    upload: Buffer,
+    readbacks: Vec<Buffer>,
+}
+
+impl Direct {
+    fn new(case: &Case, device: &Device) -> Direct {
+        let session = case.session(device);
+        let buffer = |size, heap_type| {
+            let desc = BufferDesc {
+                size,
+                heap_type,
+                ..Default::default()
+            };
+            device.create_buffer(desc).unwrap()
+        };
+        let outputs = session.outputs();
+        Direct {
+            upload: buffer(4 * case.input.len() as u64, HeapType::Upload),
+            readbacks: outputs
+                .map(|(_, tensor)| buffer(tensor.buffer().size(), HeapType::Readback))
+                .collect(),
+            session,
+        }
+    }
+
+    /// Writes the input, runs and reads the outputs, in one submission.
+    fn run(&self, case: &Case, device: &Device) {
+        self.upload.upload(&bytes(&case.input), 0).unwrap();
+        let input = self.session.input(&case.input_name).unwrap().buffer();
+        let mut list = device.create_command_list().unwrap();
+        let whole = CopyRegion::default();
+        list.copy(&self.upload, input, &whole).unwrap();
+        self.session.record(&mut list).unwrap();
+        for ((_, tensor), readback) in self.session.outputs().zip(&self.readbacks) {
+            list.copy(tensor.buffer(), readback, &whole).unwrap();
+        }
+        device.submit(list).unwrap().wait().unwrap();
+        for readback in &self.readbacks {
+            std::hint::black_box(readback.readback(0, 0).unwrap());
+        }
+    }
+}
+
+/// A `Runner` with the device gives the same outputs. Of the models above every node is on the
+/// GPU, of others it says which are not. The times mean something in a release build only.
+#[test]
+fn models_in_a_runner() {
+    let Some(directory) = directory() else {
+        return;
+    };
+    let mut names: Vec<String> = std::fs::read_dir(&directory)
+        .unwrap()
+        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+        .filter_map(|name| name.strip_suffix(".onnx").map(str::to_string))
+        .collect();
+    names.sort();
+    assert!(!names.is_empty(), "no model in {directory:?}");
+    for name in names {
+        let case = read(&directory, &name);
+        for device in devices() {
+            let on = format!("{name} on {} ({:?})", device.info().name, device.backend());
+            let input = Array::new(&case.shape, &case.input).unwrap();
+            let inputs = [(case.input_name.as_str(), input.into())];
+            let (mut runner, mut outputs, mut direct) = (None, Vec::new(), None);
+            let mut in_a_runner = || {
+                let runner = runner.get_or_insert_with(|| {
+                    let options = RunnerOptions::default().device(&device);
+                    Runner::new(&case.model, options).unwrap()
+                });
+                outputs = runner.run(&inputs).unwrap();
+            };
+            let mut in_a_session = || {
+                let direct = direct.get_or_insert_with(|| Direct::new(&case, &device));
+                direct.run(&case, &device);
+            };
+            let [runs, session] = times([&mut in_a_runner, &mut in_a_session]);
+            assert_eq!(outputs.len(), case.outputs.len(), "{on}: outputs");
+            for (index, (output_name, value)) in outputs.iter().enumerate() {
+                let array = value.array().unwrap();
+                let on = format!("{on}, output {output_name} of a runner");
+                case.compare(&on, index, array.shape(), &array.to_vec::<f32>().unwrap());
+            }
+            let runner = runner.unwrap();
+            let report = runner.report();
+            let on_cpu: Vec<_> = report.iter().filter(|n| n.place == Place::Cpu).collect();
+            for node in &on_cpu {
+                println!(
+                    "{on}: {} {:?} is on the CPU: {}",
+                    node.operator, node.name, node.why
+                );
+            }
+            if CLASSIFIERS.iter().chain(&DETECTORS).any(|n| *n == name) {
+                assert!(
+                    report.iter().all(|n| n.place == Place::Gpu),
+                    "{on}: a node is not on the GPU"
+                );
+            }
+            println!(
+                "{on}: {} islands, first run {:.1?}, median {:.2?}; a session {:.1?}, {:.2?}",
+                runner.compiled(),
+                runs.0,
+                runs.1,
+                session.0,
+                session.1
+            );
+            clean(&device);
+        }
     }
 }
 
@@ -267,30 +438,30 @@ fn own_models() {
 
 #[test]
 fn squeezenet() {
-    check("squeezenet1.1-7", true);
+    check("squeezenet1.1-7");
 }
 
 #[test]
 fn mobilenet_v2() {
-    check("mobilenetv2-12", true);
+    check("mobilenetv2-12");
 }
 
 #[test]
 fn resnet50() {
-    check("resnet50-v1-12", true);
+    check("resnet50-v1-12");
 }
 
 #[test]
 fn yolo11n() {
-    check("yolo11n", false);
+    check("yolo11n");
 }
 
 #[test]
 fn yolo11n_seg() {
-    check("yolo11n-seg", false);
+    check("yolo11n-seg");
 }
 
 #[test]
 fn yolox_nano() {
-    check("yolox_nano", false);
+    check("yolox_nano");
 }

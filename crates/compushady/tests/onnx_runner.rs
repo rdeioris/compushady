@@ -7,6 +7,28 @@ use compushady::onnx::{Array, Model, Place, Runner, RunnerOptions, Scalar, Value
 
 mod debug_common;
 
+/// A device whose validation layer, if it has one, has nothing to say in the end.
+struct Checked(Device);
+
+impl std::ops::Deref for Checked {
+    type Target = Device;
+    fn deref(&self) -> &Device {
+        &self.0
+    }
+}
+
+impl Drop for Checked {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            debug_common::clean(&self.0);
+        }
+    }
+}
+
+fn devices() -> impl Iterator<Item = Checked> {
+    debug_common::devices().into_iter().map(Checked)
+}
+
 const FLOAT: i64 = 1;
 const INT32: i64 = 6;
 const INT64: i64 = 7;
@@ -72,7 +94,7 @@ fn places(runner: &Runner) -> String {
 
 /// Checks the numbers and the places.
 fn expect(b: &ModelBuilder, inputs: &[(&str, Value)], wanted: &str) {
-    for device in debug_common::devices() {
+    for device in devices() {
         let runner = on(b, &device);
         check(&runner, b, inputs);
         assert_eq!(places(&runner), wanted, "{:?}", runner.report());
@@ -106,7 +128,7 @@ fn from_the_gpu_to_the_cpu_and_back() {
 fn the_same_shapes_are_compiled_once() {
     let mut b = model(&["y"]);
     b.node("Relu", &["x"], &["y"], &[]);
-    for device in debug_common::devices() {
+    for device in devices() {
         let runner = on(&b, &device);
         assert_eq!(runner.compiled(), 0);
         for (length, compiled) in [(3, 1), (3, 1), (4, 2), (3, 2), (4, 2)] {
@@ -120,7 +142,7 @@ fn the_same_shapes_are_compiled_once() {
 fn shapes_that_always_change_stay_on_the_cpu() {
     let mut b = model(&["y"]);
     b.node("Relu", &["x"], &["y"], &[]);
-    for device in debug_common::devices() {
+    for device in devices() {
         let runner = on(&b, &device);
         for length in 1..=10 {
             let x = [("x", list(&vec![2.0f32; length]))];
@@ -296,7 +318,7 @@ fn constants_of_two_branches() {
             b.node(op, &["x", "c"], &["y"], &[]);
             b.node("Relu", &["y"], &["after"], &[]);
             let cpu = with(&b, RunnerOptions::default());
-            for device in debug_common::devices() {
+            for device in devices() {
                 let runner = on(&b, &device);
                 for yes in [true, false, true, false, false, true] {
                     let x = array(&[1, 2], &[10.0f32, 20.0]);
@@ -315,7 +337,7 @@ fn an_initializer_is_no_input() {
     b.input_of("w", FLOAT, None).floats("w", &[1], &[3.0]);
     b.node("Add", &["x", "w"], &["y"], &[]);
     expect(&b, &[("x", list(&[1.0f32]))], "G");
-    for device in debug_common::devices() {
+    for device in devices() {
         let given = [("x", list(&[1.0f32])), ("w", list(&[4.0f32]))];
         assert!(on(&b, &device).run(&given).is_err());
     }
@@ -328,7 +350,7 @@ fn an_island_is_found_by_what_it_reads() {
     b.input_of("b", FLOAT, None);
     b.node("Relu", &["x"], &["y"], &[]);
     b.node("Max", &["b", "b", "b"], &["z"], &[]);
-    for device in debug_common::devices() {
+    for device in devices() {
         let runner = on(&b, &device);
         for length in 1..=12 {
             let given = [
@@ -352,7 +374,7 @@ fn a_run_apart(second: &dyn Fn(&mut ModelBuilder), good: Value, bad: Value) {
     second(&mut b);
     let x = list(&vec![1.5f32; LENGTH]);
     let cpu = with(&b, RunnerOptions::default());
-    for device in debug_common::devices() {
+    for device in devices() {
         for order in [[true, false, true, true], [false, true, false, true]] {
             let runner = with(&b, RunnerOptions::default().device(&device));
             for is_good in order {
@@ -368,7 +390,9 @@ fn a_run_apart(second: &dyn Fn(&mut ModelBuilder), good: Value, bad: Value) {
 
 #[test]
 fn large_integers_of_one_run() {
-    let transpose = |b: &mut ModelBuilder| drop(b.node("Transpose", &["v"], &["z"], &[]));
+    let transpose = |b: &mut ModelBuilder| {
+        b.node("Transpose", &["v"], &["z"], &[]);
+    };
     let mut numbers = vec![7i64; 150_000];
     let good = array(&[300, 500], &numbers);
     numbers[5] = 1 << 40;
@@ -377,13 +401,17 @@ fn large_integers_of_one_run() {
 
 #[test]
 fn an_empty_tensor_of_one_run() {
-    let exp = |b: &mut ModelBuilder| drop(b.node("Relu", &["v"], &["z"], &[]));
+    let exp = |b: &mut ModelBuilder| {
+        b.node("Relu", &["v"], &["z"], &[]);
+    };
     a_run_apart(&exp, list(&vec![2.0f32; 150_000]), list::<f32>(&[]));
 }
 
 #[test]
 fn a_long_condition_of_one_run() {
-    let pick = |b: &mut ModelBuilder| drop(b.node("Where", &["v", "x", "x"], &["z"], &[]));
+    let pick = |b: &mut ModelBuilder| {
+        b.node("Where", &["v", "x", "x"], &["z"], &[]);
+    };
     a_run_apart(&pick, list(&[true]), list(&vec![true; 150_000]));
 }
 
@@ -427,7 +455,7 @@ fn threads_share_a_runner() {
     b.node("Exp", &["x"], &["a"], &[]);
     b.node("Cast", &["a"], &["z"], &to(INT32));
     b.node("Add", &["a", "x"], &["y"], &[]);
-    for device in debug_common::devices() {
+    for device in devices() {
         let runner = on(&b, &device);
         let cpu = with(&b, RunnerOptions::default());
         std::thread::scope(|scope| {
@@ -462,7 +490,7 @@ fn thousands() -> [(&'static str, Value); 2] {
 #[test]
 fn an_island_that_does_not_fit_runs_on_the_cpu() {
     let b = a_sum();
-    for device in debug_common::devices() {
+    for device in devices() {
         for (memory, wanted, compiled) in [(16_000, "C", 0), (27_999, "C", 0), (28_000, "G", 1)] {
             let options = RunnerOptions::default().device(&device).gpu_work(0);
             let runner = with(&b, options.memory(memory));
@@ -485,7 +513,7 @@ fn a_compiled_island_asks_for_its_memory_in_every_run() {
     b.node("Add", &["x", "z"], &["y"], &[]);
     let [x, z] = thousands();
     let of = |n: i64| [x.clone(), z.clone(), ("n", list(&[n]))];
-    for device in debug_common::devices() {
+    for device in devices() {
         for order in [[1, 1000], [1000, 1]] {
             let options = RunnerOptions::default().device(&device).gpu_work(0);
             let runner = with(&b, options.memory(30_000));
@@ -508,7 +536,7 @@ fn islands_of_one_run_share_its_memory() {
     b.node("Exp", &["x"], &["y"], &[]);
     b.node("Cast", &["y"], &["d"], &to(INT32));
     let x = [("x", list(&[1.0f32; 1000]))];
-    for device in debug_common::devices() {
+    for device in devices() {
         // The first island has 16000 in use when the second one asks for as much, and 4000 more
         // for its output, next to the 4000 of `c`.
         for (memory, wanted) in [(39_999, "GCCC"), (40_000, "GCGC")] {
@@ -527,7 +555,7 @@ fn an_output_of_64_bits_counts_whole() {
     b.input_of("x", INT64, None).output_of("y", INT64, None);
     b.node("Transpose", &["x"], &["y"], &[]);
     let x = [("x", array(&[10, 100], &[7i64; 1000]))];
-    for device in debug_common::devices() {
+    for device in devices() {
         for (memory, wanted) in [(23_999, "C"), (24_000, "G")] {
             let options = RunnerOptions::default().device(&device).gpu_work(0);
             let runner = with(&b, options.memory(memory));
@@ -541,7 +569,7 @@ fn an_output_of_64_bits_counts_whole() {
 fn little_work_stays_on_the_cpu() {
     let mut b = model(&["y"]);
     b.node("Relu", &["x"], &["y"], &[]);
-    for device in debug_common::devices() {
+    for device in devices() {
         let runner = with(&b, RunnerOptions::default().device(&device));
         check(&runner, &b, &[("x", list(&[-1.0f32; 16]))]);
         assert_eq!(places(&runner), "C");
@@ -576,7 +604,7 @@ fn a_constant_of_two_values_is_an_error() {
     b.node("Constant", &[], &["c"], &two);
     let x = [("x", list(&[1.0f32]))];
     assert!(with(&b, RunnerOptions::default()).run(&x).is_err());
-    for device in debug_common::devices() {
+    for device in devices() {
         assert!(on(&b, &device).run(&x).is_err());
     }
 }
@@ -589,7 +617,7 @@ fn check_known(nodes: &dyn Fn(&mut ModelBuilder), wanted: &str) {
     nodes(&mut b);
     let x = [("x", array(&[1, 3], &[1.0f32, 2.0, 3.0]))];
     let cpu = with(&b, RunnerOptions::default()).run(&x).unwrap();
-    for device in debug_common::devices() {
+    for device in devices() {
         let runner = on(&b, &device);
         for _ in 0..2 {
             assert_eq!(runner.run(&x).unwrap()[1], cpu[1]);
@@ -716,7 +744,7 @@ fn an_output_can_be_the_next_input() {
     let mut b = model(&["y", "flat"]);
     b.node("Add", &["x", "x"], &["y"], &[]);
     b.node("Flatten", &["x"], &["flat"], &[]);
-    for device in debug_common::devices() {
+    for device in devices() {
         let runner = on(&b, &device);
         let mut x = array(&[1, 2], &[1.0f32, 3.0]);
         for run in 1..=5 {
@@ -737,7 +765,7 @@ fn a_run_that_is_dropped_half_way() {
     b.node("Cast", &["a"], &["z"], &to(INT32));
     b.node("Add", &["a", "x"], &["y"], &[]);
     let of = |v: f32| [("x", array(&[128, 128], &vec![v; 128 * 128]))];
-    for device in debug_common::devices() {
+    for device in devices() {
         let runner = on(&b, &device);
         let mut dropped = 0;
         for run in 1..=8 {

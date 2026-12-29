@@ -357,6 +357,7 @@ fn suite_on_the_gpu() {
             0
         };
         assert_eq!(whole, expected, "the number of cases on the GPU changed");
+        debug_common::clean(&device);
     }
 }
 
@@ -417,5 +418,6 @@ fn damaged_on_the_gpu() {
         if device.capabilities().compute {
             assert!(on_gpu >= 200, "only {on_gpu} on the GPU");
         }
+        debug_common::clean(&device);
     }
 }
