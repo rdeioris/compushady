@@ -235,6 +235,7 @@ pub(crate) struct Islands {
     /// How many sessions were compiled.
     pub compiled: AtomicU64,
     /// How many nodes were looked at to find them.
+    #[cfg(test)]
     pub walked: AtomicU64,
 }
 
@@ -306,6 +307,7 @@ impl Islands {
             runs: AtomicU64::new(0),
             entries: AtomicU64::new(0),
             compiled: AtomicU64::new(0),
+            #[cfg(test)]
             walked: AtomicU64::new(0),
         }
     }
@@ -404,6 +406,10 @@ impl Gpu<'_> {
             made: None,
             why,
         };
+        // Of all nodes, and before anything is lowered: this refusal names none of them.
+        if let Err(why) = super::session::has_compute(&self.islands.device) {
+            return Ok(cpu((graph.nodes.len(), why.to_string())));
+        }
         let free = room.left.get().saturating_sub(self.held.get());
         let place = graph.first + start;
         let found = match self.look_up(place, start, scope, free) {
@@ -475,10 +481,14 @@ impl Gpu<'_> {
     }
 
     fn grow<'g>(&self, stretch: &mut Stretch<'g>, graph: &'g Graph, scope: &Scope, end: usize) {
+        #[cfg(test)]
         let before = stretch.end;
         stretch.grow(graph, scope, end.min(graph.nodes.len()));
-        let walked = stretch.end - before + usize::from(!stretch.why.is_empty());
-        (self.islands.walked).fetch_add(walked as u64, Ordering::Relaxed);
+        #[cfg(test)]
+        {
+            let walked = stretch.end - before + usize::from(!stretch.why.is_empty());
+            (self.islands.walked).fetch_add(walked as u64, Ordering::Relaxed);
+        }
     }
 
     /// Remembers that no session takes the node at `start` with what it reads now.
@@ -823,7 +833,7 @@ impl Drop for Gpu<'_> {
 mod tests {
     use super::*;
     use crate::fake::fake;
-    use crate::onnx::testing::ModelBuilder;
+    use crate::onnx::testing::{Attr, ModelBuilder};
     use crate::onnx::{Model, Runner, RunnerOptions, proto};
 
     fn graph(b: &ModelBuilder) -> Graph {
@@ -1074,6 +1084,45 @@ mod tests {
                 first <= 10 * nodes,
                 "{first} in the first run of {nodes} nodes"
             );
+        }
+    }
+
+    #[test]
+    fn nothing_is_looked_at_without_compute_shaders() {
+        let (device, log) = fake(None);
+        log.lock().unwrap().no_compute = true;
+        let branch = |op, name| {
+            let mut b = ModelBuilder::new(13);
+            b.output(name, &[-1, 2]);
+            b.node(op, &["a"], &[name], &[]);
+            b
+        };
+        let (then, other) = (branch("Relu", "r"), branch("Tanh", "n"));
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[-1, 2]).output("y", &[-1, 2]);
+        b.bools("yes", &[], &[true]);
+        b.floats("w", &[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+        b.node("Gemm", &["x", "w"], &["a"], &[]);
+        let graphs = [
+            Attr::Graph("then_branch", &then),
+            Attr::Graph("else_branch", &other),
+        ];
+        b.node("If", &["yes"], &["c"], &graphs);
+        b.node("Gemm", &["c", "w"], &["y"], &[]);
+        let runner = runner(&b, &device);
+        for _ in 0..2 {
+            let x = Array::new(&[1, 2], &[1.0f32, 1.0]).unwrap();
+            let y = runner.run(&[("x", x.into())]).unwrap();
+            let y = y[0].1.array().unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(y, [22.0, 32.0]);
+            let islands = runner.islands().unwrap();
+            assert_eq!(islands.walked.load(Ordering::Relaxed), 0);
+            let report = runner.report();
+            let ran = report.iter().filter(|n| n.operator != "Tanh");
+            for node in ran {
+                assert_eq!(node.place, crate::onnx::Place::Cpu);
+                assert!(node.why.contains("no compute shaders"), "{node:?}");
+            }
         }
     }
 

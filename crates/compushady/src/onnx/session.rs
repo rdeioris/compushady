@@ -113,7 +113,7 @@ fn constant(device: &Device, bytes: &[u8], size: u64, stride: u32) -> Result<Buf
     Ok(buffer)
 }
 
-fn has_compute(device: &Device) -> Result<()> {
+pub(crate) fn has_compute(device: &Device) -> Result<()> {
     if device.capabilities().compute {
         return Ok(());
     }

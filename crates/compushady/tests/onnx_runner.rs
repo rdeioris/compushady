@@ -415,6 +415,39 @@ fn a_long_condition_of_one_run() {
     a_run_apart(&pick, list(&[true]), list(&vec![true; 150_000]));
 }
 
+/// The end of a Slice, which the GPU has made in a run of small numbers: the Slice is not of an
+/// island then. With a large one it was made on the CPU, and is built in.
+#[test]
+fn a_bound_that_is_on_the_gpu_in_one_run() {
+    const LARGE: i64 = 1 << 40;
+    let mut b = model(&["y", "z", "i"]);
+    b.input_of("large", FLOAT, None).input_of("n", INT64, None);
+    b.ints("one", &[1], &[1]);
+    b.node("Relu", &["large"], &["l"], &[]);
+    b.node("Transpose", &["n"], &["end"], &[]);
+    b.node("Cast", &["l"], &["i"], &to(INT32));
+    b.node("Relu", &["x"], &["y"], &[]);
+    b.node("Slice", &["x", "one", "end"], &["z"], &[]);
+    let large = list(&vec![1.0f32; 300_000]);
+    let x = list(&vec![1.5f32; 150_000]);
+    let cpu = with(&b, RunnerOptions::default());
+    for device in debug_common::devices() {
+        for order in [
+            [140_000, LARGE, 140_000, LARGE],
+            [LARGE, 140_000, LARGE, 140_000],
+        ] {
+            let runner = with(&b, RunnerOptions::default().device(&device));
+            for end in order {
+                let n = list(&[end]);
+                let given = [("large", large.clone()), ("x", x.clone()), ("n", n)];
+                assert_close(&runner.run(&given).unwrap(), &cpu.run(&given).unwrap());
+                let wanted = if end == LARGE { "GCCGG" } else { "GGCCC" };
+                assert_eq!(places(&runner), wanted, "{:?}", runner.report());
+            }
+        }
+    }
+}
+
 /// A session copies the weights for each node, and has a limit for all of them together: a node
 /// over it is the first of the next island.
 #[test]
