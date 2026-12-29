@@ -1,6 +1,8 @@
 //! BatchNormalization into the convolution before it, `x * Sigmoid(x)` into one step on x,
 //! and steps on one value into the Conv, Binary or Unary that computes it.
 
+use std::cell::Cell;
+
 use crate::onnx::graph::{Arithmetic, Graph, Node, Op, Unary};
 use crate::{Error, Result};
 
@@ -68,15 +70,16 @@ pub(crate) fn fuse(graph: &mut Graph) -> Result<()> {
         .into_iter()
         .map(Some)
         .collect();
-    let walked = walk(&mut nodes, &mut links);
+    let walked = walk(&mut nodes, &mut links, &graph.at);
     graph.nodes = nodes.into_iter().flatten().collect();
     walked
 }
 
-fn walk(nodes: &mut [Option<Node>], links: &mut Links) -> Result<()> {
+fn walk(nodes: &mut [Option<Node>], links: &mut Links, at: &Cell<Option<usize>>) -> Result<()> {
     for index in 0..nodes.len() {
         let (before, rest) = nodes.split_at_mut(index);
         let Some(node) = &mut rest[0] else { continue };
+        at.set(Some(node.source));
         gate(node, before, links);
         let (input, output) = (node.inputs[0], node.outputs[0]);
         // Joining removes the value between the two nodes: nothing else may read it.
@@ -102,6 +105,7 @@ fn walk(nodes: &mut [Option<Node>], links: &mut Links) -> Result<()> {
         }
         links.writer[output] = Some(index);
     }
+    at.set(None);
     Ok(())
 }
 
@@ -184,6 +188,43 @@ mod tests {
         let mut graph = lower(&parse_model(&b.build())?)?;
         let storage = prepare(&mut graph, &[])?;
         Ok((graph, storage))
+    }
+
+    /// The node that a graph is refused at.
+    fn refused_at(b: &ModelBuilder) -> Option<usize> {
+        let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+        assert!(prepare(&mut graph, &[]).is_err());
+        graph.at.get()
+    }
+
+    #[test]
+    fn a_refused_batch_normalization_knows_its_node() {
+        // With no convolution before it.
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 1, 2, 2]).output("y", &[1, 1, 2, 2]);
+        b.floats("v", &[1], &[1.0]);
+        b.node("Relu", &["x"], &["a"], &[]);
+        b.node(
+            "BatchNormalization",
+            &["a", "v", "v", "v", "v"],
+            &["y"],
+            &[],
+        );
+        assert_eq!(refused_at(&b), Some(1));
+
+        // With more values than the convolution has channels.
+        let mut b = ModelBuilder::new(12);
+        b.input("x", &[1, 1, 2, 2]).output("y", &[1, 1, 2, 2]);
+        b.floats("w", &[1, 1, 1, 1], &[1.0])
+            .floats("v", &[2], &[1.0; 2]);
+        b.node("Conv", &["x", "w"], &["c"], &[]);
+        b.node(
+            "BatchNormalization",
+            &["c", "v", "v", "v", "v"],
+            &["y"],
+            &[],
+        );
+        assert_eq!(refused_at(&b), Some(1));
     }
 
     fn conv_bn(b: &mut ModelBuilder) {

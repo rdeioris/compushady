@@ -1035,8 +1035,13 @@ fn initializers<'a>(graph: &GraphProto<'a>, table: &mut Values) -> Result<HashSe
 }
 
 /// Adds the outputs of the nodes to `written`, which has those of nothing else twice.
-fn outputs_of<'a>(nodes: &[NodeProto<'a>], written: &mut HashSet<&'a str>) -> Result<()> {
-    for node in nodes {
+fn outputs_of<'a>(
+    nodes: &[NodeProto<'a>],
+    written: &mut HashSet<&'a str>,
+    at: &Cell<Option<usize>>,
+) -> Result<()> {
+    for (source, node) in nodes.iter().enumerate() {
+        at.set(Some(source));
         // The first output is the one every operator here must have, but for Split, any of
         // whose outputs may be left out; an empty name omits one.
         if node.op_type == "Split" {
@@ -1061,8 +1066,15 @@ fn outputs_of<'a>(nodes: &[NodeProto<'a>], written: &mut HashSet<&'a str>) -> Re
 }
 
 /// Puts the Constant nodes in the table: before the other nodes, whose attributes some are.
-fn constant_nodes(nodes: &[NodeProto], opset: i64, table: &mut Values) -> Result<()> {
-    for node in nodes.iter().filter(|n| n.op_type == "Constant") {
+fn constant_nodes(
+    nodes: &[NodeProto],
+    opset: i64,
+    table: &mut Values,
+    at: &Cell<Option<usize>>,
+) -> Result<()> {
+    let constants = nodes.iter().enumerate();
+    for (source, node) in constants.filter(|(_, n)| n.op_type == "Constant") {
+        at.set(Some(source));
         check_form(node, opset)?;
         let given = value_of(node)?;
         if let Some((shape, data)) = listed_constant(node, given, opset)? {
@@ -1116,12 +1128,19 @@ pub(crate) fn lower_at(model: &ModelProto, at: &Cell<Option<usize>>) -> Result<G
     let mut unsupported: BTreeMap<(String, i64), Vec<&str>> = BTreeMap::new();
     let nodes = &model.graph.nodes;
     let inner = || nodes.iter().flat_map(branches);
+    let lacking =
+        |node: &NodeProto| !SUPPORTED.contains(&node.op_type) || !proto::is_default(node.domain);
     for node in nodes.iter().chain(inner().flat_map(|g| &g.nodes)) {
-        if !SUPPORTED.contains(&node.op_type) || !proto::is_default(node.domain) {
+        if lacking(node) {
             let nodes = unsupported.entry(model.operator(node)).or_default();
             nodes.push(&node.name);
         }
     }
+    at.set(
+        nodes
+            .iter()
+            .position(|node| lacking(node) || branches(node).flat_map(|g| &g.nodes).any(lacking)),
+    );
     if unsupported.contains_key(&("NonMaxSuppression".to_string(), opset)) {
         return Err(Error::Unsupported(
             "ONNX operator NonMaxSuppression: export the model without it and run that step on the CPU".into(),
@@ -1175,8 +1194,8 @@ pub(crate) fn lower_at(model: &ModelProto, at: &Cell<Option<usize>>) -> Result<G
         declared.push(element);
     }
 
-    outputs_of(nodes, &mut written)?;
-    constant_nodes(nodes, opset, &mut table)?;
+    outputs_of(nodes, &mut written, at)?;
+    constant_nodes(nodes, opset, &mut table, at)?;
     let floats = float_count(&table.values);
     table.most_taken = floats.saturating_mul(MOST_TAKEN).saturating_add(MORE_TAKEN);
 
@@ -1226,7 +1245,9 @@ fn conditional(node: &NodeProto, opset: i64, table: &mut Values, source: usize) 
         }
         // Its own names are not seen outside it: the other branch may have the same ones.
         let mut own: HashSet<&str> = graph.initializers.iter().map(|t| t.name).collect();
-        outputs_of(&graph.nodes, &mut own)?;
+        // What fails in a branch is about its If, which `at` already holds.
+        let inside = Cell::new(None);
+        outputs_of(&graph.nodes, &mut own, &inside)?;
         if let Some(name) = own.iter().find(|name| table.ids.contains_key(**name)) {
             return Err(invalid(
                 node,
@@ -1235,11 +1256,11 @@ fn conditional(node: &NodeProto, opset: i64, table: &mut Values, source: usize) 
         }
         let before = table.values.len();
         initializers(graph, table)?;
-        constant_nodes(&graph.nodes, opset, table)?;
+        constant_nodes(&graph.nodes, opset, table, &inside)?;
         // The branch's constants are part of the file, as those around it.
         let more = float_count(&table.values[before..]).saturating_mul(MOST_TAKEN);
         table.most_taken = table.most_taken.saturating_add(more);
-        let mut nodes = lower_nodes(&graph.nodes, opset, table, &Cell::new(None))?;
+        let mut nodes = lower_nodes(&graph.nodes, opset, table, &inside)?;
         nodes.iter_mut().for_each(|n| n.source = source);
         let outputs = graph.outputs.iter().map(|o| table.id_of(o.name)).collect();
         for name in own {
@@ -1850,6 +1871,68 @@ mod tests {
 
     fn lowered(b: &ModelBuilder) -> crate::Result<Graph> {
         lower(&parse_model(&b.build())?)
+    }
+
+    fn refused_at(b: &ModelBuilder) -> Option<usize> {
+        let at = Cell::new(None);
+        let file = b.build();
+        assert!(lower_at(&parse_model(&file).unwrap(), &at).is_err());
+        at.get()
+    }
+
+    /// A model of a Relu from `x` to `a`, for a refused node to come after.
+    fn after_a_relu() -> ModelBuilder {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 2]).output("y", &[1, 2]);
+        b.node("Relu", &["x"], &["a"], &[]);
+        b
+    }
+
+    #[test]
+    fn a_refusal_knows_its_node() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1, 2]).output("y", &[1, 2]);
+        b.floats("c", &[1], &[1.0]);
+        b.node("Relu", &["x"], &["a"], &[]);
+        b.node("Softplus", &["a", "a"], &["y"], &[]);
+        assert_eq!(refused_at(&b), Some(1));
+    }
+
+    #[test]
+    fn a_refused_constant_knows_its_node() {
+        let mut b = after_a_relu();
+        b.node("Constant", &[], &["y"], &[Attr::Str("value_string", "a")]);
+        assert_eq!(refused_at(&b), Some(1));
+    }
+
+    #[test]
+    fn an_operator_we_do_not_have_knows_its_node() {
+        let mut b = after_a_relu();
+        b.node("Frobnicate", &["a"], &["m"], &[]);
+        b.node("Frobnicate", &["m"], &["y"], &[]);
+        assert_eq!(refused_at(&b), Some(1));
+    }
+
+    #[test]
+    fn a_node_that_writes_a_taken_name_is_known() {
+        let mut b = after_a_relu();
+        b.node("Relu", &["a"], &["x"], &[]);
+        assert_eq!(refused_at(&b), Some(1));
+    }
+
+    #[test]
+    fn a_refusal_in_a_branch_is_about_its_if() {
+        let mut branch = ModelBuilder::new(13);
+        branch.output("out", &[1, 2]);
+        branch.node("Softplus", &["a", "a"], &["out"], &[]);
+        let branches = [
+            Attr::Graph("then_branch", &branch),
+            Attr::Graph("else_branch", &branch),
+        ];
+        let mut b = after_a_relu();
+        b.bools("yes", &[], &[true]);
+        b.node("If", &["yes"], &["y"], &branches);
+        assert_eq!(refused_at(&b), Some(1));
     }
 
     #[test]

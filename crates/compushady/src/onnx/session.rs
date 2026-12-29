@@ -118,12 +118,6 @@ impl Session {
     /// supported, or naming the input whose free dimensions `options` does not give. It also
     /// fails when a tensor or a dispatch is over the device's limits.
     pub fn new(device: &Device, model: &Model, options: Options) -> Result<Session> {
-        if !device.capabilities().compute {
-            return Err(Error::Unsupported(format!(
-                "ONNX models on {}: it has no compute shaders",
-                device.backend().name()
-            )));
-        }
         let mut graph = graph::lower(&proto::parse_model(&model.bytes)?)?;
         let storage = passes::prepare(&mut graph, &options.shapes)?;
         Session::compile(device, &graph, &storage)
@@ -135,6 +129,12 @@ impl Session {
         graph: &graph::Graph,
         storage: &[graph::ValueId],
     ) -> Result<Session> {
+        if !device.capabilities().compute {
+            return Err(Error::Unsupported(format!(
+                "ONNX models on {}: it has no compute shaders",
+                device.backend().name()
+            )));
+        }
         let limits = device.limits();
         let limit = limits.max_structured_buffer_range;
         let max_groups = limits.max_compute_workgroups_per_dimension;
@@ -224,6 +224,9 @@ impl Session {
                 });
             }
         }
+
+        // What fails from here on is about no node.
+        graph.at.set(None);
 
         let mut tensor = |value: graph::ValueId| -> Result<(String, Tensor)> {
             Ok((

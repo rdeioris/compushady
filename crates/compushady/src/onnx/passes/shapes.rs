@@ -1654,6 +1654,51 @@ mod tests {
         Ok(graph)
     }
 
+    /// The node that a graph which lowers is refused at by this pass.
+    fn refused_at(b: &ModelBuilder) -> Option<usize> {
+        let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+        assert!(infer(&mut graph, &[]).is_err());
+        graph.at.get()
+    }
+
+    #[test]
+    fn a_refused_shape_knows_its_node() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2, 1, 2, 2]).output("y", &[2, 1, 2, 2]);
+        b.floats("w", &[1, 1, 1, 1], &[1.0]);
+        b.node("Relu", &["x"], &["a"], &[]);
+        b.node("Conv", &["a", "w"], &["y"], &[]);
+        assert_eq!(refused_at(&b), Some(1));
+    }
+
+    #[test]
+    fn a_refused_part_of_a_split_knows_its_node() {
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2]).output("y", &[2]).output("z", &[0]);
+        b.ints("parts", &[2], &[2, 0]);
+        b.node("Relu", &["x"], &["a"], &[]);
+        b.node("Split", &["a", "parts"], &["y", "z"], &[]);
+        assert_eq!(refused_at(&b), Some(1));
+    }
+
+    #[test]
+    fn a_node_of_a_branch_is_refused_at_its_if() {
+        let mut branch = ModelBuilder::new(13);
+        branch.output("out", &[2, 1, 2, 2]);
+        branch.node("Conv", &["a", "w"], &["out"], &[]);
+        let branches = [
+            Attr::Graph("then_branch", &branch),
+            Attr::Graph("else_branch", &branch),
+        ];
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2, 1, 2, 2]).output("y", &[2, 1, 2, 2]);
+        b.floats("w", &[1, 1, 1, 1], &[1.0])
+            .bools("yes", &[], &[true]);
+        b.node("Relu", &["x"], &["a"], &[]);
+        b.node("If", &["yes"], &["y"], &branches);
+        assert_eq!(refused_at(&b), Some(1));
+    }
+
     fn shape_of(graph: &Graph, name: &str) -> Vec<usize> {
         graph
             .values
