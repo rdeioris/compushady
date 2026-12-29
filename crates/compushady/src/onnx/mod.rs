@@ -194,6 +194,7 @@ mod passes;
 mod proto;
 mod runner;
 mod session;
+mod stretch;
 #[doc(hidden)]
 pub mod testing;
 mod value;
