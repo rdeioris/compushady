@@ -272,7 +272,7 @@ struct Found {
 /// What earlier runs have found about a place.
 enum Kept {
     Nothing,
-    Ready(Found),
+    Ready(Box<Found>),
     /// An entry, whose islands are all in use, and its end.
     Busy(u64, usize),
     Cpu(Stay),
@@ -407,7 +407,7 @@ impl Gpu<'_> {
         let free = room.left.get().saturating_sub(self.held.get());
         let place = graph.first + start;
         let found = match self.look_up(place, start, scope, free) {
-            Kept::Ready(found) => Ok(found),
+            Kept::Ready(found) => Ok(*found),
             Kept::Cpu(stay) => Err(stay),
             Kept::Changing => {
                 let mut stretch = Stretch::new(start);
@@ -545,7 +545,7 @@ impl Gpu<'_> {
                     takes: *takes,
                     compiled,
                 };
-                Kept::Ready(Found { id, end, built })
+                Kept::Ready(Box::new(Found { id, end, built }))
             }
         }
     }
@@ -968,7 +968,7 @@ mod tests {
         let runner = runner(&relu(), &device);
         for run in 0..=10 {
             let fails = run < 10;
-            log.lock().unwrap().fail_buffers = Some(heap).filter(|_| fails);
+            log.lock().unwrap().fail_buffers = fails.then_some(heap);
             let x = ones(2);
             let made = runner.run(&x);
             let made = made.unwrap_or_else(|e| panic!("run {run}: {e}"));

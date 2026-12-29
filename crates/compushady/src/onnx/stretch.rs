@@ -301,7 +301,7 @@ impl<'g> Stretch<'g> {
                 };
                 let long = array.len() > MOST_BUILT_IN;
                 if long || !built_in(&kind) {
-                    self.stop = Some((name, Stop::Long)).filter(|_| long);
+                    self.stop = long.then_some((name, Stop::Long));
                     return Err("a computed input that a session needs as a constant");
                 }
                 built.push((name, array));
