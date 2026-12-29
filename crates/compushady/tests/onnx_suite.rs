@@ -179,12 +179,15 @@ fn run(directory: &Path, name: &str, options: RunnerOptions) -> Result<bool, Str
         .iter()
         .map(|(n, v)| (n.as_str(), v.clone()))
         .collect();
-    let outputs = runner.run(&inputs).map_err(said)?;
-    assert_eq!(outputs.len(), expected.len(), "{name}");
-    for ((name, actual), (wanted, expected)) in outputs.iter().zip(&expected) {
-        assert_eq!(name, wanted);
-        compare(actual, expected, relative, absolute)
-            .map_err(|e| format!("output {name:?}: {e}"))?;
+    // The second time with what the first has compiled.
+    for _ in 0..2 {
+        let outputs = runner.run(&inputs).map_err(said)?;
+        assert_eq!(outputs.len(), expected.len(), "{name}");
+        for ((name, actual), (wanted, expected)) in outputs.iter().zip(&expected) {
+            assert_eq!(name, wanted);
+            compare(actual, expected, relative, absolute)
+                .map_err(|e| format!("output {name:?}: {e}"))?;
+        }
     }
     let report = runner.report();
     let mut places = report.iter().map(|node| node.place);

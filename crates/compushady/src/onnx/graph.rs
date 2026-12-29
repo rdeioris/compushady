@@ -1434,14 +1434,17 @@ fn lower_nodes(
                 let transposed = attrs.int("transB", 0)? != 0;
                 let (rows, columns) = if transposed { (a, b) } else { (b, a) };
                 let mut weights = vec![0.0; rows * columns];
-                for row in 0..rows {
-                    for column in 0..columns {
-                        let source = if transposed {
-                            row * columns + column
-                        } else {
-                            column * rows + row
-                        };
-                        weights[row * columns + column] = given[source] * alpha;
+                // A few columns at a time: those of a large matrix are far apart in memory.
+                for first in (0..columns).step_by(8) {
+                    for row in 0..rows {
+                        for column in first..columns.min(first + 8) {
+                            let source = if transposed {
+                                row * columns + column
+                            } else {
+                                column * rows + row
+                            };
+                            weights[row * columns + column] = given[source] * alpha;
+                        }
                     }
                 }
                 let beta = attrs.float("beta", 1.0)?;

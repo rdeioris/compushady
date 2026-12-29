@@ -262,6 +262,86 @@ fn islands_in_the_branches_of_an_if() {
     }
 }
 
+/// What an If gives is another value in the next run, though a constant of each branch.
+#[test]
+fn constants_of_two_branches() {
+    // A Constant, an initializer, and an initializer of the graph around it.
+    for form in ["Constant", "initializer", "outer"] {
+        for (op, length) in [("Add", 2), ("Add", 1), ("Gemm", 2)] {
+            let shape = match op {
+                "Gemm" => vec![2, length],
+                _ => vec![length],
+            };
+            let mut b = model(&["y", "after"]);
+            let branch = |b: &mut ModelBuilder, name: &str, value: f32, shape: &[i64]| {
+                let elements = vec![value; shape.iter().product::<i64>() as usize];
+                let bytes: Vec<u8> = elements.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let mut inner = ModelBuilder::new(13);
+                inner.output(name, &[-1]);
+                match form {
+                    "Constant" => drop(inner.constant(name, shape, FLOAT, &bytes)),
+                    "initializer" => drop(inner.floats(name, shape, &elements)),
+                    _ => drop(b.floats(name, shape, &elements)),
+                }
+                inner
+            };
+            let then = branch(&mut b, "t", 1.0, if op == "Gemm" { &[2, 2] } else { &[2] });
+            let other = branch(&mut b, "e", 5.0, &shape);
+            let graphs = [
+                Attr::Graph("then_branch", &then),
+                Attr::Graph("else_branch", &other),
+            ];
+            b.input_of("yes", 9, None);
+            b.node("If", &["yes"], &["c"], &graphs);
+            b.node(op, &["x", "c"], &["y"], &[]);
+            b.node("Relu", &["y"], &["after"], &[]);
+            let cpu = with(&b, RunnerOptions::default());
+            for device in debug_common::devices() {
+                let runner = on(&b, &device);
+                for yes in [true, false, true, false, false, true] {
+                    let x = array(&[1, 2], &[10.0f32, 20.0]);
+                    let given = [("x", x), ("yes", array(&[], &[yes]))];
+                    assert_close(&runner.run(&given).unwrap(), &cpu.run(&given).unwrap());
+                }
+            }
+        }
+    }
+}
+
+/// Old files list the initializers among the inputs: a caller cannot give another value.
+#[test]
+fn an_initializer_is_no_input() {
+    let mut b = model(&["y"]);
+    b.input_of("w", FLOAT, None).floats("w", &[1], &[3.0]);
+    b.node("Add", &["x", "w"], &["y"], &[]);
+    expect(&b, &[("x", list(&[1.0f32]))], "G");
+    for device in debug_common::devices() {
+        let given = [("x", list(&[1.0f32])), ("w", list(&[4.0f32]))];
+        assert!(on(&b, &device).run(&given).is_err());
+    }
+}
+
+/// The node after an island has other shapes in each run: the island does not read them.
+#[test]
+fn an_island_is_found_by_what_it_reads() {
+    let mut b = model(&["y", "z"]);
+    b.input_of("b", FLOAT, None);
+    b.node("Relu", &["x"], &["y"], &[]);
+    b.node("Max", &["b", "b", "b"], &["z"], &[]);
+    for device in debug_common::devices() {
+        let runner = on(&b, &device);
+        for length in 1..=12 {
+            let given = [
+                ("x", list(&[-1.0f32, 1.0])),
+                ("b", list(&vec![2.0f32; length])),
+            ];
+            check(&runner, &b, &given);
+            assert_eq!(places(&runner), "GC", "{:?}", runner.report());
+        }
+        assert_eq!(runner.compiled(), 1);
+    }
+}
+
 #[test]
 fn an_average_that_counts_pads_past_the_end() {
     for (ceil, include, wanted) in [(1, 1, "C"), (1, 0, "G"), (0, 1, "G")] {
@@ -304,7 +384,8 @@ fn threads_share_a_runner() {
 }
 
 /// A sum of two inputs: on the CPU it asks for 16000 bytes. An island has buffers of 4000 for
-/// each of them, two more to write those through, and one for the output, which counts too.
+/// each of them, two more to write those through, one for the output and one to read it through,
+/// and the output counts too.
 fn a_sum() -> ModelBuilder {
     let mut b = model(&["y"]);
     b.input_of("z", FLOAT, None);
@@ -320,7 +401,7 @@ fn thousands() -> [(&'static str, Value); 2] {
 fn an_island_that_does_not_fit_runs_on_the_cpu() {
     let b = a_sum();
     for device in debug_common::devices() {
-        for (memory, wanted, compiled) in [(16_000, "C", 0), (23_999, "C", 0), (24_000, "G", 1)] {
+        for (memory, wanted, compiled) in [(16_000, "C", 0), (27_999, "C", 0), (28_000, "G", 1)] {
             let options = RunnerOptions::default().device(&device).gpu_work(0);
             let runner = with(&b, options.memory(memory));
             check(&runner, &b, &thousands());
@@ -345,7 +426,7 @@ fn a_compiled_island_asks_for_its_memory_in_every_run() {
     for device in debug_common::devices() {
         for order in [[1, 1000], [1000, 1]] {
             let options = RunnerOptions::default().device(&device).gpu_work(0);
-            let runner = with(&b, options.memory(26_000));
+            let runner = with(&b, options.memory(30_000));
             for n in order.into_iter().chain(order) {
                 check(&runner, &b, &of(n));
                 let wanted = if n == 1 { "CG" } else { "CC" };
@@ -366,9 +447,9 @@ fn islands_of_one_run_share_its_memory() {
     b.node("Cast", &["y"], &["d"], &to(INT32));
     let x = [("x", list(&[1.0f32; 1000]))];
     for device in debug_common::devices() {
-        // The first island has 12000 in use when the second one asks for as much, and 4000 more
+        // The first island has 16000 in use when the second one asks for as much, and 4000 more
         // for its output, next to the 4000 of `c`.
-        for (memory, wanted) in [(31_999, "GCCC"), (32_000, "GCGC")] {
+        for (memory, wanted) in [(39_999, "GCCC"), (40_000, "GCGC")] {
             let options = RunnerOptions::default().device(&device).gpu_work(0);
             let runner = with(&b, options.memory(memory));
             check(&runner, &b, &x);
@@ -385,7 +466,7 @@ fn an_output_of_64_bits_counts_whole() {
     b.node("Transpose", &["x"], &["y"], &[]);
     let x = [("x", array(&[10, 100], &[7i64; 1000]))];
     for device in debug_common::devices() {
-        for (memory, wanted) in [(19_999, "C"), (20_000, "G")] {
+        for (memory, wanted) in [(23_999, "C"), (24_000, "G")] {
             let options = RunnerOptions::default().device(&device).gpu_work(0);
             let runner = with(&b, options.memory(memory));
             check(&runner, &b, &x);

@@ -20,11 +20,11 @@ const GPU_WORK: u64 = 1 << 18;
 pub enum Place {
     Cpu,
     Gpu,
-    /// It is in the branch of an If that was not taken, or there was no run yet.
+    /// It is in the branch of an If that was not taken, or no run has succeeded yet.
     Nowhere,
 }
 
-/// What became of a node in the last run that ended: [`Runner::report`].
+/// What became of a node in the last run that succeeded: [`Runner::report`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NodeReport {
@@ -64,6 +64,13 @@ impl RunnerOptions {
     /// elements with another, as that of an Identity or a Reshape does, counts too. The working
     /// copies of a node, of up to 16 bytes an element (of strings, their length and 24 bytes), are
     /// each checked against what is left, but come on top: the process can take more than this.
+    ///
+    /// With a [`device`](Self::device) the buffers of the nodes that run there count too, but for
+    /// those of the weights: nodes that do not fit run on the CPU. Not counted is what it takes to
+    /// compile them, which copies their weights and computes what depends on shapes and constants
+    /// alone, nor what stays compiled between the runs: for each place in the model where nodes
+    /// went to the GPU, up to two copies of the last four sets of shapes, with their weights.
+    ///
     /// 4 GiB unless given, 512 MiB where `usize` has 32 bits.
     pub fn memory(mut self, bytes: u64) -> Self {
         self.memory = bytes;
@@ -146,6 +153,10 @@ impl Scope<'_> {
     pub(crate) fn get(&self, name: &str) -> Option<&Slot> {
         let here = self.values.get(name).or_else(|| self.constants.get(name));
         here.or_else(|| self.outer?.get(name))
+    }
+
+    pub(crate) fn only_on_gpu(&self, name: &str) -> bool {
+        self.get(name).is_some_and(Slot::only_on_gpu)
     }
 }
 
@@ -396,7 +407,11 @@ impl Graph {
                     kernel(&call).map(|made| made.into_iter().map(slot).collect())
                 }
                 None => match branch(&call) {
-                    Ok(taken) => Box::pin(taken.run(vec![], Some(&scope), room, gpu, report)).await,
+                    Ok(taken) => {
+                        let made = Box::pin(taken.run(vec![], Some(&scope), room, gpu, report));
+                        let made = made.await;
+                        made.map(|made| made.into_iter().map(Slot::of_this_run).collect())
+                    }
                     Err(error) => Err(error),
                 },
             };
@@ -543,8 +558,8 @@ impl Runner {
         self.walk(inputs, false).await
     }
 
-    /// Where each node ran in the last run that ended, in the file's order; those of the branches
-    /// of an If come after the nodes around it.
+    /// Where each node ran in the last run that succeeded, in the file's order; those of the
+    /// branches of an If come after the nodes around it.
     pub fn report(&self) -> Vec<NodeReport> {
         self.report.lock().unwrap().clone()
     }
@@ -554,6 +569,11 @@ impl Runner {
     pub fn compiled(&self) -> u64 {
         let compiled = self.islands.as_ref().map(|islands| &islands.compiled);
         compiled.map_or(0, |count| count.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn islands(&self) -> Option<&Islands> {
+        self.islands.as_ref()
     }
 
     async fn walk(&self, inputs: &[(&str, Value)], block: bool) -> Result<Vec<(String, Value)>> {

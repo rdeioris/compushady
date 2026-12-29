@@ -131,6 +131,8 @@ pub(crate) struct Log {
     pub(crate) instances_at_record: bool,
     /// What `host_buffer_layout` returns (`None`: no cross-device buffers).
     pub(crate) host_layout: Option<(u64, u64)>,
+    /// `create_buffer` fails for this kind of memory.
+    pub(crate) fail_buffers: Option<HeapType>,
     /// `create_host_buffer` fails.
     pub(crate) fail_host: bool,
     /// Cross-device buffers alive.
@@ -730,6 +732,9 @@ impl DeviceImpl for FakeDevice {
         unimplemented!()
     }
     fn create_buffer(&self, desc: &BufferDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
+        if self.log.lock().unwrap().fail_buffers == Some(desc.heap_type) {
+            return Err(Error::Buffer("fake: out of memory".into()));
+        }
         Ok(Arc::new(FakeResource(Self::buffer_info(desc), self.log.clone(), false)))
     }
     fn host_buffer_layout(&self, _desc: &BufferDesc) -> Result<(u64, u64)> {
