@@ -2,7 +2,9 @@
 //! into the directory `COMPUSHADY_ONNX_MODELS` names). Skipped without it.
 mod debug_common;
 
-use compushady::onnx::{Array, ElementType, Model, Options, Place, Runner, RunnerOptions, Session};
+use compushady::onnx::{
+    Array, ElementType, Model, Options, Place, Runner, RunnerOptions, Session, Value,
+};
 use compushady::*;
 use debug_common::*;
 use std::path::{Path, PathBuf};
@@ -92,9 +94,9 @@ fn read(directory: &Path, name: &str) -> Case {
 }
 
 impl Case {
-    fn session(&self, device: &Device) -> Session {
+    fn session(&self, device: &Device) -> Result<Session> {
         let options = Options::default().shape(&self.input_name, self.shape.clone());
-        Session::new(device, &self.model, options).unwrap()
+        Session::new(device, &self.model, options)
     }
 
     /// Compares an output, the one of this index, with onnxruntime's.
@@ -164,7 +166,7 @@ fn check(name: &str) {
     };
     let case = read(&directory, name);
     for device in devices() {
-        let session = case.session(&device);
+        let session = case.session(&device).unwrap();
         let data = bytes(&case.input);
         let staging = device
             .create_buffer(BufferDesc {
@@ -208,22 +210,15 @@ fn check(name: &str) {
     }
 }
 
-/// How long the first run of each takes, compiling included, and the median of the later ones.
-/// They take turns: the clocks of a GPU and what else it does change from one moment to the next.
-fn times<const N: usize>(mut runs: [&mut dyn FnMut(); N]) -> [(Duration, Duration); N] {
-    let mut all = [const { Vec::new() }; N];
-    for _ in 0..22 {
-        for (run, times) in runs.iter_mut().zip(&mut all) {
-            let start = Instant::now();
-            run();
-            times.push(start.elapsed());
-        }
-    }
-    all.map(|mut times| {
-        let first = times.remove(0);
-        times.sort();
-        (first, times[times.len() / 2])
-    })
+fn timed<T>(run: impl FnOnce() -> T) -> (Duration, T) {
+    let start = Instant::now();
+    let made = run();
+    (start.elapsed(), made)
+}
+
+fn median(mut times: Vec<Duration>) -> Duration {
+    times.sort();
+    times[times.len() / 2]
 }
 
 /// A session with the buffers it is written and read through.
@@ -234,8 +229,8 @@ struct Direct {
 }
 
 impl Direct {
-    fn new(case: &Case, device: &Device) -> Direct {
-        let session = case.session(device);
+    fn new(case: &Case, device: &Device) -> Result<Direct> {
+        let session = case.session(device)?;
         let buffer = |size, heap_type| {
             let desc = BufferDesc {
                 size,
@@ -245,13 +240,13 @@ impl Direct {
             device.create_buffer(desc).unwrap()
         };
         let outputs = session.outputs();
-        Direct {
+        Ok(Direct {
             upload: buffer(4 * case.input.len() as u64, HeapType::Upload),
             readbacks: outputs
                 .map(|(_, tensor)| buffer(tensor.buffer().size(), HeapType::Readback))
                 .collect(),
             session,
-        }
+        })
     }
 
     /// Writes the input, runs and reads the outputs, in one submission.
@@ -273,7 +268,7 @@ impl Direct {
 }
 
 /// A `Runner` with the device gives the same outputs. Of the models above every node is on the
-/// GPU, of others it says which are not. The times mean something in a release build only.
+/// GPU, of others it says which are not; a session may refuse those. The times mean something in a release build only.
 #[test]
 fn models_in_a_runner() {
     let Some(directory) = directory() else {
@@ -292,26 +287,39 @@ fn models_in_a_runner() {
             let on = format!("{name} on {} ({:?})", device.info().name, device.backend());
             let input = Array::new(&case.shape, &case.input).unwrap();
             let inputs = [(case.input_name.as_str(), input.into())];
-            let (mut runner, mut outputs, mut direct) = (None, Vec::new(), None);
-            let mut in_a_runner = || {
-                let runner = runner.get_or_insert_with(|| {
-                    let options = RunnerOptions::default().device(&device);
-                    Runner::new(&case.model, options).unwrap()
-                });
-                outputs = runner.run(&inputs).unwrap();
+            let compare = |outputs: &[(String, Value)], which: &str| {
+                assert_eq!(outputs.len(), case.outputs.len(), "{on}: outputs");
+                for (index, (output_name, value)) in outputs.iter().enumerate() {
+                    let array = value.array().unwrap();
+                    let on = format!("{on}, output {output_name} of a runner's {which} run");
+                    case.compare(&on, index, array.shape(), &array.to_vec::<f32>().unwrap());
+                }
             };
-            let mut in_a_session = || {
-                let direct = direct.get_or_insert_with(|| Direct::new(&case, &device));
+            // The first runs compile.
+            let (first, (runner, outputs)) = timed(|| {
+                let options = RunnerOptions::default().device(&device);
+                let runner = Runner::new(&case.model, options).unwrap();
+                let outputs = runner.run(&inputs).unwrap();
+                (runner, outputs)
+            });
+            compare(&outputs, "first");
+            let (session_first, direct) = timed(|| {
+                let direct = Direct::new(&case, &device)?;
                 direct.run(&case, &device);
-            };
-            let [runs, session] = times([&mut in_a_runner, &mut in_a_session]);
-            assert_eq!(outputs.len(), case.outputs.len(), "{on}: outputs");
-            for (index, (output_name, value)) in outputs.iter().enumerate() {
-                let array = value.array().unwrap();
-                let on = format!("{on}, output {output_name} of a runner");
-                case.compare(&on, index, array.shape(), &array.to_vec::<f32>().unwrap());
+                Ok::<_, Error>(direct)
+            });
+            // They take turns: the clocks of a GPU and what else it does change from one moment
+            // to the next.
+            let (mut later, mut session_later, mut outputs) = (vec![], vec![], outputs);
+            for _ in 0..21 {
+                let (time, made) = timed(|| runner.run(&inputs).unwrap());
+                later.push(time);
+                outputs = made;
+                if let Ok(direct) = &direct {
+                    session_later.push(timed(|| direct.run(&case, &device)).0);
+                }
             }
-            let runner = runner.unwrap();
+            compare(&outputs, "last");
             let report = runner.report();
             let on_cpu: Vec<_> = report.iter().filter(|n| n.place == Place::Cpu).collect();
             for node in &on_cpu {
@@ -320,19 +328,21 @@ fn models_in_a_runner() {
                     node.operator, node.name, node.why
                 );
             }
+            let session = match direct {
+                Ok(_) => format!("{session_first:.1?}, {:.2?}", median(session_later)),
+                Err(ref why) => format!("refuses it: {why}"),
+            };
             if CLASSIFIERS.iter().chain(&DETECTORS).any(|n| *n == name) {
+                direct.unwrap();
                 assert!(
                     report.iter().all(|n| n.place == Place::Gpu),
                     "{on}: a node is not on the GPU"
                 );
             }
             println!(
-                "{on}: {} islands, first run {:.1?}, median {:.2?}; a session {:.1?}, {:.2?}",
+                "{on}: {} islands, first run {first:.1?}, median {:.2?}; a session {session}",
                 runner.compiled(),
-                runs.0,
-                runs.1,
-                session.0,
-                session.1
+                median(later)
             );
             clean(&device);
         }
