@@ -37,6 +37,30 @@ impl Key {
     }
 }
 
+/// How the value of one run keeps a node out of a stretch: another run may have another one.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Stop {
+    /// Integers of more than 32 bits.
+    Large,
+    /// No elements.
+    Empty,
+    /// A constant of more elements than are built in.
+    Long,
+    /// A constant that is not on the CPU.
+    OnGpu,
+}
+
+impl Stop {
+    pub fn holds(self, slot: &Slot) -> bool {
+        match self {
+            Stop::Large => !slot.fits(),
+            Stop::Empty => (slot.tensor()).is_some_and(|(_, shape)| shape.contains(&0)),
+            Stop::Long => slot.on_cpu().is_some_and(|a| a.len() > MOST_BUILT_IN),
+            Stop::OnGpu => slot.only_on_gpu(),
+        }
+    }
+}
+
 /// The bytes of an island.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Takes {
@@ -70,6 +94,8 @@ pub(crate) struct Stretch<'g> {
     pub works: bool,
     /// Why the node at `end` is not one of them.
     pub why: String,
+    /// The input that keeps it out in this run.
+    pub stop: Option<(&'g str, Stop)>,
 }
 
 /// Inputs that a session needs when it is compiled.
@@ -182,6 +208,7 @@ impl<'g> Stretch<'g> {
             made: HashMap::new(),
             works: false,
             why: String::new(),
+            stop: None,
         }
     }
 
@@ -210,21 +237,6 @@ impl<'g> Stretch<'g> {
             inputs: inputs.collect(),
             built_in: built_in.map(|(n, a)| (n.to_string(), a.clone())).collect(),
         }
-    }
-
-    /// Whether the node, `at` places after the first, reads what an earlier one gives as a
-    /// constant: on its own it reads a tensor, and a session may take it.
-    pub fn reads_known(&self, graph: &Graph, at: usize) -> bool {
-        let nodes = &graph.nodes[self.start..self.start + at];
-        let constant = |name: &str| {
-            let made = |n: &Node| n.op == "Constant" && n.outputs.iter().any(|o| o == name);
-            nodes.iter().any(made)
-        };
-        let mut names = graph.nodes[self.start + at].inputs.iter();
-        names.any(|name| {
-            let made = self.made.get(name.as_str());
-            made.is_some_and(|(_, known)| *known) && !constant(name)
-        })
     }
 
     /// Adds a node, or says why not and leaves all as it was.
@@ -283,10 +295,13 @@ impl<'g> Stretch<'g> {
                 return Err("weights that are computed");
             }
             if constants.contains(&index) {
-                let array = slot
-                    .on_cpu()
-                    .ok_or("a shape or a bound that is on the GPU")?;
-                if !built_in(&kind) || array.len() > MOST_BUILT_IN {
+                let Some(array) = slot.on_cpu() else {
+                    self.stop = Some((name, Stop::OnGpu));
+                    return Err("a shape or a bound that is on the GPU");
+                };
+                let long = array.len() > MOST_BUILT_IN;
+                if long || !built_in(&kind) {
+                    self.stop = Some((name, Stop::Long)).filter(|_| long);
                     return Err("a computed input that a session needs as a constant");
                 }
                 built.push((name, array));
@@ -294,6 +309,7 @@ impl<'g> Stretch<'g> {
                 continue;
             }
             if shape.contains(&0) {
+                self.stop = Some((name, Stop::Empty));
                 return Err("a tensor with no elements");
             }
             inputs.push((name, kind, shape));
@@ -316,8 +332,11 @@ impl<'g> Stretch<'g> {
         {
             return Err("this operator, or these element types");
         }
-        let mut data = inputs.iter().filter(|_| !is_known).map(|(name, ..)| name);
-        if data.any(|name| !self.data.contains(name) && !scope.get(name).is_some_and(Slot::fits)) {
+        let mut data = inputs.iter().filter(|_| !is_known).map(|(name, ..)| *name);
+        let large =
+            |name: &&str| !self.data.contains(name) && !scope.get(name).is_some_and(Slot::fits);
+        if let Some(name) = data.find(large) {
+            self.stop = Some((name, Stop::Large));
             return Err("integers of more than 32 bits");
         }
         // One name can be a shape here and data there: it is then both a constant and a buffer.

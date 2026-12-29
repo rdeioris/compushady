@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::cpu::Room;
 use super::runner::{Graph, Scope};
-use super::stretch::{Key, Prepared, Refused, Stretch, Takes, prepare, takes, work};
+use super::stretch::{Key, Prepared, Refused, Stop, Stretch, Takes, prepare, takes, work};
 use super::value::{Array, Value, count};
 use super::{ElementType, Session};
 use crate::{Buffer, BufferDesc, CopyRegion, Device, Error, HeapType, Result};
@@ -156,7 +156,16 @@ struct Entry {
     id: u64,
     end: usize,
     key: Key,
+    /// The input that kept out the node at `end`: without it there is more to take.
+    stop: Option<(String, Stop)>,
     what: What,
+}
+
+impl Entry {
+    fn matches(&self, scope: &Scope) -> bool {
+        let holds = |(name, stop): &(String, Stop)| scope.get(name).is_some_and(|s| stop.holds(s));
+        self.key.matches(scope) && self.stop.as_ref().is_none_or(holds)
+    }
 }
 
 enum What {
@@ -243,8 +252,6 @@ pub(crate) struct Gpu<'a> {
     lent: RefCell<Vec<Loan>>,
     /// The number of the run.
     run: u64,
-    /// Nodes that a session has refused in this run, before the run came to them, and why.
-    refused: RefCell<HashMap<usize, String>>,
     /// The CPU has begun to read what is on the GPU, and not ended.
     reading: Cell<bool>,
 }
@@ -315,7 +322,6 @@ impl Islands {
             held: Cell::new(0),
             lent: RefCell::default(),
             run: self.runs.fetch_add(1, Ordering::Relaxed) + 1,
-            refused: RefCell::default(),
             reading: Cell::new(false),
         }
     }
@@ -394,24 +400,19 @@ impl Gpu<'_> {
         };
         let free = room.left.get().saturating_sub(self.held.get());
         let place = graph.first + start;
-        let refused = self.refused.borrow_mut().remove(&place);
-        let found = if let Some(why) = refused {
-            Err(self.refuse(graph, start, scope, why))
-        } else {
-            match self.look_up(place, start, scope, free) {
-                Kept::Ready(found) => Ok(found),
-                Kept::Cpu(stay) => Err(stay),
-                Kept::Changing => {
-                    let mut stretch = Stretch::new(start);
-                    self.grow(&mut stretch, graph, scope, start + MOST_NODES);
-                    Err(match stretch.end == start {
-                        true => (start + 1, stretch.why),
-                        false => (stretch.end, NEW_SHAPES.into()),
-                    })
-                }
-                Kept::Busy(id, end) => self.search(graph, start, scope, free, Some((id, end)))?,
-                Kept::Nothing => self.search(graph, start, scope, free, None)?,
+        let found = match self.look_up(place, start, scope, free) {
+            Kept::Ready(found) => Ok(found),
+            Kept::Cpu(stay) => Err(stay),
+            Kept::Changing => {
+                let mut stretch = Stretch::new(start);
+                self.grow(&mut stretch, graph, scope, start + MOST_NODES);
+                Err(match stretch.end == start {
+                    true => (start + 1, stretch.why),
+                    false => (stretch.end, NEW_SHAPES.into()),
+                })
             }
+            Kept::Busy(id, end) => self.search(graph, start, scope, free, Some((id, end)))?,
+            Kept::Nothing => self.search(graph, start, scope, free, None)?,
         };
         let Found { id, end, built } = match found {
             Ok(found) => found,
@@ -501,7 +502,7 @@ impl Gpu<'_> {
             here.refusals.count = 0;
             return Kept::Cpu((start + 1, why.clone()));
         }
-        let Some(at) = here.entries.iter().rposition(|e| e.key.matches(scope)) else {
+        let Some(at) = here.entries.iter().rposition(|e| e.matches(scope)) else {
             return if here.refusals.too_many() {
                 Kept::Cpu((start + 1, NEW_SHAPES.into()))
             } else if here.misses.too_many() {
@@ -510,7 +511,7 @@ impl Gpu<'_> {
                 Kept::Nothing
             };
         };
-        here.misses.count = 0;
+        (here.misses.count, here.refusals.count) = (0, 0);
         here.entries[at..].rotate_left(1);
         let entry = here.entries.last_mut().unwrap();
         let (id, end) = (entry.id, entry.end);
@@ -593,15 +594,12 @@ impl Gpu<'_> {
             }
             let why = refused.why.to_string();
             let nodes = stretch.end - start;
-            // Without a node to blame, the first half.
-            let count = refused.at.unwrap_or(nodes / 2).min(nodes - 1);
-            if count == 0 {
+            if nodes == 1 {
                 return Ok(Err(self.refuse(graph, start, scope, why)));
             }
-            if refused.at == Some(count) && !stretch.reads_known(graph, count) {
-                let place = graph.first + start + count;
-                self.refused.borrow_mut().insert(place, why);
-            }
+            // Without a node to blame, the first half. The one that is blamed may only be too much
+            // on top of those before it: it is tried by itself when the run comes to it.
+            let count = refused.at.unwrap_or(nodes / 2).clamp(1, nodes - 1);
             (end, part, shorter, kept) = (start + count, count, true, None);
             stretch = Stretch::new(start);
         };
@@ -629,11 +627,12 @@ impl Gpu<'_> {
         let mut places = self.islands.places();
         let here = places.entry(place).or_default();
         // Another run may have been sooner.
-        let same = |e: &&Entry| e.end == stretch.end && e.key.matches(scope);
+        let same = |e: &&Entry| e.end == stretch.end && e.matches(scope);
         if let Some(entry) = here.entries.iter().find(same) {
             return entry.id;
         }
         here.misses.add(self.islands, self.run);
+        here.refusals.count = 0;
         if here.entries.len() == MOST_KEPT {
             here.entries.remove(0);
         }
@@ -642,6 +641,7 @@ impl Gpu<'_> {
             id,
             end: stretch.end,
             key: stretch.key(),
+            stop: stretch.stop.map(|(name, stop)| (name.to_string(), stop)),
             what: match what {
                 Err(why) => What::Cpu(why.clone()),
                 Ok(built) => What::Gpu {
@@ -1048,6 +1048,31 @@ mod tests {
                 first <= 10 * nodes,
                 "{first} in the first run of {nodes} nodes"
             );
+        }
+    }
+
+    /// A session takes a batch of 1 only.
+    #[test]
+    fn an_island_ends_the_refusals_in_a_row() {
+        for again in [false, true] {
+            let (device, _) = fake(None);
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[-1, 1, -1, 2]).output("y", &[-1, 1, 1, 1]);
+            b.node("GlobalAveragePool", &["x"], &["y"], &[]);
+            let runner = runner(&b, &device);
+            let on_gpu = |batch: usize, height: usize| {
+                let shape = [batch, 1, height, 2];
+                let x = Array::new(&shape, &vec![1.0f32; batch * height * 2]).unwrap();
+                runner.run(&[("x", x.into())]).unwrap();
+                runner.report()[0].place == crate::onnx::Place::Gpu
+            };
+            if again {
+                assert!(on_gpu(1, 2));
+            }
+            assert!((2..=8).all(|batch| !on_gpu(batch, 2)));
+            assert!(on_gpu(1, 2));
+            assert!((9..=11).all(|batch| !on_gpu(batch, 2)));
+            assert!(on_gpu(1, 3), "again {again}");
         }
     }
 

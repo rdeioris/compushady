@@ -342,6 +342,68 @@ fn an_island_is_found_by_what_it_reads() {
     }
 }
 
+/// A Relu of 150,000 elements is too little work alone: it goes to the GPU with the node after it,
+/// which one of the runs has a value for that keeps it on the CPU.
+fn a_run_apart(second: &dyn Fn(&mut ModelBuilder), good: Value, bad: Value) {
+    const LENGTH: usize = 150_000;
+    let mut b = model(&["y", "z"]);
+    b.input_of("v", 0, None);
+    b.node("Relu", &["x"], &["y"], &[]);
+    second(&mut b);
+    let x = list(&vec![1.5f32; LENGTH]);
+    let cpu = with(&b, RunnerOptions::default());
+    for device in debug_common::devices() {
+        for order in [[true, false, true, true], [false, true, false, true]] {
+            let runner = with(&b, RunnerOptions::default().device(&device));
+            for is_good in order {
+                let v = if is_good { &good } else { &bad };
+                let given = [("x", x.clone()), ("v", v.clone())];
+                assert_close(&runner.run(&given).unwrap(), &cpu.run(&given).unwrap());
+                let wanted = if is_good { "GG" } else { "CC" };
+                assert_eq!(places(&runner), wanted, "{:?}", runner.report());
+            }
+        }
+    }
+}
+
+#[test]
+fn large_integers_of_one_run() {
+    let transpose = |b: &mut ModelBuilder| drop(b.node("Transpose", &["v"], &["z"], &[]));
+    let mut numbers = vec![7i64; 150_000];
+    let good = array(&[300, 500], &numbers);
+    numbers[5] = 1 << 40;
+    a_run_apart(&transpose, good, array(&[300, 500], &numbers));
+}
+
+#[test]
+fn an_empty_tensor_of_one_run() {
+    let exp = |b: &mut ModelBuilder| drop(b.node("Relu", &["v"], &["z"], &[]));
+    a_run_apart(&exp, list(&vec![2.0f32; 150_000]), list::<f32>(&[]));
+}
+
+#[test]
+fn a_long_condition_of_one_run() {
+    let pick = |b: &mut ModelBuilder| drop(b.node("Where", &["v", "x", "x"], &["z"], &[]));
+    a_run_apart(&pick, list(&[true]), list(&vec![true; 150_000]));
+}
+
+/// A session copies the weights for each node, and has a limit for all of them together: a node
+/// over it is the first of the next island.
+#[test]
+fn many_nodes_of_one_weight() {
+    let mut b = model(&["y"]);
+    b.floats("w", &[1024, 1024], &vec![1.0 / 1024.0; 1024 * 1024]);
+    let names: Vec<String> = (0..20).map(|i| format!("v{i}")).collect();
+    let mut last = "x";
+    for name in &names {
+        b.node("Gemm", &[last, "w"], &[name], &[]);
+        last = name;
+    }
+    b.node("Relu", &[last], &["y"], &[]);
+    let x = array(&[1, 1024], &vec![1.0f32; 1024]);
+    expect(&b, &[("x", x)], &"G".repeat(21));
+}
+
 #[test]
 fn an_average_that_counts_pads_past_the_end() {
     for (ceil, include, wanted) in [(1, 1, "C"), (1, 0, "G"), (0, 1, "G")] {
