@@ -2461,6 +2461,11 @@ that is not supported, except for a model with NonMaxSuppression (that error onl
 model without it) or an operator set out of range. `Model::operators`, `inputs` and `outputs`
 describe any model, supported or not.
 
+`Runner` is for shapes that change from run to run and for what a `Session` refuses, such as larger
+batches. It runs on the CPU, slowly; given a device (`RunnerOptions::device`), it sends there what a
+`Session` could run, and `Runner::report` says where each node ran. Its values start and end in the
+memory of the CPU.
+
 The feature turns on `naga`, which reads the kernels' WGSL. On D3D12 they then go through DXC and on
 Metal through SPIRV-Cross: with `default-features = false`, enable `dxc` (and `dxc-download`, unless
 you provide the DXC library) or `spirv-cross` beside the backend. Vulkan needs neither.

@@ -65,8 +65,10 @@ impl RunnerOptions {
     /// copies of a node, of up to 16 bytes an element (of strings, their length and 24 bytes), are
     /// each checked against what is left, but come on top: the process can take more than this.
     ///
-    /// With a [`device`](Self::device) the buffers of the nodes that run there count too, to the end
-    /// of the run: nodes that do not fit run on the CPU. Not counted are:
+    /// With a [`device`](Self::device) nodes go there only while their buffers fit in what the values
+    /// and the buffers before them leave, and else run on the CPU. The values made after them do not
+    /// count those buffers, which stay to the end of the run: a run can hold up to about twice this
+    /// in all. Besides, these are not counted:
     ///
     /// - the weights on the GPU;
     /// - what it takes to compile, which copies the weights and computes what depends on shapes and
@@ -557,7 +559,7 @@ impl Runner {
 
     /// Runs the model once. `inputs` are by name, in any order; the outputs come with their names,
     /// in the model's order. A run that takes more than [`RunnerOptions::memory`] is an
-    /// [`Error::Unsupported`]. With a device, the first run of a set of shapes also compiles.
+    /// [`Error::Unsupported`]. With a device, a run of new shapes also compiles.
     ///
     /// Not in a browser, which cannot block: [`run_async`](Self::run_async) is there.
     #[cfg(not(target_arch = "wasm32"))]

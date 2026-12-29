@@ -127,11 +127,14 @@
 //!
 //! - An image model whose nodes all go to the GPU takes milliseconds a run, and seconds on the CPU.
 //! - The first run of a set of shapes compiles, which takes from a tenth of a second to about
-//!   two seconds for such a model. The last 4 sets are kept. Nodes that meet new shapes in 8 runs
-//!   in a row are not compiled for others any more, and run on the CPU.
-//! - Little work stays on the CPU, which is done sooner: see [`RunnerOptions::gpu_work`].
+//!   two seconds for such a model. Values computed in the run that give shapes, axes or bounds are
+//!   part of the set: others compile again. The last 4 sets are kept. Nodes that meet a new set in
+//!   8 runs in a row are not compiled for others any more, and run on the CPU.
+//! - Small pieces of work stay on the CPU, which does them sooner: see
+//!   [`RunnerOptions::gpu_work`].
 //! - A Session takes a batch size of 1 only in convolutions and pools. With a larger one they run
-//!   on the CPU, so such a model gains little today.
+//!   on the CPU: such a model gains little today, and its first run can be slower than without a
+//!   device.
 //! - A device without compute shaders changes nothing: all runs on the CPU.
 //!
 //! Use a [`Session`] where the model fits one and its data is on the GPU already, or stays there:
@@ -178,8 +181,9 @@
 //! The values of one run take at most [`RunnerOptions::memory`] bytes: more is an `Unsupported`
 //! error too. The working copies of a node, of up to 16 bytes an element (of strings, their length
 //! and 24 bytes), are each checked against what is left of it, but come on top of it. With a device
-//! the buffers of a run count too, but not all that is on the GPU. Nothing bounds the time of a
-//! run: a small file can ask for hours of it.
+//! so do the buffers of a run, which can take about as much again, and the weights and what stays
+//! compiled on the GPU are not limited by it. Nothing bounds the time of a run: a small file can
+//! ask for hours of it.
 //!
 //! # Limits
 //!

@@ -113,8 +113,10 @@ for node in runner.report() { /* operator, name, Place::Gpu or Place::Cpu, why *
 - `RunnerOptions::gpu_work(n)` is the least work, in multiplications or moved elements, for which an
   island goes to the GPU: 2^18 unless given. The suite gives 0, or its small cases would never get
   there.
-- `RunnerOptions::memory(bytes)` limits the values of a run and the buffers of its islands. An island
-  that does not fit runs on the CPU.
+- `RunnerOptions::memory(bytes)` limits the values of a run. An island goes to the GPU only while its
+  buffers fit in what is left, and else runs on the CPU. The values made after it do not count those
+  buffers, or a run could fail with a device that succeeds without one: values and buffers together
+  can take up to about twice the limit. The weights on the GPU and what stays compiled come on top.
 - `Value` is an `Array` (type, shape, elements), a sequence of values, or nothing (an empty optional).
   Strings are arrays of strings.
 - Browsers cannot block, so there the run is asynchronous: `await runner.run({...})`. Inside, a run
@@ -173,7 +175,7 @@ being fast are separate: after step 14 the suite passes, and step 15 onwards mov
 What step 10 leaves:
 
 - `Session` takes a batch of 1 only in Conv, ConvTranspose and the pools, so models with a larger one
-  gain little from a device. Step 15.
+  gain little from a device, and their first run can be slower than without one. Step 15.
 - A Resize to the nearest runs on the CPU where places in 32-bit floats, as `Session` has them, pick
   other elements than places in 64-bit floats. To send it to the GPU the two must agree on one.
 - After a run with an unusual shape, small pieces of work may stay on the CPU in later runs. An
