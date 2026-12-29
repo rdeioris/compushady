@@ -1136,17 +1136,22 @@ pub(crate) fn lower_at(model: &ModelProto, at: &Cell<Option<usize>>) -> Result<G
             nodes.push(&node.name);
         }
     }
-    at.set(
+    // The place of the first node `such` picks, or of the If whose branch has it.
+    let place = |such: &dyn Fn(&NodeProto) -> bool| {
         nodes
             .iter()
-            .position(|node| lacking(node) || branches(node).flat_map(|g| &g.nodes).any(lacking)),
-    );
+            .position(|node| such(node) || branches(node).flat_map(|g| &g.nodes).any(such))
+    };
     if unsupported.contains_key(&("NonMaxSuppression".to_string(), opset)) {
+        at.set(place(&|node| {
+            node.op_type == "NonMaxSuppression" && proto::is_default(node.domain)
+        }));
         return Err(Error::Unsupported(
             "ONNX operator NonMaxSuppression: export the model without it and run that step on the CPU".into(),
         ));
     }
     if !unsupported.is_empty() {
+        at.set(place(&lacking));
         return Err(not_supported(&unsupported));
     }
 
@@ -1896,6 +1901,22 @@ mod tests {
         b.node("Relu", &["x"], &["a"], &[]);
         b.node("Softplus", &["a", "a"], &["y"], &[]);
         assert_eq!(refused_at(&b), Some(1));
+    }
+
+    #[test]
+    fn a_refusal_counts_the_constant_nodes_before_it() {
+        let mut b = after_a_relu();
+        b.constant("c", &[1], 1, &1f32.to_le_bytes());
+        b.node("Softplus", &["a", "a"], &["y"], &[]);
+        assert_eq!(refused_at(&b), Some(2));
+    }
+
+    #[test]
+    fn a_refused_non_max_suppression_is_the_node_named() {
+        let mut b = after_a_relu();
+        b.node("Frobnicate", &["a"], &["m"], &[]);
+        b.node("NonMaxSuppression", &["m"], &["y"], &[]);
+        assert_eq!(refused_at(&b), Some(2));
     }
 
     #[test]

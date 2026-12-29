@@ -113,11 +113,22 @@ fn constant(device: &Device, bytes: &[u8], size: u64, stride: u32) -> Result<Buf
     Ok(buffer)
 }
 
+fn has_compute(device: &Device) -> Result<()> {
+    if device.capabilities().compute {
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "ONNX models on {}: it has no compute shaders",
+        device.backend().name()
+    )))
+}
+
 impl Session {
     /// Compiles `model` for `device`. Fails with the list of the operators that are not
     /// supported, or naming the input whose free dimensions `options` does not give. It also
     /// fails when a tensor or a dispatch is over the device's limits.
     pub fn new(device: &Device, model: &Model, options: Options) -> Result<Session> {
+        has_compute(device)?;
         let mut graph = graph::lower(&proto::parse_model(&model.bytes)?)?;
         let storage = passes::prepare(&mut graph, &options.shapes)?;
         Session::compile(device, &graph, &storage)
@@ -129,12 +140,7 @@ impl Session {
         graph: &graph::Graph,
         storage: &[graph::ValueId],
     ) -> Result<Session> {
-        if !device.capabilities().compute {
-            return Err(Error::Unsupported(format!(
-                "ONNX models on {}: it has no compute shaders",
-                device.backend().name()
-            )));
-        }
+        has_compute(device)?;
         let limits = device.limits();
         let limit = limits.max_structured_buffer_range;
         let max_groups = limits.max_compute_workgroups_per_dimension;
@@ -333,6 +339,33 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::fake;
+    use crate::onnx::testing::ModelBuilder;
+
+    #[test]
+    fn a_device_without_compute_shaders_is_refused_before_the_model_is_read() {
+        let (device, log) = fake(None);
+        log.lock().unwrap().no_compute = true;
+        let refusal = |result: Result<Session>| match result {
+            Err(Error::Unsupported(message)) => {
+                assert!(message.contains("no compute shaders"), "{message}")
+            }
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("accepted"),
+        };
+        // A model that does not lower: the device's refusal comes first.
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1]).output("y", &[1]);
+        b.node("Frobnicate", &["x"], &["y"], &[]);
+        let model = Model::load(&b.build()).unwrap();
+        refusal(Session::new(&device, &model, Options::default()));
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[1]).output("y", &[1]);
+        b.node("Relu", &["x"], &["y"], &[]);
+        let mut graph = graph::lower(&proto::parse_model(&b.build()).unwrap()).unwrap();
+        let storage = passes::prepare(&mut graph, &[]).unwrap();
+        refusal(Session::compile(&device, &graph, &storage));
+    }
 
     #[test]
     fn a_buffer_the_device_cannot_bind_is_unsupported() {

@@ -114,6 +114,8 @@ pub(crate) struct Log {
     pub(crate) held: Option<QueueIndex>,
     /// `held` at each `lost_info` call (a device-lost report).
     pub(crate) lost_info_held: Vec<Option<QueueIndex>>,
+    /// The device reports no compute shaders.
+    pub(crate) no_compute: bool,
     /// The device reports no ray tracing (BLAS, TLAS and native TLAS instances otherwise).
     pub(crate) no_raytracing: bool,
     /// Each `WriteTlasTransforms`: (offset, first, count).
@@ -670,7 +672,7 @@ impl DeviceImpl for FakeDevice {
     fn capabilities(&self) -> Capabilities {
         let log = self.log.lock().unwrap();
         Capabilities {
-            compute: true,
+            compute: !log.no_compute,
             rasterizer: !log.no_rasterizer,
             bindless: true,
             raytracing: !log.no_raytracing,
