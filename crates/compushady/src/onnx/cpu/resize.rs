@@ -128,6 +128,31 @@ fn taps(axis: &Axis, at: usize, modes: &Modes) -> Option<Vec<(usize, f64)>> {
     )
 }
 
+/// The elements that a Resize to the nearest takes along an axis, whose sizes these are.
+pub(crate) fn nearest_places(
+    [from, to]: [usize; 2],
+    scale: f64,
+    nearest: &str,
+    coordinates: &str,
+) -> Vec<usize> {
+    let axis = Axis {
+        from,
+        to,
+        scale,
+        region: [0.0, 1.0],
+    };
+    let modes = Modes {
+        mode: "nearest",
+        nearest,
+        coordinates,
+        antialias: false,
+        exclude_outside: false,
+        cubic: 0.0,
+    };
+    let places = (0..to).flat_map(|at| taps(&axis, at, &modes));
+    places.map(|taps| taps[0].0).collect()
+}
+
 /// One pass along an axis of a tensor of `shape`, which becomes `next`: `f` makes each element
 /// from the offset of the first one of its line and from its place along the axis.
 fn pass<T>(shape: &[usize], next: &[usize], axis: usize, f: impl Fn(usize, usize) -> T) -> Vec<T> {

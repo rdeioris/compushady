@@ -1,8 +1,10 @@
-//! The ONNX project's own test suite, unmodified, on the CPU (scripts/onnx_suite.py writes it into
-//! the directory `COMPUSHADY_ONNX_SUITE` names). Skipped without it. No device is opened.
+//! The ONNX project's own test suite, unmodified, on the CPU and with a device
+//! (scripts/onnx_suite.py writes it into the directory `COMPUSHADY_ONNX_SUITE` names). Skipped
+//! without it.
 
 use compushady::Error;
 use compushady::onnx::{Array, ElementType, Model, Place, Runner, RunnerOptions, Value};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,6 +13,8 @@ mod debug_common;
 
 /// How many cases of onnx 1.24.0 pass. A change that makes more of them pass raises it.
 const PASSED: usize = 524;
+/// How many of them with every node on the GPU, on a device with compute shaders.
+const ON_THE_GPU: usize = 222;
 
 /// The cases that do not pass for another reason than an operator we do not have, each with a part
 /// of what the test says of it. In the file a line that starts with a space is a case, under the
@@ -265,6 +269,17 @@ fn suite() {
     assert_eq!(passed, PASSED, "the number of cases that pass changed");
 }
 
+/// A copy with one byte changed, and which.
+fn damaged(whole: &[u8], seed: &mut u64) -> (usize, Vec<u8>) {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    let mut bytes = whole.to_vec();
+    let at = *seed as usize % bytes.len();
+    bytes[at] = [0, 127, 255, bytes[at] ^ 1, (*seed >> 40) as u8][(*seed >> 60) as usize % 5];
+    (at, bytes)
+}
+
 /// A file from elsewhere may be anything: whatever its bytes are, it must run or be an error.
 #[test]
 fn damaged_files() {
@@ -287,12 +302,7 @@ fn damaged_files() {
             .map(|(n, v)| (n.as_str(), v.clone()))
             .collect();
         for _ in 0..20 {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let mut bytes = whole.clone();
-            let at = seed as usize % bytes.len();
-            bytes[at] = [0, 127, 255, bytes[at] ^ 1, (seed >> 40) as u8][(seed >> 60) as usize % 5];
+            let (at, bytes) = damaged(&whole, &mut seed);
             let result = std::panic::catch_unwind(|| {
                 let runner = Model::load(&bytes).and_then(|m| Runner::new(&m, options()));
                 runner.map(|runner| runner.run(&inputs).is_ok())
@@ -308,24 +318,22 @@ fn damaged_files() {
     assert!(ran > 1500, "only {ran} ran");
 }
 
-/// The suite with a device: what passes on the CPU alone, and how much of it stays there.
+/// The suite with a device: every case that passes on the CPU passes, and so many of them with
+/// every node on the GPU.
 #[test]
 fn suite_on_the_gpu() {
     let Some((directory, manifest)) = cases() else {
         return;
     };
     for device in debug_common::devices() {
-        let began = std::time::Instant::now();
         let (mut passed, mut whole, mut wrong) = (0, 0, Vec::new());
         for name in manifest.lines().skip(1) {
-            let cpu = run(&directory, name, RunnerOptions::default());
-            if cpu.is_err() {
+            if run(&directory, name, RunnerOptions::default()).is_err() {
                 continue;
             }
             let options = RunnerOptions::default().device(&device).gpu_work(0);
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(&directory, name, options)
-            })) {
+            let ran = AssertUnwindSafe(|| run(&directory, name, options));
+            match std::panic::catch_unwind(ran) {
                 Ok(Ok(all)) => {
                     passed += 1;
                     whole += usize::from(all);
@@ -335,249 +343,76 @@ fn suite_on_the_gpu() {
             }
         }
         println!(
-            "{:?}: {passed} pass, {whole} with every node on the GPU, {} wrong, {:?}\n{}",
-            device.info().name,
-            wrong.len(),
-            began.elapsed(),
-            wrong.join("\n")
+            "{:?}: {passed} pass, {whole} with every node on the GPU",
+            device.info().name
         );
-        assert!(wrong.is_empty());
-    }
-}
-
-#[test]
-fn speeds() {
-    use compushady::onnx::testing::ModelBuilder;
-    let options = |d: &compushady::Device, w| RunnerOptions::default().device(d).gpu_work(w);
-    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
-    for device in debug_common::devices() {
-        println!("{}", device.info().name);
-        for side in [16usize, 64, 128, 256, 512, 1024] {
-            for op in ["Sigmoid", "MatMul"] {
-                if op == "MatMul" && side > 256 {
-                    continue;
-                }
-                let mut b = ModelBuilder::new(13);
-                b.input("x", &[side as i64, side as i64])
-                    .output("y", &[side as i64, side as i64]);
-                b.node(
-                    op,
-                    if op == "MatMul" {
-                        &["x", "x"][..]
-                    } else {
-                        &["x"][..]
-                    },
-                    &["y"],
-                    &[],
-                );
-                let model = Model::load(&b.build()).unwrap();
-                let x = Array::new(&[side, side], &vec![0.5f32; side * side]).unwrap();
-                let time = |options| {
-                    let runner = Runner::new(&model, options).unwrap();
-                    let t = std::time::Instant::now();
-                    runner.run(&[("x", x.clone().into())]).unwrap();
-                    let first = ms(t);
-                    let mut all: Vec<f64> = (0..9)
-                        .map(|_| {
-                            let t = std::time::Instant::now();
-                            runner.run(&[("x", x.clone().into())]).unwrap();
-                            ms(t)
-                        })
-                        .collect();
-                    all.sort_by(f64::total_cmp);
-                    (first, all[4])
-                };
-                let work = if op == "MatMul" {
-                    side * side * side
-                } else {
-                    side * side
-                };
-                let (c, g) = (time(RunnerOptions::default()), time(options(&device, 0)));
-                println!(
-                    "{op} work {work}: cpu {:.3} ms, gpu {:.3} ms (first {:.1})",
-                    c.1, g.1, g.0
-                );
-            }
-        }
-        let Ok(models) = std::env::var("COMPUSHADY_ONNX_MODELS9") else {
-            continue;
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert_eq!(passed, PASSED, "the number of cases that pass changed");
+        let expected = if device.capabilities().compute {
+            ON_THE_GPU
+        } else {
+            0
         };
-        let models = PathBuf::from(models);
-        for name in std::fs::read_to_string(models.join("manifest.txt"))
-            .unwrap()
-            .lines()
-            .skip(1)
-        {
-            let model =
-                Model::load(&std::fs::read(models.join(format!("{name}.onnx"))).unwrap()).unwrap();
-            let case = std::fs::read(models.join(format!("{name}.case"))).unwrap();
-            let mut file = File(&case[24..]);
-            let (inputs, expected) = (file.named(), file.named());
-            let inputs: Vec<(&str, Value)> = inputs
-                .iter()
-                .map(|(n, v)| (n.as_str(), v.clone()))
-                .collect();
-            let runner = Runner::new(&model, options(&device, 1 << 18)).unwrap();
-            let mut times = vec![];
-            let mut out = vec![];
-            for _ in 0..5 {
-                let t = std::time::Instant::now();
-                out = runner.run(&inputs).unwrap();
-                times.push(ms(t));
-            }
-            let bad = out
-                .iter()
-                .zip(&expected)
-                .find_map(|((_, a), (_, e))| compare(a, e, 1e-3, 1e-3).err());
-            let report = runner.report();
-            let on = |p| report.iter().filter(|n| n.place == p).count();
-            println!(
-                "{name}: {:.1?} ms, gpu {} cpu {}, {:?}",
-                times,
-                on(Place::Gpu),
-                on(Place::Cpu),
-                bad
-            );
-            for n in report.iter().filter(|n| n.place == Place::Cpu).take(12) {
-                println!(
-                    "   {} {}: {}",
-                    n.operator,
-                    n.name.chars().take(50).collect::<String>(),
-                    n.why
-                );
-            }
-        }
+        assert_eq!(whole, expected, "the number of cases on the GPU changed");
     }
 }
 
-/// Models with a batch of 2, whose convolutions a session refuses one by one.
-#[test]
-fn refusals() {
-    let Ok(models) = std::env::var("COMPUSHADY_ONNX_MODELS9") else {
-        return;
-    };
-    let models = PathBuf::from(models);
-    for device in debug_common::devices() {
-        for name in std::fs::read_to_string(models.join("manifest.txt"))
-            .unwrap()
-            .lines()
-            .skip(1)
-        {
-            let model =
-                Model::load(&std::fs::read(models.join(format!("{name}.onnx"))).unwrap()).unwrap();
-            let case = std::fs::read(models.join(format!("{name}.case"))).unwrap();
-            let (input, value) = File(&case[24..]).named().remove(0);
-            let one = value.array().unwrap();
-            let mut shape = one.shape().to_vec();
-            if !matches!(
-                model.inputs()[0].shape.as_ref().unwrap()[0],
-                compushady::onnx::Dim::Free(_)
-            ) {
-                println!("{name}: fixed batch");
-                continue;
-            }
-            shape[0] = 2;
-            let two: Value =
-                Array::from_bytes(one.element_type(), &shape, one.bytes().unwrap().repeat(2))
-                    .unwrap()
-                    .into();
-            let time = |options: RunnerOptions| {
-                let runner = Runner::new(&model, options).unwrap();
-                let mut t = vec![];
-                for _ in 0..2 {
-                    let b = std::time::Instant::now();
-                    runner.run(&[(&input, two.clone())]).unwrap();
-                    t.push(b.elapsed().as_secs_f64());
-                }
-                let r = runner.report();
-                (
-                    t,
-                    r.iter().filter(|n| n.place == Place::Gpu).count(),
-                    r.iter()
-                        .find(|n| n.place == Place::Cpu)
-                        .map(|n| n.why.clone()),
-                )
-            };
-            println!("{name}: cpu {:.2?}", time(RunnerOptions::default()).0);
-            println!(
-                "   gpu {:.2?}",
-                time(RunnerOptions::default().device(&device))
-            );
-        }
-    }
-}
-
+/// Damaged files with a device: no panic, and what runs on the CPU runs there with the same
+/// numbers. One that is an error on the CPU may run, as a session does not look at all of it.
 #[test]
 fn damaged_on_the_gpu() {
     let Some((directory, manifest)) = cases() else {
         return;
     };
-    let began = std::time::Instant::now();
     for device in debug_common::devices() {
-        let (mut seed, mut ran, mut gpu, mut differ) = (0x9E37_79B9_7F4A_7C15u64, 0, 0, vec![]);
+        let (mut seed, mut ran, mut on_gpu) = (0x9E37_79B9_7F4A_7C15u64, 0, 0);
+        let mut wrong = Vec::new();
         for name in manifest.lines().skip(1) {
-            if began.elapsed().as_secs() > 60 {
-                println!("stopped at {name}");
-                break;
-            }
             let whole = std::fs::read(directory.join(format!("{name}.onnx"))).unwrap();
             let cpu = || RunnerOptions::default().memory(1 << 24);
-            if whole.len() > 20000
-                || Model::load(&whole)
-                    .and_then(|m| Runner::new(&m, cpu()))
-                    .is_err()
-            {
+            let runs = Model::load(&whole).and_then(|model| Runner::new(&model, cpu()));
+            if runs.is_err() || whole.len() > 20000 {
                 continue;
             }
             let data = std::fs::read(directory.join(format!("{name}.case"))).unwrap();
+            // After the first word and the tolerances.
             let inputs = File(&data[24..]).named();
             let inputs: Vec<(&str, Value)> = inputs
                 .iter()
                 .map(|(n, v)| (n.as_str(), v.clone()))
                 .collect();
             for _ in 0..4 {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let mut bytes = whole.clone();
-                let at = seed as usize % bytes.len();
-                bytes[at] =
-                    [0, 127, 255, bytes[at] ^ 1, (seed >> 40) as u8][(seed >> 60) as usize % 5];
-                let go = |o: RunnerOptions| {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let r = Model::load(&bytes).and_then(|m| Runner::new(&m, o))?;
-                        let v = r.run(&inputs)?;
-                        Ok::<_, Error>((v, r.report().iter().any(|n| n.place == Place::Gpu)))
-                    }))
-                    .unwrap_or_else(|_| panic!("{name} byte {at} = {}", bytes[at]))
+                let (at, bytes) = damaged(&whole, &mut seed);
+                let changed = format!("{name} with byte {at} as {}", bytes[at]);
+                let run = |options: RunnerOptions| {
+                    let ran = AssertUnwindSafe(|| {
+                        let model = Model::load(&bytes)?;
+                        let runner = Runner::new(&model, options)?;
+                        let outputs = runner.run(&inputs)?;
+                        let report = runner.report();
+                        Ok::<_, Error>((outputs, report.iter().any(|n| n.place == Place::Gpu)))
+                    });
+                    std::panic::catch_unwind(ran).unwrap_or_else(|_| panic!("{changed} panics"))
                 };
-                let (a, b) = (go(cpu()), go(cpu().device(&device).gpu_work(0)));
-                match (a, b) {
-                    (Ok((a, _)), Ok((b, g))) => {
+                let with_device = run(cpu().device(&device).gpu_work(0));
+                match (run(cpu()), with_device) {
+                    (Ok((expected, _)), Ok((outputs, gpu))) => {
                         ran += 1;
-                        gpu += usize::from(g);
-                        if let Some(e) = a
-                            .iter()
-                            .zip(&b)
-                            .find_map(|(a, b)| compare(&b.1, &a.1, 1e-3, 1e-4).err())
-                        {
-                            differ.push(format!("{name} byte {at} = {}: {e}", bytes[at]));
-                        }
+                        on_gpu += usize::from(gpu);
+                        let mut pairs = outputs.iter().zip(&expected);
+                        let differs =
+                            pairs.find_map(|((_, a), (_, e))| compare(a, e, 1e-3, 1e-4).err());
+                        wrong.extend(differs.map(|what| format!("{changed}: {what}")));
                     }
-                    (Err(_), Err(_)) => {}
-                    (a, b) => differ.push(format!(
-                        "{name} byte {at} = {}: cpu {:?} gpu {:?}",
-                        bytes[at],
-                        a.err(),
-                        b.err()
-                    )),
+                    (Ok(_), Err(error)) => wrong.push(format!("{changed}: {error}")),
+                    (Err(_), _) => {}
                 }
             }
         }
-        println!(
-            "{ran} ran, {gpu} on the GPU, {} differ\n{}",
-            differ.len(),
-            differ.join("\n")
-        );
+        println!("{ran} damaged models ran, {on_gpu} of them on the GPU");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        if device.capabilities().compute {
+            assert!(on_gpu >= 200, "only {on_gpu} on the GPU");
+        }
     }
 }

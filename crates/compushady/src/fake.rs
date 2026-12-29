@@ -452,11 +452,13 @@ impl ResourceImpl for FakeResource {
     fn info(&self) -> &ResourceInfo {
         &self.0
     }
+    /// Kept nowhere: what is read is zeros.
     fn write(&self, _offset: u64, _data: &[u8]) -> Result<()> {
-        unimplemented!()
+        Ok(())
     }
-    fn read(&self, _offset: u64, _out: &mut [u8]) -> Result<()> {
-        unimplemented!()
+    fn read(&self, _offset: u64, out: &mut [u8]) -> Result<()> {
+        out.fill(0);
+        Ok(())
     }
     fn is_acceleration_structure(&self) -> bool {
         self.2

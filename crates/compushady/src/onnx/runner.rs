@@ -222,7 +222,7 @@ fn read_node(node: &NodeProto, opset: i64) -> Result<Node> {
 }
 
 impl Graph {
-    fn new(from: &GraphProto, opset: i64) -> Result<Graph> {
+    pub(crate) fn new(from: &GraphProto, opset: i64) -> Result<Graph> {
         if from.sparse {
             return Err(Error::Unsupported("ONNX sparse initializers".into()));
         }
@@ -310,6 +310,19 @@ impl Graph {
         }
     }
 
+    /// The values at the start of a run.
+    pub(crate) fn scope<'a>(
+        &'a self,
+        inputs: Vec<Slot>,
+        outer: Option<&'a Scope<'a>>,
+    ) -> Scope<'a> {
+        Scope {
+            values: self.inputs.iter().map(String::as_str).zip(inputs).collect(),
+            constants: &self.constants,
+            outer,
+        }
+    }
+
     async fn run(
         &self,
         inputs: Vec<Slot>,
@@ -318,11 +331,7 @@ impl Graph {
         gpu: Option<&Gpu<'_>>,
         report: &RefCell<Vec<NodeReport>>,
     ) -> Result<Vec<Slot>> {
-        let mut scope = Scope {
-            values: self.inputs.iter().map(String::as_str).zip(inputs).collect(),
-            constants: &self.constants,
-            outer,
-        };
+        let mut scope = self.scope(inputs, outer);
         let tell = |index: usize, place: Place, why: &str| {
             let node = &mut report.borrow_mut()[self.first + index];
             (node.place, node.why) = (place, why.to_string());
@@ -345,16 +354,12 @@ impl Graph {
                 let island = gpu.island(self, index, &scope, room)?;
                 if let Some(made) = island.made {
                     for (name, slot) in made {
-                        take(room, slot.bytes(), name)
-                            .map_err(|e| at_node(e, &self.nodes[index].name, "an island"))?;
+                        // There is room: `island` has looked.
+                        take(room, slot.bytes(), name)?;
                         scope.values.insert(name, slot);
                     }
                     for at in index..island.end {
-                        tell(
-                            at,
-                            if island.gpu { Place::Gpu } else { Place::Cpu },
-                            &island.why,
-                        );
+                        tell(at, Place::Gpu, "");
                         free(&mut scope, at);
                     }
                     index = island.end;
@@ -542,6 +547,13 @@ impl Runner {
     /// of an If come after the nodes around it.
     pub fn report(&self) -> Vec<NodeReport> {
         self.report.lock().unwrap().clone()
+    }
+
+    /// How many islands were compiled so far.
+    #[doc(hidden)]
+    pub fn compiled(&self) -> u64 {
+        let compiled = self.islands.as_ref().map(|islands| &islands.compiled);
+        compiled.map_or(0, |count| count.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     async fn walk(&self, inputs: &[(&str, Value)], block: bool) -> Result<Vec<(String, Value)>> {
@@ -1086,5 +1098,107 @@ mod tests {
         b.input("x", &[-1]).output("y", &[-1]);
         b.node("Add", &["x", "lost"], &["y"], &[]);
         assert!(message(runner(&b).unwrap().run(&[("x", floats(&[1.0]))])).contains("\"lost\""));
+    }
+
+    /// A value, and the two sides of an If over `yes`.
+    fn with_an_if() -> ModelBuilder {
+        let branch = |op, name| {
+            let mut b = ModelBuilder::new(13);
+            b.output(name, &[-1]);
+            b.node(op, &["twice"], &[name], &[]);
+            b
+        };
+        let (then, other) = (branch("Exp", "e"), branch("Tanh", "t"));
+        let mut b = ModelBuilder::new(13);
+        b.input_of("yes", 9, Some(&[]));
+        b.input("x", &[-1]).output("y", &[-1]);
+        b.node("Add", &["x", "x"], &["twice"], &[]);
+        let graphs = [
+            Attr::Graph("then_branch", &then),
+            Attr::Graph("else_branch", &other),
+        ];
+        b.node("If", &["yes"], &["y"], &graphs);
+        b
+    }
+
+    fn given(yes: bool) -> [(&'static str, Value); 2] {
+        let yes = Array::new(&[], &[yes]).unwrap();
+        [("yes", yes.into()), ("x", floats(&[1.0, 2.0]))]
+    }
+
+    #[test]
+    fn a_report_says_where_each_node_ran() {
+        let runner = runner(&with_an_if()).unwrap();
+        let places = |runner: &Runner| -> Vec<(String, Place)> {
+            let nodes = runner.report().into_iter();
+            nodes.map(|node| (node.operator, node.place)).collect()
+        };
+        let named = |places: [Place; 4]| -> Vec<(String, Place)> {
+            let names = ["Add", "If", "Exp", "Tanh"].map(String::from);
+            names.into_iter().zip(places).collect()
+        };
+        assert_eq!(places(&runner), named([Place::Nowhere; 4]));
+        let (cpu, nowhere) = (Place::Cpu, Place::Nowhere);
+        runner.run(&given(true)).unwrap();
+        assert_eq!(places(&runner), named([cpu, cpu, cpu, nowhere]));
+        runner.run(&given(false)).unwrap();
+        assert_eq!(places(&runner), named([cpu, cpu, nowhere, cpu]));
+        for node in runner.report().iter().filter(|n| n.place == cpu) {
+            assert_eq!(node.why, "no device was given", "{node:?}");
+        }
+        assert_eq!(runner.compiled(), 0);
+    }
+
+    #[test]
+    fn a_run_as_a_future_gives_the_same() {
+        let runner = runner(&with_an_if()).unwrap();
+        let inputs = given(true);
+        let run = std::pin::pin!(runner.run_async(&inputs));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let std::task::Poll::Ready(made) = run.poll(&mut context) else {
+            panic!("it waits for nothing")
+        };
+        assert_eq!(made.unwrap(), runner.run(&inputs).unwrap());
+    }
+
+    #[test]
+    fn the_room_comes_back() {
+        let mut b = ModelBuilder::new(13);
+        let to = |kind| [Attr::Int("to", kind)];
+        b.input("x", &[-1]);
+        for name in ["a", "c", "d", "s", "same"] {
+            b.output_of(name, 0, None);
+        }
+        b.node("Exp", &["x"], &["a"], &[]);
+        b.node("Cast", &["x"], &["c"], &to(6));
+        b.node("Cast", &["c"], &["f"], &to(1));
+        b.node("Add", &["f", "a"], &["d"], &[]);
+        b.node("Shape", &["d"], &["s"], &[]);
+        b.node("Identity", &["a"], &["same"], &[]);
+        let model = Model::load(&b.build()).unwrap();
+        let (device, _) = crate::fake::fake(None);
+        for device in [None, Some(&device)] {
+            let options = RunnerOptions::default().gpu_work(0);
+            let options = match device {
+                Some(device) => options.device(device),
+                None => options,
+            };
+            let runner = Runner::new(&model, options).unwrap();
+            for _ in 0..3 {
+                let room = Room {
+                    left: Cell::new(1 << 20),
+                };
+                let report = RefCell::new(runner.report());
+                let gpu = runner.islands.as_ref().map(|islands| islands.start(true));
+                let x = vec![Slot::from(floats(&[1.0; 100]))];
+                let run = runner.graph.run(x, None, &room, gpu.as_ref(), &report);
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                let made = std::pin::pin!(run).poll(&mut context);
+                assert!(matches!(made, std::task::Poll::Ready(Ok(_))));
+                assert_eq!(room.left.get(), 1 << 20);
+                let on_gpu = report.borrow().iter().any(|n| n.place == Place::Gpu);
+                assert_eq!(on_gpu, device.is_some());
+            }
+        }
     }
 }
