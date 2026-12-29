@@ -55,7 +55,7 @@ function runnerOf(file) {
   }
 }
 
-/** Resolves to the values of the only output. `inputs`: `[name, type, shape, array]`. */
+/** Resolves to the values of the first output. `inputs`: `[name, type, shape, array]`. */
 async function runOne(runner, inputs) {
   const given = new native.OnnxValues();
   for (const [name, type, shape, array] of inputs) given.add(name, type, Float64Array.from(shape), new Uint8Array(array.buffer.slice(0)));
@@ -415,6 +415,49 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     same(placesOf(runner), ['gpu', 'gpu'], 'places');
   });
 
+  test('onnx: weights without memory are not kept', STORAGE, async () => {
+    // The first write is that of the weights. Without it they stay zero, as when the buffer they are
+    // uploaded through gets no memory, and what runs later is valid.
+    const withoutIt = async (run, onError) => {
+      const { createBuffer } = GPUDevice.prototype;
+      const { writeBuffer } = GPUQueue.prototype;
+      let device;
+      GPUDevice.prototype.createBuffer = function (desc) {
+        if (!device) this.addEventListener('uncapturederror', onError);
+        device = this;
+        return createBuffer.call(this, desc);
+      };
+      GPUQueue.prototype.writeBuffer = function (buffer, offset, ...data) {
+        GPUQueue.prototype.writeBuffer = writeBuffer;
+        return writeBuffer.call(this, buffer, buffer.size, ...data);
+      };
+      try {
+        await assertRejects(run);
+      } finally {
+        GPUDevice.prototype.createBuffer = createBuffer;
+        GPUQueue.prototype.writeBuffer = writeBuffer;
+        device?.removeEventListener('uncapturederror', onError);
+      }
+    };
+    // Someone else takes the errors as they come.
+    let taken = 0;
+    const runner = runnerOf(weighted());
+    const run = () => runOne(runner, [['a', 1, [2, 3], A]]);
+    await withoutIt(run, () => { taken += cs.getCurrentDevice().debugMessages().length; });
+    assert(taken > 0, 'no error was taken');
+    close(await run(), [2, 3, 4, 5, 6, 7]);
+    // The run ends on the CPU, before the errors come: its last node reads nothing of the GPU.
+    const both = runnerOf(onnxFile({
+      nodes: [node('Add', ['a', 'w'], ['sum']), node('Relu', ['sum'], ['r']), node('Reshape', ['b', 'to'], ['y'])],
+      inputs: [['a', [2, 3]], ['b', [2]], ['to', ['rank'], 7]],
+      outputs: [['r', [2, 3]], ['y', ['n']]],
+      constants: [floats('w', [2, 3], [1, 1, 1, 1, 1, 1])],
+    }));
+    const runBoth = (to) => runOne(both, [['a', 1, [2, 3], A], ['b', 1, [2], Float32Array.of(1, 2)], ['to', 7, [1], BigInt64Array.of(to)]]);
+    await withoutIt(() => runBoth(5n), () => {});
+    close(await runBoth(2n), [2, 3, 4, 5, 6, 7]);
+  });
+
   test('onnx: a runner frees its buffers', STORAGE, () => countBuffers(async (live) => {
     // Nothing is submitted while it waits, which would free them too.
     const settles = async (count, what) => {
@@ -715,6 +758,7 @@ export function addSuiteTest({ test, assert }, base, log) {
       } finally {
         runner?.free();
       }
+      runner = null;
       try {
         runner = native.OnnxRunner.onDevice(model, device.handle, 0);
         // The second time with what the first has compiled.
@@ -728,11 +772,12 @@ export function addSuiteTest({ test, assert }, base, log) {
           if (places.includes('gpu')) wrong.push(`${name}: on the GPU`);
           noCompute += report.filter(([, , , why]) => why.includes('no compute shaders')).length;
         }
-        runner.free();
       } catch (e) {
         wrong.push(`${name} with a device: ${e.message ?? e}`);
+      } finally {
+        runner?.free();
+        model.free();
       }
-      model.free();
     }
     log(`     ${count} cases: ${counts.cpu} pass on the CPU, ${counts.device} with a device, ${counts.whole} with every node on the GPU`);
     assert(!wrong.length, `${wrong.length} cases: ${wrong.slice(0, 40).join('\n')}`);

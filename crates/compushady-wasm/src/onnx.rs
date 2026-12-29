@@ -1,13 +1,13 @@
 //! ONNX vision models: what js/onnx.js wraps (`compushady::onnx`).
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::rc::Rc;
 
 use compushady as cs;
 use compushady::onnx;
 use wasm_bindgen::prelude::*;
 
-use crate::{CommandList, Device, Fence, Resource, check, js_err, js_error, uint};
+use crate::{CommandList, Device, Errors, Fence, Resource, js_err, js_error, take_messages, uint};
 
 fn dims(sizes: &[usize]) -> Vec<f64> {
     sizes.iter().map(|size| *size as f64).collect()
@@ -75,10 +75,9 @@ impl OnnxShapes {
 
 /// Frees what the work submitted so far without a fence keeps, as the upload buffers of weights, when
 /// it ends: without a fence after it, that would wait for the next submission.
-fn free_when_done(device: &cs::Device) {
-    if let Ok(fence) = device.create_command_list().and_then(|list| device.submit(list)) {
-        Fence::new(fence, device);
-    }
+fn free_when_done(device: &cs::Device) -> Option<Fence> {
+    let fence = device.create_command_list().and_then(|list| device.submit(list)).ok()?;
+    Some(Fence::new(fence, device))
 }
 
 /// A model compiled for a device.
@@ -226,15 +225,17 @@ impl OnnxTensorToTexture {
 #[wasm_bindgen]
 pub struct OnnxRunner {
     inner: Rc<onnx::Runner>,
-    device: Option<cs::Device>,
-    /// How many times the browser told of errors after a run, and the last of them.
-    failures: Rc<RefCell<(u32, JsValue)>>,
+    /// Those of a device with compute shaders, and how many there were when islands were last
+    /// forgotten: what was compiled before an error may be invalid, or have no weights.
+    errors: Option<Rc<Errors>>,
+    seen: Rc<Cell<u32>>,
 }
 
 impl OnnxRunner {
-    fn with(model: &OnnxModel, options: onnx::RunnerOptions, device: Option<cs::Device>) -> Result<OnnxRunner, JsValue> {
+    fn with(model: &OnnxModel, options: onnx::RunnerOptions, device: Option<&cs::Device>) -> Result<OnnxRunner, JsValue> {
         let inner = onnx::Runner::new(&model.inner, options).map_err(js_err)?;
-        Ok(OnnxRunner { inner: inner.into(), device, failures: Rc::default() })
+        let errors = device.filter(|device| device.capabilities().compute).map(Errors::watch);
+        Ok(OnnxRunner { inner: inner.into(), errors, seen: Rc::default() })
     }
 }
 
@@ -291,27 +292,35 @@ impl OnnxRunner {
         if let Some(work) = gpu_work {
             options = options.gpu_work(uint(work, "gpu_work")?.into());
         }
-        OnnxRunner::with(model, options, Some(device.inner.clone()))
+        OnnxRunner::with(model, options, Some(&device.inner))
     }
 
     /// Resolves to the outputs, as `OnnxValues`.
     pub fn run(&self, inputs: OnnxValues) -> js_sys::Promise {
-        let (runner, device, failures) = (self.inner.clone(), self.device.clone(), self.failures.clone());
+        let (runner, errors, seen) = (self.inner.clone(), self.errors.clone(), self.seen.clone());
         wasm_bindgen_futures::future_to_promise(async move {
             let inputs: Vec<(&str, onnx::Value)> = inputs.values.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
-            let before = failures.borrow().0;
-            let values = runner.run_async(&inputs).await;
-            if let Some(device) = device.filter(|device| device.capabilities().compute) {
-                free_when_done(&device);
-                if let Err(error) = check(&device) {
+            let count = || errors.as_ref().map_or(0, |errors| errors.count.get());
+            let forget = || {
+                if seen.replace(count()) != count() {
                     runner.forget();
-                    let count = failures.borrow().0 + 1;
-                    failures.replace((count, error));
                 }
-                // The errors are told once, and do not say of which of the runs under way they are.
-                let (count, error) = &*failures.borrow();
-                if *count != before {
-                    return Err(error.clone());
+            };
+            forget();
+            let before = count();
+            let values = runner.run_async(&inputs).await;
+            if let Some(errors) = &errors {
+                let fence = free_when_done(&errors.device);
+                // A run that ends early has not waited for the errors of its work.
+                if let (Err(_), Some(fence)) = (&values, fence) {
+                    let _ = fence.completed().await;
+                }
+                take_messages(&errors.device);
+                forget();
+                // They do not say of which of the runs under way they are.
+                if count() != before {
+                    errors.device.poll_lost().map_err(js_err)?;
+                    return Err(js_error(&errors.last.borrow()));
                 }
             }
             let values = values.map_err(js_err)?;
@@ -319,7 +328,8 @@ impl OnnxRunner {
         })
     }
 
-    /// For each node `[operator, name, place, why]`.
+    /// For each node `[operator, name, place, why]`. After a run that was rejected it may be of that
+    /// run.
     pub fn report(&self) -> js_sys::Array {
         let place = |place| match place {
             onnx::Place::Cpu => "cpu",

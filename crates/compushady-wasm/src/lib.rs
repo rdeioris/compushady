@@ -9,10 +9,10 @@
 
 mod onnx;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::{Future, IntoFuture, poll_fn};
 use std::pin::Pin;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::task::Poll;
 
 use compushady as cs;
@@ -77,10 +77,45 @@ pub fn start() {
     std::panic::set_hook(Box::new(|info| web_sys::console::error_1(&format!("compushady panicked: {info}").into())));
 }
 
+/// The browser's errors of a device, counted for who has to know of them also when others take them.
+struct Errors {
+    device: cs::Device,
+    count: Cell<u32>,
+    last: RefCell<String>,
+}
+
+thread_local! {
+    static WATCHED: RefCell<Vec<Weak<Errors>>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Errors {
+    fn watch(device: &cs::Device) -> Rc<Errors> {
+        let errors = Rc::new(Errors { device: device.clone(), count: Cell::new(0), last: RefCell::default() });
+        WATCHED.with_borrow_mut(|watched| {
+            watched.retain(|w| w.strong_count() > 0);
+            watched.push(Rc::downgrade(&errors));
+        });
+        errors
+    }
+}
+
+/// The messages of `device` since the last call. All of this crate takes them here.
+fn take_messages(device: &cs::Device) -> Vec<String> {
+    let messages = device.debug_messages();
+    if !messages.is_empty() {
+        let watched = WATCHED.with_borrow(|watched| watched.iter().filter_map(Weak::upgrade).collect::<Vec<_>>());
+        for errors in watched.iter().filter(|errors| errors.device.same(device)) {
+            errors.count.set(errors.count.get() + 1);
+            errors.last.replace(messages.join("\n"));
+        }
+    }
+    messages
+}
+
 /// Validation errors reported by WebGPU since the last check, as an `Err`. A loss among them
 /// is made sticky first: the error is then a `DeviceLost`, and `isLost` turns true.
 fn check(device: &cs::Device) -> Result<(), JsValue> {
-    let messages = device.debug_messages();
+    let messages = take_messages(device);
     if messages.is_empty() {
         return Ok(());
     }
@@ -148,7 +183,7 @@ impl Device {
     /// WebGPU validation errors collected since the last call.
     #[wasm_bindgen(js_name = debugMessages)]
     pub fn debug_messages(&self) -> Vec<String> {
-        self.inner.debug_messages()
+        take_messages(&self.inner)
     }
 
     /// `count` timestamp slots (`Unsupported` where the device has no timestamps).
