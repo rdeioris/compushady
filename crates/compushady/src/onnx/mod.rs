@@ -97,17 +97,64 @@
 //! # }
 //! ```
 //!
-//! # On the CPU
+//! # A model of any shape
 //!
-//! [`Runner`] runs a model on the CPU, without a device. It takes and returns [`Value`]s in memory,
-//! and the shapes may differ from run to run. It has the operators above and no others, in operator
-//! sets 7 to 29, for any batch size, any number of spatial dimensions and every element type and
-//! mode of theirs (Resize with cubic, for one) but those below. It is written to give the right
-//! numbers and not to be fast: use a [`Session`] where the model fits one.
+//! [`Runner`] runs a model node by node. It takes and returns [`Value`]s in memory, and the shapes
+//! may differ from run to run. It has the operators above and no others, in operator sets 7 to 29,
+//! for any batch size, any number of spatial dimensions and every element type and mode of theirs
+//! (Resize with cubic, for one) but those below.
 //!
-//! One result differs from a Session's: for a window over the end that `ceil_mode` adds to an
-//! AveragePool with `count_include_pad`, a Runner counts the whole kernel, as the test suite of
-//! ONNX 1.24 has it, and a Session does not.
+//! Without a device all of it runs on the CPU, which is written to give the right numbers and not
+//! to be fast. With one ([`RunnerOptions::device`]) neighbouring nodes that a [`Session`] could run
+//! go to the GPU together, and the CPU does the rest. [`Runner::report`] says where each node ran,
+//! and why not on the GPU:
+//!
+//! ```no_run
+//! use compushady::*;
+//! use compushady::onnx::{Array, Model, Place, Runner, RunnerOptions};
+//! let device = Device::best(BackendKind::platform_default())?;
+//! let model = Model::load(&std::fs::read("resnet50.onnx").unwrap())?;
+//! let runner = Runner::new(&model, RunnerOptions::default().device(&device))?;
+//! let image = Array::new(&[1, 3, 224, 224], &vec![0.0f32; 3 * 224 * 224])?;
+//! let outputs = runner.run(&[("data", image.into())])?;
+//! for node in runner.report().iter().filter(|node| node.place == Place::Cpu) {
+//!     println!("{} {:?} is on the CPU: {}", node.operator, node.name, node.why);
+//! }
+//! # Ok::<(), compushady::Error>(())
+//! ```
+//!
+//! When a device is worth it:
+//!
+//! - An image model whose nodes all go to the GPU takes milliseconds a run, and seconds on the CPU.
+//! - The first run of a set of shapes compiles, which takes from a tenth of a second to about
+//!   two seconds for such a model. The last 4 sets are kept. Nodes that meet new shapes in 8 runs
+//!   in a row are not compiled for others any more, and run on the CPU.
+//! - Little work stays on the CPU, which is done sooner: see [`RunnerOptions::gpu_work`].
+//! - A Session takes a batch size of 1 only in convolutions and pools. With a larger one they run
+//!   on the CPU, so such a model gains little today.
+//! - A device without compute shaders changes nothing: all runs on the CPU.
+//!
+//! Use a [`Session`] where the model fits one and its data is on the GPU already, or stays there:
+//! the values of a Runner start and end in the memory of the CPU.
+//!
+//! Where the GPU's numbers may be others than the CPU's, the CPU is used: for arithmetic of int64,
+//! Div and Mod of integers, a Cast from floats to integers, and a Resize to the nearest that would
+//! pick other elements with places in 32-bit floats than in 64-bit ones (many scales that are no
+//! whole number do). What may still differ with a device:
+//!
+//! - the last digits of floats;
+//! - what becomes of a NaN or an infinity, which depends on the GPU;
+//! - an index of a Gather that is out of range: an error on the CPU, while the GPU takes the first
+//!   slice or the last;
+//! - a broken model: some are an error on the CPU and run with a device.
+//!
+//! An AveragePool with both `ceil_mode` and `count_include_pad` always runs on the CPU, because
+//! there a Runner and a Session differ. For a window over the end that `ceil_mode` adds, a Runner
+//! counts the whole kernel, as the test suite of ONNX 1.24 has it. A Session does not, and PyTorch
+//! and onnxruntime agree with the Session.
+//!
+//! In a browser there is only [`Runner::run_async`], and missing GPU memory is found too late for
+//! the CPU to take over: see there.
 //!
 //! What a Runner does not do is an `Unsupported` error that says what it is:
 //!
@@ -130,8 +177,9 @@
 //!
 //! The values of one run take at most [`RunnerOptions::memory`] bytes: more is an `Unsupported`
 //! error too. The working copies of a node, of up to 16 bytes an element (of strings, their length
-//! and 24 bytes), are each checked against what is left of it, but come on top of it. Nothing
-//! bounds the time of a run: a small file can ask for hours of it.
+//! and 24 bytes), are each checked against what is left of it, but come on top of it. With a device
+//! the buffers of a run count too, but not all that is on the GPU. Nothing bounds the time of a
+//! run: a small file can ask for hours of it.
 //!
 //! # Limits
 //!
@@ -182,8 +230,9 @@
 //! its size (up to a few hundred times it) and a bounded amount of work on the CPU. Creating a
 //! session asks for much more: it makes a pipeline and a few buffers for each dispatch, so that
 //! even a small valid file can take minutes and gigabytes of memory. Such a file can also want
-//! buffers up to the device's limits, and dispatches long enough to lose the device. Run models you
-//! do not trust in a process, and on a device, that you can afford to lose.
+//! buffers up to the device's limits, and dispatches long enough to lose the device. A [`Runner`]
+//! with a device compiles in the same way, during its runs. Run models you do not trust in a
+//! process, and on a device, that you can afford to lose.
 
 mod cpu;
 mod graph;

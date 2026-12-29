@@ -95,6 +95,11 @@ operators that move data, and only if they fit 32 bits; int64 arithmetic stays o
 index the GPU computes that is out of range takes the nearest slice. A `Runner` without a
 device gives the strict result.
 
+**AveragePool (decided in step 10): `Session` stays as it is.** For a window over the end that
+`ceil_mode` adds, with `count_include_pad`, PyTorch 2.12 and onnxruntime 1.24 give `Session`'s answer,
+and the suite of ONNX 1.24 gives the `Runner`'s. A `Runner` keeps every AveragePool with both options
+on the CPU, so that its answer does not depend on where it runs.
+
 ## API
 
 ```rust
@@ -105,6 +110,11 @@ let outputs = runner.run(&[("images", images.into())])?;        // names and val
 for node in runner.report() { /* operator, name, Place::Gpu or Place::Cpu, why */ }
 ```
 
+- `RunnerOptions::gpu_work(n)` is the least work, in multiplications or moved elements, for which an
+  island goes to the GPU: 2^18 unless given. The suite gives 0, or its small cases would never get
+  there.
+- `RunnerOptions::memory(bytes)` limits the values of a run and the buffers of its islands. An island
+  that does not fit runs on the CPU.
 - `Value` is an `Array` (type, shape, elements), a sequence of values, or nothing (an empty optional).
   Strings are arrays of strings.
 - Browsers cannot block, so there the run is asynchronous: `await runner.run({...})`. Inside, a run
@@ -160,14 +170,30 @@ Each is planned, reviewed and merged on its own, and leaves `main` working.
 Step 11 is by far the largest and will be split into several plans by family. Passing the suite and
 being fast are separate: after step 14 the suite passes, and step 15 onwards moves work to the GPU.
 
+What step 10 leaves:
+
+- `Session` takes a batch of 1 only in Conv, ConvTranspose and the pools, so models with a larger one
+  gain little from a device. Step 15.
+- A Resize to the nearest runs on the CPU where places in 32-bit floats, as `Session` has them, pick
+  other elements than places in 64-bit floats. To send it to the GPU the two must agree on one.
+- After a run with an unusual shape, small pieces of work may stay on the CPU in later runs. An
+  island that ended at a node `Session` refused for its shape is kept as it is: with other shapes
+  that node is tried alone, not joined to the nodes before it, and each part may be too little work.
+- In a browser a run without enough GPU memory is not done again on the CPU. The browser tells of it
+  after the work was submitted: the JavaScript module rejects the run, and in Rust the error is in
+  `Device::debug_messages`.
+- Nothing limits the time of a run. Step 11.
+
 ## Costs and risks
 
 - **Size.** The suite needs about 150 more operators. The browser file grows for everyone who loads
   `./onnx`; step 9 measures by how much, and the CPU part can be its own Cargo feature
-  (`onnx-cpu`, on by default) if that matters.
+  (`onnx-cpu`, on by default) if that matters. Measured after step 10, against a `main` that exports no
+  `Runner` to JavaScript: 3,391,149 to 3,723,160 bytes, with gzip 1,139,245 to 1,261,113 (11% more),
+  without `wasm-opt`. That is the CPU operators and the islands together.
 - **Speed.** A model that jumps between CPU and GPU can be slower than either alone. The report
-  shows where; very small islands may need a rule to stay on the CPU, which step 10 decides by
-  measuring.
+  shows where. Very small islands stay on the CPU: step 10 measured where the GPU starts to win and
+  set `gpu_work` by it.
 - **Dependencies.** `ImageDecoder` (9 cases) reads seven kinds of file. `utils-image` has PNG, JPEG
   and TIFF; BMP and PNM are small to write; JPEG 2000 and WebP need a decoder each. `RegexFullMatch`
   (3 cases) needs a regular expression engine. Proposed: one optional Cargo feature for all of it,

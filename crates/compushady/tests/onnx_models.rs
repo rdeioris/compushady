@@ -268,7 +268,8 @@ impl Direct {
 }
 
 /// A `Runner` with the device gives the same outputs. Of the models above every node is on the
-/// GPU, of others it says which are not; a session may refuse those. The times mean something in a release build only.
+/// GPU, of others it says which are not; a session may refuse those. The times mean something in a
+/// release build only.
 #[test]
 fn models_in_a_runner() {
     let Some(directory) = directory() else {

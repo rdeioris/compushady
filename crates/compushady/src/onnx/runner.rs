@@ -65,11 +65,17 @@ impl RunnerOptions {
     /// copies of a node, of up to 16 bytes an element (of strings, their length and 24 bytes), are
     /// each checked against what is left, but come on top: the process can take more than this.
     ///
-    /// With a [`device`](Self::device) the buffers of the nodes that run there count too, but for
-    /// those of the weights: nodes that do not fit run on the CPU. Not counted is what it takes to
-    /// compile them, which copies their weights and computes what depends on shapes and constants
-    /// alone, nor what stays compiled between the runs: for each place in the model where nodes
-    /// went to the GPU, up to two copies of the last four sets of shapes, with their weights.
+    /// With a [`device`](Self::device) the buffers of the nodes that run there count too, to the end
+    /// of the run: nodes that do not fit run on the CPU. Not counted are:
+    ///
+    /// - the weights on the GPU;
+    /// - what it takes to compile, which copies the weights and computes what depends on shapes and
+    ///   constants alone;
+    /// - what stays compiled between the runs: for each place in the model where nodes went to the
+    ///   GPU, up to two copies of the last four sets of shapes, with their weights.
+    ///
+    /// The device is not asked how much memory it has: give less than the default for a small one.
+    /// The values on the CPU need to fit too, or the run fails.
     ///
     /// 4 GiB unless given, 512 MiB where `usize` has 32 bits.
     pub fn memory(mut self, bytes: u64) -> Self {
@@ -78,13 +84,19 @@ impl RunnerOptions {
     }
 
     /// Runs on this device what a [`Session`](super::Session) could, and the rest on the CPU.
+    /// [The module](super#a-model-of-any-shape) says when that is worth it, and which results may
+    /// differ.
+    ///
+    /// Nodes that the device has no memory for run on the CPU, but not in a browser: see
+    /// [`Runner::run_async`]. A device that is lost is an error of the run.
     pub fn device(mut self, device: &Device) -> Self {
         self.device = Some(device.clone());
         self
     }
 
     /// The least work, in multiplications or copied elements, for which neighbouring nodes go to
-    /// the GPU together: less is done sooner on the CPU. 0 sends all that can go.
+    /// the GPU together: less is done sooner on the CPU. 262144 unless given; 0 sends all that can
+    /// go.
     pub fn gpu_work(mut self, operations: u64) -> Self {
         self.gpu_work = operations;
         self
@@ -107,11 +119,14 @@ pub(crate) struct Graph {
     done: Vec<Vec<String>>,
 }
 
-/// Runs a model on the CPU, with inputs of any type and of any shape the model takes. Unlike a
+/// Runs a model with inputs of any type and of any shape the model takes. Unlike a
 /// [`Session`](super::Session) it needs no device, and shapes may depend on what is computed.
 ///
-/// It is written to be right, not fast: one thread, and loops as simple as the operators allow.
-/// Several threads can run it at once.
+/// The CPU's part is written to be right, not fast: one thread, and loops as simple as the operators
+/// allow. With [`RunnerOptions::device`] the GPU does what it can.
+///
+/// Several threads can run it at once. On a device each then compiles for itself what another one is
+/// using.
 ///
 /// ```
 /// # use compushady::onnx::{Array, Model, Runner, RunnerOptions};
@@ -542,7 +557,9 @@ impl Runner {
 
     /// Runs the model once. `inputs` are by name, in any order; the outputs come with their names,
     /// in the model's order. A run that takes more than [`RunnerOptions::memory`] is an
-    /// [`Error::Unsupported`].
+    /// [`Error::Unsupported`]. With a device, the first run of a set of shapes also compiles.
+    ///
+    /// Not in a browser, which cannot block: [`run_async`](Self::run_async) is there.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn run(&self, inputs: &[(&str, Value)]) -> Result<Vec<(String, Value)>> {
         let run = std::pin::pin!(self.walk(inputs, true));
@@ -553,7 +570,14 @@ impl Runner {
         }
     }
 
-    /// [`run`](Self::run) as a future, which waits for the GPU without blocking the thread.
+    /// [`run`](Self::run) as a future, which waits for the GPU without blocking the thread. The
+    /// CPU's part and the compiling do block it. The future is not `Send`: await it on the thread
+    /// that made it.
+    ///
+    /// A browser tells of missing GPU memory only after the work was given to it. The run is then
+    /// not done again on the CPU: it fails, or its numbers are wrong and
+    /// [`Device::debug_messages`] has the error. Make a new `Runner` after that, with less
+    /// [`RunnerOptions::memory`] or without a device.
     pub async fn run_async(&self, inputs: &[(&str, Value)]) -> Result<Vec<(String, Value)>> {
         self.walk(inputs, false).await
     }
