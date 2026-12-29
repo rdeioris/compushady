@@ -431,7 +431,7 @@ fn a_bound_that_is_on_the_gpu_in_one_run() {
     let large = list(&vec![1.0f32; 300_000]);
     let x = list(&vec![1.5f32; 150_000]);
     let cpu = with(&b, RunnerOptions::default());
-    for device in debug_common::devices() {
+    for device in devices() {
         for order in [
             [140_000, LARGE, 140_000, LARGE],
             [LARGE, 140_000, LARGE, 140_000],
