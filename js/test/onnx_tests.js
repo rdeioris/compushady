@@ -1,6 +1,8 @@
 // Tests of compushady/onnx, added to those of tests.js.
 import * as cs from '../compushady.js';
 import { Model, Session, Tensor, TensorToTexture, TextureToTensor } from '../onnx.js';
+// Runners have no JavaScript wrapper yet.
+import * as native from '../dist/compushady_wasm.js';
 import { floats, node, onnxFile } from './onnx_file.js';
 
 /** twice = 2 * (a + b), 10 = relu(a + b); `b` has a free dimension. The name "10" is a number, as
@@ -20,6 +22,13 @@ const weighted = () => onnxFile({
 });
 const pictureFile = (shape) => onnxFile({ nodes: [node('Relu', ['image'], ['out'])], inputs: [['image', shape]], outputs: [['out', shape]] });
 const f32 = (bytes) => new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+/** y = relu(a + w) in the shape that the input `to` says: the last node fails for a wrong one. */
+const reshaped = () => onnxFile({
+  nodes: [node('Add', ['a', 'w'], ['sum']), node('Relu', ['sum'], ['r']), node('Reshape', ['r', 'to'], ['y'])],
+  inputs: [['a', ['n', 3]], ['to', ['rank'], 7]],
+  outputs: [['y', ['p', 'q']]],
+  constants: [floats('w', [1, 3], [1, 1, 1])],
+});
 const A = Float32Array.of(1, 2, 3, 4, 5, 6);
 const B = Float32Array.of(10, 20, 30);
 const SHAPES = { shapes: { b: [1, 3] } };
@@ -35,6 +44,29 @@ async function read(buffer) {
   buffer.copyTo(readback);
   return f32(await readback.readback());
 }
+
+/** A runner on the current device, which gets all the work it can do. */
+function runnerOf(file) {
+  const model = new native.OnnxModel(file);
+  try {
+    return native.OnnxRunner.onDevice(model, cs.getCurrentDevice().handle, 0);
+  } finally {
+    model.free();
+  }
+}
+
+/** Resolves to the values of the only output. `inputs`: `[name, type, shape, array]`. */
+async function runOne(runner, inputs) {
+  const given = new native.OnnxValues();
+  for (const [name, type, shape, array] of inputs) given.add(name, type, Float64Array.from(shape), new Uint8Array(array.buffer.slice(0)));
+  const [[, , , bytes]] = (await runner.run(given)).all();
+  return f32(bytes);
+}
+
+/** `reshaped` with rows of 3 of this value, into the shape `to`. */
+const runReshaped = (runner, rows, value, to) => runOne(runner, [
+  ['a', 1, [rows, 3], new Float32Array(rows * 3).fill(value)], ['to', 7, [to.length], BigInt64Array.from(to, BigInt)]]);
+const placesOf = (runner) => runner.report().map(([, , place]) => place);
 
 /** Rows of RGBA bytes into a new texture, which has rows of 256 bytes in a buffer. */
 function picture(width, height, texels) {
@@ -319,6 +351,130 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     await assertRejects(() => new TextureToTensor(input.buffer, input), /buffer/);
     await assertRejects(() => new TensorToTexture(output, new cs.Texture2D(3, 2, cs.R8G8B8A8_UNORM)), /2x2/);
   });
+
+  test('onnx: a runner without compute shaders', async () => {
+    if (cs.getCurrentDevice().compute) return;
+    const runner = runnerOf(weighted());
+    close(await runOne(runner, [['a', 1, [2, 3], A]]), [2, 3, 4, 5, 6, 7]);
+    for (const [operator, , place, why] of runner.report()) assert(place === 'cpu' && /no compute shaders/.test(why), `${operator}: ${place}, ${why}`);
+  });
+
+  test('onnx: runs of one runner at once', STORAGE, async () => {
+    const runner = runnerOf(reshaped());
+    for (let round = 0; round < 3; round++) {
+      const runs = [[2, 1], [2, 5], [4, 7], [2, 9]];
+      const made = await Promise.all(runs.map(([rows, value]) => runReshaped(runner, rows, value, [3, rows])));
+      runs.forEach(([rows, value], index) => close(made[index], Array(rows * 3).fill(value + 1)));
+      assert(placesOf(runner).includes('gpu'), `round ${round}: on the ${placesOf(runner)}`);
+    }
+  });
+
+  test('onnx: an error of a run', STORAGE, async () => {
+    const runner = runnerOf(reshaped());
+    const good = async (value) => close(await runReshaped(runner, 2, value, [3, 2]), Array(6).fill(value + 1));
+    const bad = () => assertRejects(() => runReshaped(runner, 2, 1, [4, 2]), /Reshape/);
+    await bad();
+    await good(1);
+    await Promise.all([good(2), bad(), good(3)]);
+    await assertRejects(() => runOne(runner, [['b', 1, [2, 3], A]]), /no input "b"/);
+    await good(4);
+
+    // One of two runs cannot read what the GPU made.
+    const { mapAsync } = GPUBuffer.prototype;
+    GPUBuffer.prototype.mapAsync = function () {
+      GPUBuffer.prototype.mapAsync = mapAsync;
+      return Promise.reject(new Error('not mapped'));
+    };
+    try {
+      const ends = await Promise.allSettled([good(5), good(6)]);
+      same(ends.map((end) => end.status).sort(), ['fulfilled', 'rejected'], 'one error');
+      assert(/not mapped/.test(ends.find((end) => end.reason).reason), 'its reason');
+    } finally {
+      GPUBuffer.prototype.mapAsync = mapAsync;
+    }
+    await Promise.all([good(7), good(8)]);
+    assert(placesOf(runner).includes('gpu'), `on the ${placesOf(runner)}`);
+  });
+
+  test('onnx: what only the browser finds is an error of the run', STORAGE, async () => {
+    const runner = runnerOf(weighted());
+    const run = () => runOne(runner, [['a', 1, [2, 3], A]]);
+    // As without memory: the buffer is made, and is not valid.
+    const { createBuffer } = GPUDevice.prototype;
+    GPUDevice.prototype.createBuffer = function (desc) {
+      return createBuffer.call(this, desc.usage & GPUBufferUsage.STORAGE ? { ...desc, usage: 0 } : desc);
+    };
+    let ends;
+    try {
+      ends = await Promise.allSettled([run(), run()]);
+    } finally {
+      GPUDevice.prototype.createBuffer = createBuffer;
+    }
+    same(ends.map((end) => end.status), ['rejected', 'rejected'], 'both are wrong');
+    close(await run(), [2, 3, 4, 5, 6, 7]);
+    same(placesOf(runner), ['gpu', 'gpu'], 'places');
+  });
+
+  test('onnx: a runner frees its buffers', STORAGE, () => countBuffers(async (live) => {
+    // Nothing is submitted while it waits, which would free them too.
+    const settles = async (count, what) => {
+      for (let tries = 0; tries < 100 && live() !== count; tries++) await new Promise((done) => { setTimeout(done, 20); });
+      assert(live() === count, `${what}: ${live()} buffers instead of ${count}`);
+    };
+    const model = new Model(weighted());
+    const session = new Session(model);
+    await cs.getCurrentDevice().waitIdle();
+    // And those that the input is written through and the output read through.
+    const kept = live() + 2;
+    session.free();
+    for (const { buffer } of [...session.inputs.values(), ...session.outputs.values()]) buffer.handle.free();
+    await settles(0, 'the session');
+    let runner = runnerOf(weighted());
+    for (const what of ['the first run', 'the second run']) {
+      await runOne(runner, [['a', 1, [2, 3], A]]);
+      await settles(kept, what);
+    }
+    runner.free();
+    await settles(0, 'without the runner');
+    runner = runnerOf(reshaped());
+    await assertRejects(() => runReshaped(runner, 2, 1, [4, 2]), /Reshape/);
+    runner.free();
+    await settles(0, 'after an error');
+  }));
+
+  test('onnx: the page draws during a run', STORAGE, async (log) => {
+    // Products with the identity, more of them until a run is long enough for some frames.
+    const size = 512;
+    const identity = Float32Array.from({ length: size * size }, (_, i) => (i % (size + 1) ? 0 : 1));
+    for (let count = 1; ; count *= 4) {
+      const names = Array.from({ length: count + 1 }, (_, i) => `v${i}`);
+      const runner = runnerOf(onnxFile({
+        nodes: names.slice(1).map((name, i) => node('MatMul', [names[i], 'w'], [name])),
+        inputs: [['v0', [size, size]]],
+        outputs: [[names[count], [size, size]]],
+        constants: [floats('w', [size, size], identity)],
+      }));
+      const x = Float32Array.from(identity, (_, i) => i % 7);
+      const run = () => runOne(runner, [['v0', 1, [size, size], x]]);
+      // The first run compiles, on this thread.
+      await run();
+      let frames = 0;
+      let running = true;
+      const frame = () => { if (running) { frames++; requestAnimationFrame(frame); } };
+      requestAnimationFrame(frame);
+      const start = performance.now();
+      const made = await run();
+      running = false;
+      const time = performance.now() - start;
+      assert(made.every((v, i) => v === x[i]), 'other values');
+      assert(placesOf(runner).every((place) => place === 'gpu'), 'not on the GPU');
+      runner.free();
+      if (time < 200 && count < 1024) continue;
+      log(`     ${count} products in ${time.toFixed(0)} ms, ${frames} frames`);
+      assert(frames >= 2, `${frames} frames in ${time.toFixed(0)} ms`);
+      return;
+    }
+  });
 }
 
 const get = async (url) => {
@@ -460,71 +616,127 @@ async function runCase(file, session) {
   }
 }
 
+const TYPES = { 1: 'float', 2: 'uint8', 3: 'int8', 4: 'uint16', 5: 'int16', 6: 'int32', 7: 'int64', 9: 'bool', 10: 'float16', 11: 'double', 12: 'uint32', 13: 'uint64', 16: 'bfloat16' };
+
+/** The bytes of floats as numbers, `null` for other types. */
+function numbers(type, bytes) {
+  const { buffer } = bytes.slice();
+  if (type === 1) return new Float32Array(buffer);
+  if (type === 11) return new Float64Array(buffer);
+  // The upper half of a float.
+  if (type === 16) return new Float32Array(Uint32Array.from(new Uint16Array(buffer), (bits) => bits * 65536).buffer);
+  if (type !== 10) return null;
+  return Array.from(new Uint16Array(buffer), (bits) => {
+    const [power, fraction] = [(bits >> 10) & 31, (bits & 1023) / 1024];
+    const size = power === 31 ? (fraction ? NaN : Infinity) : power ? (1 + fraction) * 2 ** (power - 15) : fraction * 2 ** -14;
+    return bits >> 15 ? -size : size;
+  });
+}
+
+/** The two lists of values in a file of scripts/onnx_suite.py, `null` if one is not of numbers. */
+function readCase(view) {
+  let at = 24;
+  const u32 = () => { at += 4; return view.getUint32(at - 4, true); };
+  const u64 = () => { at += 8; return Number(view.getBigUint64(at - 8, true)); };
+  const lists = [];
+  while (lists.length < 2) {
+    const values = [];
+    for (let count = u32(); count; count--) {
+      const length = u32();
+      const name = new TextDecoder().decode(new Uint8Array(view.buffer, at, length));
+      at += length;
+      if (view.getUint8(at++) !== 1) return null;
+      const type = u32();
+      const shape = Array.from({ length: u32() }, u64);
+      if (type === 8) return null;
+      const size = u64();
+      values.push({ name, type, shape, bytes: new Uint8Array(view.buffer.slice(at, at + size)) });
+      at += size;
+    }
+    lists.push(values);
+  }
+  return lists;
+}
+
+/** What is wrong with an output, if anything. */
+function difference([name, type, shape, bytes], expected, relative, absolute) {
+  const [is, wanted] = [`${name} ${type} [${shape}]`, `${expected.name} ${TYPES[expected.type]} [${expected.shape}]`];
+  if (is !== wanted) return `${is} instead of ${wanted}`;
+  const [actual, reference] = [numbers(expected.type, bytes), numbers(expected.type, expected.bytes)];
+  if (!reference) return bytes.some((byte, i) => byte !== expected.bytes[i]) ? `${name}: other values` : null;
+  const near = (x, y) => x === y || Object.is(x, y) || (Number.isFinite(y) && Math.abs(x - y) <= absolute + relative * Math.abs(y));
+  const at = reference.findIndex((y, i) => !near(actual[i], y));
+  return at < 0 ? null : `${name}: value ${at} is ${actual[at]} instead of ${reference[at]}`;
+}
+
+// Of the 524 cases of onnx_suite.rs, those whose values are all numbers. A change that makes more
+// of them pass raises these.
+const PASSED = 520;
+/** How many of them with every node on the GPU. */
+const ON_THE_GPU = 222;
+
 /** The whole ONNX suite of scripts/onnx_suite.py, served at `base`, through a runner. */
 export function addSuiteTest({ test, assert }, base, log) {
   test('onnx: the suite in a runner', async () => {
-    const names = (await (await fetch(`${base}/manifest.txt`)).text()).split('\n').filter(Boolean).slice(1);
-    const bytesOf = async (file) => new Uint8Array(await (await fetch(`${base}/${file}`)).arrayBuffer());
-    const TYPES = { 1: 'float', 2: 'uint8', 3: 'int8', 4: 'uint16', 5: 'int16', 6: 'int32', 7: 'int64', 9: 'bool', 10: 'float16', 11: 'double', 12: 'uint32', 13: 'uint64', 16: 'bfloat16' };
-    class Odd extends Error {}
-    function values(view, at) {
-      const u32 = () => { at += 4; return view.getUint32(at - 4, true); };
-      const u64 = () => { at += 8; return Number(view.getBigUint64(at - 8, true)); };
-      const named = [];
-      for (let n = u32(); n; n--) {
-        const length = u32();
-        const name = new TextDecoder().decode(new Uint8Array(view.buffer, at, length));
-        at += length;
-        if (view.getUint8(at++) !== 1) throw new Odd();
-        const type = u32();
-        const shape = Array.from({ length: u32() }, u64);
-        if (type === 8) throw new Odd();
-        const size = u64();
-        named.push({ name, type, shape, bytes: new Uint8Array(view.buffer.slice(at, at + size)) });
-        at += size;
-      }
-      return [named, at];
-    }
+    const [count, ...names] = (await text(`${base}/manifest.txt`)).trim().split('\n');
+    assert(names.length > 0 && names.length === Number(count), 'the manifest is cut');
+    const bytesOf = async (file) => new Uint8Array(await (await get(`${base}/${file}`)).arrayBuffer());
     const device = cs.getCurrentDevice();
-    const counts = { cpu: 0, gpu: 0, whole: 0, odd: 0, refused: 0 };
+    const counts = { cpu: 0, device: 0, whole: 0 };
     const wrong = [];
+    let noCompute = 0;
     for (const name of names) {
       const view = new DataView((await bytesOf(`${name}.case`)).buffer);
       const [relative, absolute] = [view.getFloat64(8, true), view.getFloat64(16, true)];
-      let inputs, expected, at, model;
-      try {
-        [inputs, at] = values(view, 24);
-        [expected] = values(view, at);
-      } catch (e) { if (!(e instanceof Odd)) throw e; counts.odd++; continue; }
-      const native = await import('../dist/compushady_wasm.js');
-      for (const place of ['cpu', 'gpu']) {
-        let runner;
-        try {
-          model = new native.OnnxModel(await bytesOf(`${name}.onnx`));
-          runner = place === 'cpu' ? new native.OnnxRunner(model) : native.OnnxRunner.onDevice(model, device.handle ?? device.native, 0);
-        } catch (e) { if (place === 'cpu') counts.refused++; else wrong.push(`${name}: ${e}`); break; }
+      const lists = readCase(view);
+      if (!lists) continue;
+      const [inputs, expected] = lists;
+      const run = async (runner) => {
         const given = new native.OnnxValues();
         for (const v of inputs) given.add(v.name, v.type, Float64Array.from(v.shape), v.bytes);
-        let made;
-        try { made = (await runner.run(given)).all(); } catch (e) { if (place === 'cpu') { counts.refused++; break; } wrong.push(`${name}: ${e}`); continue; }
-        let bad = null;
-        expected.forEach((e, i) => {
-          const [, type, shape, bytes] = made[i];
-          if (type !== TYPES[e.type] || String([...shape]) !== String(e.shape)) { bad = `${type} ${shape} for ${TYPES[e.type]} ${e.shape}`; return; }
-          const list = e.type === 1 ? Float32Array : e.type === 11 ? Float64Array : null;
-          if (!list) { if (e.type !== 10 && e.type !== 16 && bytes.some((b, k) => b !== e.bytes[k])) bad = 'other values'; return; }
-          const [a, b] = [new list(bytes.slice().buffer), new list(e.bytes.buffer)];
-          b.forEach((y, k) => { const x = a[k]; if (!(Object.is(x, y) || x === y || (Number.isFinite(y) && Math.abs(x - y) <= absolute + relative * Math.abs(y)))) bad = `value ${k} is ${x} instead of ${y}`; });
-        });
-        if (bad) { wrong.push(`${name} on the ${place}: ${bad}`); continue; }
-        counts[place]++;
-        const places = runner.report().map((node) => node[2]);
-        if (place === 'gpu' && places.includes('gpu') && !places.includes('cpu')) counts.whole++;
-        runner.free();
+        const values = await runner.run(given);
+        const made = values.all();
+        values.free();
+        if (made.length !== expected.length) throw new Error(`${made.length} outputs instead of ${expected.length}`);
+        const bad = expected.map((e, i) => difference(made[i], e, relative, absolute)).find((what) => what);
+        if (bad) throw new Error(bad);
+      };
+      let model;
+      let runner;
+      try {
+        model = new native.OnnxModel(await bytesOf(`${name}.onnx`));
+        runner = new native.OnnxRunner(model);
+        await run(runner);
+        counts.cpu++;
+      } catch {
+        // onnx_suite.rs says why.
+        model?.free();
+        continue;
+      } finally {
+        runner?.free();
       }
-      model?.free();
+      try {
+        runner = native.OnnxRunner.onDevice(model, device.handle, 0);
+        // The second time with what the first has compiled.
+        await run(runner);
+        await run(runner);
+        counts.device++;
+        const report = runner.report();
+        const places = placesOf(runner);
+        if (places.includes('gpu') && !places.includes('cpu')) counts.whole++;
+        if (!device.compute) {
+          if (places.includes('gpu')) wrong.push(`${name}: on the GPU`);
+          noCompute += report.filter(([, , , why]) => why.includes('no compute shaders')).length;
+        }
+        runner.free();
+      } catch (e) {
+        wrong.push(`${name} with a device: ${e.message ?? e}`);
+      }
+      model.free();
     }
-    log(`onnx suite: ${JSON.stringify(counts)}, ${wrong.length} wrong`);
-    assert(!wrong.length, wrong.slice(0, 40).join('\n'));
+    log(`     ${count} cases: ${counts.cpu} pass on the CPU, ${counts.device} with a device, ${counts.whole} with every node on the GPU`);
+    assert(!wrong.length, `${wrong.length} cases: ${wrong.slice(0, 40).join('\n')}`);
+    assert(counts.cpu === PASSED && counts.device === PASSED && counts.whole === (device.compute ? ON_THE_GPU : 0), 'the number of cases that pass changed');
+    assert(device.compute || noCompute > 0, 'no node says that there are no compute shaders');
   });
 }

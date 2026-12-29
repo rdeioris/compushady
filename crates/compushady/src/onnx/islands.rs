@@ -315,6 +315,12 @@ impl Islands {
         self.places.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Forgets what was compiled, also what a run has in use: that is not given back.
+    pub fn forget(&self) {
+        let old = std::mem::take(&mut *self.places());
+        drop(old);
+    }
+
     pub fn start(&self, block: bool) -> Gpu<'_> {
         Gpu {
             islands: self,
@@ -934,6 +940,26 @@ mod tests {
             "x",
             Array::new(&[length], &vec![1.0f32; length]).unwrap().into(),
         )]
+    }
+
+    #[test]
+    fn what_is_forgotten_is_compiled_again() {
+        let (device, _) = fake(None);
+        let graph = graph(&relu());
+        let islands = Islands::new(device, 0);
+        with_scope(&graph, &[2], |scope| {
+            for compiled in 1..=2 {
+                let gpu = islands.start(true);
+                let island = gpu.island(&graph, 0, scope, &free(1 << 20)).unwrap();
+                assert!(island.made.is_some(), "{}", island.why);
+                assert_eq!(islands.compiled.load(Ordering::Relaxed), compiled);
+                // With the island in use.
+                islands.forget();
+                drop(island);
+                drop(gpu);
+                assert!(islands.places().is_empty());
+            }
+        });
     }
 
     /// Runs without memory of this kind, and then one with it: no failure is kept.

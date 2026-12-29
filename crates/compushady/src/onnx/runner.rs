@@ -564,6 +564,15 @@ impl Runner {
         self.report.lock().unwrap().clone()
     }
 
+    /// Compiles all islands again, for errors that only a browser tells of, after a run: buffers
+    /// that were made without memory stay invalid.
+    #[doc(hidden)]
+    pub fn forget(&self) {
+        if let Some(islands) = &self.islands {
+            islands.forget();
+        }
+    }
+
     /// How many islands were compiled so far.
     #[doc(hidden)]
     pub fn compiled(&self) -> u64 {

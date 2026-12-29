@@ -174,12 +174,22 @@ def run_rust(chrome, driver, adapter, timeout, extra, backend):
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    # Connections are kept: with a new one for each file of the ONNX suite the local ports run out.
+    protocol_version = "HTTP/1.1"
+    # Or the body of each file waits 40 ms on Linux, for the browser to acknowledge the headers.
+    disable_nagle_algorithm = True
     extensions_map = dict(http.server.SimpleHTTPRequestHandler.extensions_map, **{".wasm": "application/wasm", ".js": "text/javascript", ".mjs": "text/javascript"})
 
     # Directories outside js/, by the first part of the path: the ONNX files of the tests.
     mounts = {}
     # Each request has its own thread.
     report_lock = threading.Lock()
+
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionError:
+            pass  # the browser has closed
 
     def translate_path(self, path):
         name = path.split("?")[0].split("/")[1]

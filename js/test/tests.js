@@ -1504,7 +1504,7 @@ export async function run(log, options = {}) {
       continue;
     }
     try {
-      await fn();
+      await fn(log);
       const messages = cs.getCurrentDevice().debugMessages();
       if (messages.length) throw new Error(`${device.backend} validation: ${messages.join('; ')}`);
       log(`ok   ${name}`);

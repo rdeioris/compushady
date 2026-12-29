@@ -1,10 +1,13 @@
 //! ONNX vision models: what js/onnx.js wraps (`compushady::onnx`).
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use compushady as cs;
 use compushady::onnx;
 use wasm_bindgen::prelude::*;
 
-use crate::{CommandList, Device, Fence, Resource, js_err, js_error, uint};
+use crate::{CommandList, Device, Fence, Resource, check, js_err, js_error, uint};
 
 fn dims(sizes: &[usize]) -> Vec<f64> {
     sizes.iter().map(|size| *size as f64).collect()
@@ -70,6 +73,14 @@ impl OnnxShapes {
     }
 }
 
+/// Frees what the work submitted so far without a fence keeps, as the upload buffers of weights, when
+/// it ends: without a fence after it, that would wait for the next submission.
+fn free_when_done(device: &cs::Device) {
+    if let Ok(fence) = device.create_command_list().and_then(|list| device.submit(list)) {
+        Fence::new(fence, device);
+    }
+}
+
 /// A model compiled for a device.
 #[wasm_bindgen]
 pub struct OnnxSession {
@@ -89,11 +100,8 @@ impl OnnxSession {
     #[wasm_bindgen(constructor)]
     pub fn new(device: &Device, model: &OnnxModel, shapes: &OnnxShapes) -> Result<OnnxSession, JsValue> {
         let inner = onnx::Session::new(&device.inner, &model.inner, shapes.options.clone());
-        // The weights were uploaded without a fence: with one after them the upload buffers go when
-        // the copies end, not at the first submission after that. Also when the session failed.
-        if let Ok(fence) = device.inner.create_command_list().and_then(|list| device.inner.submit(list)) {
-            Fence::new(fence, &device.inner);
-        }
+        // Also when the session failed.
+        free_when_done(&device.inner);
         let inner = inner.map_err(js_err)?;
         Ok(OnnxSession { inner, device: device.inner.clone() })
     }
@@ -217,7 +225,17 @@ impl OnnxTensorToTexture {
 /// A model run node by node, on the CPU and on the device where it can.
 #[wasm_bindgen]
 pub struct OnnxRunner {
-    inner: std::rc::Rc<onnx::Runner>,
+    inner: Rc<onnx::Runner>,
+    device: Option<cs::Device>,
+    /// How many times the browser told of errors after a run, and the last of them.
+    failures: Rc<RefCell<(u32, JsValue)>>,
+}
+
+impl OnnxRunner {
+    fn with(model: &OnnxModel, options: onnx::RunnerOptions, device: Option<cs::Device>) -> Result<OnnxRunner, JsValue> {
+        let inner = onnx::Runner::new(&model.inner, options).map_err(js_err)?;
+        Ok(OnnxRunner { inner: inner.into(), device, failures: Rc::default() })
+    }
 }
 
 /// Values by name, on their way in or out: tensors as an element type's ONNX number, a shape and
@@ -263,7 +281,7 @@ impl OnnxRunner {
     /// On the CPU alone.
     #[wasm_bindgen(constructor)]
     pub fn new(model: &OnnxModel) -> Result<OnnxRunner, JsValue> {
-        Ok(OnnxRunner { inner: onnx::Runner::new(&model.inner, onnx::RunnerOptions::default()).map_err(js_err)?.into() })
+        OnnxRunner::with(model, onnx::RunnerOptions::default(), None)
     }
 
     /// `gpu_work` as `RunnerOptions::gpu_work`.
@@ -273,15 +291,30 @@ impl OnnxRunner {
         if let Some(work) = gpu_work {
             options = options.gpu_work(uint(work, "gpu_work")?.into());
         }
-        Ok(OnnxRunner { inner: onnx::Runner::new(&model.inner, options).map_err(js_err)?.into() })
+        OnnxRunner::with(model, options, Some(device.inner.clone()))
     }
 
     /// Resolves to the outputs, as `OnnxValues`.
     pub fn run(&self, inputs: OnnxValues) -> js_sys::Promise {
-        let runner = self.inner.clone();
+        let (runner, device, failures) = (self.inner.clone(), self.device.clone(), self.failures.clone());
         wasm_bindgen_futures::future_to_promise(async move {
             let inputs: Vec<(&str, onnx::Value)> = inputs.values.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
-            let values = runner.run_async(&inputs).await.map_err(js_err)?;
+            let before = failures.borrow().0;
+            let values = runner.run_async(&inputs).await;
+            if let Some(device) = device.filter(|device| device.capabilities().compute) {
+                free_when_done(&device);
+                if let Err(error) = check(&device) {
+                    runner.forget();
+                    let count = failures.borrow().0 + 1;
+                    failures.replace((count, error));
+                }
+                // The errors are told once, and do not say of which of the runs under way they are.
+                let (count, error) = &*failures.borrow();
+                if *count != before {
+                    return Err(error.clone());
+                }
+            }
+            let values = values.map_err(js_err)?;
             Ok(OnnxValues { values }.into())
         })
     }
