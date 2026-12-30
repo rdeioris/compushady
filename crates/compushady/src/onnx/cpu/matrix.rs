@@ -225,6 +225,51 @@ pub(super) fn softmax(call: &Call) -> Result<Vec<Value>> {
     call.result(array, shape.to_vec(), values)
 }
 
+/// The determinants of the matrices in the last two dimensions, by elimination.
+pub(super) fn det(call: &Call) -> Result<Vec<Value>> {
+    let array = call.array(0)?;
+    let [ref batch @ .., rows, columns] = *array.shape() else {
+        return Err(call.invalid(format!("an input of {:?}", array.shape())));
+    };
+    if rows != columns {
+        return Err(call.invalid(format!("matrices of {rows} by {columns}")));
+    }
+    let total = call.elements(batch)?;
+    let mut v = call.floats(0)?;
+    let n = rows;
+    let one = |m: &mut [f64]| {
+        let mut made = 1.0;
+        for i in 0..n {
+            // The largest one below, or a NaN.
+            let size = |row: usize| m[row * n + i].abs();
+            let best = (i + 1..n).fold(i, |best, row| match size(best) >= size(row) {
+                true => best,
+                false => row,
+            });
+            if best != i {
+                (i..n).for_each(|k| m.swap(i * n + k, best * n + k));
+                made = -made;
+            }
+            let pivot = m[i * n + i];
+            made *= pivot;
+            if pivot == 0.0 {
+                return made;
+            }
+            for row in i + 1..n {
+                let by = m[row * n + i] / pivot;
+                (i..n).for_each(|k| m[row * n + k] -= by * m[i * n + k]);
+            }
+        }
+        made
+    };
+    // The determinant of a matrix of no elements is 1.
+    let made = match n {
+        0 => vec![1.0; total],
+        _ => v.chunks_mut(n * n).map(one).collect(),
+    };
+    call.result(array, batch.to_vec(), made)
+}
+
 pub(super) fn batch_normalization(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     call.numeric(&[array])?;

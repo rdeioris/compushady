@@ -1,6 +1,7 @@
 //! Operators that move data, and those that make it out of nothing. All but Range take elements of
 //! any type, which they copy as they are.
 
+use super::rearrange::combined;
 use super::{Call, signed, strides, walk};
 use crate::Result;
 use crate::onnx::ElementType;
@@ -570,19 +571,7 @@ pub(super) fn pad(call: &Call) -> Result<Vec<Value>> {
     let offsets = if array.len() == 0 {
         vec![usize::MAX; count(&shape).expect("there is room for them")]
     } else {
-        let steps = strides(array.shape());
-        let mut offsets = vec![Some(0usize)];
-        for (axis, from) in from.iter().enumerate() {
-            let next = offsets.iter().flat_map(|offset| {
-                from.iter()
-                    .map(|at| Some((*offset)? + (*at)? * steps[axis]))
-            });
-            offsets = next.collect();
-        }
-        offsets
-            .into_iter()
-            .map(|o| o.unwrap_or(usize::MAX))
-            .collect()
+        combined(array.shape(), &from)
     };
     let fill = if old {
         let value = Numbers::Floats(vec![call.float("value", 0.0)?]);

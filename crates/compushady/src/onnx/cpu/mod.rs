@@ -10,6 +10,7 @@ mod elementwise;
 mod index;
 mod logic;
 mod matrix;
+mod rearrange;
 mod reduce;
 mod resize;
 mod scatter;
@@ -457,7 +458,8 @@ pub(crate) fn kernel(op: &str) -> Option<Kernel> {
         "ArgMax" | "ArgMin" => reduce::arg,
         "CumSum" | "CumProd" | "LogCumSumExp" => reduce::cumulate,
         "BatchNormalization" => matrix::batch_normalization,
-        "Resize" => resize::resize,
+        "Det" => matrix::det,
+        "Resize" | "Upsample" => resize::resize,
         "Identity" => data::identity,
         "Dropout" => data::dropout,
         "Constant" => data::constant,
@@ -485,6 +487,11 @@ pub(crate) fn kernel(op: &str) -> Option<Kernel> {
         "ScatterND" => scatter::scatter_nd,
         "TensorScatter" => scatter::tensor_scatter,
         "Pad" => data::pad,
+        "Trilu" => rearrange::trilu,
+        "Tile" => rearrange::tile,
+        "DepthToSpace" | "SpaceToDepth" => rearrange::depth_and_space,
+        "ReverseSequence" => rearrange::reverse_sequence,
+        "CenterCropPad" => rearrange::center_crop_pad,
         _ => return None,
     })
 }

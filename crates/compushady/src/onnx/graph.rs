@@ -555,6 +555,8 @@ pub(super) fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "BitShift" | "BitwiseAnd" | "BitwiseOr" | "BitwiseXor" | "CastLike" | "PRelu" => 2,
         "CumSum" | "CumProd" => 2,
         "GatherElements" | "GatherND" | "Compress" => 2,
+        "Trilu" | "Tile" | "ReverseSequence" | "CenterCropPad" => 2,
+        "Upsample" if opset >= 9 => 2,
         "OneHot" | "ScatterElements" | "Scatter" | "ScatterND" | "TensorScatter" => 3,
         op if reduces && axes_are_an_input(op, opset) => 2,
         "Gemm" => 3,
@@ -591,6 +593,9 @@ pub(super) fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         // Attributes of CumSum that this one never had.
         "LogCumSumExp" => &["exclusive", "reverse"],
         "GatherND" if opset < 12 => &["batch_dims"],
+        "DepthToSpace" if opset < 11 => &["mode"],
+        "SpaceToDepth" if opset < 28 => &["mode"],
+        "Upsample" if opset >= 9 => &["scales"],
         "Scatter" => &["reduction"],
         "ScatterElements" | "ScatterND" if opset < 16 => &["reduction"],
         "Shape" if opset < 15 => &["start", "end"],

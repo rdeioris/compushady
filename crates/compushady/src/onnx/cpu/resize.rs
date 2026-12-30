@@ -3,6 +3,7 @@
 use super::{Call, signed, strides, walk};
 use crate::Result;
 use crate::onnx::ElementType;
+use crate::onnx::proto::AttributeType;
 use crate::onnx::value::{Array, Numbers, Value};
 
 /// How one axis is resized.
@@ -181,7 +182,12 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     let rank = array.shape().len();
     let opset = call.node.opset;
-    if opset < 10 {
+    // Upsample is the Resize of operator set 10 under its older name.
+    let upsample = call.node.op == "Upsample";
+    if upsample && opset >= 10 {
+        return Err(call.invalid("Upsample is Resize from operator set 10 on"));
+    }
+    if !upsample && opset < 10 {
         return Err(call.invalid("Resize is of operator set 10"));
     }
     let old = opset < 11;
@@ -276,7 +282,15 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
             _ => Ok(None),
         }
     };
-    let scales = floats(if old { 1 } else { 2 })?;
+    let scales = if opset < 9 {
+        let given = call.attribute("scales", AttributeType::Floats)?;
+        given.map(|a| a.floats.iter().map(|s| f64::from(*s)).collect())
+    } else {
+        floats(if old { 1 } else { 2 })?
+    };
+    if upsample && scales.iter().flatten().any(|s| *s < 1.0) {
+        return Err(call.invalid(format!("scales {scales:?}, needs 1 or more")));
+    }
     let sizes = if old {
         None
     } else {
