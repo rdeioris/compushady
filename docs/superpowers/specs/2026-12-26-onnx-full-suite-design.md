@@ -204,6 +204,8 @@ What step 10 leaves:
   (`onnx-cpu`, on by default) if that matters. Measured after step 10, against a `main` that exports no
   `Runner` to JavaScript: 3,391,149 to 3,723,160 bytes, with gzip 1,139,245 to 1,261,113 (11% more),
   without `wasm-opt`. That is the CPU operators and the islands together.
+  The small operators of step 11 (part 1) take it from 3,726,216 to 3,769,110 bytes, with gzip -9
+  from 1,262,175 to 1,279,368 (1.4% more), measured the same way against 153713a.
 - **Speed.** A model that jumps between CPU and GPU can be slower than either alone. The report
   shows where. Very small islands stay on the CPU: step 10 measured where the GPU starts to win and
   set `gpu_work` by it.
