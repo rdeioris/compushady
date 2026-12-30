@@ -234,18 +234,22 @@ pub(super) fn det(call: &Call) -> Result<Vec<Value>> {
     if rows != columns {
         return Err(call.invalid(format!("matrices of {rows} by {columns}")));
     }
+    call.numeric(&[array])?;
     let total = call.elements(batch)?;
     let mut v = call.floats(0)?;
     let n = rows;
     let one = |m: &mut [f64]| {
+        // Also where the elimination would stop before it.
+        if m.iter().any(|v| v.is_nan()) {
+            return f64::NAN;
+        }
         let mut made = 1.0;
         for i in 0..n {
-            // The largest one below, or a NaN.
-            let size = |row: usize| m[row * n + i].abs();
-            let best = (i + 1..n).fold(i, |best, row| match size(best) >= size(row) {
-                true => best,
-                false => row,
-            });
+            // The first of the largest from here down; a NaN, made of infinities, is larger still.
+            let size = |row: &usize| m[row * n + i].abs();
+            let rows = (i..n).rev();
+            let best = rows.max_by(|a, b| size(a).total_cmp(&size(b)));
+            let best = best.expect("at least one row");
             if best != i {
                 (i..n).for_each(|k| m.swap(i * n + k, best * n + k));
                 made = -made;
@@ -262,10 +266,10 @@ pub(super) fn det(call: &Call) -> Result<Vec<Value>> {
         }
         made
     };
-    // The determinant of a matrix of no elements is 1.
-    let made = match n {
-        0 => vec![1.0; total],
-        _ => v.chunks_mut(n * n).map(one).collect(),
+    // Without elements there are no matrices, or the determinant of each is 1.
+    let made = match v.is_empty() {
+        true => vec![1.0; total],
+        false => v.chunks_mut(n * n).map(one).collect(),
     };
     call.result(array, batch.to_vec(), made)
 }

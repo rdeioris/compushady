@@ -3,6 +3,7 @@
 use super::{Call, signed, strides, walk};
 use crate::Result;
 use crate::onnx::ElementType;
+use crate::onnx::graph::few_dimensions;
 use crate::onnx::proto::AttributeType;
 use crate::onnx::value::{Array, Numbers, Value};
 
@@ -284,12 +285,14 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
     };
     let scales = if opset < 9 {
         let given = call.attribute("scales", AttributeType::Floats)?;
+        let count = given.map_or(0, |a| a.floats.len());
+        few_dimensions(count, || "scales".into())?;
         given.map(|a| a.floats.iter().map(|s| f64::from(*s)).collect())
     } else {
         floats(if old { 1 } else { 2 })?
     };
-    if upsample && scales.iter().flatten().any(|s| *s < 1.0) {
-        return Err(call.invalid(format!("scales {scales:?}, needs 1 or more")));
+    if upsample && let Some(scale) = scales.iter().flatten().find(|s| **s < 1.0) {
+        return Err(call.invalid(format!("a scale of {scale}, needs 1 or more")));
     }
     let sizes = if old {
         None

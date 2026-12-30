@@ -29,10 +29,12 @@ pub(super) fn trilu(call: &Call) -> Result<Vec<Value>> {
         return Err(call.invalid(format!("an input of {shape:?}")));
     };
     let upper = call.flag("upper", true)?;
-    let k = match call.ints(1)?.as_deref() {
-        None => 0,
-        Some([k]) => i128::from(*k),
-        Some(other) => return Err(call.invalid(format!("k {other:?}"))),
+    let k = match call.optional(1)? {
+        // Before the elements are copied.
+        Some(k) if k.len() != 1 => {
+            return Err(call.invalid(format!("k of {:?}, needs one value", k.shape())));
+        }
+        _ => call.ints(1)?.map_or(0, |k| i128::from(k[0])),
     };
     let total = call.elements(shape)?;
     let kept = |at: usize| {
