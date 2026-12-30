@@ -123,12 +123,6 @@ fn image(node: &Node, shape: &[usize]) -> Result<[usize; 4]> {
     let [n, c, h, w] = shape[..] else {
         return Err(invalid(node, format!("needs a 4D input, got {shape:?}")));
     };
-    if n != 1 {
-        return Err(unsupported(
-            node,
-            format!("batch size {n} (only 1 for now)"),
-        ));
-    }
     Ok([n, c, h, w])
 }
 
@@ -1664,7 +1658,7 @@ mod tests {
     #[test]
     fn a_refused_shape_knows_its_node() {
         let mut b = ModelBuilder::new(13);
-        b.input("x", &[2, 1, 2, 2]).output("y", &[2, 1, 2, 2]);
+        b.input("x", &[1, 2, 2, 2]).output("y", &[1, 1, 2, 2]);
         b.floats("w", &[1, 1, 1, 1], &[1.0]);
         b.node("Relu", &["x"], &["a"], &[]);
         b.node("Conv", &["a", "w"], &["y"], &[]);
@@ -1684,14 +1678,14 @@ mod tests {
     #[test]
     fn a_node_of_a_branch_is_refused_at_its_if() {
         let mut branch = ModelBuilder::new(13);
-        branch.output("out", &[2, 1, 2, 2]);
+        branch.output("out", &[1, 1, 2, 2]);
         branch.node("Conv", &["a", "w"], &["out"], &[]);
         let branches = [
             Attr::Graph("then_branch", &branch),
             Attr::Graph("else_branch", &branch),
         ];
         let mut b = ModelBuilder::new(13);
-        b.input("x", &[2, 1, 2, 2]).output("y", &[2, 1, 2, 2]);
+        b.input("x", &[1, 2, 2, 2]).output("y", &[1, 1, 2, 2]);
         b.floats("w", &[1, 1, 1, 1], &[1.0])
             .bools("yes", &[], &[true]);
         b.node("Relu", &["x"], &["a"], &[]);
@@ -1837,7 +1831,8 @@ mod tests {
         assert_eq!(shape_of(&g, "y"), [1, 4, 16]);
         value_error(of("Conv", &[1, 2, 5, 5], &[4, 2, 3], &[]), "needs a 3D");
         value_error(of("Conv", &[1, 2, 5], &[4, 2, 3, 3], &[]), "needs a 4D");
-        unsupported_error(of("Conv", &[2, 2, 5], &[4, 2, 3], &[]), "batch size 2");
+        let g = of("Conv", &[3, 2, 5], &[4, 2, 3], &[]).unwrap();
+        assert_eq!(shape_of(&g, "y"), [3, 4, 3]);
         for attr in [
             Attr::Ints("strides", &[1, 1]),
             Attr::Ints("dilations", &[1, 1]),
@@ -2008,7 +2003,13 @@ mod tests {
         b.floats("w", &[1, 1, 3, 3], &[0.0; 9]);
         b.node("ConvTranspose", &["x", "w"], &["y"], &[]);
         value_error(graph(&b, &[]), "ConvTranspose_y");
-        unsupported_error(transposed(&[2, 1, 3, 3], 3, &[]), "ConvTranspose_y");
+        // A constant batch of no images.
+        let mut b = ModelBuilder::new(12);
+        b.output("y", &[0, 1, 5, 5]);
+        b.floats("x", &[0, 1, 3, 3], &[])
+            .floats("w", &[1, 1, 3, 3], &[0.0; 9]);
+        b.node("ConvTranspose", &["x", "w"], &["y"], &[]);
+        unsupported_error(graph(&b, &[]), "ConvTranspose_y");
     }
 
     #[test]

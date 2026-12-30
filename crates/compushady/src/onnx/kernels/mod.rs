@@ -287,6 +287,14 @@ fn plane(shape: &[usize]) -> [usize; 4] {
     }
 }
 
+/// What the label of a Conv or a pool says of a batch: nothing of one image.
+fn images(batch: usize) -> String {
+    match batch {
+        1 => String::new(),
+        _ => format!(" x{batch}"),
+    }
+}
+
 /// Checks that the kernels can hold the node's numbers: they count and index in 32 bits, signed
 /// where padding makes a position negative.
 fn fits(graph: &Graph, node: &Node) -> Result<()> {
@@ -368,6 +376,16 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
             )));
         }
     }
+    // A dispatch of a Conv or a pool has a layer of groups for each plane or four of them.
+    let layered = |batch: usize, layers: usize| {
+        if batch.saturating_mul(layers) <= MOST_GROUPS {
+            return Ok(());
+        }
+        Err(Error::Unsupported(format!(
+            "ONNX node {:?}: a batch of {batch} with {layers} layers each, a dispatch has at most {MOST_GROUPS} groups a dimension",
+            node.name
+        )))
+    };
     let (kernel, strides, dilations, pads) = match &node.op {
         // A dispatch has a row of groups for each row of the batch.
         Op::Gemm { rows, .. } => {
@@ -400,8 +418,18 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
             strides,
             dilations,
             pads,
+            group,
+            out_channels,
             ..
-        } => (kernel, strides, dilations, pads),
+        } => {
+            let layers = if *group == 1 {
+                out_channels.div_ceil(4)
+            } else {
+                *out_channels
+            };
+            layered(first[0], layers)?;
+            (kernel, strides, dilations, pads)
+        }
         Op::MaxPool(pool) | Op::AveragePool { pool, .. } => {
             let Pool {
                 kernel,
@@ -409,6 +437,7 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
                 pads,
                 ..
             } = pool;
+            layered(first[0], first[1])?;
             (kernel, strides, &[1; 2], pads)
         }
         _ => return Ok(()),
@@ -1570,6 +1599,56 @@ pub(crate) mod tests {
                 Err(other) => panic!("{other}"),
                 Ok(_) => panic!("{n} {c} {w} was accepted"),
             }
+        }
+    }
+
+    #[test]
+    fn a_batch_is_more_layers_of_the_dispatch() {
+        let emitted = |op: &str, batch: i64, group: i64| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[batch, 6, 1, 1]).output("y", &[-1; 4]);
+            b.floats("w", &[6, 6 / group, 1, 1], &vec![1.0; 36 / group as usize]);
+            match op {
+                "Conv" => b.node(op, &["x", "w"], &["y"], &[Attr::Int("group", group)]),
+                _ => b.node(op, &["x"], &["y"], &[Attr::Ints("kernel_shape", &[1, 1])]),
+            };
+            let mut graph = lower(&parse_model(&b.build()).unwrap()).unwrap();
+            prepare(&mut graph, &[]).unwrap();
+            emit(&graph, &graph.nodes[0])
+        };
+        // Four outputs a thread, one, and one.
+        for (op, group, layers) in [("Conv", 1, 2), ("Conv", 6, 6), ("MaxPool", 1, 6)] {
+            for batch in [1, 3, 65535 / layers] {
+                let kernels = emitted(op, batch, group).unwrap();
+                validate(&kernels[0]);
+                assert_eq!(kernels[0].groups, [1, 1, (batch * layers) as u32]);
+                let label = &kernels[0].label;
+                assert_eq!(label.contains(&format!(" x{batch} ")), batch > 1, "{label}");
+                assert!(!label.contains(" x1 "), "{label}");
+                // One image needs no division.
+                let divides = kernels[0].source.contains("id.z %");
+                assert_eq!(divides, op == "Conv" && batch > 1);
+            }
+            match emitted(op, 65535 / layers + 1, group) {
+                Err(Error::Unsupported(message)) => {
+                    assert!(message.contains(&format!("{op}_y")), "{message}")
+                }
+                Err(other) => panic!("{op}: {other}"),
+                Ok(_) => panic!("{op} was accepted"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_label_of_a_global_average_says_the_batch() {
+        for (batch, label) in [
+            (1, "GlobalAveragePool (GlobalAveragePool_y)"),
+            (3, "GlobalAveragePool x3 (GlobalAveragePool_y)"),
+        ] {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[batch, 2, 2, 2]).output("y", &[-1; 4]);
+            b.node("GlobalAveragePool", &["x"], &["y"], &[]);
+            assert_eq!(kernels_of(&b).1[0].label, label);
         }
     }
 

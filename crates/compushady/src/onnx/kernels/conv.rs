@@ -5,7 +5,7 @@
 //! thread asks for all their values before it waits for the first (on an RX 6650 XT, 4.0 ms of
 //! ResNet-50's 3x3 convolutions became 1.3); a large Conv and a ConvTranspose loop over them.
 
-use super::{Kernel, Operand, activation, constants, plane, storage, turns};
+use super::{Kernel, Operand, activation, constants, images, plane, storage, turns};
 use crate::onnx::graph::{Graph, Node, Op};
 
 /// The most taps of a kernel that are written out: those of 7x7.
@@ -70,7 +70,7 @@ pub(crate) fn conv(graph: &Graph, node: &Node) -> Kernel {
     else {
         unreachable!()
     };
-    let [_, channels, ih, iw] = plane(graph.shape(node.inputs[0]));
+    let [batch, channels, ih, iw] = plane(graph.shape(node.inputs[0]));
     let [_, _, oh, ow] = plane(graph.shape(node.outputs[0]));
     let per_group = channels / group;
     let header = constants(
@@ -149,12 +149,25 @@ pub(crate) fn conv(graph: &Graph, node: &Node) -> Kernel {
     };
     let name = if *transposed { "ConvTranspose" } else { "Conv" };
     let label = format!(
-        "{name} {}x{} {channels}->{out_channels} g{group} @{oh}x{ow} ({})",
-        kernel[0], kernel[1], node.name
+        "{name} {}x{} {channels}->{out_channels} g{group}{} @{oh}x{ow} ({})",
+        kernel[0],
+        kernel[1],
+        images(batch),
+        node.name
     );
 
     if *group == 1 {
         let quads = out_channels.div_ceil(4);
+        // A layer of threads for each four outputs of each image of the batch.
+        let (layer, first, planes) = if batch == 1 {
+            ("let quad = id.z;".to_string(), "0u", "quad * 4u")
+        } else {
+            (
+                format!("let n = id.z / {quads}u;\n    let quad = id.z % {quads}u;"),
+                "n * ICG",
+                "(n * OC + quad * 4u)",
+            )
+        };
         let taps = per_group * kernel[0] * kernel[1];
         // [quad][ic][ky][kx] of vec4: component c of a tap belongs to output channel quad * 4 + c.
         let mut packed = vec![0.0f32; quads * taps * 4];
@@ -170,10 +183,10 @@ pub(crate) fn conv(graph: &Graph, node: &Node) -> Kernel {
 @compute @workgroup_size({gw}, {gh}, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (id.x >= OW || id.y >= OH) {{ return; }}
-    let quad = id.z;
+    {layer}
     var acc = b[quad];
 {origin}{sums}{act}    let plane = OH * OW;
-    let o = quad * 4u * plane + id.y * OW + id.x;
+    let o = {planes} * plane + id.y * OW + id.x;
     y[o] = acc.x;
     if (quad * 4u + 1u < OC) {{ y[o + plane] = acc.y; }}
     if (quad * 4u + 2u < OC) {{ y[o + 2u * plane] = acc.z; }}
@@ -188,7 +201,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
                 ],
                 "y"
             ),
-            sums = sums("0u", "quad * ICG"),
+            sums = sums(first, "quad * ICG"),
             act = activation("acc", "vec4<f32>", act),
         );
         let reads = vec![
@@ -207,19 +220,32 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
             source,
             reads,
             write: node.outputs[0],
-            groups: [groups_xy[0], groups_xy[1], quads as u32],
+            groups: [groups_xy[0], groups_xy[1], (batch * quads) as u32],
         };
     }
 
+    // A layer of threads for each output channel of each image of the batch.
+    let (layer, plane) = if batch == 1 {
+        (
+            "let oc = id.z;\n    let first = (oc / OCG) * ICG;".to_string(),
+            "oc",
+        )
+    } else {
+        (
+            format!(
+                "let oc = id.z % OC;\n    let first = id.z / OC * {channels}u + (oc / OCG) * ICG;"
+            ),
+            "id.z",
+        )
+    };
     let source = format!(
         "{header}{decl}
 @compute @workgroup_size({gw}, {gh}, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (id.x >= OW || id.y >= OH) {{ return; }}
-    let oc = id.z;
-    let first = (oc / OCG) * ICG;
+    {layer}
     var acc = b[oc];
-{origin}{sums}{act}    y[(oc * OH + id.y) * OW + id.x] = acc;
+{origin}{sums}{act}    y[({plane} * OH + id.y) * OW + id.x] = acc;
 }}
 ",
         decl = storage(&["x: array<f32>", "w: array<f32>", "b: array<f32>"], "y"),
@@ -242,6 +268,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
         source,
         reads,
         write: node.outputs[0],
-        groups: [groups_xy[0], groups_xy[1], *out_channels as u32],
+        groups: [groups_xy[0], groups_xy[1], (batch * out_channels) as u32],
     }
 }

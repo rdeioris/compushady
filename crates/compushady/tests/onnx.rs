@@ -2572,3 +2572,137 @@ fn einsum_of_one_input_and_of_a_constant() {
         ],
     );
 }
+
+/// An operator, the shape of an image, that of its weights if it has any, and its attributes.
+type OfImages<'a> = (&'a str, &'a [i64], &'a [i64], Vec<Attr<'a>>);
+
+/// Every image of a batch gives what it gives alone.
+#[test]
+fn convolutions_and_pools_of_a_batch() {
+    const BATCH: usize = 3;
+    let pads = || Attr::Ints("pads", &[1, 1, 1, 1]);
+    let strides = || Attr::Ints("strides", &[2, 2]);
+    let kernel = || Attr::Ints("kernel_shape", &[3, 3]);
+    let group = |n| Attr::Int("group", n);
+    // The outputs of a Conv are computed four at a time: 6 and 5 leave some over. A
+    // BatchNormalization here follows a Conv of these weights, and is folded into it.
+    let cases: [OfImages; 18] = [
+        ("Conv", &[4, 9, 7], &[6, 4, 3, 3], vec![pads(), strides()]),
+        ("Conv", &[4, 9, 7], &[5, 4, 1, 1], vec![]),
+        ("Conv", &[4, 9, 9], &[8, 4, 8, 8], vec![]),
+        ("Conv", &[4, 9, 7], &[4, 1, 3, 3], vec![pads(), group(4)]),
+        ("Conv", &[4, 9, 7], &[6, 2, 3, 3], vec![group(2)]),
+        ("Conv", &[4, 9, 9], &[6, 2, 8, 8], vec![group(2)]),
+        ("Conv", &[4, 90], &[6, 4, 3], vec![]),
+        ("Conv", &[4, 90], &[4, 1, 3], vec![group(4)]),
+        (
+            "Conv",
+            &[4, 90],
+            &[6, 2, 3],
+            vec![group(2), Attr::Ints("pads", &[2, 0])],
+        ),
+        ("ConvTranspose", &[4, 5, 6], &[4, 6, 3, 3], vec![strides()]),
+        ("ConvTranspose", &[4, 5, 6], &[4, 3, 3, 3], vec![group(2)]),
+        ("ConvTranspose", &[4, 40], &[4, 5, 3], vec![]),
+        (
+            "ConvTranspose",
+            &[4, 40],
+            &[4, 3, 3],
+            vec![group(2), Attr::Ints("pads", &[0, 2])],
+        ),
+        (
+            "BatchNormalization",
+            &[4, 9, 7],
+            &[6, 4, 3, 3],
+            vec![pads()],
+        ),
+        (
+            "MaxPool",
+            &[5, 9, 7],
+            &[],
+            vec![kernel(), pads(), strides()],
+        ),
+        ("AveragePool", &[5, 9, 7], &[], vec![kernel(), pads()]),
+        // The last window of each axis hangs past the padded input.
+        (
+            "AveragePool",
+            &[5, 8, 6],
+            &[],
+            vec![
+                kernel(),
+                pads(),
+                strides(),
+                Attr::Int("ceil_mode", 1),
+                Attr::Int("count_include_pad", 1),
+            ],
+        ),
+        ("GlobalAveragePool", &[70, 4, 3], &[], vec![]),
+    ];
+    for (op, image, weights, attrs) in cases {
+        let normalized = op == "BatchNormalization";
+        let first = if normalized { "Conv" } else { op };
+        let groups = attrs.iter().find_map(|attr| match attr {
+            Attr::Int("group", n) => Some(*n),
+            _ => None,
+        });
+        let model = |batch: usize| {
+            let shape = [&[batch as i64], image].concat();
+            let free = vec![-1; shape.len()];
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &shape).output("y", &free);
+            let mut inputs = vec!["x"];
+            if !weights.is_empty() {
+                let count = weights.iter().product::<i64>() as usize;
+                b.floats("w", weights, &ramp(count, 0.01));
+                // The output channels: the second size of a ConvTranspose's weights is a group's.
+                let made = match first {
+                    "Conv" => weights[0],
+                    _ => weights[1] * groups.unwrap_or(1),
+                };
+                b.floats("c", &[made], &ramp(made as usize, 0.1));
+                inputs.extend(["w", "c"]);
+            }
+            let made = if normalized { "n" } else { "r" };
+            b.node(first, &inputs, &[made], &attrs);
+            if normalized {
+                let channels = weights[0];
+                let values = |from: f32| {
+                    ramp(channels as usize, 0.01)
+                        .iter()
+                        .map(|v| v + from)
+                        .collect::<Vec<_>>()
+                };
+                for (name, from) in [("scale", 1.0), ("shift", 0.0), ("mean", 0.0), ("var", 2.0)] {
+                    b.floats(name, &[channels], &values(from));
+                }
+                let inputs = ["n", "scale", "shift", "mean", "var"];
+                b.node(op, &inputs, &["r"], &[]);
+            }
+            b.node("Relu", &["r"], &["y"], &[]);
+            Model::load(&b.build()).unwrap()
+        };
+        let size = image.iter().product::<i64>() as usize;
+        let x = ramp(BATCH * size, 0.02);
+        for device in devices() {
+            let given = |batch: usize, x: &[f32]| {
+                let session = Session::new(&device, &model(batch), Options::default()).unwrap();
+                if normalized {
+                    assert_eq!(session.kernel_labels().len(), 1, "not folded");
+                }
+                upload(&device, session.input("x").unwrap().buffer(), x);
+                session.run().unwrap();
+                let y = session.output("y").unwrap();
+                let count = y.shape().iter().product();
+                assert_eq!(y.shape()[0], batch, "{op}");
+                let mut values = floats(&device, y.buffer());
+                values.truncate(count);
+                values
+            };
+            let alone: Vec<f32> = x.chunks(size).flat_map(|x| given(1, x)).collect();
+            assert!(alone.iter().any(|v| *v != 0.0), "{op}");
+            println!("{op} {image:?} {weights:?}");
+            close(&given(BATCH, &x), &alone);
+            clean(&device);
+        }
+    }
+}

@@ -1,6 +1,6 @@
 //! MaxPool, AveragePool and GlobalAveragePool: one output value per thread.
 
-use super::{Kernel, Operand, constants, storage, sum};
+use super::{Kernel, Operand, constants, images, storage, sum};
 use crate::onnx::graph::{Graph, Node, Op};
 
 pub(crate) fn pool(graph: &Graph, node: &Node) -> Kernel {
@@ -45,7 +45,9 @@ pub(crate) fn pool(graph: &Graph, node: &Node) -> Kernel {
     };
     let input = graph.shape(node.inputs[0]);
     let output = graph.shape(node.outputs[0]);
-    let (channels, ih, iw, oh, ow) = (input[1], input[2], input[3], output[2], output[3]);
+    // The channels of every image of the batch, one after the other.
+    let planes = input[0] * input[1];
+    let (ih, iw, oh, ow) = (input[2], input[3], output[2], output[3]);
     let header = constants(
         &[("OH", oh), ("OW", ow)],
         &[
@@ -74,23 +76,22 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     );
     Kernel {
         label: format!(
-            "{name} {}x{} @{oh}x{ow} ({})",
-            pool.kernel[0], pool.kernel[1], node.name
+            "{name} {}x{}{} @{oh}x{ow} ({})",
+            pool.kernel[0],
+            pool.kernel[1],
+            images(input[0]),
+            node.name
         ),
         source,
         reads: vec![Operand::Value(node.inputs[0])],
         write: node.outputs[0],
-        groups: [
-            ow.div_ceil(8) as u32,
-            oh.div_ceil(8) as u32,
-            channels as u32,
-        ],
+        groups: [ow.div_ceil(8) as u32, oh.div_ceil(8) as u32, planes as u32],
     }
 }
 
 pub(crate) fn global_average(graph: &Graph, node: &Node) -> Kernel {
     let input = graph.shape(node.inputs[0]);
-    let (channels, plane) = (input[1], input[2] * input[3]);
+    let (planes, plane) = (input[0] * input[1], input[2] * input[3]);
     let total = sum(
         "    for (var i = 0u; i < PLANE; i++) {\n",
         "x[id.x * PLANE + i]",
@@ -104,14 +105,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 {total}    y[id.x] = acc / f32(PLANE);
 }}
 ",
-        header = constants(&[("C", channels), ("PLANE", plane)], &[]),
+        header = constants(&[("C", planes), ("PLANE", plane)], &[]),
         decl = storage(&["x: array<f32>"], "y"),
     );
     Kernel {
-        label: format!("GlobalAveragePool ({})", node.name),
+        label: format!("GlobalAveragePool{} ({})", images(input[0]), node.name),
         source,
         reads: vec![Operand::Value(node.inputs[0])],
         write: node.outputs[0],
-        groups: [channels.div_ceil(64) as u32, 1, 1],
+        groups: [planes.div_ceil(64) as u32, 1, 1],
     }
 }

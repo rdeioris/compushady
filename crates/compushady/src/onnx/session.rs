@@ -367,6 +367,28 @@ mod tests {
         refusal(Session::compile(&device, &graph, &storage));
     }
 
+    /// A GlobalAveragePool has 64 planes a group: what is too many for it is found when the
+    /// session is compiled.
+    #[test]
+    fn a_global_average_of_too_many_planes_is_unsupported() {
+        let (device, _) = fake(None);
+        let pooled = |batch: i64| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[batch, 64, 1, 1]).output("y", &[-1; 4]);
+            b.node("GlobalAveragePool", &["x"], &["y"], &[]);
+            let model = Model::load(&b.build()).unwrap();
+            Session::new(&device, &model, Options::default())
+        };
+        assert!(pooled(65535).is_ok());
+        match pooled(65536) {
+            Err(Error::Unsupported(message)) => {
+                assert!(message.contains("GlobalAveragePool_y"), "{message}")
+            }
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("accepted"),
+        }
+    }
+
     #[test]
     fn a_buffer_the_device_cannot_bind_is_unsupported() {
         let what = || "ONNX kernel Conv".to_string();

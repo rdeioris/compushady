@@ -476,3 +476,73 @@ fn yolo11n_seg() {
 fn yolox_nano() {
     check("yolox_nano");
 }
+
+/// A batch of different images gives what each gives alone, on a session and in a runner. The times
+/// mean something in a release build only.
+#[test]
+fn classifiers_of_a_batch() {
+    let Some(directory) = directory() else {
+        return;
+    };
+    for name in ["mobilenetv2-12", "resnet50-v1-12"] {
+        let case = read(&directory, name);
+        for device in devices() {
+            for batch in [1, 2, 8, 32] {
+                let images: Vec<f32> = (0..batch)
+                    .flat_map(|n| case.input.iter().map(move |v| v * (1.0 - n as f32 / 64.0)))
+                    .collect();
+                let mut shape = case.shape.clone();
+                shape[0] = batch;
+                let whole = Case {
+                    shape: shape.clone(),
+                    input: images.clone(),
+                    ..read(&directory, name)
+                };
+                let direct = Direct::new(&whole, &device).unwrap();
+                direct.run(&whole, &device);
+                let times = (0..11).map(|_| timed(|| direct.run(&whole, &device)).0);
+                let session = median(times.collect());
+                let (_, output) = direct.session.outputs().next().unwrap();
+                let count = output.shape().iter().product();
+                let mut made: Vec<f32> = words_of(&device, output.buffer())
+                    .into_iter()
+                    .map(f32::from_le_bytes)
+                    .collect();
+                made.truncate(count);
+
+                let options = RunnerOptions::default().device(&device);
+                let runner = Runner::new(&case.model, options).unwrap();
+                let run = |shape: &[usize], input: &[f32]| {
+                    let input = Array::new(shape, input).unwrap();
+                    let outputs = runner.run(&[(case.input_name.as_str(), input.into())]);
+                    outputs.unwrap()[0]
+                        .1
+                        .array()
+                        .unwrap()
+                        .to_vec::<f32>()
+                        .unwrap()
+                };
+                let ran = run(&shape, &images);
+                let report = runner.report();
+                assert!(report.iter().all(|n| n.place == Place::Gpu), "{report:#?}");
+                let times = (0..11).map(|_| timed(|| run(&shape, &images)).0);
+                let later = median(times.collect());
+                let each = images.chunks(case.input.len());
+                let alone: Vec<f32> = each.flat_map(|x| run(&case.shape, x)).collect();
+                for (which, values) in [("session", &made), ("runner", &ran)] {
+                    assert_eq!(values.len(), alone.len());
+                    let pairs = values.iter().zip(&alone);
+                    let worst = pairs
+                        .map(|(a, e)| (a - e).abs() / e.abs().max(1.0))
+                        .fold(0.0, f32::max);
+                    assert!(worst <= 1e-3, "{name}, {batch} in a {which}: {worst}");
+                }
+                println!(
+                    "{name} on {}, a batch of {batch}: a session {session:.2?}, a runner {later:.2?}",
+                    device.info().name
+                );
+                clean(&device);
+            }
+        }
+    }
+}

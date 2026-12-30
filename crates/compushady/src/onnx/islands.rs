@@ -1126,14 +1126,19 @@ mod tests {
         }
     }
 
-    /// A session takes a batch of 1 only.
+    /// A session refuses more planes than a dispatch has layers.
     #[test]
     fn an_island_ends_the_refusals_in_a_row() {
         for again in [false, true] {
             let (device, _) = fake(None);
             let mut b = ModelBuilder::new(13);
-            b.input("x", &[-1, 1, -1, 2]).output("y", &[-1, 1, 1, 1]);
-            b.node("GlobalAveragePool", &["x"], &["y"], &[]);
+            b.input("x", &[-1, 1, -1, 2]).output("y", &[-1, 1, -1, 1]);
+            b.node(
+                "MaxPool",
+                &["x"],
+                &["y"],
+                &[Attr::Ints("kernel_shape", &[1, 2])],
+            );
             let runner = runner(&b, &device);
             let on_gpu = |batch: usize, height: usize| {
                 let shape = [batch, 1, height, 2];
@@ -1144,9 +1149,9 @@ mod tests {
             if again {
                 assert!(on_gpu(1, 2));
             }
-            assert!((2..=8).all(|batch| !on_gpu(batch, 2)));
+            assert!((2..=8).all(|more| !on_gpu(65535 + more, 2)));
             assert!(on_gpu(1, 2));
-            assert!((9..=11).all(|batch| !on_gpu(batch, 2)));
+            assert!((9..=11).all(|more| !on_gpu(65535 + more, 2)));
             assert!(on_gpu(1, 3), "again {again}");
         }
     }
