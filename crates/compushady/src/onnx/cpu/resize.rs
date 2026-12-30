@@ -291,8 +291,11 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
     } else {
         floats(if old { 1 } else { 2 })?
     };
-    if upsample && let Some(scale) = scales.iter().flatten().find(|s| **s < 1.0) {
-        return Err(call.invalid(format!("a scale of {scale}, needs 1 or more")));
+    let enlarges = |scale: &f64| scale.is_finite() && *scale >= 1.0;
+    if upsample && let Some(scale) = scales.iter().flatten().find(|s| !enlarges(s)) {
+        return Err(call.invalid(format!(
+            "a scale of {scale}, needs a finite one of 1 or more"
+        )));
     }
     let sizes = if old {
         None
@@ -894,6 +897,8 @@ mod tests {
                 for x in [floats(&[1, 2], &[1., 2.]), floats(&[1, 0], &[])] {
                     let error = upsampled(opset, x, &[1.0, scale], "nearest").unwrap_err();
                     assert!(matches!(error, crate::Error::Value(_)), "{error}");
+                    let wanted = format!("a scale of {}, needs", f64::from(scale));
+                    assert!(error.to_string().contains(&wanted), "{error}");
                 }
             }
             for scales in [&[][..], &[2.0], &[1.0; 3]] {

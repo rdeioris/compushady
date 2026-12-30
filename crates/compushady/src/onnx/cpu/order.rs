@@ -142,14 +142,12 @@ pub(super) fn unique(call: &Call) -> Result<Vec<Value>> {
     let total = call.elements(&made)?;
     let mut offsets = Vec::new();
     if total > 0 {
-        let firsts = walk(&made, 0, &{
-            let mut steps = signed(steps.clone());
-            steps[axis] = 0;
-            steps
-        });
+        // Within the first slice, for every group.
+        let mut within = signed(steps.clone());
+        within[axis] = 0;
         let along = strides(&made)[axis];
-        let firsts = firsts.into_iter().enumerate();
-        offsets = firsts
+        let elements = walk(&made, 0, &within).into_iter().enumerate();
+        offsets = elements
             .map(|(at, first)| first + group(groups[at / along % groups.len()])[0] * steps[axis])
             .collect();
     }
@@ -473,6 +471,22 @@ mod tests {
     }
 
     #[test]
+    fn unique_of_strings_along_an_axis() {
+        let table = |shape: &[usize], v: &[&str]| {
+            let line = strings(v);
+            Value::from(line.array().unwrap().reshaped(shape.to_vec()))
+        };
+        let x = || table(&[3, 2], &["b", "a", "a", "z", "b", "a"]);
+        let axis = Attr::Int("axis", 0);
+        let y = table(&[2, 2], &["a", "z", "b", "a"]);
+        let wanted = found(y, &[1, 0], &[1, 0, 1], &[1, 2]);
+        assert_eq!(uniques(x(), &[axis]), wanted);
+        let y = table(&[3, 2], &["a", "b", "z", "a", "a", "b"]);
+        let wanted = found(y, &[1, 0], &[1, 0], &[1, 1]);
+        assert_eq!(uniques(x(), &[Attr::Int("axis", 1)]), wanted);
+    }
+
+    #[test]
     fn unique_of_nothing() {
         for x in [empty(&[0]), empty(&[HUGE, 0, HUGE])] {
             assert_eq!(uniques(x, &[]), found(empty(&[0]), &[], &[], &[]));
@@ -521,6 +535,7 @@ mod tests {
 
     #[test]
     fn the_groups_of_unique_have_room() {
+        // The room counts what is asked for: how large the lists really are does not show here.
         const TOTAL: usize = 10_000;
         // All in groups of their own, in reverse, and all in one.
         let apart: Vec<i64> = (0..TOTAL as i64).rev().collect();

@@ -217,13 +217,16 @@ pub(super) fn one_hot(call: &Call) -> Result<Vec<Value>> {
     let total = call.elements(&shape)?;
     // The value that is off, but where an index points.
     let mut offsets = vec![0; total];
+    // Without a fraction, as a cast to int64 has it.
+    let given: Vec<i128> = match call.numbers(indices)? {
+        Numbers::Floats(v) if v.iter().any(|v| v.is_nan()) => {
+            return Err(call.invalid("an index of NaN"));
+        }
+        Numbers::Floats(v) => v.into_iter().map(|v| (v as i64).into()).collect(),
+        Numbers::Integers(v) => v,
+    };
     if total > 0 {
         let after: usize = after.iter().product();
-        // Without a fraction, as a cast to int64 has it.
-        let given: Vec<i128> = match call.numbers(indices)? {
-            Numbers::Floats(v) => v.into_iter().map(|v| (v as i64).into()).collect(),
-            Numbers::Integers(v) => v,
-        };
         // Before operator set 11 those below 0 are out of range.
         let from_the_end = call.node.opset >= 11;
         for (i, at) in given.into_iter().enumerate() {
@@ -659,6 +662,19 @@ mod tests {
         wrong(13, "OneHot", &[ints(&[0]), ints(&[1])], &[]);
     }
 
+    #[test]
+    fn one_hot_refuses_an_index_of_nan() {
+        // Also where there is no class.
+        for depth in [0i64, 3] {
+            let at = line(&[0f32, f32::NAN]);
+            let given = [at, value(&[], &[depth]), ints(&[0, 1])];
+            let message = wrong(13, "OneHot", &given, &[]);
+            assert!(message.contains("an index of NaN"), "{message}");
+        }
+    }
+
+    // A size of 32 bits does not have this depth.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn one_hot_takes_every_depth_as_it_is() {
         // The next f64 are 2 apart there.

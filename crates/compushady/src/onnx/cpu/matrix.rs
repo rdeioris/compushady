@@ -255,6 +255,7 @@ pub(super) fn det(call: &Call) -> Result<Vec<Value>> {
                 made = -made;
             }
             let pivot = m[i * n + i];
+            // On the way it may leave the range of an f64, as numpy's does.
             made *= pivot;
             if pivot == 0.0 {
                 return made;

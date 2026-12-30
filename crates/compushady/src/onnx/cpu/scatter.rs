@@ -7,7 +7,7 @@ use crate::onnx::ElementType;
 use crate::onnx::value::{Array, Numbers, Value, count};
 
 /// `data` with the updates in the places of `targets`, one for each. Of several for one place the
-/// last stays; ONNX has none.
+/// last stays; ONNX does not allow several.
 fn replaced(call: &Call, data: &Array, updates: &Array, targets: &[usize]) -> Result<Array> {
     call.elements(data.shape())?;
     let mut offsets: Vec<usize> = (0..data.len()).collect();
@@ -72,7 +72,8 @@ fn reduced(
                     "add" | "mean" => *a + u,
                     "mul" => *a * u,
                     "max" => nan(*a, u, a.max(u)),
-                    _ => nan(*a, u, a.min(u)),
+                    "min" => nan(*a, u, a.min(u)),
+                    _ => unreachable!("an unknown reduction is refused"),
                 };
                 if averages {
                     small[*target] += u * scale;
@@ -90,7 +91,8 @@ fn reduced(
                     "add" | "mean" => a.wrapping_add(u),
                     "mul" => a.wrapping_mul(u),
                     "max" => (*a).max(u),
-                    _ => (*a).min(u),
+                    "min" => (*a).min(u),
+                    _ => unreachable!("an unknown reduction is refused"),
                 };
             }
             for (v, parts) in v.iter_mut().zip(parts) {
@@ -363,7 +365,10 @@ mod tests {
             for shape in [&[][..], &[3], &[1, 1], &[1, 4], &[2, 4], &[1, 1, 3]] {
                 wrong(29, op, &given(floats(shape)), attributes);
             }
-            wrong(29, op, &given(floats(fits))[..2], &[Attr::Int("axis", 0)]);
+            // The axis of TensorScatter is never 0.
+            if op != "TensorScatter" {
+                wrong(29, op, &given(floats(fits))[..2], &[]);
+            }
         }
         // Indices beyond the data next to the axis, and tuples longer than its rank.
         let given = [data(), zeros(&[1, 4]), floats(&[1, 4])];
