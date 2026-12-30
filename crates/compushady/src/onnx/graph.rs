@@ -545,7 +545,7 @@ pub(super) fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Conv" | "ConvTranspose" | "Range" | "Where" => 3,
         "Add" | "Sub" | "Mul" | "Div" | "Pow" | "Mod" | "Equal" | "MatMul" | "Reshape" => 2,
         "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" | "And" | "Or" | "Xor" => 2,
-        "BitShift" | "BitwiseAnd" | "BitwiseOr" | "BitwiseXor" | "CastLike" => 2,
+        "BitShift" | "BitwiseAnd" | "BitwiseOr" | "BitwiseXor" | "CastLike" | "PRelu" => 2,
         "ReduceMean" | "ReduceMax" | "ReduceL2" if opset >= 18 => 2,
         "Gemm" => 3,
         "Clip" if opset >= 11 => 3,
@@ -553,7 +553,7 @@ pub(super) fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Resize" => 4,
         "BatchNormalization" => 5,
         "Constant" => 0,
-        "Concat" | "Max" | "Min" | "Einsum" => usize::MAX,
+        "Concat" | "Max" | "Min" | "Sum" | "Mean" | "Einsum" => usize::MAX,
         _ => 1,
     };
     if node.inputs.len() > most {

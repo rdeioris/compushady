@@ -49,7 +49,7 @@ fn power(a: i128, b: i128) -> i128 {
 /// The result of an operator of `arithmetic` on two floats. `fmod` is Mod's attribute.
 fn float_result(op: &str, fmod: bool, a: f64, b: f64) -> f64 {
     match op {
-        "Add" => a + b,
+        "Add" | "Sum" | "Mean" => a + b,
         "Sub" => a - b,
         "Mul" => a * b,
         "Div" => a / b,
@@ -136,7 +136,7 @@ fn combine(call: &Call, fmod: bool, a: Numbers, b: Numbers) -> Result<Numbers> {
 pub(super) fn arithmetic(call: &Call) -> Result<Vec<Value>> {
     let arrays = call.arrays()?;
     let op = call.node.op.as_str();
-    if !matches!(op, "Max" | "Min") && arrays.len() != 2 {
+    if !matches!(op, "Max" | "Min" | "Sum" | "Mean") && arrays.len() != 2 {
         return Err(call.invalid(format!("{} inputs, takes 2", arrays.len())));
     }
     call.numeric(&arrays)?;
@@ -149,6 +149,9 @@ pub(super) fn arithmetic(call: &Call) -> Result<Vec<Value>> {
             .collect();
         return Err(call.invalid(format!("inputs of {types:?}")));
     }
+    if matches!(op, "Sum" | "Mean") && !element_type.is_float() {
+        return Err(call.invalid(format!("inputs of {element_type}, needs floats")));
+    }
     let fmod = op == "Mod" && call.flag("fmod", false)?;
     let shapes: Vec<&[usize]> = arrays.iter().map(|a| a.shape()).collect();
     let shape = call.broadcast(&shapes)?;
@@ -160,6 +163,9 @@ pub(super) fn arithmetic(call: &Call) -> Result<Vec<Value>> {
     let mut total = spread_to(arrays[0])?;
     for array in &arrays[1..] {
         total = combine(call, fmod, total, spread_to(array)?)?;
+    }
+    if let ("Mean", Numbers::Floats(v)) = (op, &mut total) {
+        v.iter_mut().for_each(|v| *v /= arrays.len() as f64);
     }
     Ok(vec![Array::of_numbers(element_type, shape, &total)?.into()])
 }
@@ -315,25 +321,80 @@ fn erf(x: f64) -> f64 {
     value.copysign(x)
 }
 
+/// An integer plus a fraction that is no integer, without what is behind the point then: as a cast
+/// of the sum, which an f64 need not hold.
+fn moved(x: i128, by: f64) -> i128 {
+    let sum = x + by.trunc() as i128;
+    match by.fract() {
+        rest if rest < 0.0 && sum > 0 => sum - 1,
+        rest if rest > 0.0 && sum < 0 => sum + 1,
+        _ => sum,
+    }
+}
+
+/// What the operators of `unary` that take integers make of them; `None` for the others.
+fn unary_integers(call: &Call, array: &Array, v: Vec<i128>) -> Result<Option<Vec<i128>>> {
+    let unsigned = matches!(
+        array.element_type(),
+        ElementType::Uint8 | ElementType::Uint16 | ElementType::Uint32 | ElementType::Uint64
+    );
+    let v = v.into_iter();
+    Ok(Some(match call.node.op.as_str() {
+        // Since operator set 14.
+        "Relu" => v.map(|v| v.max(0)).collect(),
+        "Abs" => v.map(i128::abs).collect(),
+        "Neg" if !unsigned => v.map(|v| -v).collect(),
+        "Sign" => v.map(i128::signum).collect(),
+        "Shrink" => {
+            let (bias, bound) = (call.float("bias", 0.0)?, call.float("lambd", 0.5)?);
+            if !bias.is_finite() || !bound.is_finite() {
+                return Err(call.unsupported("integers with a bias or lambd that is not finite"));
+            }
+            let (low, high) = ((-bound).ceil() as i128, bound.floor() as i128);
+            v.map(|v| match v {
+                v if v < low => moved(v, bias),
+                v if v > high => moved(v, -bias),
+                _ => 0,
+            })
+            .collect()
+        }
+        _ => return Ok(None),
+    }))
+}
+
 pub(super) fn unary(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
+    let op = call.node.op.as_str();
     call.numeric(&[array])?;
     call.elements(array.shape())?;
-    // Relu alone takes integers, since operator set 14.
-    if call.node.op == "Relu"
+    if !array.element_type().is_float()
         && let Numbers::Integers(v) = call.numbers(array)?
+        && let Some(v) = unary_integers(call, array, v)?
     {
-        let v = Numbers::Integers(v.into_iter().map(|v| v.max(0)).collect());
-        let shape = array.shape().to_vec();
+        let (shape, v) = (array.shape().to_vec(), Numbers::Integers(v));
         return Ok(vec![
             Array::of_numbers(array.element_type(), shape, &v)?.into(),
         ]);
     }
     let floats = call.floats(0)?;
-    let hard = call.node.op == "HardSigmoid";
-    let alpha = call.float("alpha", if hard { 0.2 } else { 0.01 })?;
+    let alpha = match op {
+        "HardSigmoid" => 0.2,
+        "LeakyRelu" => 0.01,
+        "Selu" => 1.673_263_2,
+        _ => 1.0,
+    };
+    let alpha = call.float("alpha", alpha)?;
     let beta = call.float("beta", 0.5)?;
-    let f = |x: f64| match call.node.op.as_str() {
+    let gamma = call.float("gamma", 1.050_701)?;
+    let (bias, bound) = (call.float("bias", 0.0)?, call.float("lambd", 0.5)?);
+    let by_tanh = op == "Gelu"
+        && match call.text("approximate", "none")? {
+            "none" => false,
+            "tanh" => true,
+            other => return Err(call.invalid(format!("approximate {other:?}"))),
+        };
+    let softplus = |x: f64| x.max(0.0) + (-x.abs()).exp().ln_1p();
+    let f = |x: f64| match op {
         "Relu" => {
             if x < 0.0 {
                 0.0
@@ -351,20 +412,115 @@ pub(super) fn unary(call: &Call) -> Result<Vec<Value>> {
                 x
             }
         }
+        "Elu" => {
+            if x > 0.0 {
+                x
+            } else {
+                alpha * x.exp_m1()
+            }
+        }
+        "Selu" => gamma * if x > 0.0 { x } else { alpha * x.exp_m1() },
+        "Celu" => {
+            // Not `min`, which drops a NaN.
+            let low = alpha * (x / alpha).exp_m1();
+            x.max(0.0) + if low > 0.0 { 0.0 } else { low }
+        }
+        "Gelu" if by_tanh => {
+            let inner = (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x);
+            0.5 * x * (1.0 + inner.tanh())
+        }
+        "Gelu" => 0.5 * x * (1.0 + erf(x / std::f64::consts::SQRT_2)),
+        "Mish" => x * softplus(x).tanh(),
+        "Swish" => x / (1.0 + (-alpha * x).exp()),
+        "Softsign" => x / (1.0 + x.abs()),
+        "ThresholdedRelu" => {
+            if x > alpha {
+                x
+            } else {
+                0.0
+            }
+        }
+        "Shrink" => {
+            if x < -bound {
+                x + bias
+            } else if x > bound {
+                x - bias
+            } else {
+                0.0
+            }
+        }
+        "Abs" => x.abs(),
+        "Neg" => -x,
+        "Sign" => {
+            if x == 0.0 || x.is_nan() {
+                x
+            } else {
+                x.signum()
+            }
+        }
+        "Ceil" => x.ceil(),
+        "Floor" => x.floor(),
+        "Round" => x.round_ties_even(),
+        "Sin" => x.sin(),
+        "Cos" => x.cos(),
+        "Tan" => x.tan(),
+        "Asin" => x.asin(),
+        "Acos" => x.acos(),
+        "Atan" => x.atan(),
+        "Sinh" => x.sinh(),
+        "Cosh" => x.cosh(),
+        "Asinh" => x.asinh(),
+        "Acosh" => x.acosh(),
+        "Atanh" => x.atanh(),
         "Tanh" => x.tanh(),
         "Sqrt" => x.sqrt(),
         "Exp" => x.exp(),
+        "Expm1" => x.exp_m1(),
         "Log" => x.ln(),
+        "Log1p" => x.ln_1p(),
         "Erf" => erf(x),
         "Reciprocal" => 1.0 / x,
-        // Without an overflow of the exponential.
-        _ => x.max(0.0) + (-x.abs()).exp().ln_1p(),
+        // Softplus, without an overflow of the exponential.
+        _ => softplus(x),
     };
     call.result(
         array,
         array.shape().to_vec(),
         floats.into_iter().map(f).collect(),
     )
+}
+
+pub(super) fn p_relu(call: &Call) -> Result<Vec<Value>> {
+    let (array, slope) = (call.array(0)?, call.array(1)?);
+    call.numeric(&[array, slope])?;
+    let shape = array.shape();
+    let spreads = call.broadcast(&[shape, slope.shape()])? == shape;
+    if array.element_type() != slope.element_type() || !spreads {
+        return Err(call.invalid(format!(
+            "a slope of {} {:?} for {} {shape:?}",
+            slope.element_type(),
+            slope.shape(),
+            array.element_type()
+        )));
+    }
+    call.elements(shape)?;
+    let slopes = spread_numbers(call.numbers(slope)?, slope.shape(), shape);
+    let made = match (call.numbers(array)?, slopes) {
+        (Numbers::Floats(x), Numbers::Floats(slopes)) => {
+            let pairs = x.into_iter().zip(slopes);
+            let made = pairs.map(|(x, slope)| if x > 0.0 { x } else { x * slope });
+            Numbers::Floats(made.collect())
+        }
+        (Numbers::Integers(x), Numbers::Integers(slopes)) => {
+            let pairs = x.into_iter().zip(slopes);
+            let made = pairs.map(|(x, slope)| if x > 0 { x } else { x * slope });
+            Numbers::Integers(made.collect())
+        }
+        _ => unreachable!("they are of one type"),
+    };
+    Ok(vec![
+        Array::of_numbers(array.element_type(), shape.to_vec(), &made)?.into(),
+    ])
 }
 
 #[cfg(test)]

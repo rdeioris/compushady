@@ -400,7 +400,8 @@ macro_rules! kernels {
 }
 
 kernels! {
-    "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Pow" | "Max" | "Min" => elementwise::arithmetic,
+    "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Pow" | "Max" | "Min" | "Sum" | "Mean"
+        => elementwise::arithmetic,
     "Equal" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" => logic::compare,
     "And" | "Or" | "Xor" => logic::both,
     "Not" => logic::not,
@@ -413,7 +414,11 @@ kernels! {
     "Cast" => elementwise::cast,
     "CastLike" => elementwise::cast_like,
     "Relu" | "Sigmoid" | "HardSigmoid" | "HardSwish" | "LeakyRelu" | "Tanh" | "Sqrt"
-        | "Exp" | "Log" | "Erf" | "Reciprocal" | "Softplus" => elementwise::unary,
+        | "Exp" | "Log" | "Erf" | "Reciprocal" | "Softplus" | "Expm1" | "Log1p"
+        | "Abs" | "Neg" | "Sign" | "Ceil" | "Floor" | "Round" | "Sin" | "Cos" | "Tan" | "Asin"
+        | "Acos" | "Atan" | "Sinh" | "Cosh" | "Asinh" | "Acosh" | "Atanh" | "Elu" | "Selu" | "Celu"
+        | "Gelu" | "Mish" | "Swish" | "Softsign" | "ThresholdedRelu" | "Shrink" => elementwise::unary,
+    "PRelu" => elementwise::p_relu,
     "Conv" => window::conv,
     "ConvTranspose" => window::conv_transpose,
     "MaxPool" => window::max_pool,
