@@ -699,11 +699,12 @@ fn bindless_ray_tracing_pipeline() {
         assert!(rt.bind_srv(8, &blue).is_err(), "{}", backend.name());
         rt.dispatch_rays(3, 1, 1, &[]).unwrap();
         let r: Vec<f32> = read_bytes(&device, &out).chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-        if backend == BackendKind::D3D12 && !device.info().is_hardware {
+        if backend == BackendKind::D3D12 && !device.info().is_hardware && r == [0.0; 12] {
             // Windows' WARP (10.0.26100.10248) reads `ResourceDescriptorHeap` as zeros in miss and
             // closest hit shaders, though not in the ray generation shader of the same dispatch,
-            // and it reads the same views from registers in all of them.
-            eprintln!("{}: heap reads of miss and hit shaders not compared on WARP", backend.name());
+            // and it reads the same views from registers in all of them. Fixed in the
+            // Microsoft.Direct3D.WARP package (1.0.23), whose colours are compared.
+            eprintln!("{}: this WARP reads the heap as zeros in miss and hit shaders, colours not compared", backend.name());
         } else {
             assert_eq!(r, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0], "{}", backend.name());
         }
