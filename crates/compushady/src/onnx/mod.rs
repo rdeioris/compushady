@@ -100,9 +100,19 @@
 //! # A model of any shape
 //!
 //! [`Runner`] runs a model node by node. It takes and returns [`Value`]s in memory, and the shapes
-//! may differ from run to run. It has the operators above and no others, in operator sets 7 to 29,
-//! for any batch size, any number of spatial dimensions and every element type and mode of theirs
-//! (Resize with cubic, for one) but those below.
+//! may differ from run to run. It has the operators above, in operator sets 7 to 29, for any batch
+//! size, any number of spatial dimensions and every element type and mode of theirs (Resize with
+//! cubic, for one) but those below. It also has these, on the CPU alone:
+//!
+//! - comparisons and booleans: Less, LessOrEqual, Greater, GreaterOrEqual, And, Or, Xor, Not, IsInf,
+//!   IsNaN;
+//! - bits: BitShift, BitwiseAnd, BitwiseOr, BitwiseXor, BitwiseNot, BitCast;
+//! - elementwise: Abs, Neg, Sign, Ceil, Floor, Round, Expm1, Log1p, Sin, Cos, Tan, Asin, Acos, Atan,
+//!   Sinh, Cosh, Asinh, Acosh, Atanh, Elu, Selu, Celu, Gelu, Mish, Swish, Softsign, ThresholdedRelu,
+//!   Shrink, PRelu, Sum, Mean, CastLike;
+//! - along axes: ReduceSum, ReduceProd, ReduceMin, ReduceL1, ReduceLogSum, ReduceLogSumExp,
+//!   ReduceSumSquare, ArgMax, ArgMin, CumSum, CumProd, LogCumSumExp, LogSoftmax, Hardmax;
+//! - Size.
 //!
 //! Without a device all of it runs on the CPU, which is written to give the right numbers and not
 //! to be fast. With one ([`RunnerOptions::device`]) neighbouring nodes that a [`Session`] could run
@@ -162,7 +172,9 @@
 //!   and strings compared by Equal: there is no computing with them, and no Cast to or from them.
 //!   Tensors of 2, 4 and 6 bits are not read from the file.
 //! - A Constant with `value_strings` is unsupported.
-//! - Gemm of integers is unsupported.
+//! - Gemm, ReduceLogSum and ReduceLogSumExp of integers are unsupported, as is a BitCast of elements
+//!   of less than a byte.
+//! - Shrink of integers with a bias or lambd that is not finite is unsupported.
 //! - BatchNormalization with a `spatial` of 0 (before operator set 9), or in training mode before
 //!   operator set 14, is unsupported.
 //! - A Dropout in training mode with a ratio other than 0 is unsupported: it needs random numbers.

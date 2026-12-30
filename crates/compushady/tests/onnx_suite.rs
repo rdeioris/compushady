@@ -207,6 +207,29 @@ fn cases() -> Option<(PathBuf, String)> {
     Some((directory, manifest))
 }
 
+/// What `test` makes of each case, on several threads: compiling for a device takes most of the
+/// time, and the cases share nothing else.
+fn on_each<T: Send>(names: &[&str], test: impl Fn(&str) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get().min(6)) {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(name) = names.get(at) else { break };
+                    let result = test(name);
+                    results.lock().unwrap().push((at, result));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    assert_eq!(results.len(), names.len());
+    results.sort_by_key(|(at, _)| *at);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
 #[test]
 fn suite() {
     let Some((directory, manifest)) = cases() else {
@@ -227,25 +250,12 @@ fn suite() {
         "listed as open, but there is no such case: {stale:?}"
     );
 
-    // No device: the cases share nothing, and a panic is a failure of its case like others.
-    let (next, results) = (
-        AtomicUsize::new(0),
-        Mutex::new(vec![Ok(false); names.len()]),
-    );
-    std::thread::scope(|scope| {
-        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get().min(6)) {
-            scope.spawn(|| {
-                while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let at = names.iter().position(|n| n == name).unwrap();
-                    let ran =
-                        std::panic::catch_unwind(|| run(directory, name, RunnerOptions::default()));
-                    results.lock().unwrap()[at] = ran.unwrap_or_else(|_| Err("a panic".into()));
-                }
-            });
-        }
+    let results = on_each(&names, |name| {
+        let ran = std::panic::catch_unwind(|| run(directory, name, RunnerOptions::default()));
+        ran.unwrap_or_else(|_| Err("a panic".into()))
     });
     let (mut passed, mut missing, mut listed, mut wrong) = (0, 0, 0, Vec::new());
-    for (name, result) in names.iter().zip(results.into_inner().unwrap()) {
+    for (name, result) in names.iter().zip(results) {
         let reason = open
             .iter()
             .find(|(case, _)| case == name)
@@ -328,21 +338,26 @@ fn suite_on_the_gpu() {
     let Some((directory, manifest)) = cases() else {
         return;
     };
+    let names: Vec<&str> = manifest.lines().skip(1).collect();
     for device in debug_common::devices() {
-        let (mut passed, mut whole, mut wrong) = (0, 0, Vec::new());
-        for name in manifest.lines().skip(1) {
-            if run(&directory, name, RunnerOptions::default()).is_err() {
-                continue;
-            }
+        let results = on_each(&names, |name| {
+            // Those that do not pass on the CPU are the other test's.
+            run(&directory, name, RunnerOptions::default()).ok()?;
             let options = RunnerOptions::default().device(&device).gpu_work(0);
             let ran = AssertUnwindSafe(|| run(&directory, name, options));
-            match std::panic::catch_unwind(ran) {
-                Ok(Ok(all)) => {
+            Some(match std::panic::catch_unwind(ran) {
+                Ok(ran) => ran.map_err(|what| format!("{name}: {what}")),
+                Err(_) => Err(format!("{name}: a panic")),
+            })
+        });
+        let (mut passed, mut whole, mut wrong) = (0, 0, Vec::new());
+        for result in results.into_iter().flatten() {
+            match result {
+                Ok(all) => {
                     passed += 1;
                     whole += usize::from(all);
                 }
-                Ok(Err(what)) => wrong.push(format!("{name}: {what}")),
-                Err(_) => wrong.push(format!("{name}: a panic")),
+                Err(what) => wrong.push(what),
             }
         }
         println!(
@@ -368,15 +383,19 @@ fn damaged_on_the_gpu() {
     let Some((directory, manifest)) = cases() else {
         return;
     };
+    let names: Vec<&str> = manifest.lines().skip(1).collect();
     for device in debug_common::devices() {
-        let (mut seed, mut ran, mut on_gpu) = (0x9E37_79B9_7F4A_7C15u64, 0, 0);
-        let mut wrong = Vec::new();
-        for name in manifest.lines().skip(1) {
+        // How many ran, how many of them on the GPU, and what was wrong.
+        let results = on_each(&names, |name| {
+            let (mut ran, mut on_gpu, mut wrong) = (0, 0, Vec::new());
+            // Its own numbers, whatever the other threads do.
+            let place = names.iter().position(|n| *n == name).unwrap() as u64;
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(2 * place + 1);
             let whole = std::fs::read(directory.join(format!("{name}.onnx"))).unwrap();
             let cpu = || RunnerOptions::default().memory(1 << 24);
             let runs = Model::load(&whole).and_then(|model| Runner::new(&model, cpu()));
             if runs.is_err() || whole.len() > 20000 {
-                continue;
+                return (ran, on_gpu, wrong);
             }
             let data = std::fs::read(directory.join(format!("{name}.case"))).unwrap();
             // After the first word and the tolerances.
@@ -412,7 +431,14 @@ fn damaged_on_the_gpu() {
                     (Err(_), _) => {}
                 }
             }
-        }
+            (ran, on_gpu, wrong)
+        });
+        let ran: usize = results.iter().map(|(ran, _, _)| ran).sum();
+        let on_gpu: usize = results.iter().map(|(_, on_gpu, _)| on_gpu).sum();
+        let wrong: Vec<String> = results
+            .into_iter()
+            .flat_map(|(_, _, wrong)| wrong)
+            .collect();
         println!("{ran} damaged models ran, {on_gpu} of them on the GPU");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         if device.capabilities().compute {
