@@ -112,7 +112,11 @@
 //!   Shrink, PRelu, Sum, Mean, CastLike;
 //! - along axes: ReduceSum, ReduceProd, ReduceMin, ReduceL1, ReduceLogSum, ReduceLogSumExp,
 //!   ReduceSumSquare, ArgMax, ArgMin, CumSum, CumProd, LogCumSumExp, LogSoftmax, Hardmax;
-//! - Size.
+//! - by index: GatherElements, GatherND, ScatterElements, Scatter, ScatterND, TensorScatter, Compress,
+//!   NonZero, OneHot, TopK, Unique;
+//! - moving elements: Tile, Trilu, DepthToSpace, SpaceToDepth, ReverseSequence, CenterCropPad,
+//!   Upsample;
+//! - Det, Size.
 //!
 //! Without a device all of it runs on the CPU, which is written to give the right numbers and not
 //! to be fast. With one ([`RunnerOptions::device`]) neighbouring nodes that a [`Session`] could run

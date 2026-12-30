@@ -726,9 +726,9 @@ function difference([name, type, shape, bytes], expected, relative, absolute, fi
   return at < 0 ? null : `${name}: value ${at} is ${actual[at]} instead of ${reference[at]}`;
 }
 
-// Of the 1288 cases of onnx_suite.rs, those whose values are all numbers. A change that makes more
+// Of the 1404 cases of onnx_suite.rs, those whose values are all numbers. A change that makes more
 // of them pass raises these.
-const PASSED = 1284;
+const PASSED = 1400;
 /** How many of them with every node on the GPU. */
 const ON_THE_GPU = 222;
 // A shader's log(0) is a large negative number on some drivers. ONNX expects -Infinity here, and the

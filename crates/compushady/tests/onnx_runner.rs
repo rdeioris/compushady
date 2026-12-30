@@ -851,3 +851,261 @@ fn batches_of_several_sizes() {
         }
     }
 }
+
+/// A graph of random nodes over tensors of 2, 3, 4 elements, and names for its values.
+struct Mixed {
+    b: ModelBuilder,
+    seed: u64,
+    made: usize,
+    /// Floats, integers, booleans, and orders of the elements along the last axis.
+    names: [Vec<String>; 4],
+    /// What no node reads so far.
+    unread: Vec<String>,
+}
+
+const FLOATS: usize = 0;
+const INTEGERS: usize = 1;
+const BOOLEANS: usize = 2;
+const ORDERS: usize = 3;
+
+impl Mixed {
+    fn below(&mut self, end: usize) -> usize {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        (self.seed >> 32) as usize % end
+    }
+
+    fn one(&mut self, of: &[&'static str]) -> &'static str {
+        of[self.below(of.len())]
+    }
+
+    fn pick(&mut self, kind: usize) -> String {
+        let at = self.below(self.names[kind].len());
+        self.names[kind][at].clone()
+    }
+
+    fn node(&mut self, op: &str, inputs: &[&str], attributes: &[Attr]) -> String {
+        self.made += 1;
+        let name = format!("t{}", self.made);
+        self.add(op, inputs, &[&name], attributes);
+        name
+    }
+
+    fn add(&mut self, op: &str, inputs: &[&str], outputs: &[&str], attributes: &[Attr]) {
+        self.unread.retain(|name| !inputs.contains(&name.as_str()));
+        self.unread
+            .extend(outputs.iter().map(|name| name.to_string()));
+        self.b.node(op, inputs, outputs, attributes);
+    }
+
+    /// Clips a value to 64, so that the next step stays exact in 32 bits. The largest comes from
+    /// two MatMul: 4 * 64 * 64 * 3 * 64 = 3 * 2^20, and a float has every whole number up to 2^24.
+    fn float(&mut self, name: &str) {
+        let name = self.node("Clip", &[name, "low", "high"], &[]);
+        self.names[FLOATS].push(name);
+    }
+
+    fn grow(&mut self) {
+        use Attr::{Int, Ints, Str};
+        let (x, y) = (self.pick(FLOATS), self.pick(FLOATS));
+        let (x, y) = (x.as_str(), y.as_str());
+        match self.below(20) {
+            0 => {
+                let op = self.one(&["Add", "Sub", "Mul", "Max", "Min"]);
+                let made = self.node(op, &[x, y], &[]);
+                self.float(&made);
+            }
+            1 => {
+                let op = self.one(&["Relu", "Neg", "Abs"]);
+                let made = self.node(op, &[x], &[]);
+                self.names[FLOATS].push(made);
+            }
+            2 => {
+                let op = self.one(&["Less", "GreaterOrEqual", "Equal"]);
+                let made = self.node(op, &[x, y], &[]);
+                self.names[BOOLEANS].push(made);
+            }
+            3 => {
+                let (p, q) = (self.pick(BOOLEANS), self.pick(BOOLEANS));
+                let op = self.one(&["And", "Or", "Xor"]);
+                let made = self.node(op, &[&p, &q], &[]);
+                self.names[BOOLEANS].push(made);
+            }
+            4 => {
+                let p = self.pick(BOOLEANS);
+                let made = self.node("Where", &[&p, x, y], &[]);
+                self.names[FLOATS].push(made);
+            }
+            5 => {
+                let from = [self.pick(INTEGERS), self.pick(BOOLEANS)][self.below(2)].clone();
+                let made = self.node("Cast", &[&from], &to(FLOAT));
+                self.float(&made);
+            }
+            6 => {
+                let (m, n) = (self.pick(INTEGERS), self.pick(INTEGERS));
+                let op = self.one(&["Add", "Max", "Min"]);
+                let made = self.node(op, &[&m, &n], &[]);
+                self.names[INTEGERS].push(made);
+            }
+            7 => {
+                self.made += 1;
+                let [values, places] = ["v", "p"].map(|c| format!("{c}{}", self.made));
+                let largest = Int("largest", self.below(2) as i64);
+                self.add("TopK", &[x, "four"], &[&values, &places], &[largest]);
+                self.names[FLOATS].push(values);
+                self.names[INTEGERS].push(places.clone());
+                self.names[ORDERS].push(places);
+            }
+            8 => {
+                let at = self.pick(ORDERS);
+                let made = self.node("GatherElements", &[x, &at], &[Int("axis", 2)]);
+                self.names[FLOATS].push(made);
+            }
+            9 => {
+                let at = self.pick(ORDERS);
+                let reduction = Str("reduction", self.one(&["none", "add", "max"]));
+                let axis = Int("axis", -1);
+                let made = self.node("ScatterElements", &[x, &at, y], &[axis, reduction]);
+                self.float(&made);
+            }
+            10 => {
+                let twice = self.node("Tile", &[x, "repeats"], &[]);
+                let made = self.node("Slice", &[&twice, "two", "six", "two"], &[]);
+                self.names[FLOATS].push(made);
+            }
+            11 => {
+                let upper = Int("upper", self.below(2) as i64);
+                let made = self.node("Trilu", &[x], &[upper]);
+                self.names[FLOATS].push(made);
+            }
+            12 => {
+                let block = [Int("blocksize", 2)];
+                let deep = self.node("Reshape", &[x, "deep"], &[]);
+                let wide = self.node("DepthToSpace", &[&deep], &block);
+                let made = self.node("Reshape", &[&wide, "shape"], &[]);
+                self.names[FLOATS].push(made);
+            }
+            13 => {
+                let axes = [Int("batch_axis", 0), Int("time_axis", 1)];
+                let made = self.node("ReverseSequence", &[x, "lengths"], &axes);
+                self.names[FLOATS].push(made);
+            }
+            14 => {
+                let places = self.node("NonZero", &[x], &[]);
+                let sum = self.node("ReduceSum", &[&places], &[Int("keepdims", 0)]);
+                let sum = self.node("Cast", &[&sum], &to(FLOAT));
+                let made = self.node("Sub", &[y, &sum], &[]);
+                self.float(&made);
+            }
+            15 => {
+                let some = self.node("Unique", &[x], &[]);
+                let size = self.node("Size", &[&some], &[]);
+                let size = self.node("Cast", &[&size], &to(FLOAT));
+                let made = self.node("Sub", &[&size, y], &[]);
+                self.float(&made);
+            }
+            16 => {
+                let some = self.node("Compress", &[x, "kept"], &[Int("axis", 2)]);
+                let made = self.node("CenterCropPad", &[&some, "shape"], &[]);
+                self.names[FLOATS].push(made);
+            }
+            17 => {
+                // Not of an order, whose places are all in range: there each maximum is the same.
+                let at = self.pick(INTEGERS);
+                let ones = self.node("OneHot", &[&at, "four", "off_on"], &[Int("axis", 2)]);
+                let made = self.node("ReduceMax", &[&ones, "two"], &[Int("keepdims", 0)]);
+                self.float(&made);
+            }
+            18 => {
+                let turned = self.node("Transpose", &[y], &[Ints("perm", &[0, 2, 1])]);
+                let square = self.node("MatMul", &[x, &turned], &[]);
+                let made = self.node("MatMul", &[&square, x], &[]);
+                self.float(&made);
+            }
+            _ => {
+                let swapped = self.node("GatherND", &[x, "swap"], &[]);
+                let add = [Str("reduction", "add")];
+                let made = self.node("ScatterND", &[y, "swap", &swapped], &add);
+                self.float(&made);
+            }
+        }
+    }
+}
+
+/// What the suite's models of one operator do not show: values that go back and forth between the
+/// GPU and the CPU. All are small whole numbers, so that every device makes the very same.
+#[test]
+fn random_graphs_are_the_same_on_the_gpu() {
+    let (mut on_the_gpu, mut on_the_cpu) = (0, 0);
+    let devices: Vec<Checked> = devices().collect();
+    for graph in 0..60u64 {
+        let mut b = ModelBuilder::new(18);
+        for (name, kind) in [("x", FLOAT), ("y", FLOAT), ("n", INT64)] {
+            b.input_of(name, kind, None);
+        }
+        b.floats("low", &[], &[-64.0]).floats("high", &[], &[64.0]);
+        b.floats("off_on", &[2], &[-1.0, 2.0]);
+        b.ints("shape", &[3], &[2, 3, 4])
+            .ints("deep", &[4], &[1, 4, 2, 3]);
+        b.ints("repeats", &[3], &[1, 1, 2])
+            .ints("swap", &[2, 1], &[1, 0]);
+        b.ints("two", &[1], &[2]).ints("four", &[1], &[4]);
+        b.ints("six", &[1], &[6]).ints("lengths", &[2], &[2, 3]);
+        b.bools("kept", &[4], &[true, false, true, true]);
+        b.bools("p", &[4], &[true, false, false, true]);
+        b.node("Expand", &["p", "shape"], &["b"], &[]);
+        b.ints("last", &[4], &[2, 0, 3, 1]);
+        b.node("Expand", &["last", "shape"], &["o"], &[]);
+        let mut mixed = Mixed {
+            b,
+            seed: 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(2 * graph + 1),
+            made: 0,
+            names: [&["x", "y"][..], &["n", "o"], &["b"], &["o"]]
+                .map(|names| names.iter().map(|name| name.to_string()).collect()),
+            unread: Vec::new(),
+        };
+        let mut numbers = || -> Vec<i64> { (0..24).map(|_| mixed.below(9) as i64 - 4).collect() };
+        let (x, y, n) = (numbers(), numbers(), numbers());
+        let float = |v: Vec<i64>| {
+            let v: Vec<f32> = v.into_iter().map(|v| v as f32).collect();
+            array(&[2, 3, 4], &v)
+        };
+        let inputs = [
+            ("x", float(x)),
+            ("y", float(y)),
+            ("n", array(&[2, 3, 4], &n)),
+        ];
+        for _ in 0..12 {
+            mixed.grow();
+        }
+        // So that a wrong number of any node reaches an output.
+        for name in &mixed.unread {
+            mixed.b.output_of(name, 0, None);
+        }
+        let expected = with(&mixed.b, RunnerOptions::default())
+            .run(&inputs)
+            .unwrap();
+        for device in &devices {
+            let runner = on(&mixed.b, device);
+            for _ in 0..2 {
+                let made = runner.run(&inputs).unwrap();
+                assert_eq!(made.len(), expected.len(), "graph {graph}");
+                for ((name, a), (_, e)) in made.iter().zip(&expected) {
+                    let (a, e) = (a.array().unwrap(), e.array().unwrap());
+                    assert_eq!(a.shape(), e.shape(), "graph {graph}, {name}");
+                    match (a.to_vec::<f32>(), e.to_vec::<f32>()) {
+                        // 0.0 is -0.0 here.
+                        (Ok(a), Ok(e)) => assert_eq!(a, e, "graph {graph}, {name}"),
+                        _ => assert_eq!(a, e, "graph {graph}, {name}"),
+                    }
+                }
+            }
+            let places = places(&runner);
+            on_the_gpu += places.matches('G').count();
+            on_the_cpu += places.matches('C').count();
+        }
+    }
+    println!("{on_the_gpu} nodes on the GPU, {on_the_cpu} on the CPU");
+    assert!(devices.is_empty() || (on_the_gpu > 500 && on_the_cpu > 500));
+}
