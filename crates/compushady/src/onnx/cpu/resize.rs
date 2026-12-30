@@ -443,7 +443,7 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::onnx::cpu::tests::{run, run_in};
+    use crate::onnx::cpu::tests::{needs_room, run, run_in, wrong};
     use crate::onnx::testing::Attr;
 
     fn floats(shape: &[usize], values: &[f32]) -> Value {
@@ -846,5 +846,110 @@ mod tests {
         assert!(run(10, "Resize", &inputs, &[mode("cubic")]).is_err());
         let out = run(10, "Resize", &inputs, &[mode("linear")]).unwrap();
         assert_eq!(out.to_vec::<f32>().unwrap(), [1., 1.5, 2., 2.]);
+    }
+
+    /// An Upsample as the operator set takes its scales.
+    fn upsampled(opset: i64, x: Value, scales: &[f32], mode: &str) -> crate::Result<Array> {
+        let (mode, given) = (Attr::Str("mode", mode), Attr::Floats("scales", scales));
+        match opset {
+            ..9 => run(opset, "Upsample", &[x], &[mode, given]),
+            _ => run(
+                opset,
+                "Upsample",
+                &[x, floats(&[scales.len()], scales)],
+                &[mode],
+            ),
+        }
+    }
+
+    #[test]
+    fn upsample_repeats_or_mixes() {
+        for opset in 7..10 {
+            let x = || floats(&[1, 2], &[1., 2.]);
+            let up = |scales: &[f32], mode| upsampled(opset, x(), scales, mode).unwrap();
+            let found = up(&[2.0, 2.0], "nearest");
+            assert_eq!(found.shape(), [2, 4]);
+            assert_eq!(found.to_vec::<f32>().unwrap(), [1., 1., 2., 2.].repeat(2));
+            let found = up(&[1.0, 2.0], "linear").to_vec::<f32>().unwrap();
+            assert_eq!(found, [1., 1.5, 2., 2.]);
+            // 3.6 elements are 3, at 0, 0.55 and 1.1.
+            let found = up(&[1.0, 1.8], "nearest").to_vec::<f32>().unwrap();
+            assert_eq!(found, [1., 1., 2.]);
+            assert_eq!(up(&[1.0, 1.0], "nearest"), *x().array().unwrap());
+            let words = vec!["a".to_string(), "b".to_string()];
+            let words = Array::from_strings(&[2], words).unwrap().into();
+            let found = upsampled(opset, words, &[2.0], "nearest").unwrap();
+            assert_eq!(found.strings().unwrap(), ["a", "a", "b", "b"]);
+        }
+        // The nearest if nothing is said.
+        let scales = [Attr::Floats("scales", &[2.0])];
+        let found = run(7, "Upsample", &[floats(&[2], &[1., 2.])], &scales).unwrap();
+        assert_eq!(found.to_vec::<f32>().unwrap(), [1., 1., 2., 2.]);
+    }
+
+    #[test]
+    fn upsample_does_not_make_smaller() {
+        for opset in 7..10 {
+            for scale in [0.99, 0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                for x in [floats(&[1, 2], &[1., 2.]), floats(&[1, 0], &[])] {
+                    let error = upsampled(opset, x, &[1.0, scale], "nearest").unwrap_err();
+                    assert!(matches!(error, crate::Error::Value(_)), "{error}");
+                }
+            }
+            for scales in [&[][..], &[2.0], &[1.0; 3]] {
+                let x = floats(&[1, 2], &[1., 2.]);
+                assert!(upsampled(opset, x, scales, "nearest").is_err());
+            }
+            for mode in ["cubic", "area"] {
+                assert!(upsampled(opset, floats(&[1], &[1.]), &[2.0], mode).is_err());
+            }
+            let x = floats(&[1], &[1.]);
+            assert!(upsampled(opset, x, &[1e30], "nearest").is_err());
+        }
+    }
+
+    #[test]
+    fn upsample_has_its_scales_where_the_operator_set_says() {
+        let x = || floats(&[1], &[1.]);
+        let scales = [Attr::Floats("scales", &[2.0])];
+        for opset in [7, 8] {
+            wrong(opset, "Upsample", &[x(), floats(&[1], &[2.0])], &[]);
+            wrong(opset, "Upsample", &[x()], &[]);
+        }
+        let message = wrong(9, "Upsample", &[x()], &scales);
+        assert!(message.contains("no attribute scales"), "{message}");
+        wrong(9, "Upsample", &[x()], &[]);
+        for opset in [10, 13] {
+            let message = wrong(opset, "Upsample", &[x(), floats(&[1], &[2.0])], &[]);
+            assert!(message.contains("Resize from operator set 10"), "{message}");
+        }
+        // Those of a later Resize.
+        let given = [x(), floats(&[1], &[2.0])];
+        wrong(9, "Upsample", &given, &[from("half_pixel")]);
+    }
+
+    #[test]
+    fn a_wrong_scale_is_named_alone() {
+        // Far more of them than a tensor has dimensions.
+        let many = vec![0.5; 100_000];
+        for opset in 7..10 {
+            let error = upsampled(opset, floats(&[1], &[1.]), &many, "nearest").unwrap_err();
+            assert!(error.to_string().len() < 200);
+        }
+    }
+
+    #[test]
+    fn upsample_needs_room() {
+        let x = floats(&[1], &[1.]);
+        for mode in ["nearest", "linear"] {
+            let attributes = [Attr::Floats("scales", &[1000.0]), Attr::Str("mode", mode)];
+            needs_room(10_000, 7, "Upsample", std::slice::from_ref(&x), &attributes);
+        }
+        let long = vec!["x".repeat(1000)];
+        let given = [
+            Array::from_strings(&[1], long).unwrap().into(),
+            floats(&[1], &[10.0]),
+        ];
+        needs_room(5_000, 9, "Upsample", &given, &[]);
     }
 }

@@ -372,7 +372,7 @@ pub(super) fn batch_normalization(call: &Call) -> Result<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::Error;
-    use crate::onnx::cpu::tests::{made, refused, run, run_in, texts, wrong};
+    use crate::onnx::cpu::tests::{made, needs_room, refused, run, run_in, texts, wrong};
     use crate::onnx::testing::{Attr, ModelBuilder};
     use crate::onnx::value::Scalar;
     use crate::onnx::{Model, Runner, RunnerOptions};
@@ -505,6 +505,90 @@ mod tests {
         }
         wrong(13, "Softmax", &[value(&[1], &[1i32])], &[]);
         wrong(13, "Softmax", &[texts(&[1])], &[]);
+    }
+
+    /// The determinants of matrices of these elements.
+    fn det(shape: &[usize], elements: &[f64]) -> Vec<f64> {
+        let (made, found) = made(11, "Det", &[value(shape, elements)], &[]);
+        assert_eq!(made, shape[..shape.len() - 2]);
+        found
+    }
+
+    #[test]
+    fn det_of_each_matrix() {
+        assert_eq!(det(&[1, 1], &[-3.0]), [-3.0]);
+        assert_eq!(det(&[2, 2], &[2.0, 1.0, 4.0, 5.0]), [6.0]);
+        // Triangles: the product of the diagonal.
+        let x = [2.0, 7.0, 1.0, 0.0, 3.0, 5.0, 0.0, 0.0, 4.0];
+        assert_eq!(det(&[3, 3], &x), [24.0]);
+        let two = [1.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 4.0];
+        assert_eq!(det(&[2, 2, 2], &two), [1.0, 8.0]);
+        assert_eq!(det(&[2, 1, 2, 2], &two), [1.0, 8.0]);
+        let halves = value(&[1, 1], &[0.5f32]);
+        assert_eq!(made(11, "Det", &[halves], &[]), (vec![], vec![0.5f32]));
+    }
+
+    #[test]
+    fn det_of_no_elements_is_1() {
+        assert_eq!(det(&[0, 0], &[]), [1.0]);
+        assert_eq!(det(&[3, 0, 0], &[]), [1.0; 3]);
+        // No matrices, however large they are.
+        assert_eq!(det(&[0, 2, 2], &[]), [0.0; 0]);
+        assert_eq!(det(&[0, HUGE, HUGE], &[]), [0.0; 0]);
+    }
+
+    #[test]
+    fn det_of_a_singular_matrix_is_0() {
+        assert_eq!(det(&[2, 2], &[1.0, 2.0, 2.0, 4.0]), [0.0]);
+        assert_eq!(det(&[2, 2], &[0.0, 1.0, 0.0, 2.0]), [0.0]);
+        assert_eq!(det(&[3, 3], &[0.0; 9]), [0.0]);
+    }
+
+    #[test]
+    fn det_changes_its_sign_with_a_swap() {
+        assert_eq!(det(&[2, 2], &[0.0, 1.0, 1.0, 0.0]), [-1.0]);
+        let once = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0];
+        assert_eq!(det(&[3, 3], &once), [-1.0]);
+        let twice = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+        assert_eq!(det(&[3, 3], &twice), [1.0]);
+    }
+
+    #[test]
+    fn det_of_a_nan_is_a_nan() {
+        for n in 1..4 {
+            for fill in [0.0, 1.0] {
+                for at in 0..n * n {
+                    let mut x = vec![fill; n * n];
+                    x[at] = f64::NAN;
+                    let found = det(&[n, n], &x);
+                    assert!(found[0].is_nan(), "{x:?}: {found:?}");
+                }
+            }
+        }
+        // Not that of the matrix next to it.
+        assert_eq!(det(&[2, 1, 1], &[f64::NAN, 2.0])[1], 2.0);
+    }
+
+    #[test]
+    fn det_refuses_what_has_none() {
+        for shape in [&[][..], &[1], &[2, 3], &[3, 2], &[1, 0]] {
+            wrong(
+                11,
+                "Det",
+                &[value(shape, &vec![1f32; shape.iter().product()])],
+                &[],
+            );
+        }
+        wrong(11, "Det", &[value(&[1, 1], &[1i32])], &[]);
+        wrong(11, "Det", &[value(&[1, 1], &[true])], &[]);
+        wrong(11, "Det", &[texts(&[1, 1])], &[]);
+    }
+
+    #[test]
+    fn det_needs_room() {
+        needs_room(7_000, 11, "Det", &[value(&[1, 30, 30], &[1f32; 900])], &[]);
+        // The matrices have no elements, the determinants do.
+        needs_room(10_000, 11, "Det", &[empty(&[1000, 0, 0])], &[]);
     }
 
     /// x of two channels, scale, bias, mean and variance.
