@@ -153,7 +153,8 @@
 //! whole number do). What may still differ with a device:
 //!
 //! - the last digits of floats;
-//! - what becomes of a NaN or an infinity, which depends on the GPU;
+//! - what becomes of a NaN or an infinity, which depends on the GPU (the logarithm of 0 may be a
+//!   large negative number);
 //! - an index of a Gather that is out of range: an error on the CPU, while the GPU takes the first
 //!   slice or the last;
 //! - a broken model: some are an error on the CPU and run with a device.
