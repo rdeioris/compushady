@@ -386,7 +386,7 @@ fn nothing(element_type: ElementType, shape: Vec<usize>) -> Result<Value> {
 
 type Kernel = fn(&Call) -> Result<Vec<Value>>;
 
-/// Makes [`kernel`] and, for the tests, the list of the operators it has.
+/// Makes [`kernel`].
 macro_rules! kernels {
     ($($($op:literal)|+ => $kernel:path,)+) => {
         /// The function of an operator of ONNX's own domain. If is the runner's.
@@ -396,9 +396,6 @@ macro_rules! kernels {
                 _ => return None,
             })
         }
-
-        #[cfg(test)]
-        const OPERATORS: &[&str] = &[$($($op),+),+];
     };
 }
 
