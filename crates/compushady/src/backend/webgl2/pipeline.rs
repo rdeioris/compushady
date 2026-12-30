@@ -85,8 +85,8 @@ fn translate(shader: &ShaderBlob, desc: &crate::backend::ComputeDescImpl<'_>, st
         .or_else(|| module.entry_points.iter().find(|e| e.stage == stage))
         .map(|e| e.name.clone())
         .ok_or_else(|| Error::Value(format!("the shader has no {stage:?} entry point")))?;
-    let info = validate(&module, "")?;
-    write_glsl(&module, &info, stage, entry, slots)
+    validate(&module, "")?;
+    write_glsl(&module, stage, entry, slots)
 }
 
 fn validate(module: &naga::Module, source: &str) -> Result<naga::valid::ModuleInfo> {
@@ -126,11 +126,22 @@ fn translate_laid_out(gpu: &Gpu, wgsl: &LaidOutWgsl, stage: naga::ShaderStage) -
         check_class(binding.ty.class(), global.space)?;
         slots.insert(h, (binding.ty.class(), slot));
     }
-    write_glsl(module, info, stage, wgsl.entry_point.clone(), slots)
+    write_glsl(module, stage, wgsl.entry_point.clone(), slots)
 }
 
-fn write_glsl(module: &naga::Module, info: &naga::valid::ModuleInfo, stage: naga::ShaderStage, entry: String, slots: Slots) -> Result<Stage> {
+/// The GLSL of one entry point of a valid `module`.
+fn write_glsl(module: &naga::Module, stage: naga::ShaderStage, entry: String, slots: Slots) -> Result<Stage> {
     use naga::back::glsl;
+    // Only what this entry point reaches: naga writes the other functions of the module too, and
+    // the browser compiles all of it for every program.
+    let mut trimmed = module.clone();
+    trimmed.entry_points.retain(|e| e.stage == stage && e.name == entry);
+    naga::compact::compact(&mut trimmed, naga::compact::KeepUnused::No);
+    let info = validate(&trimmed, "")?;
+    // The trimmed module numbers its globals anew: a resource keeps the slot of its binding.
+    let at: HashMap<_, _> = slots.iter().filter_map(|(h, slot)| Some((module.global_variables[*h].binding?, *slot))).collect();
+    let slots = trimmed.global_variables.iter().filter_map(|(h, global)| Some((h, *at.get(&global.binding?)?))).collect();
+    let (module, info) = (&trimmed, &info);
     let options = glsl::Options {
         version: glsl::Version::Embedded { version: 300, is_webgl: true },
         writer_flags: glsl::WriterFlags::ADJUST_COORDINATE_SPACE | glsl::WriterFlags::FORCE_POINT_SIZE,
