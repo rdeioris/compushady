@@ -251,34 +251,12 @@ pub(super) fn tensor_scatter(call: &Call) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::onnx::cpu::tests::{made, refused, run, run_in, wrong};
+    use crate::onnx::cpu::tests::{
+        HUGE, bits, line, made, needs_room, refused, run, strings, value, wrong,
+    };
     use crate::onnx::testing::Attr;
-    use crate::onnx::value::Scalar;
-
-    /// Too large to multiply by another such size: 2^40 where a size has 64 bits.
-    const HUGE: usize = 1 << (usize::BITS * 5 / 8);
 
     const REDUCTIONS: [&str; 6] = ["none", "add", "mul", "max", "min", "mean"];
-
-    fn value<T: Scalar>(shape: &[usize], elements: &[T]) -> Value {
-        Array::new(shape, elements).unwrap().into()
-    }
-
-    fn line<T: Scalar>(elements: &[T]) -> Value {
-        value(&[elements.len()], elements)
-    }
-
-    fn strings(values: &[&str]) -> Value {
-        let values: Vec<String> = values.iter().map(|s| s.to_string()).collect();
-        Array::from_strings(&[values.len()], values).unwrap().into()
-    }
-
-    /// Elements of a type that Rust does not have, from their bits.
-    fn bits(kind: ElementType, bytes: &[u8]) -> Value {
-        let size = crate::onnx::value::element_size(kind).unwrap();
-        let made = Array::from_bytes(kind, &[bytes.len() / size], bytes.to_vec());
-        made.unwrap().into()
-    }
 
     fn halves(values: &[u16]) -> Value {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -297,17 +275,6 @@ mod tests {
         let elements = elements.unwrap();
         assert_eq!(elements, slices.unwrap(), "{reduction}");
         elements.into()
-    }
-
-    /// The node does not find room in this much memory, and does in 1 MB.
-    fn needs_room(memory: u64, op: &str, inputs: &[Value], attributes: &[Attr]) {
-        let error = run_in(memory, 29, op, inputs, attributes, 1).unwrap_err();
-        let message = error.to_string();
-        assert!(
-            message.contains("memory this run may take"),
-            "{op}: {message}"
-        );
-        run_in(1 << 20, 29, op, inputs, attributes, 1).unwrap();
     }
 
     #[test]
@@ -782,27 +749,33 @@ mod tests {
         for reduction in REDUCTIONS {
             // Room for the numbers of the data, not for those of the result too.
             let given = [line_of(1000), zeros(&[1, 1]), line_of(1)];
-            needs_room(10_000, "ScatterElements", &given, &by(reduction));
+            needs_room(10_000, 29, "ScatterElements", &given, &by(reduction));
             let given = [line_of(1000), zeros(&[1, 2]), line(&[1f32])];
-            needs_room(10_000, "ScatterND", &given, &by(reduction));
+            needs_room(10_000, 29, "ScatterND", &given, &by(reduction));
             // Many updates for one element.
             let attributes = [Attr::Int("axis", 1), Attr::Str("reduction", reduction)];
             let given = [line_of(1), zeros(&[1, 1000]), line_of(1000)];
-            needs_room(10_000, "ScatterElements", &given, &attributes);
+            needs_room(10_000, 29, "ScatterElements", &given, &attributes);
             let given = [
                 line_of(1),
                 value::<i64>(&[1000, 0], &[]),
                 value(&[1000, 1, 1], &[1f32; 1000]),
             ];
-            needs_room(10_000, "ScatterND", &given, &by(reduction));
+            needs_room(10_000, 29, "ScatterND", &given, &by(reduction));
         }
-        needs_room(10_000, "TensorScatter", &[line_of(1000), line_of(1)], &last);
+        needs_room(
+            10_000,
+            29,
+            "TensorScatter",
+            &[line_of(1000), line_of(1)],
+            &last,
+        );
         let whole = [line_of(1000), line_of(1000)];
-        needs_room(10_000, "TensorScatter", &whole, &last);
+        needs_room(10_000, 29, "TensorScatter", &whole, &last);
         // The elements of each fit, but not those of both joined: complex128, 16 bytes each.
         let wide = bits(ElementType::Other(15), &[0; 1600]);
         let given = [wide.clone(), zeros(&[100]), wide];
-        needs_room(2_000, "ScatterElements", &given, &[]);
+        needs_room(2_000, 29, "ScatterElements", &given, &[]);
     }
 
     #[test]
@@ -816,13 +789,19 @@ mod tests {
         // Room for the text of the result, not for the data and the updates joined.
         for (data, updates) in [(5, 1), (1, 5)] {
             let given = [text(data), zeros(&[1, updates]), text(updates)];
-            needs_room(5_500, "ScatterElements", &given, &last);
+            needs_room(5_500, 29, "ScatterElements", &given, &last);
             if updates == 1 {
                 let given = [text(data), text(updates)];
-                needs_room(5_500, "TensorScatter", &given, &last);
+                needs_room(5_500, 29, "TensorScatter", &given, &last);
             }
         }
         let updates = text(1).array().unwrap().reshaped(vec![1]).into();
-        needs_room(5_500, "ScatterND", &[text(5), zeros(&[1, 2]), updates], &[]);
+        needs_room(
+            5_500,
+            29,
+            "ScatterND",
+            &[text(5), zeros(&[1, 2]), updates],
+            &[],
+        );
     }
 }

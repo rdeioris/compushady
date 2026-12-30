@@ -593,6 +593,57 @@ pub(crate) mod tests {
         }
     }
 
+    /// Too large to multiply by another such size: 2^40 where a size has 64 bits.
+    pub(crate) const HUGE: usize = 1 << (usize::BITS * 5 / 8);
+
+    pub(crate) fn value<T: Scalar>(shape: &[usize], elements: &[T]) -> Value {
+        Array::new(shape, elements).unwrap().into()
+    }
+
+    /// A tensor of one dimension.
+    pub(crate) fn line<T: Scalar>(elements: &[T]) -> Value {
+        value(&[elements.len()], elements)
+    }
+
+    /// 0, 1, 2 and so on, in this shape.
+    pub(crate) fn counting(shape: &[usize]) -> Value {
+        let n = shape.iter().product();
+        value(shape, &(0..n).map(|i| i as f32).collect::<Vec<_>>())
+    }
+
+    pub(crate) fn empty(shape: &[usize]) -> Value {
+        value::<f32>(shape, &[])
+    }
+
+    pub(crate) fn strings(values: &[&str]) -> Value {
+        let values: Vec<String> = values.iter().map(|s| s.to_string()).collect();
+        Array::from_strings(&[values.len()], values).unwrap().into()
+    }
+
+    /// Elements of a type that Rust does not have, from their bits.
+    pub(crate) fn bits(kind: ElementType, bytes: &[u8]) -> Value {
+        let size = element_size(kind).unwrap();
+        let made = Array::from_bytes(kind, &[bytes.len() / size], bytes.to_vec());
+        made.unwrap().into()
+    }
+
+    /// The node does not find room in this much memory, and does in 1 MB.
+    pub(crate) fn needs_room(
+        memory: u64,
+        opset: i64,
+        op: &str,
+        inputs: &[Value],
+        attributes: &[Attr],
+    ) {
+        let error = run_in(memory, opset, op, inputs, attributes, 1).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("memory this run may take"),
+            "{op}: {message}"
+        );
+        run_in(1 << 20, opset, op, inputs, attributes, 1).unwrap();
+    }
+
     #[test]
     fn a_runner_has_the_operators_of_a_session() {
         for op in crate::onnx::graph::SUPPORTED {

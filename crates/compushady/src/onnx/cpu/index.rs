@@ -237,58 +237,27 @@ pub(super) fn one_hot(call: &Call) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::onnx::cpu::tests::{made, refused, run, run_in, wrong};
+    use crate::onnx::cpu::tests::{
+        HUGE, bits, counting, empty, line, made, needs_room, refused, run, strings, value, wrong,
+    };
     use crate::onnx::testing::Attr;
     use crate::onnx::value::Scalar;
 
-    /// Too large to multiply by another such size: 2^40 where a size has 64 bits.
-    const HUGE: usize = 1 << (usize::BITS * 5 / 8);
-
-    fn value<T: Scalar>(shape: &[usize], elements: &[T]) -> Value {
-        Array::new(shape, elements).unwrap().into()
-    }
-
     fn ints(values: &[i64]) -> Value {
-        value(&[values.len()], values)
+        line(values)
     }
 
     fn bools(values: &[bool]) -> Value {
-        value(&[values.len()], values)
-    }
-
-    /// 0, 1, 2 and so on, in this shape.
-    fn counting(shape: &[usize]) -> Value {
-        let n = shape.iter().product();
-        value(shape, &(0..n).map(|i| i as f32).collect::<Vec<_>>())
-    }
-
-    fn empty(shape: &[usize]) -> Value {
-        value::<f32>(shape, &[])
+        line(values)
     }
 
     fn values(array: &Array) -> Vec<f32> {
         array.to_vec().unwrap()
     }
 
-    fn strings(values: &[&str]) -> Value {
-        let values: Vec<String> = values.iter().map(|s| s.to_string()).collect();
-        Array::from_strings(&[values.len()], values).unwrap().into()
-    }
-
     /// float8, one byte each: nothing computes with them.
     fn bytes(values: &[u8]) -> Value {
-        let made = Array::from_bytes(ElementType::Other(17), &[values.len()], values.to_vec());
-        made.unwrap().into()
-    }
-
-    /// The node does not find room in this much memory.
-    fn needs_room(memory: u64, op: &str, inputs: &[Value], attributes: &[Attr]) {
-        let error = run_in(memory, 13, op, inputs, attributes, 1).unwrap_err();
-        let message = error.to_string();
-        assert!(
-            message.contains("memory this run may take"),
-            "{op}: {message}"
-        );
+        bits(ElementType::Other(17), values)
     }
 
     #[test]
@@ -321,11 +290,11 @@ mod tests {
     #[test]
     fn gather_needs_room() {
         // Indices into an axis of a tensor without elements.
-        needs_room(900, "Gather", &[empty(&[1, 0]), ints(&[0; 1000])], &[]);
-        needs_room(900, "Gather", &[counting(&[1, 1000]), ints(&[0])], &[]);
+        needs_room(900, 13, "Gather", &[empty(&[1, 0]), ints(&[0; 1000])], &[]);
+        needs_room(900, 13, "Gather", &[counting(&[1, 1000]), ints(&[0])], &[]);
         // Room for the elements, not for their text.
         let long = strings(&[&"x".repeat(1000)]);
-        needs_room(10_000, "Gather", &[long, ints(&[0; 100])], &[]);
+        needs_room(10_000, 13, "Gather", &[long, ints(&[0; 100])], &[]);
     }
 
     #[test]
@@ -689,23 +658,23 @@ mod tests {
         let zeros = |shape: &[usize]| value(shape, &vec![0i64; shape.iter().product()]);
         // Inputs that are longer than the output.
         let given = [empty(&[1, 0]), zeros(&[1000, 1])];
-        needs_room(900, "GatherND", &given, &[]);
+        needs_room(900, 13, "GatherND", &given, &[]);
         let given = [counting(&[1]), bools(&[false; 1000])];
-        needs_room(900, "Compress", &given, &[]);
-        needs_room(900, "NonZero", &[value(&[1000], &[0f32; 1000])], &[]);
-        needs_room(900, "NonZero", &[strings(&[""; 1000])], &[]);
+        needs_room(900, 13, "Compress", &given, &[]);
+        needs_room(900, 13, "NonZero", &[value(&[1000], &[0f32; 1000])], &[]);
+        needs_room(900, 13, "NonZero", &[strings(&[""; 1000])], &[]);
         // Outputs that are longer than the inputs we copy.
         let last = [Attr::Int("axis", 1)];
         let given = [counting(&[1, 1]), zeros(&[1, 1000])];
-        needs_room(900, "GatherElements", &given, &last);
+        needs_room(900, 13, "GatherElements", &given, &last);
         let given = [counting(&[1, 1000]), zeros(&[1, 1])];
-        needs_room(900, "GatherND", &given, &[]);
+        needs_room(900, 13, "GatherND", &given, &[]);
         let given = [counting(&[1, 1000]), bools(&[true])];
-        needs_room(900, "Compress", &given, &[Attr::Int("axis", 0)]);
+        needs_room(900, 13, "Compress", &given, &[Attr::Int("axis", 0)]);
         let ones = value(&[10, 1, 1, 1, 1, 1], &[1f32; 10]);
-        needs_room(900, "NonZero", &[ones], &[]);
+        needs_room(900, 13, "NonZero", &[ones], &[]);
         let given = [zeros(&[1]), ints(&[1000]), counting(&[2])];
-        needs_room(900, "OneHot", &given, &[]);
+        needs_room(900, 13, "OneHot", &given, &[]);
     }
 
     #[test]
@@ -713,10 +682,10 @@ mod tests {
         let long = || strings(&[&"x".repeat(1000), ""]);
         let zeros = |shape: &[usize]| value(shape, &[0i64; 100]);
         // Room for the elements, not for their text.
-        needs_room(10_000, "GatherElements", &[long(), zeros(&[100])], &[]);
-        needs_room(10_000, "GatherND", &[long(), zeros(&[100, 1])], &[]);
-        needs_room(900, "Compress", &[long(), bools(&[true])], &[]);
+        needs_room(10_000, 13, "GatherElements", &[long(), zeros(&[100])], &[]);
+        needs_room(10_000, 13, "GatherND", &[long(), zeros(&[100, 1])], &[]);
+        needs_room(900, 13, "Compress", &[long(), bools(&[true])], &[]);
         let given = [ints(&[-1]), ints(&[100]), long()];
-        needs_room(10_000, "OneHot", &given, &[]);
+        needs_room(10_000, 13, "OneHot", &given, &[]);
     }
 }
