@@ -7,6 +7,7 @@
 mod data;
 mod einsum;
 mod elementwise;
+mod index;
 mod logic;
 mod matrix;
 mod reduce;
@@ -307,6 +308,17 @@ impl<'a> Call<'a> {
         Ok(found)
     }
 
+    /// An index into `size` elements, counted from the end when negative.
+    pub fn place(&self, index: i64, size: usize) -> Result<usize> {
+        let at = if index < 0 {
+            index.saturating_add(size as i64)
+        } else {
+            index
+        };
+        let at = usize::try_from(at).ok().filter(|at| *at < size);
+        at.ok_or_else(|| self.invalid(format!("index {index} of {size}")))
+    }
+
     /// The shape that inputs of these shapes broadcast to.
     pub fn broadcast(&self, shapes: &[&[usize]]) -> Result<Vec<usize>> {
         let rank = shapes.iter().map(|s| s.len()).max().unwrap_or(0);
@@ -462,7 +474,12 @@ pub(crate) fn kernel(op: &str) -> Option<Kernel> {
         "Concat" => data::concat,
         "Split" => data::split,
         "Slice" => data::slice,
-        "Gather" => data::gather,
+        "Gather" => index::gather,
+        "GatherElements" => index::gather_elements,
+        "GatherND" => index::gather_nd,
+        "Compress" => index::compress,
+        "NonZero" => index::non_zero,
+        "OneHot" => index::one_hot,
         "Pad" => data::pad,
         _ => return None,
     })

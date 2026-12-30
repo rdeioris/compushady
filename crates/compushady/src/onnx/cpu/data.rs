@@ -502,36 +502,6 @@ pub(super) fn slice(call: &Call) -> Result<Vec<Value>> {
     Ok(vec![call.take(array, shape, &offsets, None)?.into()])
 }
 
-pub(super) fn gather(call: &Call) -> Result<Vec<Value>> {
-    let (array, indices) = (call.array(0)?, call.array(1)?);
-    let axis = call.axis(call.int("axis", 0)?, array.shape().len())?;
-    let (before, rest) = array.shape().split_at(axis);
-    let (size, after) = (rest[0], &rest[1..]);
-    let shape = [before, indices.shape(), after].concat();
-    let total = call.elements(&shape)?;
-    let mut picked = Vec::new();
-    for index in call.ints(1)?.unwrap_or_default() {
-        let at = if index < 0 {
-            index.saturating_add(size as i64)
-        } else {
-            index
-        };
-        let at = usize::try_from(at).ok().filter(|at| *at < size);
-        picked.push(at.ok_or_else(|| call.invalid(format!("index {index} of {size}")))?);
-    }
-    let mut offsets = Vec::with_capacity(total);
-    if total > 0 {
-        let (before, after): (usize, usize) = (before.iter().product(), after.iter().product());
-        for row in 0..before {
-            for at in &picked {
-                let start = (row * size + at) * after;
-                offsets.extend(start..start + after);
-            }
-        }
-    }
-    Ok(vec![call.take(array, shape, &offsets, None)?.into()])
-}
-
 pub(super) fn pad(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     let rank = array.shape().len();

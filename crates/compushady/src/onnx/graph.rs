@@ -554,6 +554,8 @@ pub(super) fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" | "And" | "Or" | "Xor" => 2,
         "BitShift" | "BitwiseAnd" | "BitwiseOr" | "BitwiseXor" | "CastLike" | "PRelu" => 2,
         "CumSum" | "CumProd" => 2,
+        "GatherElements" | "GatherND" | "Compress" => 2,
+        "OneHot" => 3,
         op if reduces && axes_are_an_input(op, opset) => 2,
         "Gemm" => 3,
         "Clip" if opset >= 11 => 3,
@@ -588,6 +590,7 @@ pub(super) fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "ArgMax" | "ArgMin" if opset < 12 => &["select_last_index"],
         // Attributes of CumSum that this one never had.
         "LogCumSumExp" => &["exclusive", "reverse"],
+        "GatherND" if opset < 12 => &["batch_dims"],
         "Shape" if opset < 15 => &["start", "end"],
         "Reshape" if opset < 14 => &["allowzero"],
         "Cast" | "CastLike" if opset < 19 => &["saturate", "round_mode"],
