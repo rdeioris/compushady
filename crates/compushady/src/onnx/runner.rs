@@ -1003,11 +1003,11 @@ mod tests {
     fn every_missing_operator_is_named() {
         let mut b = ModelBuilder::new(13);
         b.input("x", &[-1]).output("z", &[-1]);
-        b.node("Hardmax", &["x"], &["y"], &[]);
+        b.node("NoSuch", &["x"], &["y"], &[]);
         b.node_in("elsewhere", "Relu", &["y"], &["z"], &[]);
         let message = message(runner(&b));
         assert!(
-            message.contains("Hardmax (opset 13; nodes Hardmax_y)"),
+            message.contains("NoSuch (opset 13; nodes NoSuch_y)"),
             "{message}"
         );
         assert!(message.contains("elsewhere.Relu"), "{message}");

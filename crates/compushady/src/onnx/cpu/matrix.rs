@@ -1,6 +1,6 @@
-//! Products of matrices, sums along axes, and normalisations.
+//! Products of matrices, and normalisations.
 
-use super::{Call, nothing, signed, spread, strides, walk};
+use super::{Call, nothing, spread};
 use crate::Result;
 use crate::onnx::ElementType;
 use crate::onnx::value::{Array, Numbers, Value, count};
@@ -166,10 +166,11 @@ pub(super) fn mat_mul(call: &Call) -> Result<Vec<Value>> {
     }
 }
 
+/// Softmax, LogSoftmax and Hardmax.
 pub(super) fn softmax(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     call.numeric(&[array])?;
-    let shape = array.shape();
+    let (op, shape) = (call.node.op.as_str(), array.shape());
     // Until operator set 13 it was over all the dimensions from the axis on.
     let old = call.node.opset < 13;
     let axis = call.axis(call.int("axis", if old { 1 } else { -1 })?, shape.len())?;
@@ -189,124 +190,33 @@ pub(super) fn softmax(call: &Call) -> Result<Vec<Value>> {
         };
         for block in values.chunks_mut(size * after) {
             for lane in 0..after {
-                let places = || (lane..block.len()).step_by(after);
+                let places = || (lane..size * after).step_by(after);
+                if op == "Hardmax" {
+                    // The first of the largest; a NaN is larger than any number.
+                    let largest = places().fold(lane, |best, i| {
+                        match block[i] > block[best] || block[i].is_nan() && !block[best].is_nan() {
+                            true => i,
+                            false => best,
+                        }
+                    });
+                    places().for_each(|i| block[i] = if i == largest { 1.0 } else { 0.0 });
+                    continue;
+                }
                 let most = places().map(|i| block[i]).fold(f64::NEG_INFINITY, f64::max);
                 let total: f64 = places().map(|i| (block[i] - most).exp()).sum();
-                for i in (lane..size * after).step_by(after) {
-                    block[i] = (block[i] - most).exp() / total;
+                if op == "LogSoftmax" {
+                    // The largest itself left out: a sum of 1 and what is far less than it is 1.
+                    let largest = places().find(|i| block[*i] == most);
+                    let rest = places().filter(|i| Some(*i) != largest);
+                    let rest: f64 = rest.map(|i| (block[i] - most).exp()).sum();
+                    places().for_each(|i| block[i] = block[i] - most - rest.ln_1p());
+                    continue;
                 }
+                places().for_each(|i| block[i] = (block[i] - most).exp() / total);
             }
         }
     }
     call.result(array, shape.to_vec(), values)
-}
-
-/// The largest of no integers: the smallest one of the type.
-fn lowest(element_type: ElementType) -> i128 {
-    match element_type {
-        ElementType::Int8 => i8::MIN.into(),
-        ElementType::Int16 => i16::MIN.into(),
-        ElementType::Int32 => i32::MIN.into(),
-        ElementType::Int64 => i64::MIN.into(),
-        // The unsigned ones, and false.
-        _ => 0,
-    }
-}
-
-pub(super) fn reduce(call: &Call) -> Result<Vec<Value>> {
-    let array = call.array(0)?;
-    let op = call.node.op.as_str();
-    // Booleans have a largest one from operator set 20 on.
-    if op == "ReduceMax" && call.node.opset >= 20 {
-        if array.element_type() == ElementType::String {
-            return Err(call.invalid("an input of string"));
-        }
-    } else {
-        call.numeric(&[array])?;
-    }
-    let rank = array.shape().len();
-    // Operator set 18 made the axes an input; the loader refuses what the other ones have.
-    let given = if call.node.opset < 18 {
-        call.list("axes")?.map(<[i64]>::to_vec)
-    } else {
-        call.dimensions(1)?
-    };
-    let noop = call.flag("noop_with_empty_axes", false)?;
-    let keeps = call.flag("keepdims", true)?;
-    let axes = match given {
-        Some(axes) if !axes.is_empty() => call.axes(&axes, rank)?,
-        _ if noop => vec![],
-        _ => (0..rank).collect(),
-    };
-    let sizes = |reduced: bool| -> Vec<usize> {
-        (0..rank)
-            .map(|a| {
-                if axes.contains(&a) == reduced {
-                    array.shape()[a]
-                } else {
-                    1
-                }
-            })
-            .collect()
-    };
-    // Every result walks the elements it is made of, from a first one.
-    let steps = signed(strides(array.shape()));
-    let (kept, reduced) = (sizes(false), sizes(true));
-    let total = call.elements(&kept)?;
-    call.elements(array.shape())?;
-    // An empty tensor has nothing to walk, and its strides need not fit.
-    let (firsts, others) = if array.len() == 0 {
-        (vec![0; total], Vec::new())
-    } else {
-        (walk(&kept, 0, &steps), walk(&reduced, 0, &steps))
-    };
-    let shape = match keeps {
-        false => (0..rank)
-            .filter(|a| !axes.contains(a))
-            .map(|a| kept[a])
-            .collect(),
-        true => kept,
-    };
-    match call.numbers(array)? {
-        Numbers::Floats(v) => {
-            let made = firsts.iter().map(|first| {
-                let elements = others.iter().map(|other| v[first + other]);
-                match op {
-                    "ReduceMean" => elements.sum::<f64>() / others.len() as f64,
-                    // Not `sum`: that of nothing is -0.
-                    "ReduceL2" => elements.fold(0.0, |sum, v| sum + v * v).sqrt(),
-                    _ => elements.fold(f64::NEG_INFINITY, |a, b| {
-                        if a.is_nan() || b.is_nan() {
-                            f64::NAN
-                        } else {
-                            a.max(b)
-                        }
-                    }),
-                }
-            });
-            call.result(array, shape, made.collect())
-        }
-        Numbers::Integers(v) => {
-            if others.is_empty() && total > 0 && op == "ReduceMean" {
-                return Err(call.invalid("a mean of no integers"));
-            }
-            let made = firsts.iter().map(|first| {
-                let elements = others.iter().map(|other| v[first + other]);
-                match op {
-                    "ReduceMean" => elements.sum::<i128>() / others.len() as i128,
-                    "ReduceL2" => elements
-                        .map(|v| (v as f64) * (v as f64))
-                        .fold(0.0, |sum, v| sum + v)
-                        .sqrt() as i128,
-                    _ => elements.max().unwrap_or(lowest(array.element_type())),
-                }
-            });
-            let made = Numbers::Integers(made.collect());
-            Ok(vec![
-                Array::of_numbers(array.element_type(), shape, &made)?.into(),
-            ])
-        }
-    }
 }
 
 pub(super) fn batch_normalization(call: &Call) -> Result<Vec<Value>> {

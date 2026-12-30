@@ -1,9 +1,9 @@
 //! Operators that compute each element from those at the same place.
 
-use super::{Call, spread};
+use super::{Call, ends, spread};
 use crate::Result;
 use crate::onnx::ElementType;
-use crate::onnx::value::{Array, Numbers, Value, element_size};
+use crate::onnx::value::{Array, Numbers, Value};
 
 /// The numbers of a tensor of shape `from`, broadcast to `to`.
 fn spread_numbers(numbers: Numbers, from: &[usize], to: &[usize]) -> Numbers {
@@ -319,17 +319,6 @@ fn erf(x: f64) -> f64 {
         1.0 - (-a * a).exp() / fraction * std::f64::consts::FRAC_2_SQRT_PI / 2.0
     };
     value.copysign(x)
-}
-
-/// The smallest and the largest number of a type of integers.
-fn ends(element_type: ElementType) -> (i128, i128) {
-    let bits = 8 * element_size(element_type).expect("an integer");
-    match element_type {
-        ElementType::Uint8 | ElementType::Uint16 | ElementType::Uint32 | ElementType::Uint64 => {
-            (0, (1 << bits) - 1)
-        }
-        _ => (-(1 << (bits - 1)), (1 << (bits - 1)) - 1),
-    }
 }
 
 /// An integer plus a finite number, without what is behind the point then: as a cast of the sum,

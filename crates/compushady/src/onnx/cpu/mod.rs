@@ -9,13 +9,14 @@ mod einsum;
 mod elementwise;
 mod logic;
 mod matrix;
+mod reduce;
 mod resize;
 mod window;
 
 use std::cell::Cell;
 
 use super::graph::few_dimensions;
-use super::value::{Array, Numbers, Value, count};
+use super::value::{Array, Numbers, Value, count, element_size};
 use super::{ElementType, proto};
 use crate::{Error, Result};
 
@@ -379,6 +380,22 @@ pub(crate) fn spread(from: &[usize], to: &[usize]) -> Vec<usize> {
     walk(to, 0, &all)
 }
 
+/// The smallest and the largest number of a type of integers, or of booleans.
+fn ends(element_type: ElementType) -> (i128, i128) {
+    let bits = match element_type {
+        ElementType::Bool => 1,
+        other => 8 * element_size(other).expect("an integer"),
+    };
+    match element_type {
+        ElementType::Bool
+        | ElementType::Uint8
+        | ElementType::Uint16
+        | ElementType::Uint32
+        | ElementType::Uint64 => (0, (1 << bits) - 1),
+        _ => (-(1 << (bits - 1)), (1 << (bits - 1)) - 1),
+    }
+}
+
 /// A tensor of no elements.
 fn nothing(element_type: ElementType, shape: Vec<usize>) -> Result<Value> {
     Ok(Array::of_numbers(element_type, shape, &Numbers::Integers(Vec::new()))?.into())
@@ -427,8 +444,11 @@ kernels! {
     "Gemm" => matrix::gemm,
     "MatMul" => matrix::mat_mul,
     "Einsum" => einsum::einsum,
-    "Softmax" => matrix::softmax,
-    "ReduceMean" | "ReduceMax" | "ReduceL2" => matrix::reduce,
+    "Softmax" | "LogSoftmax" | "Hardmax" => matrix::softmax,
+    "ReduceMean" | "ReduceMax" | "ReduceL2" | "ReduceSum" | "ReduceProd" | "ReduceMin" | "ReduceL1"
+        | "ReduceLogSum" | "ReduceLogSumExp" | "ReduceSumSquare" => reduce::reduce,
+    "ArgMax" | "ArgMin" => reduce::arg,
+    "CumSum" | "CumProd" | "LogCumSumExp" => reduce::cumulate,
     "BatchNormalization" => matrix::batch_normalization,
     "Resize" => resize::resize,
     "Identity" => data::identity,

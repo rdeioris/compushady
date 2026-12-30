@@ -529,11 +529,18 @@ fn invalid(node: &NodeProto, what: impl std::fmt::Display) -> Error {
     ))
 }
 
+/// Whether the axes of a reduction are an input, and no attribute: from operator set 18 on, and 13
+/// for ReduceSum.
+pub(super) fn axes_are_an_input(op: &str, opset: i64) -> bool {
+    opset >= if op == "ReduceSum" { 13 } else { 18 }
+}
+
 /// Refuses more inputs than the operator, in the model's operator set, takes, and the attributes
 /// it does not have yet or no longer: they would be honoured, or dropped, without a word. An
 /// attribute that is not listed here is not refused, whatever the operator: exporters add
 /// harmless ones.
 pub(super) fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
+    let reduces = node.op_type.starts_with("Reduce");
     let most = match node.op_type {
         "Slice" if opset < 10 => 1,
         "Pad" if opset < 11 => 1,
@@ -546,7 +553,8 @@ pub(super) fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Add" | "Sub" | "Mul" | "Div" | "Pow" | "Mod" | "Equal" | "MatMul" | "Reshape" => 2,
         "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" | "And" | "Or" | "Xor" => 2,
         "BitShift" | "BitwiseAnd" | "BitwiseOr" | "BitwiseXor" | "CastLike" | "PRelu" => 2,
-        "ReduceMean" | "ReduceMax" | "ReduceL2" if opset >= 18 => 2,
+        "CumSum" | "CumProd" => 2,
+        op if reduces && axes_are_an_input(op, opset) => 2,
         "Gemm" => 3,
         "Clip" if opset >= 11 => 3,
         "Dropout" if opset >= 12 => 3,
@@ -575,8 +583,11 @@ pub(super) fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "Split" if opset >= 13 => &["split", "num_outputs"],
         "Split" => &["num_outputs"],
         "Squeeze" | "Unsqueeze" if opset >= 13 => &["axes"],
-        "ReduceMean" | "ReduceMax" | "ReduceL2" if opset >= 18 => &["axes"],
-        "ReduceMean" | "ReduceMax" | "ReduceL2" => &["noop_with_empty_axes"],
+        op if reduces && axes_are_an_input(op, opset) => &["axes"],
+        _ if reduces => &["noop_with_empty_axes"],
+        "ArgMax" | "ArgMin" if opset < 12 => &["select_last_index"],
+        // Attributes of CumSum that this one never had.
+        "LogCumSumExp" => &["exclusive", "reverse"],
         "Shape" if opset < 15 => &["start", "end"],
         "Reshape" if opset < 14 => &["allowzero"],
         "Cast" | "CastLike" if opset < 19 => &["saturate", "round_mode"],
