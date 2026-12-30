@@ -12,6 +12,7 @@ mod logic;
 mod matrix;
 mod reduce;
 mod resize;
+mod scatter;
 mod window;
 
 use std::cell::Cell;
@@ -480,6 +481,9 @@ pub(crate) fn kernel(op: &str) -> Option<Kernel> {
         "Compress" => index::compress,
         "NonZero" => index::non_zero,
         "OneHot" => index::one_hot,
+        "ScatterElements" | "Scatter" => scatter::scatter_elements,
+        "ScatterND" => scatter::scatter_nd,
+        "TensorScatter" => scatter::tensor_scatter,
         "Pad" => data::pad,
         _ => return None,
     })
