@@ -164,33 +164,6 @@ pub(super) fn arithmetic(call: &Call) -> Result<Vec<Value>> {
     Ok(vec![Array::of_numbers(element_type, shape, &total)?.into()])
 }
 
-pub(super) fn equal(call: &Call) -> Result<Vec<Value>> {
-    let (a, b) = (call.array(0)?, call.array(1)?);
-    if a.element_type() != b.element_type() {
-        return Err(call.invalid(format!(
-            "inputs of {} and {}",
-            a.element_type(),
-            b.element_type()
-        )));
-    }
-    let shape = call.broadcast(&[a.shape(), b.shape()])?;
-    call.elements(&shape)?;
-    let (at_a, at_b) = (spread(a.shape(), &shape), spread(b.shape(), &shape));
-    let pairs = at_a.into_iter().zip(at_b);
-    let same: Vec<bool> = if let (Some(a), Some(b)) = (a.strings(), b.strings()) {
-        pairs.map(|(i, j)| a[i] == b[j]).collect()
-    } else {
-        match (call.numbers(a)?, call.numbers(b)?) {
-            (Numbers::Floats(a), Numbers::Floats(b)) => pairs.map(|(i, j)| a[i] == b[j]).collect(),
-            (Numbers::Integers(a), Numbers::Integers(b)) => {
-                pairs.map(|(i, j)| a[i] == b[j]).collect()
-            }
-            _ => unreachable!("they are of one type"),
-        }
-    };
-    Ok(vec![Array::new(&shape, &same)?.into()])
-}
-
 pub(super) fn choose(call: &Call) -> Result<Vec<Value>> {
     let (condition, a, b) = (call.array(0)?, call.array(1)?, call.array(2)?);
     if a.element_type() != b.element_type() {
@@ -290,13 +263,21 @@ pub(super) fn clip(call: &Call) -> Result<Vec<Value>> {
 }
 
 pub(super) fn cast(call: &Call) -> Result<Vec<Value>> {
-    let array = call.array(0)?;
     let to = call.int("to", 0)?;
     // TensorProto.DataType defines 1 to 28.
     if !(1..=28).contains(&to) {
         return Err(call.invalid(format!("a cast to type {to}, or no attribute to")));
     }
-    let to = ElementType::from_onnx(to as i32);
+    cast_to(call, ElementType::from_onnx(to as i32))
+}
+
+/// A Cast to the type of the second input, of which nothing else is read.
+pub(super) fn cast_like(call: &Call) -> Result<Vec<Value>> {
+    cast_to(call, call.array(1)?.element_type())
+}
+
+fn cast_to(call: &Call, to: ElementType) -> Result<Vec<Value>> {
+    let array = call.array(0)?;
     if to == array.element_type() {
         return Ok(vec![array.clone().into()]);
     }

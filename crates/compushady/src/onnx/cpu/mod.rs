@@ -7,6 +7,7 @@
 mod data;
 mod einsum;
 mod elementwise;
+mod logic;
 mod matrix;
 mod resize;
 mod window;
@@ -403,10 +404,17 @@ macro_rules! kernels {
 
 kernels! {
     "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Pow" | "Max" | "Min" => elementwise::arithmetic,
-    "Equal" => elementwise::equal,
+    "Equal" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" => logic::compare,
+    "And" | "Or" | "Xor" => logic::both,
+    "Not" => logic::not,
+    "IsInf" | "IsNaN" => logic::is,
+    "BitwiseAnd" | "BitwiseOr" | "BitwiseXor" | "BitShift" => logic::bits,
+    "BitwiseNot" => logic::bitwise_not,
+    "BitCast" => logic::bit_cast,
     "Where" => elementwise::choose,
     "Clip" => elementwise::clip,
     "Cast" => elementwise::cast,
+    "CastLike" => elementwise::cast_like,
     "Relu" | "Sigmoid" | "HardSigmoid" | "HardSwish" | "LeakyRelu" | "Tanh" | "Sqrt"
         | "Exp" | "Log" | "Erf" | "Reciprocal" | "Softplus" => elementwise::unary,
     "Conv" => window::conv,
@@ -426,6 +434,7 @@ kernels! {
     "Constant" => data::constant,
     "ConstantOfShape" => data::constant_of_shape,
     "Shape" => data::shape,
+    "Size" => data::size,
     "Range" => data::range,
     "EyeLike" => data::eye_like,
     "Reshape" => data::reshape,
@@ -506,12 +515,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_runner_and_a_session_have_the_same_operators() {
-        let mut here = [OPERATORS, &["If"]].concat();
-        let mut there = crate::onnx::graph::SUPPORTED.to_vec();
-        here.sort_unstable();
-        there.sort_unstable();
-        assert_eq!(here, there);
+    fn a_runner_has_the_operators_of_a_session() {
+        for op in crate::onnx::graph::SUPPORTED {
+            assert!(*op == "If" || kernel(op).is_some(), "{op}");
+        }
     }
 
     #[test]

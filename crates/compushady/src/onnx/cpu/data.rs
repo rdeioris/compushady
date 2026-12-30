@@ -121,6 +121,11 @@ pub(super) fn shape(call: &Call) -> Result<Vec<Value>> {
     Ok(vec![Array::new(&[part.len()], &part)?.into()])
 }
 
+pub(super) fn size(call: &Call) -> Result<Vec<Value>> {
+    let size = call.array(0)?.len() as i64;
+    Ok(vec![Array::new(&[], &[size])?.into()])
+}
+
 pub(super) fn range(call: &Call) -> Result<Vec<Value>> {
     let element_type = call.array(0)?.element_type();
     // The type that floats of 16 bits are computed in, since operator set 27.
