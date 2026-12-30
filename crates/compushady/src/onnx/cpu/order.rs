@@ -23,17 +23,20 @@ pub(super) fn top_k(call: &Call) -> Result<Vec<Value>> {
     // Without it any order is right, this one too.
     call.flag("sorted", true)?;
     // An attribute until operator set 10.
-    let k = match call.node.opset < 10 {
-        true => call
-            .attribute("k", AttributeType::Int)?
-            .map(|a| vec![a.int]),
-        false => call.dimensions(1)?,
+    let given = if call.node.opset < 10 {
+        let k = call.attribute("k", AttributeType::Int)?;
+        k.ok_or_else(|| call.invalid("no k"))?.int
+    } else {
+        let k = call.array(1)?;
+        // Before the elements are copied.
+        if k.len() != 1 {
+            return Err(call.invalid(format!("k of {:?}, needs one value", k.shape())));
+        }
+        call.ints(1)?.expect("it is there")[0]
     };
-    let k = match k.as_deref() {
-        Some([k]) => usize::try_from(*k).ok().filter(|k| *k <= shape[axis]),
-        _ => None,
-    };
-    let k = k.ok_or_else(|| call.invalid(format!("k along axis {axis} of {shape:?}")))?;
+    let k = usize::try_from(given).ok().filter(|k| *k <= shape[axis]);
+    let k =
+        k.ok_or_else(|| call.invalid(format!("a k of {given} along axis {axis} of {shape:?}")))?;
     let mut made = shape.to_vec();
     made[axis] = k;
     let total = call.elements(&made)?;
@@ -46,13 +49,15 @@ pub(super) fn top_k(call: &Call) -> Result<Vec<Value>> {
             0 => Vec::new(),
             _ => walk(&lines.kept, 0, &signed(strides(&made))),
         };
+        let mut places = Vec::new();
         for (from, to) in lines.firsts.iter().zip(firsts) {
             let at = |i: usize| from + i * lines.step;
-            let mut places: Vec<usize> = (0..lines.length).collect();
+            places.clear();
+            places.extend(0..lines.length);
             // Of equal ones the first comes first: the sort is stable.
             places.sort_by(|i, j| order(at(*i), at(*j)));
-            for (i, place) in places.into_iter().take(k).enumerate() {
-                picked[to + i * step] = at(place);
+            for (i, place) in places.iter().take(k).enumerate() {
+                picked[to + i * step] = at(*place);
             }
         }
         picked
@@ -99,6 +104,8 @@ pub(super) fn unique(call: &Call) -> Result<Vec<Value>> {
         Some(0) => Vec::new(),
         _ => walk(&slice, 0, &signed(steps.clone())),
     };
+    // The places of the slices, sorted, and where in that list each group of the same ones starts.
+    // The first place of a group comes first: the sort is stable.
     let sorted = |order: &dyn Fn(usize, usize) -> Ordering| {
         let compare = |i: &usize, j: &usize| {
             let pairs = others.iter();
@@ -107,29 +114,28 @@ pub(super) fn unique(call: &Call) -> Result<Vec<Value>> {
         };
         let mut places: Vec<usize> = (0..size).collect();
         places.sort_by(compare);
-        // The slices that are the same, each group with its first one first.
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        for place in places {
-            match groups.last_mut() {
-                Some(group) if compare(&group[0], &place).is_eq() => group.push(place),
-                _ => groups.push(vec![place]),
-            }
-        }
-        groups
+        let starts = |i: &usize| *i == 0 || compare(&places[i - 1], &places[*i]).is_ne();
+        let starts: Vec<usize> = (0..size).filter(starts).collect();
+        (places, starts)
     };
-    let mut groups = match array.strings() {
+    let (places, starts) = match array.strings() {
         Some(v) => sorted(&|i, j| v[i].cmp(&v[j])),
         None => match call.numbers(array)? {
             Numbers::Floats(v) => sorted(&|i, j| compared(v[i], v[j])),
             Numbers::Integers(v) => sorted(&|i, j| v[i].cmp(&v[j])),
         },
     };
+    let group = |i: usize| &places[starts[i]..starts.get(i + 1).copied().unwrap_or(size)];
+    // The groups as they come out.
+    let mut groups: Vec<usize> = (0..starts.len()).collect();
     if !sorts {
-        groups.sort_by_key(|group| group[0]);
+        groups.sort_by_key(|i| group(*i)[0]);
     }
     let mut inverse = vec![0i64; size];
-    for (i, group) in groups.iter().enumerate() {
-        group.iter().for_each(|place| inverse[*place] = i as i64);
+    for (at, i) in groups.iter().enumerate() {
+        group(*i)
+            .iter()
+            .for_each(|place| inverse[*place] = at as i64);
     }
     let mut made = shape.to_vec();
     made[axis] = groups.len();
@@ -144,12 +150,12 @@ pub(super) fn unique(call: &Call) -> Result<Vec<Value>> {
         let along = strides(&made)[axis];
         let firsts = firsts.into_iter().enumerate();
         offsets = firsts
-            .map(|(at, first)| first + groups[at / along % groups.len()][0] * steps[axis])
+            .map(|(at, first)| first + group(groups[at / along % groups.len()])[0] * steps[axis])
             .collect();
     }
     let list = |v: &[i64]| Array::new(&[v.len()], v).map(Value::from);
-    let firsts: Vec<i64> = groups.iter().map(|group| group[0] as i64).collect();
-    let counts: Vec<i64> = groups.iter().map(|group| group.len() as i64).collect();
+    let firsts: Vec<i64> = groups.iter().map(|i| group(*i)[0] as i64).collect();
+    let counts: Vec<i64> = groups.iter().map(|i| group(*i).len() as i64).collect();
     Ok(vec![
         call.take(array, made, &offsets, None)?.into(),
         list(&firsts)?,
