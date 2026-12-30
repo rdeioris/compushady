@@ -10,6 +10,7 @@ mod elementwise;
 mod index;
 mod logic;
 mod matrix;
+mod order;
 mod rearrange;
 mod reduce;
 mod resize;
@@ -492,6 +493,8 @@ pub(crate) fn kernel(op: &str) -> Option<Kernel> {
         "DepthToSpace" | "SpaceToDepth" => rearrange::depth_and_space,
         "ReverseSequence" => rearrange::reverse_sequence,
         "CenterCropPad" => rearrange::center_crop_pad,
+        "TopK" => order::top_k,
+        "Unique" => order::unique,
         _ => return None,
     })
 }

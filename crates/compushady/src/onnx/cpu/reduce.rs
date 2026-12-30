@@ -139,16 +139,16 @@ pub(super) fn reduce(call: &Call) -> Result<Vec<Value>> {
 
 /// Where the elements in a line along an axis are: their number, how far apart they are, and the
 /// first one of each line, in the order of the tensor without that axis.
-struct Lines {
-    length: usize,
-    step: usize,
-    firsts: Vec<usize>,
+pub(super) struct Lines {
+    pub(super) length: usize,
+    pub(super) step: usize,
+    pub(super) firsts: Vec<usize>,
     /// The shape with one element along the axis.
-    kept: Vec<usize>,
+    pub(super) kept: Vec<usize>,
 }
 
 /// The lines of a tensor that has elements, or no lines.
-fn lines(call: &Call, shape: &[usize], axis: usize) -> Result<Lines> {
+pub(super) fn lines(call: &Call, shape: &[usize], axis: usize) -> Result<Lines> {
     let mut kept = shape.to_vec();
     kept[axis] = 1;
     call.elements(shape)?;
