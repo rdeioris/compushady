@@ -197,6 +197,17 @@ What step 10 leaves:
   `Device::debug_messages`.
 - Nothing limits the time of a run. Step 11.
 
+Open, to solve before or with part 3 of step 11 (Attention):
+
+- **Small computed masks.** The condition of a Where that the CPU computes, of at most 1024 elements,
+  is built into the island, so a mask that changes compiles again. On WARP, Less, Where and then four
+  MatMul with Relu, with a mask of 64 elements: 28 ms a run with one mask, 90 to 100 ms with a new
+  mask each run, and 1.7 s a run from the 9th on, with 0 nodes on the GPU. Two ways out: the
+  condition is a buffer, or the island ends at such a Where and goes on after it. The report's reason
+  there, "its shapes change with every run", is wrong: the shapes stay.
+
+For part 2: put a test of random graphs of mixed operators, CPU against device, into the repository.
+
 ## Costs and risks
 
 - **Size.** The suite needs about 150 more operators. The browser file grows for everyone who loads
