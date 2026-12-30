@@ -1,0 +1,24 @@
+// CommandList::write_tlas_transforms on Vulkan: transforms of 48 bytes, tightly packed, into the
+// first 48 bytes of consecutive VkAccelerationStructureInstanceKHRs (64 bytes each). One dispatch:
+// a vkCmdCopyBuffer region per instance costs the GPU about 0.4 us each on NVIDIA.
+// tlas_transforms.spv: glslc --target-env=vulkan1.2 -O tlas_transforms.comp -o tlas_transforms.spv
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Transforms { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Instances { vec4 rows[]; };
+layout(push_constant) uniform Push { uvec2 src; uvec2 dst; uint first; uint count; };
+void main()
+{
+    uint k = first + gl_GlobalInvocationID.x;
+    if (k >= count)
+        return;
+    Transforms t = Transforms(src);
+    Instances i = Instances(dst);
+    for (uint r = 0; r < 3; r++)
+    {
+        uint b = 12 * k + 4 * r;
+        i.rows[4 * k + r] = vec4(t.v[b], t.v[b + 1], t.v[b + 2], t.v[b + 3]);
+    }
+}

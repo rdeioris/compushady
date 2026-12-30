@@ -3067,7 +3067,7 @@ impl CommandList {
     /// - **Persistence:** the transforms stay until a later GPU write or a CPU
     ///   [`TlasInstances::write`]. Writes to entries at or past the written count are allowed and
     ///   have no effect (those entries are inactive).
-    /// - **Hazards:** `src` is tracked as read by a copy, so a dispatch that writes it before
+    /// - **Hazards:** `src` is tracked as read by a copy (by a compute pass on Vulkan), so a dispatch that writes it before
     ///   gets the usual barrier. On D3D12 and Vulkan the instances' buffer is tracked too: the
     ///   write writes it and builds from the instances read it, so the usual barriers order them
     ///   (in the list, and against other submissions and queues). On Metal it is a compute
@@ -3124,11 +3124,12 @@ impl CommandList {
             return Ok(());
         }
         let mut uses = Vec::new();
-        self.resource_use(&mut uses, src, Access::CopySrc, Stages::TRANSFER)?;
+        let (read, write, stages) = if native.writes_by_dispatch() { (Access::ShaderRead, Access::Storage, Stages::COMPUTE) } else { (Access::CopySrc, Access::CopyDst, Stages::TRANSFER) };
+        self.resource_use(&mut uses, src, read, stages)?;
         // The instances' buffer, where the backend reads it at execution (spec
         // 2026-12-03-gpu-tlas-transforms, Errata "Tracked, not fenced"); Metal orders it itself.
         if !native.encodes_at_record() {
-            self.touch(&mut uses, &instances.shared.buffer, Access::CopyDst, Stages::TRANSFER);
+            self.touch(&mut uses, &instances.shared.buffer, write, stages);
         }
         self.run(&uses, false, Op::WriteTlasTransforms { instances: native.as_ref(), src: src.inner.as_ref(), offset, first, count })?;
         self.keep_instances(native);

@@ -776,6 +776,8 @@ pub(crate) struct Logical {
     /// `BackendOptions::pipeline_cache`: what every pipeline is created with (null without the
     /// option), and the file it is saved to with what it started from.
     pub pipeline_cache: vk::PipelineCache,
+    /// `write_tlas_transforms`' pass, made by the first (`Logical::transforms_pass`).
+    transforms_pass: Mutex<Option<(vk::PipelineLayout, vk::Pipeline)>>,
     /// Its file, and what that holds: as loaded, then as last written.
     pipeline_cache_file: Option<(std::path::PathBuf, Mutex<CacheContents>)>,
     /// Held around every queue call (spec §4.1, D2, D3): this device's own, or the exporter's.
@@ -2180,6 +2182,7 @@ impl VulkanDevice {
                 video,
                 video_decode,
                 pipeline_cache,
+                transforms_pass: Mutex::new(None),
                 pipeline_cache_file,
                 device,
                 instance: self.instance.clone(),
@@ -3289,6 +3292,10 @@ impl Drop for Logical {
             for (_, p) in self.render_passes.get_mut().unwrap().drain() {
                 self.device.destroy_render_pass(p, None);
             }
+            if let Some((layout, pipeline)) = self.transforms_pass.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+                self.device.destroy_pipeline(pipeline, None);
+                self.device.destroy_pipeline_layout(layout, None);
+            }
             for q in &self.queues {
                 self.device.destroy_fence(q.fence, None);
                 if let Some(t) = q.timeline {
@@ -3321,6 +3328,37 @@ impl Logical {
     /// Write the pipeline cache to its file, only when a pipeline added something to what the
     /// file holds. Whether it was written. Reading a cache needs no synchronization with the
     /// pipelines being created into it; the lock keeps two saves apart.
+    /// The compute pass of `write_tlas_transforms` (tlas_transforms.comp): its 24 bytes of push
+    /// constants are the source's and the first instance's addresses, the first transform of the
+    /// dispatch and the count.
+    pub(crate) fn transforms_pass(&self) -> Result<(vk::PipelineLayout, vk::Pipeline)> {
+        let mut held = self.transforms_pass.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = *held {
+            return Ok(p);
+        }
+        let _driver = crate::backend::driver_lock();
+        let d = &self.device;
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(&include_bytes!("tlas_transforms.spv")[..])).map_err(|e| Error::Value(format!("tlas_transforms.spv: {e}")))?;
+        let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(24)];
+        // SAFETY: plain handles of this device; what fails half way is destroyed here.
+        unsafe {
+            let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(vkerr)?;
+            let made = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push), None).map_err(vkerr).and_then(|layout| {
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+                match d.create_compute_pipelines(self.pipeline_cache, &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None) {
+                    Ok(p) => Ok((layout, p[0])),
+                    Err((_, e)) => {
+                        d.destroy_pipeline_layout(layout, None);
+                        Err(vkerr(e))
+                    }
+                }
+            });
+            d.destroy_shader_module(module, None);
+            *held = Some(made?);
+        }
+        Ok(held.expect("just made"))
+    }
+
     fn save_pipeline_cache(&self) -> bool {
         let Some((path, held)) = &self.pipeline_cache_file else { return false };
         let mut held = held.lock().unwrap_or_else(|e| e.into_inner());

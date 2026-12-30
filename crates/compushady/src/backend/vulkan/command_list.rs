@@ -675,17 +675,30 @@ impl CommandListImpl for VulkanCommandList {
                 let logical = self.logical.clone();
                 let d = &logical.device;
                 // The core tracks the instances' buffer (spec 2026-12-03-gpu-tlas-transforms,
-                // Errata "Tracked, not fenced"): its memory barriers order the copy after earlier
+                // Errata "Tracked, not fenced"): its memory barriers order the pass after earlier
                 // builds that read the buffer (SHADER_READ at the build stage), and later builds
                 // after it. Pending builds were flushed above, as for any command that isn't a
                 // build.
                 let i = instances.as_any().downcast_ref::<super::raytracing::VulkanTlasInstances>().ok_or_else(|| Error::Value("expected vulkan TLAS instances".into()))?;
-                let src = resource(src)?.buffer().ok_or_else(|| Error::Value("write_tlas_transforms: expected a Buffer".into()))?;
-                // The transform is the first 48 bytes of each 64-byte instance.
+                let src = resource(src)?.device_address()? + offset;
                 let stride = std::mem::size_of::<vk::AccelerationStructureInstanceKHR>() as u64;
-                let regions: Vec<vk::BufferCopy> =
-                    (0..count as u64).map(|k| vk::BufferCopy { src_offset: offset + 48 * k, dst_offset: stride * (first as u64 + k), size: 48 }).collect();
-                unsafe { d.cmd_copy_buffer(cmd, src, i.buffer(), &regions) };
+                let dst = i.address() + stride * first as u64;
+                let (layout, pipeline) = logical.transforms_pass()?;
+                // (Its pipeline and push constants replace the ones bound.)
+                self.bound = Bound::default();
+                unsafe { d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline) };
+                // 64 transforms a group, 65535 groups a dispatch (the least every device takes).
+                for at in (0..count).step_by(64 * 65535) {
+                    let mut push = [0u8; 24];
+                    push[0..8].copy_from_slice(&src.to_le_bytes());
+                    push[8..16].copy_from_slice(&dst.to_le_bytes());
+                    push[16..20].copy_from_slice(&at.to_le_bytes());
+                    push[20..24].copy_from_slice(&count.to_le_bytes());
+                    unsafe {
+                        d.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+                        d.cmd_dispatch(cmd, (count - at).min(64 * 65535).div_ceil(64), 1, 1);
+                    }
+                }
             }
             Op::BuildBlas { blas, geometry, mode } => {
                 let a = acceleration_structure(blas)?;

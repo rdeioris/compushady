@@ -841,15 +841,15 @@ pub struct VulkanTlasInstances {
 }
 
 impl VulkanTlasInstances {
-    /// The instance buffer, the destination of `write_tlas_transforms`' copies.
-    pub(crate) fn buffer(&self) -> vk::Buffer {
-        self.buffer.buffer
+    /// The first instance's address, where `write_tlas_transforms`' pass writes.
+    pub(crate) fn address(&self) -> u64 {
+        self.buffer.address
     }
 
     pub fn new(logical: Arc<Logical>, max: u32) -> Result<Self> {
         let size = std::mem::size_of::<vk::AccelerationStructureInstanceKHR>() as u64 * max as u64;
-        // TRANSFER_DST: `write_tlas_transforms` copies transforms into it on the GPU.
-        let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR | vk::BufferUsageFlags::TRANSFER_DST;
+        // STORAGE_BUFFER: `write_tlas_transforms` writes transforms into it on the GPU.
+        let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR | vk::BufferUsageFlags::STORAGE_BUFFER;
         let buffer = RawBuffer::new(&logical, size, usage, true)?;
         let out = Self { logical, buffer, max };
         out.write(&[])?;
@@ -858,6 +858,9 @@ impl VulkanTlasInstances {
 }
 
 impl TlasInstancesImpl for VulkanTlasInstances {
+    fn writes_by_dispatch(&self) -> bool {
+        true
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }

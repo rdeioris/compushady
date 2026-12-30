@@ -1161,6 +1161,11 @@ pub trait TlasInstancesImpl: Any + Send + Sync {
     fn encodes_at_record(&self) -> bool {
         false
     }
+    /// `write_tlas_transforms` is a compute pass that reads its source and writes the instances
+    /// as a shader does (Vulkan), rather than copies.
+    fn writes_by_dispatch(&self) -> bool {
+        false
+    }
 }
 
 pub trait SwapchainImpl: Send + Sync {
