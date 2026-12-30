@@ -173,13 +173,13 @@ Step 11 is by far the largest and is split into several plans by family:
 
 | Part | Adds | Cases that pass after it |
 |---|---|---|
-| 1 | 63 small operators: comparisons, booleans, bits, activations, reductions, running totals | 1288 |
+| 1 | 63 small operators: comparisons, booleans, bits, activations, reductions, running totals (done) | 1288 |
 | 2 | Moving data by index: GatherElements, GatherND, the Scatters, TopK, Unique, NonZero, OneHot, Tile, Trilu, Compress and the like | up to 1408 |
 | 3 | Big operators rewritten as small ones (Attention, the normalisations, the losses, RotaryEmbedding, the windows), and model-local functions | up to 1757 |
 | 4 | Loop, Scan, an If inside of an If, and a limit on the time of a run | up to 1802 |
 | 5 | What needs loops of its own: GridSample, NonMaxSuppression, DFT and STFT, RNN, GRU and LSTM, the other pools, RoiAlign, DeformConv | up to 1905 |
 
-Part 1 is measured, on a draft. The others count the cases whose operators we would then all have; some
+Part 1 is done and its score measured. The others count the cases whose operators we would then all have; some
 will stay open for their number types until step 12.
 
 Passing the suite and being fast are separate: after step 14 the suite passes, and step 15 onwards
@@ -199,8 +199,8 @@ What step 10 leaves:
 
 Open, to solve before or with part 3 of step 11 (Attention):
 
-- **Small computed masks.** The condition of a Where that the CPU computes, of at most 1024 elements,
-  is built into the island, so a mask that changes compiles again. On WARP, Less, Where and then four
+- **Small computed masks.** The condition of a Where, passed or computed on the CPU and of at most 1024
+  elements, is built into the island, so a mask that changes compiles again. On WARP, Less, Where and then four
   MatMul with Relu, with a mask of 64 elements: 28 ms a run with one mask, 90 to 100 ms with a new
   mask each run, and 1.7 s a run from the 9th on, with 0 nodes on the GPU. Two ways out: the
   condition is a buffer, or the island ends at such a Where and goes on after it. The report's reason

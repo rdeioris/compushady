@@ -138,10 +138,10 @@
 //! - An image model whose nodes all go to the GPU takes milliseconds a run, and seconds on the CPU.
 //! - The first run of a set of shapes compiles, which takes from a tenth of a second to about
 //!   two seconds for such a model. Values computed in the run that give shapes, axes or bounds are
-//!   part of the set: others compile again. So is the condition of a Where that the CPU computes, of
-//!   at most 1024 elements, as a mask of attention may be: one that changes with every run makes a
-//!   new set each time. The last 4 sets are kept. Nodes that meet a new set in 8 runs in a row are
-//!   not compiled for others any more, and run on the CPU.
+//!   part of the set: others compile again. So is the condition of a Where of at most 1024 elements,
+//!   as a mask of attention may be, when you pass it or the CPU computes it: one that changes with
+//!   every run makes a new set each time. The last 4 sets are kept. Nodes that meet a new set in 8
+//!   runs in a row are not compiled for others any more, and run on the CPU.
 //! - Small pieces of work stay on the CPU, which does them sooner: see
 //!   [`RunnerOptions::gpu_work`].
 //! - A device without compute shaders changes nothing: all runs on the CPU.
