@@ -48,15 +48,9 @@ fn reduced(
         return Err(call.invalid(format!("reduction {reduction} of {kind}")));
     }
     let averages = reduction == "mean";
-    // How many are in each place, and for floats the small sums.
-    let mut parts = vec![
-        1u32;
-        if averages {
-            call.elements(data.shape())?
-        } else {
-            0
-        }
-    ];
+    let total = call.elements(data.shape())?;
+    // How many are in each place: the data and its updates.
+    let mut parts = vec![1u64; if averages { total } else { 0 }];
     if averages {
         targets.iter().for_each(|target| parts[*target] += 1);
     }
@@ -67,6 +61,7 @@ fn reduced(
                 false => picked,
             };
             let scale = 2f64.powi(-64);
+            // For the mean, the sums of 2^-64 of each.
             let mut small: Vec<f64> = match averages {
                 true => v.iter().map(|v| v * scale).collect(),
                 false => Vec::new(),
@@ -84,10 +79,7 @@ fn reduced(
                 }
             }
             for ((v, small), parts) in v.iter_mut().zip(small).zip(parts) {
-                // An element that nothing was added to stays as it is.
-                if parts > 1 {
-                    *v = mean(*v, small, parts.into());
-                }
+                *v = mean(*v, small, parts as f64);
             }
             Numbers::Floats(v)
         }
@@ -109,7 +101,10 @@ fn reduced(
         }
         _ => unreachable!("they are of one type"),
     };
-    Array::of_numbers(kind, data.shape().to_vec(), &made)
+    let made = Array::of_numbers(kind, data.shape().to_vec(), &made)?;
+    // Only what was updated: a computation does not keep every bit of a NaN.
+    let updated = made.take(vec![targets.len()], targets, None);
+    replaced(call, data, &updated, targets)
 }
 
 /// The reduction of this node. Operator set 18 added max and min, and 29 the mean.
