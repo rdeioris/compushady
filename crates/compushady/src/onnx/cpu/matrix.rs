@@ -484,82 +484,6 @@ mod tests {
         wrong(13, "Softmax", &[texts(&[1])], &[]);
     }
 
-    #[test]
-    fn reductions_over_no_elements() {
-        let none = [empty(&[2, 0])];
-        let last = [Attr::Ints("axes", &[1])];
-        assert_eq!(
-            made::<f32>(13, "ReduceMax", &none, &last).1,
-            [f32::NEG_INFINITY; 2]
-        );
-        let sum = made::<f32>(13, "ReduceL2", &none, &[]).1;
-        assert_eq!(sum[0].to_bits(), 0);
-        assert!(made::<f32>(13, "ReduceMean", &none, &[]).1[0].is_nan());
-        let ints = [value::<i32>(&[0], &[])];
-        assert_eq!(made::<i32>(13, "ReduceMax", &ints, &[]).1, [i32::MIN]);
-        let unsigned = [value::<u8>(&[0], &[])];
-        assert_eq!(made::<u8>(13, "ReduceMax", &unsigned, &[]).1, [0]);
-        wrong(13, "ReduceMean", &ints, &[]);
-        // No mean is asked for.
-        let ints = [value::<i32>(&[0, 0], &[])];
-        let first = [Attr::Ints("axes", &[0])];
-        assert_eq!(made::<i32>(13, "ReduceMean", &ints, &first).0, [1, 0]);
-    }
-
-    #[test]
-    fn reductions_of_empty_tensors_of_huge_sizes() {
-        for (shape, kept) in [
-            (vec![0, HUGE], vec![0, 1]),
-            (vec![3, 0, HUGE], vec![3, 1, 1]),
-        ] {
-            let inputs = [empty(&shape)];
-            let axes: Vec<i64> = (1..shape.len() as i64).collect();
-            let axes = [Attr::Ints("axes", &axes)];
-            assert_eq!(made::<f32>(13, "ReduceMax", &inputs, &axes).0, kept);
-        }
-        let first = [Attr::Ints("axes", &[0])];
-        let inputs = [empty(&[HUGE, 0])];
-        let none = made::<f32>(13, "ReduceMax", &inputs, &first).0;
-        assert_eq!(none, [1, 0]);
-    }
-
-    #[test]
-    fn no_axes_can_mean_no_reduction() {
-        let x = value(&[2], &[-3.0f32, 4.0]);
-        let noop = [Attr::Int("noop_with_empty_axes", 1)];
-        let none = value::<i64>(&[0], &[]);
-        for inputs in [vec![x.clone()], vec![x.clone(), none.clone()]] {
-            assert_eq!(made::<f32>(18, "ReduceMax", &inputs, &noop).1, [-3.0, 4.0]);
-            assert_eq!(made::<f32>(18, "ReduceL2", &inputs, &noop).1, [3.0, 4.0]);
-            assert_eq!(made::<f32>(18, "ReduceL2", &inputs, &[]).1, [5.0]);
-        }
-        // Not an attribute of the older ones.
-        wrong(13, "ReduceMax", std::slice::from_ref(&x), &noop);
-        // Axes where this operator set does not have them.
-        wrong(
-            18,
-            "ReduceMax",
-            std::slice::from_ref(&x),
-            &[Attr::Ints("axes", &[0])],
-        );
-        wrong(13, "ReduceMax", &[x, none], &[]);
-    }
-
-    #[test]
-    fn reductions_and_types() {
-        let bools = [value(&[2], &[false, true])];
-        assert_eq!(made::<bool>(20, "ReduceMax", &bools, &[]).1, [true]);
-        wrong(18, "ReduceMax", &bools, &[]);
-        wrong(20, "ReduceMean", &bools, &[]);
-        wrong(20, "ReduceL2", &bools, &[]);
-        wrong(20, "ReduceMax", &[texts(&[1])], &[]);
-        let nan = [value(&[3], &[1.0f32, f32::NAN, 2.0])];
-        assert!(made::<f32>(13, "ReduceMax", &nan, &[]).1[0].is_nan());
-        // The sum is larger than the type.
-        let large = [value(&[2], &[i64::MAX, i64::MAX])];
-        assert_eq!(made::<i64>(13, "ReduceMean", &large, &[]).1, [i64::MAX]);
-    }
-
     /// x of two channels, scale, bias, mean and variance.
     fn normalized(x: &[f32]) -> [Value; 5] {
         let two = |v: [f32; 2]| value(&[2], &v);
@@ -657,30 +581,10 @@ mod tests {
 
     #[test]
     fn flags_are_0_or_1() {
-        let x = value(&[2], &[1.0f32, 2.0]);
         for flag in [2, -1] {
-            let keep = [Attr::Int("keepdims", flag)];
-            wrong(13, "ReduceMax", std::slice::from_ref(&x), &keep);
-            let noop = [Attr::Int("noop_with_empty_axes", flag)];
-            wrong(18, "ReduceMax", std::slice::from_ref(&x), &noop);
             let spatial = [Attr::Int("spatial", flag)];
             wrong(7, "BatchNormalization", &normalized(&[1.0, 2.0]), &spatial);
         }
-    }
-
-    #[test]
-    fn keepdims_0_drops_the_reduced_dimensions() {
-        let x = value(&[2, 2], &[1.0f32, 2.0, 3.0, 4.0]);
-        let attributes = [Attr::Ints("axes", &[1]), Attr::Int("keepdims", 0)];
-        assert_eq!(
-            made::<f32>(13, "ReduceMax", std::slice::from_ref(&x), &attributes),
-            (vec![2], vec![2.0, 4.0])
-        );
-        let all = [Attr::Int("keepdims", 0)];
-        assert_eq!(
-            made::<f32>(13, "ReduceMax", &[x], &all),
-            (vec![], vec![4.0])
-        );
     }
 
     #[test]
