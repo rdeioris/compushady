@@ -861,6 +861,8 @@ struct Mixed {
     names: [Vec<String>; 4],
     /// What no node reads so far.
     unread: Vec<String>,
+    /// Whether what MatMul makes is an output, before it is clipped.
+    shows_products: bool,
 }
 
 const FLOATS: usize = 0;
@@ -1011,8 +1013,11 @@ impl Mixed {
                 self.names[FLOATS].push(made);
             }
             17 => {
-                // Not of an order, whose places are all in range: there each maximum is the same.
-                let at = self.pick(INTEGERS);
+                // Not one of the orders: their places are all in range, and each maximum the same.
+                let mut at = self.pick(INTEGERS);
+                while self.names[ORDERS].contains(&at) {
+                    at = self.pick(INTEGERS);
+                }
                 let ones = self.node("OneHot", &[&at, "four", "off_on"], &[Int("axis", 2)]);
                 let made = self.node("ReduceMax", &[&ones, "two"], &[Int("keepdims", 0)]);
                 self.float(&made);
@@ -1022,6 +1027,9 @@ impl Mixed {
                 let square = self.node("MatMul", &[x, &turned], &[]);
                 let made = self.node("MatMul", &[&square, x], &[]);
                 self.float(&made);
+                if self.shows_products {
+                    self.unread.push(made);
+                }
             }
             _ => {
                 let swapped = self.node("GatherND", &[x, "swap"], &[]);
@@ -1064,6 +1072,8 @@ fn random_graphs_are_the_same_on_the_gpu() {
             names: [&["x", "y"][..], &["n", "o"], &["b"], &["o"]]
                 .map(|names| names.iter().map(|name| name.to_string()).collect()),
             unread: Vec::new(),
+            // Not in all: an output may change what is fused.
+            shows_products: graph % 2 == 1,
         };
         let mut numbers = || -> Vec<i64> { (0..24).map(|_| mixed.below(9) as i64 - 4).collect() };
         let (x, y, n) = (numbers(), numbers(), numbers());
@@ -1079,7 +1089,8 @@ fn random_graphs_are_the_same_on_the_gpu() {
         for _ in 0..12 {
             mixed.grow();
         }
-        // So that a wrong number of any node reaches an output.
+        // So that every node leads to an output. A wrong number may still hide on the way, as in a
+        // Clip, a Max or a comparison.
         for name in &mixed.unread {
             mixed.b.output_of(name, 0, None);
         }
@@ -1091,8 +1102,11 @@ fn random_graphs_are_the_same_on_the_gpu() {
             for _ in 0..2 {
                 let made = runner.run(&inputs).unwrap();
                 assert_eq!(made.len(), expected.len(), "graph {graph}");
-                for ((name, a), (_, e)) in made.iter().zip(&expected) {
+                for ((name, a), (wanted, e)) in made.iter().zip(&expected) {
+                    assert_eq!(name, wanted, "graph {graph}");
                     let (a, e) = (a.array().unwrap(), e.array().unwrap());
+                    let kinds = (a.element_type(), e.element_type());
+                    assert_eq!(kinds.0, kinds.1, "graph {graph}, {name}");
                     assert_eq!(a.shape(), e.shape(), "graph {graph}, {name}");
                     match (a.to_vec::<f32>(), e.to_vec::<f32>()) {
                         // 0.0 is -0.0 here.
