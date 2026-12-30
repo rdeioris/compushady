@@ -224,8 +224,13 @@ pub(super) fn one_hot(call: &Call) -> Result<Vec<Value>> {
             Numbers::Floats(v) => v.into_iter().map(|v| (v as i64).into()).collect(),
             Numbers::Integers(v) => v,
         };
+        // Before operator set 11 those below 0 are out of range.
+        let from_the_end = call.node.opset >= 11;
         for (i, at) in given.into_iter().enumerate() {
-            let at = if at < 0 { at + depth as i128 } else { at };
+            let at = match at < 0 && from_the_end {
+                true => at + depth as i128,
+                false => at,
+            };
             if let Some(at) = usize::try_from(at).ok().filter(|at| *at < depth) {
                 offsets[(i / after * depth + at) * after + i % after] = 1;
             }
@@ -586,6 +591,16 @@ mod tests {
         let wanted = vec![0, 1, 0, 1, 1, 0, 0, 0, 0, 0];
         assert_eq!(one_hot(at, 2.9f32, -1), (vec![5, 2], wanted));
         assert_eq!(one_hot(ints(&[0]), -0.9f64, -1), (vec![1, 0], vec![]));
+    }
+
+    #[test]
+    fn one_hot_counts_from_the_end_since_operator_set_11() {
+        let given = [line(&[-1f32, 0.0, 2.9]), value(&[], &[3i64]), ints(&[0, 1])];
+        for (opset, first) in [(9, [0, 0, 0]), (10, [0, 0, 0]), (11, [0, 0, 1])] {
+            let wanted = [first, [1, 0, 0], [0, 0, 1]].concat();
+            let found = made::<i64>(opset, "OneHot", &given, &[]);
+            assert_eq!(found, (vec![3, 3], wanted), "operator set {opset}");
+        }
     }
 
     #[test]
