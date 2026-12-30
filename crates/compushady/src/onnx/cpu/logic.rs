@@ -111,6 +111,7 @@ pub(super) fn not(call: &Call) -> Result<Vec<Value>> {
 /// IsInf and IsNaN.
 pub(super) fn is(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
+    call.numeric(&[array])?;
     call.elements(array.shape())?;
     let nan = call.node.op == "IsNaN";
     let negative = call.flag("detect_negative", true)?;
@@ -229,7 +230,7 @@ pub(super) fn bit_cast(call: &Call) -> Result<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::Error;
-    use crate::onnx::cpu::tests::run;
+    use crate::onnx::cpu::tests::{run, run_in, wrong};
     use crate::onnx::testing::Attr;
     use crate::onnx::value::Scalar;
 
@@ -253,14 +254,6 @@ mod tests {
     /// The only output of a node of operator set 28, as the elements of `T`.
     fn made<T: Scalar>(op: &str, inputs: &[Value], attributes: &[Attr]) -> Vec<T> {
         run(28, op, inputs, attributes).unwrap().to_vec().unwrap()
-    }
-
-    /// The error of a node that the model or the inputs are to blame for.
-    fn wrong(opset: i64, op: &str, inputs: &[Value], attributes: &[Attr]) -> String {
-        match run(opset, op, inputs, attributes) {
-            Err(Error::Value(what)) => what,
-            other => panic!("{op}: {other:?}"),
-        }
     }
 
     const COMPARISONS: [&str; 5] = ["Equal", "Less", "LessOrEqual", "Greater", "GreaterOrEqual"];
@@ -525,6 +518,30 @@ mod tests {
         }
         for op in ["IsInf", "IsNaN"] {
             assert!(wrong(28, op, &[value(&[1i32])], &[]).contains("floats"));
+            assert!(wrong(28, op, &[texts(&["inf"])], &[]).contains("string"));
+            wrong(28, op, &[value(&[true])], &[]);
+        }
+    }
+
+    #[test]
+    fn booleans_and_bits_need_room() {
+        let truths = value(&[true; 100]);
+        let floats = value(&[1.0f32; 100]);
+        let ints = value(&[1i32; 100]);
+        let to = [Attr::Int("to", 12)];
+        let two = |v: &Value| vec![v.clone(), v.clone()];
+        for (op, inputs, attributes) in [
+            ("And", two(&truths), &[][..]),
+            ("BitwiseAnd", two(&ints), &[]),
+            ("IsNaN", vec![floats.clone()], &[]),
+            ("Not", vec![truths.clone()], &[]),
+            ("BitCast", vec![floats.clone()], &to),
+        ] {
+            run_in(1 << 20, 28, op, &inputs, attributes, 1).unwrap();
+            match run_in(100, 28, op, &inputs, attributes, 1) {
+                Err(Error::Unsupported(what)) => assert!(what.contains("memory"), "{what}"),
+                other => panic!("{op}: {other:?}"),
+            }
         }
     }
 

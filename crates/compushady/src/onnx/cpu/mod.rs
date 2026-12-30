@@ -380,19 +380,21 @@ pub(crate) fn spread(from: &[usize], to: &[usize]) -> Vec<usize> {
     walk(to, 0, &all)
 }
 
+fn is_unsigned(element_type: ElementType) -> bool {
+    use ElementType::*;
+    matches!(element_type, Uint8 | Uint16 | Uint32 | Uint64)
+}
+
 /// The smallest and the largest number of a type of integers, or of booleans.
 fn ends(element_type: ElementType) -> (i128, i128) {
     let bits = match element_type {
         ElementType::Bool => 1,
         other => 8 * element_size(other).expect("an integer"),
     };
-    match element_type {
-        ElementType::Bool
-        | ElementType::Uint8
-        | ElementType::Uint16
-        | ElementType::Uint32
-        | ElementType::Uint64 => (0, (1 << bits) - 1),
-        _ => (-(1 << (bits - 1)), (1 << (bits - 1)) - 1),
+    if element_type == ElementType::Bool || is_unsigned(element_type) {
+        (0, (1 << bits) - 1)
+    } else {
+        (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
     }
 }
 
@@ -403,79 +405,74 @@ fn nothing(element_type: ElementType, shape: Vec<usize>) -> Result<Value> {
 
 type Kernel = fn(&Call) -> Result<Vec<Value>>;
 
-/// Makes [`kernel`].
-macro_rules! kernels {
-    ($($($op:literal)|+ => $kernel:path,)+) => {
-        /// The function of an operator of ONNX's own domain. If is the runner's.
-        pub(crate) fn kernel(op: &str) -> Option<Kernel> {
-            Some(match op {
-                $($($op)|+ => $kernel,)+
-                _ => return None,
-            })
+/// The function of an operator of ONNX's own domain. If is the runner's.
+pub(crate) fn kernel(op: &str) -> Option<Kernel> {
+    Some(match op {
+        "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Pow" | "Max" | "Min" | "Sum" | "Mean" => {
+            elementwise::arithmetic
         }
-    };
-}
-
-kernels! {
-    "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Pow" | "Max" | "Min" | "Sum" | "Mean"
-        => elementwise::arithmetic,
-    "Equal" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" => logic::compare,
-    "And" | "Or" | "Xor" => logic::both,
-    "Not" => logic::not,
-    "IsInf" | "IsNaN" => logic::is,
-    "BitwiseAnd" | "BitwiseOr" | "BitwiseXor" | "BitShift" => logic::bits,
-    "BitwiseNot" => logic::bitwise_not,
-    "BitCast" => logic::bit_cast,
-    "Where" => elementwise::choose,
-    "Clip" => elementwise::clip,
-    "Cast" => elementwise::cast,
-    "CastLike" => elementwise::cast_like,
-    "Relu" | "Sigmoid" | "HardSigmoid" | "HardSwish" | "LeakyRelu" | "Tanh" | "Sqrt"
-        | "Exp" | "Log" | "Erf" | "Reciprocal" | "Softplus" | "Expm1" | "Log1p"
-        | "Abs" | "Neg" | "Sign" | "Ceil" | "Floor" | "Round" | "Sin" | "Cos" | "Tan" | "Asin"
-        | "Acos" | "Atan" | "Sinh" | "Cosh" | "Asinh" | "Acosh" | "Atanh" | "Elu" | "Selu" | "Celu"
-        | "Gelu" | "Mish" | "Swish" | "Softsign" | "ThresholdedRelu" | "Shrink" => elementwise::unary,
-    "PRelu" => elementwise::p_relu,
-    "Conv" => window::conv,
-    "ConvTranspose" => window::conv_transpose,
-    "MaxPool" => window::max_pool,
-    "AveragePool" => window::average_pool,
-    "GlobalAveragePool" => window::global_average_pool,
-    "Gemm" => matrix::gemm,
-    "MatMul" => matrix::mat_mul,
-    "Einsum" => einsum::einsum,
-    "Softmax" | "LogSoftmax" | "Hardmax" => matrix::softmax,
-    "ReduceMean" | "ReduceMax" | "ReduceL2" | "ReduceSum" | "ReduceProd" | "ReduceMin" | "ReduceL1"
-        | "ReduceLogSum" | "ReduceLogSumExp" | "ReduceSumSquare" => reduce::reduce,
-    "ArgMax" | "ArgMin" => reduce::arg,
-    "CumSum" | "CumProd" | "LogCumSumExp" => reduce::cumulate,
-    "BatchNormalization" => matrix::batch_normalization,
-    "Resize" => resize::resize,
-    "Identity" => data::identity,
-    "Dropout" => data::dropout,
-    "Constant" => data::constant,
-    "ConstantOfShape" => data::constant_of_shape,
-    "Shape" => data::shape,
-    "Size" => data::size,
-    "Range" => data::range,
-    "EyeLike" => data::eye_like,
-    "Reshape" => data::reshape,
-    "Flatten" => data::flatten,
-    "Squeeze" => data::squeeze,
-    "Unsqueeze" => data::unsqueeze,
-    "Transpose" => data::transpose,
-    "Expand" => data::expand,
-    "Concat" => data::concat,
-    "Split" => data::split,
-    "Slice" => data::slice,
-    "Gather" => data::gather,
-    "Pad" => data::pad,
+        "Equal" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" => logic::compare,
+        "And" | "Or" | "Xor" => logic::both,
+        "Not" => logic::not,
+        "IsInf" | "IsNaN" => logic::is,
+        "BitwiseAnd" | "BitwiseOr" | "BitwiseXor" | "BitShift" => logic::bits,
+        "BitwiseNot" => logic::bitwise_not,
+        "BitCast" => logic::bit_cast,
+        "Where" => elementwise::choose,
+        "Clip" => elementwise::clip,
+        "Cast" => elementwise::cast,
+        "CastLike" => elementwise::cast_like,
+        "Relu" | "Sigmoid" | "HardSigmoid" | "HardSwish" | "LeakyRelu" | "Tanh" | "Sqrt"
+        | "Exp" | "Log" | "Erf" | "Reciprocal" | "Softplus" | "Expm1" | "Log1p" | "Abs" | "Neg"
+        | "Sign" | "Ceil" | "Floor" | "Round" | "Sin" | "Cos" | "Tan" | "Asin" | "Acos"
+        | "Atan" | "Sinh" | "Cosh" | "Asinh" | "Acosh" | "Atanh" | "Elu" | "Selu" | "Celu"
+        | "Gelu" | "Mish" | "Swish" | "Softsign" | "ThresholdedRelu" | "Shrink" => {
+            elementwise::unary
+        }
+        "PRelu" => elementwise::p_relu,
+        "Conv" => window::conv,
+        "ConvTranspose" => window::conv_transpose,
+        "MaxPool" => window::max_pool,
+        "AveragePool" => window::average_pool,
+        "GlobalAveragePool" => window::global_average_pool,
+        "Gemm" => matrix::gemm,
+        "MatMul" => matrix::mat_mul,
+        "Einsum" => einsum::einsum,
+        "Softmax" | "LogSoftmax" | "Hardmax" => matrix::softmax,
+        "ReduceMean" | "ReduceMax" | "ReduceL2" | "ReduceSum" | "ReduceProd" | "ReduceMin"
+        | "ReduceL1" | "ReduceLogSum" | "ReduceLogSumExp" | "ReduceSumSquare" => reduce::reduce,
+        "ArgMax" | "ArgMin" => reduce::arg,
+        "CumSum" | "CumProd" | "LogCumSumExp" => reduce::cumulate,
+        "BatchNormalization" => matrix::batch_normalization,
+        "Resize" => resize::resize,
+        "Identity" => data::identity,
+        "Dropout" => data::dropout,
+        "Constant" => data::constant,
+        "ConstantOfShape" => data::constant_of_shape,
+        "Shape" => data::shape,
+        "Size" => data::size,
+        "Range" => data::range,
+        "EyeLike" => data::eye_like,
+        "Reshape" => data::reshape,
+        "Flatten" => data::flatten,
+        "Squeeze" => data::squeeze,
+        "Unsqueeze" => data::unsqueeze,
+        "Transpose" => data::transpose,
+        "Expand" => data::expand,
+        "Concat" => data::concat,
+        "Split" => data::split,
+        "Slice" => data::slice,
+        "Gather" => data::gather,
+        "Pad" => data::pad,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::onnx::testing::{Attr, ModelBuilder};
+    use crate::onnx::value::Scalar;
     use crate::onnx::{Model, Runner, RunnerOptions};
 
     /// The `outputs` values of one node of `op` over `inputs`, with `memory` bytes to run in.
@@ -534,6 +531,38 @@ pub(crate) mod tests {
             inputs: Vec::new(),
             room: &room,
         });
+    }
+
+    pub(crate) fn texts(shape: &[usize]) -> Value {
+        let strings = vec![String::from("a"); shape.iter().product()];
+        Array::from_strings(shape, strings).unwrap().into()
+    }
+
+    /// The only output of a node, as its shape and elements.
+    pub(crate) fn made<T: Scalar>(
+        opset: i64,
+        op: &str,
+        inputs: &[Value],
+        attributes: &[Attr],
+    ) -> (Vec<usize>, Vec<T>) {
+        let array = run(opset, op, inputs, attributes).unwrap();
+        (array.shape().to_vec(), array.to_vec().unwrap())
+    }
+
+    /// The error of a node that the model or the inputs are to blame for.
+    pub(crate) fn wrong(opset: i64, op: &str, inputs: &[Value], attributes: &[Attr]) -> String {
+        match run(opset, op, inputs, attributes) {
+            Err(Error::Value(what)) => what,
+            other => panic!("{op}: {other:?}"),
+        }
+    }
+
+    /// The error of a node that asks for what we do not do.
+    pub(crate) fn refused(opset: i64, op: &str, inputs: &[Value], attributes: &[Attr]) -> String {
+        match run(opset, op, inputs, attributes) {
+            Err(Error::Unsupported(what)) => what,
+            other => panic!("{op}: {other:?}"),
+        }
     }
 
     #[test]

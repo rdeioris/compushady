@@ -203,15 +203,21 @@ pub(super) fn softmax(call: &Call) -> Result<Vec<Value>> {
                     continue;
                 }
                 let most = places().map(|i| block[i]).fold(f64::NEG_INFINITY, f64::max);
-                let total: f64 = places().map(|i| (block[i] - most).exp()).sum();
                 if op == "LogSoftmax" {
                     // The largest itself left out: a sum of 1 and what is far less than it is 1.
                     let largest = places().find(|i| block[*i] == most);
                     let rest = places().filter(|i| Some(*i) != largest);
                     let rest: f64 = rest.map(|i| (block[i] - most).exp()).sum();
-                    places().for_each(|i| block[i] = block[i] - most - rest.ln_1p());
+                    // With an infinite largest the sum of Softmax is NaN, and so is the line.
+                    let sum = if most.is_finite() {
+                        rest.ln_1p()
+                    } else {
+                        f64::NAN
+                    };
+                    places().for_each(|i| block[i] = block[i] - most - sum);
                     continue;
                 }
+                let total: f64 = places().map(|i| (block[i] - most).exp()).sum();
                 places().for_each(|i| block[i] = (block[i] - most).exp() / total);
             }
         }
@@ -317,7 +323,7 @@ pub(super) fn batch_normalization(call: &Call) -> Result<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::Error;
-    use crate::onnx::cpu::tests::{run, run_in};
+    use crate::onnx::cpu::tests::{made, refused, run, run_in, texts, wrong};
     use crate::onnx::testing::{Attr, ModelBuilder};
     use crate::onnx::value::Scalar;
     use crate::onnx::{Model, Runner, RunnerOptions};
@@ -330,38 +336,6 @@ mod tests {
 
     fn empty(shape: &[usize]) -> Value {
         value::<f32>(shape, &[])
-    }
-
-    fn texts(shape: &[usize]) -> Value {
-        let strings = vec![String::from("a"); shape.iter().product()];
-        Array::from_strings(shape, strings).unwrap().into()
-    }
-
-    /// The only output of a node, as its shape and elements.
-    fn made<T: Scalar>(
-        opset: i64,
-        op: &str,
-        inputs: &[Value],
-        attributes: &[Attr],
-    ) -> (Vec<usize>, Vec<T>) {
-        let array = run(opset, op, inputs, attributes).unwrap();
-        (array.shape().to_vec(), array.to_vec().unwrap())
-    }
-
-    /// The error of a node that the model or the inputs are to blame for.
-    fn wrong(opset: i64, op: &str, inputs: &[Value], attributes: &[Attr]) -> String {
-        match run(opset, op, inputs, attributes) {
-            Err(Error::Value(what)) => what,
-            other => panic!("{op}: {other:?}"),
-        }
-    }
-
-    /// The error of a node that asks for what we do not do.
-    fn refused(opset: i64, op: &str, inputs: &[Value], attributes: &[Attr]) -> String {
-        match run(opset, op, inputs, attributes) {
-            Err(Error::Unsupported(what)) => what,
-            other => panic!("{op}: {other:?}"),
-        }
     }
 
     #[test]

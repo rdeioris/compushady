@@ -287,7 +287,7 @@ pub(super) fn cumulate(call: &Call) -> Result<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::Error;
-    use crate::onnx::cpu::tests::{run, run_in};
+    use crate::onnx::cpu::tests::{made, refused, run, run_in, texts, wrong};
     use crate::onnx::testing::Attr;
     use crate::onnx::value::Scalar;
 
@@ -316,38 +316,6 @@ mod tests {
 
     fn empty(shape: &[usize]) -> Value {
         value::<f32>(shape, &[])
-    }
-
-    fn texts(shape: &[usize]) -> Value {
-        let strings = vec![String::from("a"); shape.iter().product()];
-        Array::from_strings(shape, strings).unwrap().into()
-    }
-
-    /// The only output of a node, as its shape and elements.
-    fn made<T: Scalar>(
-        opset: i64,
-        op: &str,
-        inputs: &[Value],
-        attributes: &[Attr],
-    ) -> (Vec<usize>, Vec<T>) {
-        let array = run(opset, op, inputs, attributes).unwrap();
-        (array.shape().to_vec(), array.to_vec().unwrap())
-    }
-
-    /// The error of a node that the model or the inputs are to blame for.
-    fn wrong(opset: i64, op: &str, inputs: &[Value], attributes: &[Attr]) -> String {
-        match run(opset, op, inputs, attributes) {
-            Err(Error::Value(what)) => what,
-            other => panic!("{op}: {other:?}"),
-        }
-    }
-
-    /// The error of a node that asks for what we do not do.
-    fn refused(opset: i64, op: &str, inputs: &[Value], attributes: &[Attr]) -> String {
-        match run(opset, op, inputs, attributes) {
-            Err(Error::Unsupported(what)) => what,
-            other => panic!("{op}: {other:?}"),
-        }
     }
 
     fn near(found: &[f64], wanted: &[f64]) {
@@ -730,6 +698,48 @@ mod tests {
         let x = [line(&[0.0f32, -40.0])];
         let small = made::<f32>(13, "LogSoftmax", &x, &[]).1;
         assert_eq!(small, [-4.248354e-18, -40.0]);
+    }
+
+    #[test]
+    fn log_softmax_of_infinities() {
+        let of = |x: &[f64]| made::<f64>(13, "LogSoftmax", &[line(x)], &[]).1;
+        let (more, less) = (f64::INFINITY, f64::NEG_INFINITY);
+        for x in [[more, 0.0], [0.0, more], [more, more], [less, less]] {
+            // As the logarithm of Softmax is.
+            assert!(made::<f64>(13, "Softmax", &[line(&x)], &[]).1[0].is_nan());
+            assert!(of(&x).iter().all(|v| v.is_nan()), "{x:?}: {:?}", of(&x));
+        }
+        assert_eq!(of(&[0.0, less]), [0.0, less]);
+    }
+
+    #[test]
+    fn every_type_is_reduced_and_accumulated() {
+        use ElementType::*;
+        let types = [
+            Float16, BFloat16, Float32, Float64, Int8, Int16, Int32, Int64, Uint8, Uint16, Uint32,
+            Uint64,
+        ];
+        for element_type in types {
+            let numbers = |v: &[i32]| match element_type.is_float() {
+                true => Numbers::Floats(v.iter().map(|v| f64::from(*v)).collect()),
+                false => Numbers::Integers(v.iter().map(|v| i128::from(*v)).collect()),
+            };
+            let x: Value = Array::of_numbers(element_type, vec![3], &numbers(&[2, 7, 3]))
+                .unwrap()
+                .into();
+            let found = |opset, op, inputs: &[Value]| {
+                let made = run(opset, op, inputs, &[]).unwrap();
+                assert_eq!(made.element_type(), element_type, "{op} of {element_type}");
+                made.numbers().unwrap()
+            };
+            let sum = found(13, "ReduceSum", std::slice::from_ref(&x));
+            assert_eq!(sum, numbers(&[12]), "{element_type}");
+            let inputs = [x.clone(), value(&[], &[0i64])];
+            let totals = found(14, "CumSum", &inputs);
+            assert_eq!(totals, numbers(&[2, 9, 12]), "{element_type}");
+            let most = made::<i64>(13, "ArgMax", std::slice::from_ref(&x), &[]);
+            assert_eq!(most, (vec![1], vec![1]), "{element_type}");
+        }
     }
 
     #[test]

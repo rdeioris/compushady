@@ -1,6 +1,6 @@
 //! Operators that compute each element from those at the same place.
 
-use super::{Call, ends, spread};
+use super::{Call, ends, is_unsigned, spread};
 use crate::Result;
 use crate::onnx::ElementType;
 use crate::onnx::value::{Array, Numbers, Value};
@@ -334,16 +334,18 @@ fn moved(x: i128, by: f64) -> i128 {
 
 /// What the operators of `unary` that take integers make of them; `None` for the others.
 fn unary_integers(call: &Call, array: &Array, v: Vec<i128>) -> Result<Option<Vec<i128>>> {
-    let unsigned = matches!(
-        array.element_type(),
-        ElementType::Uint8 | ElementType::Uint16 | ElementType::Uint32 | ElementType::Uint64
-    );
     let v = v.into_iter();
     Ok(Some(match call.node.op.as_str() {
         // Since operator set 14.
         "Relu" => v.map(|v| v.max(0)).collect(),
         "Abs" => v.map(i128::abs).collect(),
-        "Neg" if !unsigned => v.map(|v| -v).collect(),
+        "Neg" if is_unsigned(array.element_type()) => {
+            return Err(call.invalid(format!(
+                "an input of {}, needs floats or signed integers",
+                array.element_type()
+            )));
+        }
+        "Neg" => v.map(|v| -v).collect(),
         "Sign" => v.map(i128::signum).collect(),
         "Shrink" => {
             let (bias, bound) = (call.float("bias", 0.0)?, call.float("lambd", 0.5)?);
@@ -378,16 +380,22 @@ pub(super) fn unary(call: &Call) -> Result<Vec<Value>> {
         ]);
     }
     let floats = call.floats(0)?;
+    // An attribute of another operator is not read, whatever it holds.
+    let own = |of: &str, name: &str, default: f32| match op == of {
+        true => call.float(name, default),
+        false => Ok(f64::from(default)),
+    };
     let alpha = match op {
-        "HardSigmoid" => 0.2,
-        "LeakyRelu" => 0.01,
-        "Selu" => 1.673_263_2,
+        "HardSigmoid" => call.float("alpha", 0.2)?,
+        "LeakyRelu" => call.float("alpha", 0.01)?,
+        "Selu" => call.float("alpha", 1.673_263_2)?,
+        "Elu" | "Celu" | "Swish" | "ThresholdedRelu" => call.float("alpha", 1.0)?,
         _ => 1.0,
     };
-    let alpha = call.float("alpha", alpha)?;
-    let beta = call.float("beta", 0.5)?;
-    let gamma = call.float("gamma", 1.050_701)?;
-    let (bias, bound) = (call.float("bias", 0.0)?, call.float("lambd", 0.5)?);
+    let beta = own("HardSigmoid", "beta", 0.5)?;
+    let gamma = own("Selu", "gamma", 1.050_701)?;
+    let bias = own("Shrink", "bias", 0.0)?;
+    let bound = own("Shrink", "lambd", 0.5)?;
     let by_tanh = op == "Gelu"
         && match call.text("approximate", "none")? {
             "none" => false,
@@ -413,14 +421,15 @@ pub(super) fn unary(call: &Call) -> Result<Vec<Value>> {
                 x
             }
         }
+        // No product for an x of 0 or more: 0 times an infinite alpha is not a number.
         "Elu" => {
-            if x > 0.0 {
-                x
-            } else {
+            if x < 0.0 {
                 alpha * x.exp_m1()
+            } else {
+                x
             }
         }
-        "Selu" => gamma * if x > 0.0 { x } else { alpha * x.exp_m1() },
+        "Selu" => gamma * if x < 0.0 { alpha * x.exp_m1() } else { x },
         "Celu" => {
             // Not `min`, which drops a NaN.
             let low = alpha * (x / alpha).exp_m1();
@@ -509,7 +518,8 @@ pub(super) fn p_relu(call: &Call) -> Result<Vec<Value>> {
     let made = match (call.numbers(array)?, slopes) {
         (Numbers::Floats(x), Numbers::Floats(slopes)) => {
             let pairs = x.into_iter().zip(slopes);
-            let made = pairs.map(|(x, slope)| if x > 0.0 { x } else { x * slope });
+            // No product for an x of 0 or more, as in Elu.
+            let made = pairs.map(|(x, slope)| if x < 0.0 { x * slope } else { x });
             Numbers::Floats(made.collect())
         }
         (Numbers::Integers(x), Numbers::Integers(slopes)) => {
@@ -528,7 +538,7 @@ pub(super) fn p_relu(call: &Call) -> Result<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::Error;
-    use crate::onnx::cpu::tests::{run, run_in};
+    use crate::onnx::cpu::tests::{run, run_in, wrong};
     use crate::onnx::testing::Attr;
     use crate::onnx::value::Scalar;
 
@@ -577,14 +587,6 @@ mod tests {
     /// The only output of a node of operator set 13, as the elements of `T`.
     fn made<T: Scalar>(op: &str, inputs: &[Value]) -> Vec<T> {
         run(13, op, inputs, &[]).unwrap().to_vec().unwrap()
-    }
-
-    /// The error of a node that the model or the inputs are to blame for.
-    fn wrong(opset: i64, op: &str, inputs: &[Value], attributes: &[Attr]) -> String {
-        match run(opset, op, inputs, attributes) {
-            Err(Error::Value(what)) => what,
-            other => panic!("{op}: {other:?}"),
-        }
     }
 
     #[test]
@@ -930,6 +932,35 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_is_not_multiplied_by_an_infinity() {
+        let x = [0.0, -0.0, 2.0, f64::NAN];
+        let alpha = [Attr::Float("alpha", f32::INFINITY)];
+        let found = floats("Elu", &x, &alpha);
+        assert_eq!(found[..3], [0.0, 0.0, 2.0]);
+        assert!(
+            found[1].is_sign_negative() && found[3].is_nan(),
+            "{found:?}"
+        );
+        // Selu gives gamma times x.
+        let found = floats("Selu", &x, &alpha);
+        let gamma = f64::from(1.050_701f32);
+        assert_eq!(found[..3], [0.0, 0.0, 2.0 * gamma]);
+        assert!(found[3].is_nan(), "{found:?}");
+        let slope = value(&[f64::INFINITY]);
+        let found = made::<f64>("PRelu", &[value(&x), slope]);
+        assert_eq!(found[..3], [0.0, 0.0, 2.0]);
+        assert!(found[3].is_nan(), "{found:?}");
+    }
+
+    #[test]
+    fn attributes_of_other_operators_are_not_read() {
+        let stray = ["alpha", "beta", "gamma", "bias", "lambd"].map(|name| Attr::Int(name, 1));
+        for op in ["Sin", "Relu", "HardSwish", "Gelu"] {
+            run(22, op, &[value(&[1.0f32])], &stray).unwrap();
+        }
+    }
+
+    #[test]
     fn celu_with_a_nan_or_a_negative_alpha() {
         assert!(floats("Celu", &[f64::NAN], &[])[0].is_nan());
         let negative = [Attr::Float("alpha", -2.0)];
@@ -980,7 +1011,8 @@ mod tests {
             value(&[1u32]),
             value(&[1u64]),
         ] {
-            wrong(13, "Neg", &[odd], &[]);
+            let what = wrong(13, "Neg", &[odd], &[]);
+            assert!(what.contains("signed integers"), "{what}");
         }
     }
 
