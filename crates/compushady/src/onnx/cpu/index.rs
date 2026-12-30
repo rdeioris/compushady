@@ -233,3 +233,490 @@ pub(super) fn one_hot(call: &Call) -> Result<Vec<Value>> {
     }
     Ok(vec![call.take(values, shape, &offsets, None)?.into()])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onnx::cpu::tests::{made, refused, run, run_in, wrong};
+    use crate::onnx::testing::Attr;
+    use crate::onnx::value::Scalar;
+
+    /// Too large to multiply by another such size: 2^40 where a size has 64 bits.
+    const HUGE: usize = 1 << (usize::BITS * 5 / 8);
+
+    fn value<T: Scalar>(shape: &[usize], elements: &[T]) -> Value {
+        Array::new(shape, elements).unwrap().into()
+    }
+
+    fn ints(values: &[i64]) -> Value {
+        value(&[values.len()], values)
+    }
+
+    fn bools(values: &[bool]) -> Value {
+        value(&[values.len()], values)
+    }
+
+    /// 0, 1, 2 and so on, in this shape.
+    fn counting(shape: &[usize]) -> Value {
+        let n = shape.iter().product();
+        value(shape, &(0..n).map(|i| i as f32).collect::<Vec<_>>())
+    }
+
+    fn empty(shape: &[usize]) -> Value {
+        value::<f32>(shape, &[])
+    }
+
+    fn values(array: &Array) -> Vec<f32> {
+        array.to_vec().unwrap()
+    }
+
+    fn strings(values: &[&str]) -> Value {
+        let values: Vec<String> = values.iter().map(|s| s.to_string()).collect();
+        Array::from_strings(&[values.len()], values).unwrap().into()
+    }
+
+    /// float8, one byte each: nothing computes with them.
+    fn bytes(values: &[u8]) -> Value {
+        let made = Array::from_bytes(ElementType::Other(17), &[values.len()], values.to_vec());
+        made.unwrap().into()
+    }
+
+    /// The node does not find room in this much memory.
+    fn needs_room(memory: u64, op: &str, inputs: &[Value], attributes: &[Attr]) {
+        let error = run_in(memory, 13, op, inputs, attributes, 1).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("memory this run may take"),
+            "{op}: {message}"
+        );
+    }
+
+    #[test]
+    fn gather_takes_indices_from_the_end() {
+        let gather = |index| run(13, "Gather", &[counting(&[3]), ints(&[index])], &[]);
+        assert_eq!(values(&gather(-1).unwrap()), [2.0]);
+        assert_eq!(values(&gather(-3).unwrap()), [0.0]);
+        for index in [3, -4, i64::MIN, i64::MAX] {
+            assert!(gather(index).is_err(), "{index}");
+        }
+    }
+
+    #[test]
+    fn gather_along_an_axis() {
+        let last = [Attr::Int("axis", -1)];
+        let x = counting(&[2, 3]);
+        let found = run(13, "Gather", &[x.clone(), ints(&[1])], &last).unwrap();
+        assert_eq!(values(&found), [1.0, 4.0]);
+        // The dimensions of the indices take the place of the axis.
+        let at = value(&[2, 1], &[2i32, 0]);
+        let found = made::<f32>(13, "Gather", &[x.clone(), at], &last);
+        assert_eq!(found, (vec![2, 2, 1], vec![2.0, 0.0, 5.0, 3.0]));
+        let found = made::<f32>(13, "Gather", &[x, value(&[], &[1i64])], &[]);
+        assert_eq!(found, (vec![3], vec![3.0, 4.0, 5.0]));
+        let given = [empty(&[HUGE, HUGE, 0]), ints(&[0])];
+        let found = run(13, "Gather", &given, &[Attr::Int("axis", 0)]).unwrap();
+        assert_eq!(found.shape(), [1, HUGE, 0]);
+    }
+
+    #[test]
+    fn gather_needs_room() {
+        // Indices into an axis of a tensor without elements.
+        needs_room(900, "Gather", &[empty(&[1, 0]), ints(&[0; 1000])], &[]);
+        needs_room(900, "Gather", &[counting(&[1, 1000]), ints(&[0])], &[]);
+        // Room for the elements, not for their text.
+        let long = strings(&[&"x".repeat(1000)]);
+        needs_room(10_000, "Gather", &[long, ints(&[0; 100])], &[]);
+    }
+
+    #[test]
+    fn an_index_is_checked_where_the_output_is_empty() {
+        for at in [2, -3, i64::MIN, i64::MAX] {
+            let wanted = format!("index {at} of 2");
+            let given = [empty(&[2, 0]), ints(&[at])];
+            let message = wrong(13, "Gather", &given, &[]);
+            assert!(message.contains(&wanted), "{message}");
+            let given = [empty(&[2, 0]), value(&[1, 1], &[at])];
+            let message = wrong(13, "GatherND", &given, &[]);
+            assert!(message.contains(&wanted), "{message}");
+        }
+        for at in [1, -2] {
+            let given = [empty(&[2, 0]), ints(&[at])];
+            assert_eq!(run(13, "Gather", &given, &[]).unwrap().shape(), [1, 0]);
+            let given = [empty(&[2, 0]), value(&[1, 1], &[at])];
+            assert_eq!(run(13, "GatherND", &given, &[]).unwrap().shape(), [1, 0]);
+        }
+    }
+
+    #[test]
+    fn indices_are_int32_or_int64() {
+        for op in ["Gather", "GatherElements", "GatherND"] {
+            let x = || counting(&[2]);
+            for at in [ints(&[1]), value(&[1], &[1i32])] {
+                assert_eq!(values(&run(13, op, &[x(), at], &[]).unwrap()), [1.0]);
+            }
+            wrong(13, op, &[x(), value(&[1], &[1f32])], &[]);
+            wrong(13, op, &[x(), value(&[1], &[1u8])], &[]);
+            wrong(13, op, &[x()], &[]);
+        }
+    }
+
+    #[test]
+    fn elements_of_any_type_move() {
+        for (data, wanted) in [
+            (strings(&["a", "b", "c"]), strings(&["c", "a"])),
+            (bytes(&[1, 2, 3]), bytes(&[3, 1])),
+        ] {
+            for (op, shape) in [
+                ("Gather", &[2][..]),
+                ("GatherElements", &[2]),
+                ("GatherND", &[2, 1]),
+            ] {
+                let given = [data.clone(), value(shape, &[-1i64, 0])];
+                let found = run(13, op, &given, &[]).unwrap();
+                assert_eq!(Value::from(found), wanted, "{op}");
+            }
+        }
+        for (data, wanted) in [
+            (strings(&["a", "b", "c"]), strings(&["a", "c"])),
+            (bytes(&[1, 2, 3]), bytes(&[1, 3])),
+        ] {
+            let found = run(13, "Compress", &[data, bools(&[true, false, true])], &[]);
+            assert_eq!(Value::from(found.unwrap()), wanted);
+        }
+        // The value that is off comes first.
+        for (data, wanted) in [
+            (strings(&["off", "on"]), strings(&["off", "on"])),
+            (bytes(&[7, 9]), bytes(&[7, 9])),
+        ] {
+            let given = [value(&[], &[1i64]), value(&[], &[2i64]), data];
+            let found = run(13, "OneHot", &given, &[]).unwrap();
+            assert_eq!(Value::from(found), wanted);
+        }
+    }
+
+    #[test]
+    fn gather_elements_takes_fewer_indices_than_data() {
+        let x = || counting(&[2, 3]);
+        let at = value(&[1, 2], &[1i64, -2]);
+        let found = made::<f32>(13, "GatherElements", &[x(), at.clone()], &[]);
+        assert_eq!(found, (vec![1, 2], vec![3.0, 1.0]));
+        let last = [Attr::Int("axis", -1)];
+        let found = made::<f32>(13, "GatherElements", &[x(), at], &last);
+        assert_eq!(found, (vec![1, 2], vec![1.0, 1.0]));
+        // More of them than the axis has.
+        let at = value(&[2, 4], &[0i64, 1, 2, -1, -3, -2, -1, 0]);
+        let found = made::<f32>(13, "GatherElements", &[x(), at], &last);
+        let wanted = vec![0.0, 1.0, 2.0, 2.0, 3.0, 4.0, 5.0, 3.0];
+        assert_eq!(found, (vec![2, 4], wanted));
+        for at in [
+            // Of another rank.
+            ints(&[0]),
+            value(&[1, 1, 1], &[0i64]),
+            // Larger next to the axis.
+            value(&[1, 4], &[0i64; 4]),
+        ] {
+            let message = wrong(13, "GatherElements", &[x(), at], &[]);
+            assert!(message.contains("for data of [2, 3]"), "{message}");
+        }
+        wrong(
+            13,
+            "GatherElements",
+            &[value(&[], &[1f32]), ints(&[0])],
+            &[],
+        );
+    }
+
+    #[test]
+    fn gather_elements_takes_indices_from_the_end() {
+        let gather = |at| [counting(&[3]), ints(&[at])];
+        let first = run(13, "GatherElements", &gather(-3), &[]).unwrap();
+        assert_eq!(values(&first), [0.0]);
+        for at in [3, -4, i64::MIN, i64::MAX] {
+            let message = wrong(13, "GatherElements", &gather(at), &[]);
+            assert!(message.contains(&format!("index {at} of 3")), "{message}");
+        }
+        wrong(13, "GatherElements", &[empty(&[0]), ints(&[0])], &[]);
+    }
+
+    #[test]
+    fn gather_elements_of_huge_empty_tensors() {
+        let none = |shape: &[usize]| value::<i64>(shape, &[]);
+        for (data, at) in [
+            ([HUGE, HUGE, 0], [0, HUGE, 0]),
+            ([0, HUGE, HUGE], [0, HUGE, HUGE]),
+            ([HUGE, 0, HUGE], [HUGE, 0, 1]),
+        ] {
+            for axis in 0..3 {
+                let given = [empty(&data), none(&at)];
+                let axis = [Attr::Int("axis", axis)];
+                let found = run(13, "GatherElements", &given, &axis).unwrap();
+                assert_eq!(found.shape(), at);
+            }
+        }
+    }
+
+    #[test]
+    fn gather_nd_takes_elements_or_slices() {
+        let x = || counting(&[2, 2, 2]);
+        let gather = |at: Value| made::<f32>(13, "GatherND", &[x(), at], &[]);
+        let at = value(&[2, 3], &[0i64, 0, 1, -1, -2, -1]);
+        assert_eq!(gather(at), (vec![2], vec![1.0, 5.0]));
+        let at = value(&[2, 2], &[0i64, 1, 1, 0]);
+        assert_eq!(gather(at), (vec![2, 2], vec![2.0, 3.0, 4.0, 5.0]));
+        let wanted = (vec![2, 2], vec![4.0, 5.0, 6.0, 7.0]);
+        assert_eq!(gather(ints(&[1])), wanted);
+        // Tuples of 0 and of 4 numbers.
+        wrong(13, "GatherND", &[x(), value::<i64>(&[2, 0], &[])], &[]);
+        wrong(13, "GatherND", &[x(), ints(&[0; 4])], &[]);
+        wrong(13, "GatherND", &[x(), value(&[], &[0i64])], &[]);
+        wrong(13, "GatherND", &[value(&[], &[1f32]), ints(&[0])], &[]);
+        for at in [2, -3, i64::MIN, i64::MAX] {
+            let message = wrong(13, "GatherND", &[x(), ints(&[0, at])], &[]);
+            assert!(message.contains(&format!("index {at} of 2")), "{message}");
+        }
+    }
+
+    #[test]
+    fn gather_nd_in_batches() {
+        let batch = |n| [Attr::Int("batch_dims", n)];
+        let x = || counting(&[2, 2, 2]);
+        let at = || value(&[2, 1], &[1i64, 0]);
+        let found = made::<f32>(12, "GatherND", &[x(), at()], &batch(1));
+        assert_eq!(found, (vec![2, 2], vec![2.0, 3.0, 4.0, 5.0]));
+        // Two tuples in each batch.
+        let two = value(&[2, 2, 2], &[0i64, 0, 1, 1, 0, 1, -1, 0]);
+        let found = made::<f32>(12, "GatherND", &[x(), two], &batch(1));
+        assert_eq!(found, (vec![2, 2], vec![0.0, 3.0, 5.0, 6.0]));
+        let each = value(&[2, 2, 1], &[0i64, 1, 1, 0]);
+        let found = made::<f32>(12, "GatherND", &[x(), each], &batch(2));
+        assert_eq!(found, (vec![2, 2], vec![0.0, 3.0, 5.0, 6.0]));
+        // Not less than the rank of the indices, or than that of the data.
+        for n in [2, 3, -1, i64::MIN, i64::MAX] {
+            wrong(12, "GatherND", &[x(), at()], &batch(n));
+        }
+        let deep = value(&[2, 1, 1], &[0i64; 2]);
+        wrong(12, "GatherND", &[counting(&[2, 1]), deep], &batch(2));
+        // Batches of other sizes, and a tuple longer than what is left.
+        wrong(12, "GatherND", &[x(), value(&[1, 1], &[0i64])], &batch(1));
+        wrong(
+            12,
+            "GatherND",
+            &[x(), value(&[2, 3], &[0i64; 6])],
+            &batch(1),
+        );
+        let message = wrong(11, "GatherND", &[x(), at()], &batch(0));
+        assert!(message.contains("no attribute batch_dims"), "{message}");
+        assert!(run(11, "GatherND", &[x(), at()], &[]).is_ok());
+    }
+
+    #[test]
+    fn gather_nd_of_huge_empty_tensors() {
+        let at = || value(&[2, 1], &[1i64, 1]);
+        let given = [empty(&[2, 0, HUGE, HUGE]), at()];
+        let found = run(13, "GatherND", &given, &[]).unwrap();
+        assert_eq!(found.shape(), [2, 0, HUGE, HUGE]);
+        let none = value::<i64>(&[HUGE, 0, 1], &[]);
+        let found = run(13, "GatherND", &[empty(&[0, HUGE, HUGE]), none], &[]).unwrap();
+        assert_eq!(found.shape(), [HUGE, 0, HUGE, HUGE]);
+    }
+
+    #[test]
+    fn compress_flattens_without_an_axis() {
+        let x = || counting(&[2, 3]);
+        let keep = bools(&[false, true, false, false, true]);
+        let found = made::<f32>(13, "Compress", &[x(), keep], &[]);
+        assert_eq!(found, (vec![2], vec![1.0, 4.0]));
+        let one = [value(&[], &[7f32]), bools(&[true])];
+        assert_eq!(made(13, "Compress", &one, &[]), (vec![1], vec![7f32]));
+        // A scalar has no axis.
+        wrong(13, "Compress", &one, &[Attr::Int("axis", 0)]);
+    }
+
+    #[test]
+    fn compress_along_an_axis() {
+        let last = [Attr::Int("axis", -1)];
+        let compress = |keep: &[bool]| {
+            let given = [counting(&[2, 3]), bools(keep)];
+            made::<f32>(13, "Compress", &given, &last)
+        };
+        let wanted = (vec![2, 2], vec![0.0, 2.0, 3.0, 5.0]);
+        assert_eq!(compress(&[true, false, true]), wanted);
+        // A shorter condition drops the rest, and a longer one has nothing to say there.
+        assert_eq!(compress(&[false, true]), (vec![2, 1], vec![1.0, 4.0]));
+        assert_eq!(compress(&[]), (vec![2, 0], vec![]));
+        let long = [false, true, false, false];
+        assert_eq!(compress(&long), (vec![2, 1], vec![1.0, 4.0]));
+    }
+
+    #[test]
+    fn compress_refuses_wrong_conditions() {
+        let beyond = bools(&[false, false, true]);
+        for data in [counting(&[2]), empty(&[2, 0])] {
+            let axis = [Attr::Int("axis", 0)];
+            let message = wrong(13, "Compress", &[data, beyond.clone()], &axis);
+            assert!(message.contains("element 2 of an axis of 2"), "{message}");
+        }
+        wrong(13, "Compress", &[counting(&[1, 2]), beyond], &[]);
+        for condition in [
+            ints(&[1, 0]),
+            value(&[2], &[1u8, 0]),
+            value(&[], &[true]),
+            value(&[1, 2], &[true, false]),
+        ] {
+            let message = wrong(13, "Compress", &[counting(&[2]), condition], &[]);
+            assert!(message.contains("a condition of"), "{message}");
+        }
+    }
+
+    fn non_zero(x: Value) -> (Vec<usize>, Vec<i64>) {
+        made(13, "NonZero", &[x], &[])
+    }
+
+    #[test]
+    fn non_zero_has_a_line_for_each_dimension() {
+        let x = value(&[2, 2], &[1i32, 0, -1, 1]);
+        assert_eq!(non_zero(x), (vec![2, 3], vec![0, 1, 1, 0, 0, 1]));
+        let x = bools(&[false, true]);
+        assert_eq!(non_zero(x), (vec![1, 1], vec![1]));
+        assert_eq!(non_zero(value(&[], &[5f32])), (vec![0, 1], vec![]));
+        assert_eq!(non_zero(value(&[], &[0f32])), (vec![0, 0], vec![]));
+        let none = empty(&[0, HUGE, HUGE]);
+        assert_eq!(non_zero(none), (vec![3, 0], vec![]));
+    }
+
+    #[test]
+    fn non_zero_of_odd_values() {
+        let x = value(&[5], &[-0.0f32, f32::NAN, 0.0, f32::INFINITY, 1e-45]);
+        assert_eq!(non_zero(x), (vec![1, 3], vec![1, 3, 4]));
+        let x = strings(&["", "0", " ", ""]);
+        assert_eq!(non_zero(x), (vec![1, 2], vec![1, 2]));
+        // What 0 is in a type we do not compute with, we cannot say.
+        refused(13, "NonZero", &[bytes(&[0])], &[]);
+    }
+
+    /// The lines of indices, 1 where they are on.
+    fn one_hot<T: Scalar>(at: Value, depth: T, axis: i64) -> (Vec<usize>, Vec<i64>) {
+        let given = [at, value(&[], &[depth]), ints(&[0, 1])];
+        made(13, "OneHot", &given, &[Attr::Int("axis", axis)])
+    }
+
+    #[test]
+    fn one_hot_leaves_lines_off() {
+        let at = ints(&[1, -1, -3, 3, -4, i64::MIN, i64::MAX]);
+        let mut wanted = vec![0; 21];
+        for on in [1, 5, 6] {
+            wanted[on] = 1;
+        }
+        assert_eq!(one_hot(at, 3i64, -1), (vec![7, 3], wanted));
+        assert_eq!(one_hot(ints(&[0]), 0i64, -1), (vec![1, 0], vec![]));
+    }
+
+    #[test]
+    fn one_hot_of_floats_loses_the_fraction() {
+        let at = value(&[5], &[1.9f32, -1.9, -0.9, 2.9, 1e30]);
+        let wanted = vec![0, 1, 0, 1, 1, 0, 0, 0, 0, 0];
+        assert_eq!(one_hot(at, 2.9f32, -1), (vec![5, 2], wanted));
+        assert_eq!(one_hot(ints(&[0]), -0.9f64, -1), (vec![1, 0], vec![]));
+    }
+
+    #[test]
+    fn one_hot_puts_the_depth_at_any_axis() {
+        let at = || value(&[2, 2], &[0i32, 1, 1, 0]);
+        let last = (vec![2, 2, 3], vec![1, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0]);
+        let middle = (vec![2, 3, 2], vec![1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0]);
+        let first = (vec![3, 2, 2], vec![1, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0]);
+        for (axis, wanted) in [first, middle, last].into_iter().enumerate() {
+            let axis = axis as i64;
+            assert_eq!(one_hot(at(), 3u8, axis), wanted);
+            assert_eq!(one_hot(at(), 3u8, axis - 3), wanted);
+        }
+        for axis in [3, -4, i64::MIN, i64::MAX] {
+            let given = [at(), ints(&[3]), ints(&[0, 1])];
+            wrong(13, "OneHot", &given, &[Attr::Int("axis", axis)]);
+        }
+    }
+
+    #[test]
+    fn one_hot_refuses_wrong_depths() {
+        for depth in [
+            ints(&[-1]),
+            value(&[], &[i64::MIN]),
+            value(&[], &[f32::NAN]),
+            value(&[], &[-1f32]),
+            value(&[], &[f64::NEG_INFINITY]),
+            ints(&[1, 1]),
+            ints(&[]),
+            bools(&[true]),
+            strings(&["1"]),
+        ] {
+            wrong(13, "OneHot", &[ints(&[0]), depth, ints(&[0, 1])], &[]);
+        }
+        // No size is so large, not even next to one that is 0.
+        for at in [ints(&[0]), ints(&[])] {
+            for depth in [
+                value(&[], &[1e300]),
+                value(&[], &[f64::INFINITY]),
+                value(&[], &[u64::MAX]),
+            ] {
+                let given = [at.clone(), depth, ints(&[0, 1])];
+                let message = refused(13, "OneHot", &given, &[]);
+                assert!(message.contains("memory this run may take"), "{message}");
+            }
+        }
+        for values in [ints(&[1]), ints(&[0, 1, 2]), value(&[1, 2], &[0i64, 1])] {
+            wrong(13, "OneHot", &[ints(&[0]), ints(&[1]), values], &[]);
+        }
+        wrong(
+            13,
+            "OneHot",
+            &[bools(&[true]), ints(&[1]), ints(&[0, 1])],
+            &[],
+        );
+        wrong(13, "OneHot", &[ints(&[0]), ints(&[1])], &[]);
+    }
+
+    #[test]
+    fn one_hot_takes_every_depth_as_it_is() {
+        // The next f64 are 2 apart there.
+        let depth = (1i64 << (f64::MANTISSA_DIGITS)) + 1;
+        let given = [ints(&[]), value(&[], &[depth]), ints(&[0, 1])];
+        let found = run(13, "OneHot", &given, &[]).unwrap();
+        assert_eq!(found.shape(), [0, depth as usize]);
+    }
+
+    #[test]
+    fn copies_and_outputs_need_room() {
+        let zeros = |shape: &[usize]| value(shape, &vec![0i64; shape.iter().product()]);
+        // Inputs that are longer than the output.
+        let given = [empty(&[1, 0]), zeros(&[1000, 1])];
+        needs_room(900, "GatherND", &given, &[]);
+        let given = [counting(&[1]), bools(&[false; 1000])];
+        needs_room(900, "Compress", &given, &[]);
+        needs_room(900, "NonZero", &[value(&[1000], &[0f32; 1000])], &[]);
+        needs_room(900, "NonZero", &[strings(&[""; 1000])], &[]);
+        // Outputs that are longer than the inputs we copy.
+        let last = [Attr::Int("axis", 1)];
+        let given = [counting(&[1, 1]), zeros(&[1, 1000])];
+        needs_room(900, "GatherElements", &given, &last);
+        let given = [counting(&[1, 1000]), zeros(&[1, 1])];
+        needs_room(900, "GatherND", &given, &[]);
+        let given = [counting(&[1, 1000]), bools(&[true])];
+        needs_room(900, "Compress", &given, &[Attr::Int("axis", 0)]);
+        let ones = value(&[10, 1, 1, 1, 1, 1], &[1f32; 10]);
+        needs_room(900, "NonZero", &[ones], &[]);
+        let given = [zeros(&[1]), ints(&[1000]), counting(&[2])];
+        needs_room(900, "OneHot", &given, &[]);
+    }
+
+    #[test]
+    fn copies_of_a_string_need_room() {
+        let long = || strings(&[&"x".repeat(1000), ""]);
+        let zeros = |shape: &[usize]| value(shape, &[0i64; 100]);
+        // Room for the elements, not for their text.
+        needs_room(10_000, "GatherElements", &[long(), zeros(&[100])], &[]);
+        needs_room(10_000, "GatherND", &[long(), zeros(&[100, 1])], &[]);
+        needs_room(900, "Compress", &[long(), bools(&[true])], &[]);
+        let given = [ints(&[-1]), ints(&[100]), long()];
+        needs_room(10_000, "OneHot", &given, &[]);
+    }
+}

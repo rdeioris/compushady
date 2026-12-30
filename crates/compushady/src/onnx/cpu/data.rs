@@ -664,9 +664,6 @@ mod tests {
         };
         let long = ints(&[0; 1000]);
         let none = empty(&[0, 1]);
-        // Indices into an axis of a tensor without elements.
-        let data = floats(&[1, 0], &[]);
-        refused("Gather", &[data, long.clone()], 1);
         // Lists that are only afterwards found to be too long.
         refused("Split", &[counting(&[2]), long.clone()], 2);
         refused("Pad", &[counting(&[2]), long], 1);
@@ -705,21 +702,9 @@ mod tests {
     }
 
     #[test]
-    fn gather_takes_indices_from_the_end() {
-        let gather = |index| run(13, "Gather", &[counting(&[3]), ints(&[index])], &[]);
-        assert_eq!(values(&gather(-1).unwrap()), [2.0]);
-        assert_eq!(values(&gather(-3).unwrap()), [0.0]);
-        for index in [3, -4, i64::MIN, i64::MAX] {
-            assert!(gather(index).is_err(), "{index}");
-        }
-    }
-
-    #[test]
     fn every_axis_takes_negatives() {
         let x = || counting(&[2, 3]);
         let last = [Attr::Int("axis", -1)];
-        let made = run(13, "Gather", &[x(), ints(&[1])], &last).unwrap();
-        assert_eq!(values(&made), [1.0, 4.0]);
         let made = run(13, "Concat", &[x(), x()], &last).unwrap();
         assert_eq!(made.shape(), [2, 6]);
         let made = run(13, "Flatten", &[x()], &last).unwrap();
@@ -851,8 +836,6 @@ mod tests {
         let y = || empty(&[HUGE, HUGE, 0]);
         let made = run(13, "Concat", &[y(), y()], &[Attr::Int("axis", 2)]).unwrap();
         assert_eq!(made.shape(), [HUGE, HUGE, 0]);
-        let made = run(13, "Gather", &[y(), ints(&[0])], &axis).unwrap();
-        assert_eq!(made.shape(), [1, HUGE, 0]);
         let made = run_in(
             1 << 20,
             13,
@@ -904,7 +887,6 @@ mod tests {
             );
         };
         fails("Expand", &[x(), ints(&[100])], &[]);
-        fails("Gather", &[x(), ints(&[0; 100])], &[]);
         fails("Concat", &vec![x(); 100], &[Attr::Int("axis", 0)]);
         fails("Pad", &[x(), ints(&[100, 0])], &[Attr::Str("mode", "edge")]);
     }
