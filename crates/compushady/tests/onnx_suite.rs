@@ -209,7 +209,7 @@ fn cases() -> Option<(PathBuf, String)> {
 
 /// What `test` makes of each case, on several threads: compiling for a device takes most of the
 /// time, and the cases share nothing else.
-fn on_each<T: Send>(names: &[&str], test: impl Fn(&str) -> T + Sync) -> Vec<T> {
+fn on_each<T: Send>(names: &[&str], test: impl Fn(usize, &str) -> T + Sync) -> Vec<T> {
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -218,7 +218,7 @@ fn on_each<T: Send>(names: &[&str], test: impl Fn(&str) -> T + Sync) -> Vec<T> {
                 loop {
                     let at = next.fetch_add(1, Ordering::Relaxed);
                     let Some(name) = names.get(at) else { break };
-                    let result = test(name);
+                    let result = test(at, name);
                     results.lock().unwrap().push((at, result));
                 }
             });
@@ -250,7 +250,7 @@ fn suite() {
         "listed as open, but there is no such case: {stale:?}"
     );
 
-    let results = on_each(&names, |name| {
+    let results = on_each(&names, |_, name| {
         let ran = std::panic::catch_unwind(|| run(directory, name, RunnerOptions::default()));
         ran.unwrap_or_else(|_| Err("a panic".into()))
     });
@@ -340,7 +340,7 @@ fn suite_on_the_gpu() {
     };
     let names: Vec<&str> = manifest.lines().skip(1).collect();
     for device in debug_common::devices() {
-        let results = on_each(&names, |name| {
+        let results = on_each(&names, |_, name| {
             // Those that do not pass on the CPU are the other test's.
             run(&directory, name, RunnerOptions::default()).ok()?;
             let options = RunnerOptions::default().device(&device).gpu_work(0);
@@ -386,11 +386,10 @@ fn damaged_on_the_gpu() {
     let names: Vec<&str> = manifest.lines().skip(1).collect();
     for device in debug_common::devices() {
         // How many ran, how many of them on the GPU, and what was wrong.
-        let results = on_each(&names, |name| {
+        let results = on_each(&names, |place, name| {
             let (mut ran, mut on_gpu, mut wrong) = (0, 0, Vec::new());
             // Its own numbers, whatever the other threads do.
-            let place = names.iter().position(|n| *n == name).unwrap() as u64;
-            let mut seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(2 * place + 1);
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(2 * place as u64 + 1);
             let whole = std::fs::read(directory.join(format!("{name}.onnx"))).unwrap();
             let cpu = || RunnerOptions::default().memory(1 << 24);
             let runs = Model::load(&whole).and_then(|model| Runner::new(&model, cpu()));

@@ -114,8 +114,14 @@ pub(super) fn is(call: &Call) -> Result<Vec<Value>> {
     call.numeric(&[array])?;
     call.elements(array.shape())?;
     let nan = call.node.op == "IsNaN";
-    let negative = call.flag("detect_negative", true)?;
-    let positive = call.flag("detect_positive", true)?;
+    // IsNaN has no attributes: none of IsInf's is read for it.
+    let (negative, positive) = match nan {
+        true => (false, false),
+        false => (
+            call.flag("detect_negative", true)?,
+            call.flag("detect_positive", true)?,
+        ),
+    };
     let holds = |v: f64| match nan {
         true => v.is_nan(),
         false => v == f64::INFINITY && positive || v == f64::NEG_INFINITY && negative,
@@ -515,6 +521,8 @@ mod tests {
             ];
             assert_eq!(is("IsInf", &neither), [false; 5]);
             assert_eq!(is("IsNaN", &[]), [false, false, true, false, false]);
+            let stray = [Attr::Int("detect_negative", 2)];
+            assert_eq!(is("IsNaN", &stray), [false, false, true, false, false]);
         }
         for op in ["IsInf", "IsNaN"] {
             assert!(wrong(28, op, &[value(&[1i32])], &[]).contains("floats"));
@@ -539,7 +547,10 @@ mod tests {
         ] {
             run_in(1 << 20, 28, op, &inputs, attributes, 1).unwrap();
             match run_in(100, 28, op, &inputs, attributes, 1) {
-                Err(Error::Unsupported(what)) => assert!(what.contains("memory"), "{what}"),
+                // The kernel's own refusal, not one of the runner about what was made.
+                Err(Error::Unsupported(what)) => {
+                    assert!(what.contains("this run may take"), "{op}: {what}")
+                }
                 other => panic!("{op}: {other:?}"),
             }
         }
