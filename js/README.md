@@ -238,8 +238,8 @@ const [x, y] = before.texturePoint(320, 200);  // a point of the input in the pi
 - `new Session` throws for a model it cannot run, saying why, for example with the list of the operators
   that are missing. What only the browser finds, such as no memory for a buffer, rejects the first
   `await` instead.
-- Export detectors without NonMaxSuppression. Batches of more than one image, half floats and
-  quantized (int8) models are not supported: the docs of the [Rust
+- Export detectors without NonMaxSuppression, and with a free batch size to run several images at
+  once. Half floats and quantized (int8) models are not supported: the docs of the [Rust
   module](https://github.com/rdeioris/compushady/blob/main/crates/compushady/src/onnx/mod.rs) list
   the operators and the limits.
 - `session.free()` gives the GPU memory of the weights and of the buffers between the nodes back at

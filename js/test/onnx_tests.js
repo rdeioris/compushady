@@ -202,6 +202,19 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     await assertRejects(() => new TensorToTexture(session.outputs.get('next'), texture), /floats/);
   });
 
+  test('onnx: a batch', STORAGE, async () => {
+    // y = the first channel + 10 times the second, mean = that of each channel.
+    const session = new Session(new Model(onnxFile({
+      nodes: [node('Conv', ['x', 'w'], ['y']), node('GlobalAveragePool', ['x'], ['mean'])],
+      inputs: [['x', ['n', 2, 1, 3]]],
+      outputs: [['y', ['n', 1, 1, 3]], ['mean', ['n', 2, 1, 1]]],
+      constants: [floats('w', [1, 2, 1, 1], [1, 10])],
+    })), { shapes: { x: [2, 2, 1, 3] } });
+    const { y, mean } = await session.runArrays({ x: Float32Array.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3) });
+    close(y, [41, 52, 63, 17, 28, 39]);
+    close(mean, [2, 5, 8, 2]);
+  });
+
   test('onnx: another device', STORAGE, async () => {
     const device = await cs.requestDevice();
     const session = new Session(new Model(twoOutputs()), { ...SHAPES, device });

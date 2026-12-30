@@ -2443,7 +2443,7 @@ is unsupported. Weights must be initializers or Constant nodes. The main limits:
   slice or the last. They go through the arithmetic (but Pow), Where, Cast, Concat, Gather and what
   only moves data (but Pad);
 
-- Conv and ConvTranspose are 1D or 2D and the pools 2D, with a batch size of 1 and explicit pads;
+- Conv and ConvTranspose are 1D or 2D and the pools 2D, with explicit pads;
 - what depends on constants and shapes alone is computed on the CPU when the session is built (a Pad
   of a constant is refused instead), at most 4194304 values for one model (copies of initializers
   through a Reshape or a Transpose count, and so do the position tables of a Resize and the indices
@@ -2461,10 +2461,10 @@ that is not supported, except for a model with NonMaxSuppression (that error onl
 model without it) or an operator set out of range. `Model::operators`, `inputs` and `outputs`
 describe any model, supported or not.
 
-`Runner` is for shapes that change from run to run and for what a `Session` refuses, such as larger
-batches. It runs on the CPU, slowly; given a device (`RunnerOptions::device`), it sends there what a
-`Session` could run, and `Runner::report` says where each node ran. Its values start and end in the
-memory of the CPU.
+`Runner` is for shapes that change from run to run and for what a `Session` refuses, such as 3D
+convolutions. It runs on the CPU, slowly; given a device (`RunnerOptions::device`), it sends there
+what a `Session` could run, and `Runner::report` says where each node ran. Its values start and end
+in the memory of the CPU.
 
 The feature turns on `naga`, which reads the kernels' WGSL. On D3D12 they then go through DXC and on
 Metal through SPIRV-Cross: with `default-features = false`, enable `dxc` (and `dxc-download`, unless

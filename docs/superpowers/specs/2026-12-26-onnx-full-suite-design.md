@@ -20,9 +20,9 @@ The suite of `onnx` 1.24.0 (opset 29):
 | Real models (downloaded) | 9 |
 | **Total** | **2260** |
 
-We pass 303. `scripts/onnx_conformance.py` picks 392 cases and changes them: it turns shapes, axes
+We pass 304. `scripts/onnx_conformance.py` picks 392 cases and changes them: it turns shapes, axes
 and bounds into constants, and drops outputs we do not compute. The test skips expected values that
-are not finite. So 303 is not yet a score on the real suite.
+are not finite. So 304 is not yet a score on the real suite.
 
 What the operator cases need:
 
@@ -167,15 +167,13 @@ Each is planned, reviewed and merged on its own, and leaves `main` working.
 | 12 | The other number types, and the quantized operators | most of 620 |
 | 13 | Strings, sequences, optionals, and the `ml`, preview and training domains | 55 and the rest |
 | 14 | Python, C and JavaScript for `Runner`; the 9 real models | the whole list |
-| 15 | GPU kernels for the operators that real models use most | the third number |
+| 15 | GPU kernels for the operators that real models use most (done: batches over 1 in convolutions and pools) | the third number |
 
 Step 11 is by far the largest and will be split into several plans by family. Passing the suite and
 being fast are separate: after step 14 the suite passes, and step 15 onwards moves work to the GPU.
 
 What step 10 leaves:
 
-- `Session` takes a batch of 1 only in Conv, ConvTranspose and the pools, so models with a larger one
-  gain little from a device, and their first run can be slower than without one. Step 15.
 - A Resize to the nearest runs on the CPU where places in 32-bit floats, as `Session` has them, pick
   other elements than places in 64-bit floats. To send it to the GPU the two must agree on one.
 - After a run with an unusual shape, small pieces of work may stay on the CPU in later runs. An

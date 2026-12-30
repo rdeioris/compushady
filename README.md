@@ -2574,9 +2574,10 @@ x, y = before.texture_point(320, 200)   # a point of the input in the pixels of 
 * `session.run()` runs the model on what the input buffers hold and waits for it;
   `session.run_submit()` returns a `Fence` instead.
 * `Session` raises NotImplementedError for a model it cannot run; the message says why, for example
-  the list of the operators that are missing. Export detectors without NonMaxSuppression. Batches of
-  more than one image, half floats and quantized (int8) models are not supported: the docs of the
-  Rust module `compushady::onnx` (Cargo feature `onnx`) list the operators and the limits.
+  the list of the operators that are missing. Export detectors without NonMaxSuppression, and
+  with a free batch size to run several images at once. Half floats and quantized (int8) models are
+  not supported: the docs of the Rust module `compushady::onnx` (Cargo feature `onnx`) list the
+  operators and the limits.
 * Tensors of int32 and int64 are both 32-bit integers on the GPU, and their `element_type` is
   "int32": `run_numpy` takes integers of any size that fit, and returns int32.
 * `TextureToTensor` also takes the NV12 and P010 textures of the video decoder, `mean`, `std` and
@@ -2585,8 +2586,8 @@ x, y = before.texture_point(320, 200)   # a point of the input in the pixels of 
   a pipeline and a few buffers for each dispatch, so that even a small file can take minutes and
   gigabytes of memory, besides very large buffers and GPU work long enough to lose the device.
 * The Rust module also has a `Runner`, for shapes that change from run to run and for what a `Session`
-  refuses, such as larger batches. It runs on the CPU, slowly; given a device, it sends there what a
-  `Session` could run. Python, C and JavaScript do not have it yet.
+  refuses, such as 3D convolutions. It runs on the CPU, slowly; given a device, it sends there what
+  a `Session` could run. Python, C and JavaScript do not have it yet.
 * In the browser: `compushady/onnx` of the
   [npm package](https://github.com/rdeioris/compushady/blob/main/js/README.md#onnx-models).
 * From C: `compushady_onnx_*` in

@@ -132,9 +132,6 @@
 //!   8 runs in a row are not compiled for others any more, and run on the CPU.
 //! - Small pieces of work stay on the CPU, which does them sooner: see
 //!   [`RunnerOptions::gpu_work`].
-//! - A Session takes a batch size of 1 only in convolutions and pools. With a larger one they run
-//!   on the CPU: such a model gains little today, and its first run can be slower than without a
-//!   device.
 //! - A device without compute shaders changes nothing: all runs on the CPU.
 //!
 //! Use a [`Session`] where the model fits one and its data is on the GPU already, or stays there:
@@ -189,7 +186,11 @@
 //!
 //! These are the limits of a [`Session`].
 //!
-//! - Conv and ConvTranspose are 1D or 2D, the pools 2D. All take a batch size of 1 only.
+//! - Conv and ConvTranspose are 1D or 2D, the pools 2D. The images of a batch times their channels
+//!   are at most 65535, where a Conv or ConvTranspose without groups counts a quarter of its output
+//!   channels. In a GlobalAveragePool they are at most 64 times as many.
+//! - A model exported for one image takes one image: export it again with a free batch size to run
+//!   more at once.
 //! - `auto_pad` other than NOTSET, dilations of a pool and `output_shape` of a ConvTranspose are
 //!   unsupported.
 //! - BatchNormalization must come right after a Conv or ConvTranspose whose output nothing else
