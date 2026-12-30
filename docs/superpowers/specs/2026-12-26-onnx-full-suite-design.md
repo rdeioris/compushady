@@ -174,13 +174,15 @@ Step 11 is by far the largest and is split into several plans by family:
 | Part | Adds | Cases that pass after it |
 |---|---|---|
 | 1 | 63 small operators: comparisons, booleans, bits, activations, reductions, running totals (done) | 1288 |
-| 2 | Moving data by index: GatherElements, GatherND, the Scatters, TopK, Unique, NonZero, OneHot, Tile, Trilu, Compress and the like | up to 1408 |
+| 2 | Moving data by index: GatherElements, GatherND, the Scatters, TopK, Unique, NonZero, OneHot, Tile, Trilu, Compress and the like (done) | 1404 |
 | 3 | Big operators rewritten as small ones (Attention, the normalisations, the losses, RotaryEmbedding, the windows), and model-local functions | up to 1757 |
 | 4 | Loop, Scan, an If inside of an If, and a limit on the time of a run | up to 1802 |
 | 5 | What needs loops of its own: GridSample, NonMaxSuppression, DFT and STFT, RNN, GRU and LSTM, the other pools, RoiAlign, DeformConv | up to 1905 |
 
-Part 1 is done and its score measured. The others count the cases whose operators we would then all have; some
-will stay open for their number types until step 12.
+Parts 1 and 2 are done and their scores measured. 4 more cases, of AffineGrid, have all their
+operators since part 2, but an If inside of an If: they wait for part 4. The other parts count the
+cases whose operators we would then all have; some will stay open for their number types until
+step 12.
 
 Passing the suite and being fast are separate: after step 14 the suite passes, and step 15 onwards
 moves work to the GPU.
@@ -206,17 +208,17 @@ Open, to solve before or with part 3 of step 11 (Attention):
   condition is a buffer, or the island ends at such a Where and goes on after it. The report's reason
   there, "its shapes change with every run", is wrong: the shapes stay.
 
-For part 2: put a test of random graphs of mixed operators, CPU against device, into the repository.
-
 ## Costs and risks
 
-- **Size.** The suite needs about 150 more operators. The browser file grows for everyone who loads
-  `./onnx`; step 9 measures by how much, and the CPU part can be its own Cargo feature
+- **Size.** The suite needs about 150 more operators, of which step 11 has added 82 so far. The browser
+  file grows for everyone who loads `./onnx`; step 9 measures by how much, and the CPU part can be its own Cargo feature
   (`onnx-cpu`, on by default) if that matters. Measured after step 10, against a `main` that exports no
   `Runner` to JavaScript: 3,391,149 to 3,723,160 bytes, with gzip 1,139,245 to 1,261,113 (11% more),
   without `wasm-opt`. That is the CPU operators and the islands together.
   The small operators of step 11 (part 1) take it from 3,726,216 to 3,769,110 bytes, with gzip -9
   from 1,262,175 to 1,279,368 (1.4% more), measured the same way against 153713a.
+  The operators by index (part 2) take it from 3,769,110 to 3,844,128 bytes, with gzip -9 from
+  1,279,368 to 1,304,721 (2.0% more), measured the same way against d01a8ad.
 - **Speed.** A model that jumps between CPU and GPU can be slower than either alone. The report
   shows where. Very small islands stay on the CPU: step 10 measured where the GPU starts to win and
   set `gpu_work` by it.
