@@ -4,7 +4,7 @@
 use super::{Call, signed, strides, walk};
 use crate::Result;
 use crate::onnx::ElementType;
-use crate::onnx::graph::few_dimensions;
+use crate::onnx::proto::AttributeType;
 use crate::onnx::value::{Array, Numbers, Value};
 
 /// The places that an input of indices names along an axis of `size` elements.
@@ -57,7 +57,7 @@ pub(super) fn compress(call: &Call) -> Result<Vec<Value>> {
         )));
     }
     let flat;
-    let (array, axis) = match call.attribute("axis", crate::onnx::proto::AttributeType::Int)? {
+    let (array, axis) = match call.attribute("axis", AttributeType::Int)? {
         Some(a) => (array, call.axis(a.int, array.shape().len())?),
         None => {
             flat = array.reshaped(vec![array.len()]);
@@ -77,7 +77,7 @@ pub(super) fn compress(call: &Call) -> Result<Vec<Value>> {
 
 /// The dimensions of a tensor of indices next to those of the data: the same but along the axis,
 /// where it can have any size, and not larger elsewhere.
-pub(super) fn beside(call: &Call, data: &[usize], indices: &[usize], axis: usize) -> Result<()> {
+fn beside(call: &Call, data: &[usize], indices: &[usize], axis: usize) -> Result<()> {
     let fits =
         data.len() == indices.len() && (0..data.len()).all(|a| a == axis || indices[a] <= data[a]);
     match fits {
@@ -169,7 +169,10 @@ pub(super) fn non_zero(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     let found: Vec<bool> = match array.strings() {
         // As numpy has it.
-        Some(strings) => strings.iter().map(|s| !s.is_empty()).collect(),
+        Some(strings) => {
+            call.copies_fit(array, 1)?;
+            strings.iter().map(|s| !s.is_empty()).collect()
+        }
         None => match call.numbers(array)? {
             Numbers::Floats(v) => v.iter().map(|v| *v != 0.0).collect(),
             Numbers::Integers(v) => v.iter().map(|v| *v != 0).collect(),
@@ -193,19 +196,22 @@ pub(super) fn one_hot(call: &Call) -> Result<Vec<Value>> {
     if values.shape() != [2] {
         return Err(call.invalid(format!("values of {:?}", values.shape())));
     }
-    call.numeric(&[indices, call.array(1)?])?;
-    let depth = call
-        .single(1)?
-        .ok_or_else(|| call.invalid("no depth"))?
-        .trunc();
-    if depth.is_nan() || depth < 0.0 {
+    let depth = call.array(1)?;
+    call.numeric(&[indices, depth])?;
+    if depth.len() != 1 {
+        return Err(call.invalid(format!("a depth of {:?}", depth.shape())));
+    }
+    // An integer as it is: an f64 does not have all of them.
+    let depth = match call.numbers(depth)? {
+        Numbers::Floats(v) if v[0].is_nan() => return Err(call.invalid("a depth of NaN")),
+        Numbers::Floats(v) => v[0] as i128,
+        Numbers::Integers(v) => v[0],
+    };
+    if depth < 0 {
         return Err(call.invalid(format!("a depth of {depth}")));
     }
-    // One too large to be a size stays at the end of the range, and has no room.
-    let depth = depth as usize;
-    let rank = indices.shape().len() + 1;
-    few_dimensions(rank, || "the output".into())?;
-    let axis = call.axis(call.int("axis", -1)?, rank)?;
+    let depth = usize::try_from(depth).map_err(|_| call.too_large(depth))?;
+    let axis = call.axis(call.int("axis", -1)?, indices.shape().len() + 1)?;
     let (before, after) = indices.shape().split_at(axis);
     let shape = [before, &[depth], after].concat();
     let total = call.elements(&shape)?;
