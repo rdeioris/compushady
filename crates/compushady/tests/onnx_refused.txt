@@ -43,8 +43,6 @@ auto_pad
 ConvTranspose with output_shape
  test_convtranspose_kernel_shape
  test_convtranspose_output_shape
-batch size 3
- test_convtranspose_group_2_image_3
 BatchNormalization that does not follow a Conv or ConvTranspose
  test_batchnorm_epsilon
  test_batchnorm_example

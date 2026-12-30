@@ -225,7 +225,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     }
 
     // A layer of threads for each output channel of each image of the batch.
-    let (layer, plane) = if batch == 1 {
+    let (layer, output) = if batch == 1 {
         (
             "let oc = id.z;\n    let first = (oc / OCG) * ICG;".to_string(),
             "oc",
@@ -245,7 +245,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (id.x >= OW || id.y >= OH) {{ return; }}
     {layer}
     var acc = b[oc];
-{origin}{sums}{act}    y[({plane} * OH + id.y) * OW + id.x] = acc;
+{origin}{sums}{act}    y[({output} * OH + id.y) * OW + id.x] = acc;
 }}
 ",
         decl = storage(&["x: array<f32>", "w: array<f32>", "b: array<f32>"], "y"),

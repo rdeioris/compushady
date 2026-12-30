@@ -376,7 +376,8 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
             )));
         }
     }
-    // A dispatch of a Conv or a pool has a layer of groups for each plane or four of them.
+    // A dispatch of a Conv or a pool has a layer of groups for each plane, or for each four output
+    // channels of a Conv without groups.
     let layered = |batch: usize, layers: usize| {
         if batch.saturating_mul(layers) <= MOST_GROUPS {
             return Ok(());

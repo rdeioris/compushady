@@ -1126,6 +1126,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_batch_runs_on_the_gpu() {
+        let (device, _) = fake(None);
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[3, 2, 1, 3]).output("y", &[-1; 4]);
+        b.floats("w", &[1, 2, 1, 1], &[1.0, 10.0]);
+        b.node("Conv", &["x", "w"], &["a"], &[]);
+        b.node("GlobalAveragePool", &["a"], &["y"], &[]);
+        let runner = runner(&b, &device);
+        let x = Array::new(&[3, 2, 1, 3], &[1.0f32; 18]).unwrap();
+        runner.run(&[("x", x.into())]).unwrap();
+        let report = runner.report();
+        assert_eq!(report.len(), 2);
+        for node in &report {
+            assert_eq!(node.place, crate::onnx::Place::Gpu, "{node:?}");
+        }
+    }
+
     /// A session refuses more planes than a dispatch has layers.
     #[test]
     fn an_island_ends_the_refusals_in_a_row() {
