@@ -2449,7 +2449,8 @@ is unsupported. Weights must be initializers or Constant nodes. The main limits:
   through a Reshape or a Transpose count, and so do the position tables of a Resize and the indices
   of a Gather);
 - one thread of the GPU walks at most 1048576 values (a Softmax line, the taps of a convolution and
-  the like), but nothing bounds the total work of one dispatch;
+  the like), but nothing bounds the total work of one dispatch: a large enough model or batch can
+  make the driver reset the device (a batch can be split over several runs);
 - the weights that all nodes take together are at most 4 times the floats in the file's constants
   and 4194304 more: only a model that shares one constant among very many nodes needs more;
 - a tensor has at most 32 dimensions, and a model at most 4096 dispatches;

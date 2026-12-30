@@ -186,9 +186,10 @@
 //!
 //! These are the limits of a [`Session`].
 //!
-//! - Conv and ConvTranspose are 1D or 2D, the pools 2D. The images of a batch times their channels
-//!   are at most 65535, where a Conv or ConvTranspose without groups counts a quarter of its output
-//!   channels. In a GlobalAveragePool they are at most 64 times as many.
+//! - Conv and ConvTranspose are 1D or 2D, the pools 2D. The images of a batch times the channels
+//!   are at most 65535. The channels are those of the output, and in a Conv or ConvTranspose without
+//!   groups a quarter of them, rounded up. A GlobalAveragePool takes 64 times as many.
+//! - A Resize also takes at most 65535 images times channels, and a Gemm a batch of at most 65535.
 //! - A model exported for one image takes one image: export it again with a free batch size to run
 //!   more at once.
 //! - `auto_pad` other than NOTSET, dilations of a pool and `output_shape` of a ConvTranspose are
@@ -217,8 +218,8 @@
 //! - What one thread of the GPU walks is at most 1048576 values: a Softmax line, the block of a
 //!   reduction, a GlobalAveragePool plane, a MaxPool or AveragePool kernel, the taps of a Conv or
 //!   ConvTranspose, the inner size of a MatMul, what an Einsum sums, the columns of a Gemm. Nothing
-//!   bounds the total work of one dispatch: a large enough model can still make the driver reset
-//!   the device.
+//!   bounds the total work of one dispatch: a large enough model or batch can still make the
+//!   driver reset the device. A batch can be split over several runs.
 //!
 //! - A tensor has at most 32 dimensions, and a model at most 4096 dispatches.
 //!

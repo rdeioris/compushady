@@ -815,3 +815,39 @@ fn a_run_that_is_dropped_half_way() {
         assert_eq!(runner.compiled(), 2);
     }
 }
+
+/// One Runner, batches of several sizes: the last one is of a size it has compiled.
+#[test]
+fn batches_of_several_sizes() {
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[-1, 2, 6, 6]).output_of("y", FLOAT, None);
+    let weights: Vec<f32> = (0..6 * 2 * 9).map(|v| (v * 7 % 11) as f32 - 5.0).collect();
+    b.floats("w", &[6, 2, 3, 3], &weights);
+    b.ints("first", &[1], &[0]).ints("rest", &[1], &[-1]);
+    b.node("Conv", &["x", "w"], &["c"], &[]);
+    let two = [2i64, 2];
+    let pool = [
+        Attr::Ints("kernel_shape", &two),
+        Attr::Ints("strides", &two),
+    ];
+    b.node("MaxPool", &["c"], &["p"], &pool);
+    b.node("Shape", &["p"], &["s"], &[]);
+    b.node("Gather", &["s", "first"], &["n"], &[]);
+    b.node("Concat", &["n", "rest"], &["to"], &[Attr::Int("axis", 0)]);
+    b.node("Reshape", &["p", "to"], &["y"], &[]);
+    let cpu = with(&b, RunnerOptions::default());
+    for device in devices() {
+        let runner = on(&b, &device);
+        for (run, (batch, compiled)) in [(1, 1), (3, 2), (2, 3), (3, 3)].into_iter().enumerate() {
+            // No image is like another, in this run or in the others.
+            let image = |v: usize| ((v * v + 31 * run) % 101) as f32 / 8.0;
+            let x: Vec<f32> = (0..batch * 72).map(image).collect();
+            let given = [("x", array(&[batch, 2, 6, 6], &x))];
+            let made = runner.run(&given).unwrap();
+            assert_eq!(made[0].1.array().unwrap().shape(), [batch, 24]);
+            assert_close(&made, &cpu.run(&given).unwrap());
+            assert_eq!(places(&runner), "GGGGGG", "{:?}", runner.report());
+            assert_eq!(runner.compiled(), compiled);
+        }
+    }
+}

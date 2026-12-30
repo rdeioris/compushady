@@ -90,7 +90,8 @@ impl RunnerOptions {
     /// differ.
     ///
     /// Nodes that the device has no memory for run on the CPU, but not in a browser: see
-    /// [`Runner::run_async`]. A device that is lost is an error of the run.
+    /// [`Runner::run_async`]. A device that is lost is an error of the run: the CPU does
+    /// not take over.
     pub fn device(mut self, device: &Device) -> Self {
         self.device = Some(device.clone());
         self
