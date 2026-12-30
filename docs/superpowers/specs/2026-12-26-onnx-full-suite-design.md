@@ -169,8 +169,21 @@ Each is planned, reviewed and merged on its own, and leaves `main` working.
 | 14 | Python, C and JavaScript for `Runner`; the 9 real models | the whole list |
 | 15 | GPU kernels for the operators that real models use most (done: batches over 1 in convolutions and pools) | the third number |
 
-Step 11 is by far the largest and will be split into several plans by family. Passing the suite and
-being fast are separate: after step 14 the suite passes, and step 15 onwards moves work to the GPU.
+Step 11 is by far the largest and is split into several plans by family:
+
+| Part | Adds | Cases that pass after it |
+|---|---|---|
+| 1 | 63 small operators: comparisons, booleans, bits, activations, reductions, running totals | 1288 |
+| 2 | Moving data by index: GatherElements, GatherND, the Scatters, TopK, Unique, NonZero, OneHot, Tile, Trilu, Compress and the like | up to 1408 |
+| 3 | Big operators rewritten as small ones (Attention, the normalisations, the losses, RotaryEmbedding, the windows), and model-local functions | up to 1757 |
+| 4 | Loop, Scan, an If inside of an If, and a limit on the time of a run | up to 1802 |
+| 5 | What needs loops of its own: GridSample, NonMaxSuppression, DFT and STFT, RNN, GRU and LSTM, the other pools, RoiAlign, DeformConv | up to 1905 |
+
+Part 1 is measured, on a draft. The others count the cases whose operators we would then all have; some
+will stay open for their number types until step 12.
+
+Passing the suite and being fast are separate: after step 14 the suite passes, and step 15 onwards
+moves work to the GPU.
 
 What step 10 leaves:
 
