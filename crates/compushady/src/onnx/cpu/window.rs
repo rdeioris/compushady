@@ -164,7 +164,8 @@ impl Window {
         let most = usize::try_from(most).unwrap_or(usize::MAX).max(1);
         let finding = most.saturating_mul(input.len());
         let lane = most.saturating_mul(each).max(1);
-        let part = (WORK / lane).max(1);
+        // As many that to find the taps again for each part takes no longer than the lanes.
+        let part = (WORK.max(finding) / lane).max(1);
         for from in (0..lanes).step_by(part) {
             let lanes = from..lanes.min(from.saturating_add(part));
             let whole = finding.saturating_add(lane.saturating_mul(lanes.len()));
