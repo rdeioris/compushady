@@ -3,7 +3,7 @@ import * as cs from '../compushady.js';
 import { Model, Session, Tensor, TensorToTexture, TextureToTensor } from '../onnx.js';
 // Runners have no JavaScript wrapper yet.
 import * as native from '../dist/compushady_wasm.js';
-import { floats, node, onnxFile } from './onnx_file.js';
+import { floats, functionOf, graphOf, node, onnxFile } from './onnx_file.js';
 
 /** twice = 2 * (a + b), 10 = relu(a + b); `b` has a free dimension. The name "10" is a number, as
  * exporters write them. */
@@ -372,6 +372,82 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     for (const [operator, , place, why] of runner.report()) assert(place === 'cpu' && /no compute shaders/.test(why), `${operator}: ${place}, ${why}`);
   });
 
+  test('onnx: an attention with masks', async () => {
+    // Infinities and the lowest float in the mask, a query that sees nothing, and the fourth output,
+    // of which mode 2 is the scores with the mask.
+    const LOW = -3.4028234663852886e38;
+    const mask = Float32Array.of(-Infinity, -Infinity, -Infinity, LOW, -Infinity, LOW, 0.5, 0, -Infinity);
+    const some = (count) => Float32Array.from({ length: count }, (_, i) => ((i * i * 7 + i * 3) % 23) / 4 - 2);
+    for (const mode of [0, 1, 2, 3]) {
+      for (const causal of [0, 1]) {
+        const what = `mode ${mode}, causal ${causal}`;
+        const model = new native.OnnxModel(onnxFile({
+          nodes: [node('Attention', ['q', 'k', 'v', 'm'], ['y', '', '', 's'], { is_causal: causal, qk_matmul_output_mode: mode, softcap: { float: 2 } })],
+          inputs: [['q', [1, 2, 3, 4]], ['k', [1, 2, 3, 4]], ['v', [1, 2, 3, 5]], ['m', [3, 3]]],
+          outputs: [['y', [1, 2, 3, 5]], ['s', [1, 2, 3, 3]]],
+          opset: 23,
+        }));
+        const inputs = [['q', [1, 2, 3, 4], some(24)], ['k', [1, 2, 3, 4], some(24)], ['v', [1, 2, 3, 5], some(30)], ['m', [3, 3], mask]];
+        const both = async (runner) => {
+          const given = new native.OnnxValues();
+          for (const [name, shape, array] of inputs) given.add(name, 1, Float64Array.from(shape), new Uint8Array(array.buffer.slice(0)));
+          return (await runner.run(given)).all().map(([, , , bytes]) => f32(bytes));
+        };
+        const expected = await both(new native.OnnxRunner(model));
+        close(expected[0].slice(0, 5), [0, 0, 0, 0, 0]);
+        const runner = native.OnnxRunner.onDevice(model, cs.getCurrentDevice().handle, 0);
+        // The second time with what the first has compiled.
+        for (let run = 0; run < 2; run++) {
+          (await both(runner)).forEach((made, output) => {
+            const at = expected[output].findIndex((e, i) => !(made[i] === e || Math.abs(made[i] - e) <= 1e-5));
+            assert(at < 0, `${what}, output ${output}: ${made[at]} at ${at}, not ${expected[output][at]}`);
+          });
+        }
+        const [[, , place, why]] = runner.report();
+        const wanted = cs.getCurrentDevice().compute ? /its masks are made on the CPU/ : /no compute shaders/;
+        assert(place === 'cpu' && wanted.test(why), `${what}: ${place}, ${why}`);
+      }
+    }
+  });
+
+  test('onnx: functions 64 deep', async () => {
+    // Each has an If, whose one branch calls the next.
+    const nested = (levels) => onnxFile({
+      nodes: [node('F0', ['yes', 'x'], ['y'], {}, 'own')],
+      inputs: [['x', ['n']], ['yes', [], 9]],
+      outputs: [['y', ['n']]],
+      functions: Array.from({ length: levels }, (_, at) => {
+        const last = at + 1 === levels;
+        const then = last ? node('Exp', ['v'], ['t']) : node(`F${at + 1}`, ['yes', 'v'], ['t'], {}, 'own');
+        const branches = {
+          then_branch: { graph: graphOf({ nodes: [then], outputs: [['t', ['n']]] }) },
+          else_branch: { graph: graphOf({ nodes: [node('Neg', ['v'], ['e'])], outputs: [['e', ['n']]] }) },
+        };
+        return functionOf(`F${at}`, ['yes', 'v'], ['w'], [node('If', ['yes'], ['w'], branches)]);
+      }),
+    });
+    const runner = runnerOf(nested(64));
+    for (const [yes, wanted] of [[1, Math.E], [0, -1], [1, Math.E]]) {
+      close(await runOne(runner, [['x', 1, [2], Float32Array.of(1, 1)], ['yes', 9, [], Uint8Array.of(yes)]]), [wanted, wanted], 1e-5);
+    }
+    await assertRejects(() => runnerOf(nested(65)), /64 deep/);
+  });
+
+  test('onnx: functions that copy too much', async () => {
+    // Each call copies a tensor of 1 MiB: 200 fit in the 256 MiB there are in a browser, 300 do not.
+    const elements = 1 << 18;
+    const value = { tensor: floats('', [elements], new Float32Array(elements).fill(1)) };
+    const calls = (count) => onnxFile({
+      nodes: [...Array.from({ length: count }, (_, at) => node('F', [], [`c${at}`], {}, 'own')), node('Add', ['x', `c${count - 1}`], ['y'])],
+      inputs: [['x', [1]]],
+      outputs: [['y', [elements]]],
+      functions: [functionOf('F', [], ['w'], [node('Constant', [], ['w'], { value })])],
+    });
+    await assertRejects(() => runnerOf(calls(300)), /too many bytes, more than 268435456/);
+    const made = await runOne(runnerOf(calls(200)), [['x', 1, [1], Float32Array.of(1)]]);
+    assert(made.length === elements && made.every((v) => v === 2), 'other values');
+  });
+
   test('onnx: runs of one runner at once', STORAGE, async () => {
     const runner = runnerOf(reshaped());
     for (let round = 0; round < 3; round++) {
@@ -726,11 +802,11 @@ function difference([name, type, shape, bytes], expected, relative, absolute, fi
   return at < 0 ? null : `${name}: value ${at} is ${actual[at]} instead of ${reference[at]}`;
 }
 
-// Of the 1404 cases of onnx_suite.rs, those whose values are all numbers. A change that makes more
+// Of the 1747 cases of onnx_suite.rs, those whose values are all numbers. A change that makes more
 // of them pass raises these.
-const PASSED = 1400;
+const PASSED = 1743;
 /** How many of them with every node on the GPU. */
-const ON_THE_GPU = 225;
+const ON_THE_GPU = 324;
 // A shader's log(0) is a large negative number on some drivers. ONNX expects -Infinity here, and the
 // module says that infinities depend on the GPU: with a device, a number below -80 will do.
 const LOG_OF_0 = 'test_reduce_log_sum_empty_set_expanded';

@@ -102,7 +102,10 @@
 //! [`Runner`] runs a model node by node. It takes and returns [`Value`]s in memory, and the shapes
 //! may differ from run to run. It has the operators above, in operator sets 7 to 29, for any batch
 //! size, any number of spatial dimensions and every element type and mode of theirs (Resize with
-//! cubic, for one) but those below. It also has these, on the CPU alone:
+//! cubic, for one) but those below. It also has these big operators, which it turns into small ones
+//! that the GPU can do too: Attention, RotaryEmbedding, LayerNormalization, RMSNormalization,
+//! InstanceNormalization, GroupNormalization, MeanVarianceNormalization. And it has these, on the CPU
+//! alone:
 //!
 //! - comparisons and booleans: Less, LessOrEqual, Greater, GreaterOrEqual, And, Or, Xor, Not, IsInf,
 //!   IsNaN;
@@ -116,7 +119,14 @@
 //!   NonZero, OneHot, TopK, Unique;
 //! - moving elements: Tile, Trilu, DepthToSpace, SpaceToDepth, ReverseSequence, CenterCropPad,
 //!   Upsample;
+//! - losses and windows: NegativeLogLikelihoodLoss, SoftmaxCrossEntropyLoss, HannWindow,
+//!   HammingWindow, BlackmanWindow;
+//! - other big ones: LpNormalization, LRN, AffineGrid, GeGLU, SwiGLU, GroupedMatMul,
+//!   LinearAttention, CausalConvWithState;
 //! - Det, Size.
+//!
+//! It also runs the functions that a model defines, in their own operator sets. One with the name of
+//! an operator takes its place, as ONNX says.
 //!
 //! Without a device all of it runs on the CPU, which is written to give the right numbers and not
 //! to be fast. With one ([`RunnerOptions::device`]) neighbouring nodes that a [`Session`] could run
@@ -136,6 +146,12 @@
 //! }
 //! # Ok::<(), compushady::Error>(())
 //! ```
+//!
+//! The report has one line for each node of the file. A big operator is on the GPU when all that it
+//! is made of is, and a call of a function when all nodes of the function are; if not, the line says
+//! why the first part that is not stayed on the CPU. An Attention with a mask, `is_causal`, a window or
+//! `nonpad_kv_seqlen` is always `Cpu`: "its masks are made on the CPU". Only they need to be: what is
+//! after them can go to the GPU, and what is before them too, as another piece.
 //!
 //! When a device is worth it:
 //!
@@ -188,8 +204,14 @@
 //! - The side of a kernel, a stride, a dilation or a pad of a convolution or a pool is less than
 //!   16777216, and a dilated kernel reaches over at most 1073741824 elements.
 //! - Resize with `antialias` and nearest is unsupported.
-//! - An If inside of an If, model-local functions, sparse tensors and weights in external data
-//!   files are unsupported.
+//! - The mask of an Attention is of booleans or floats: one of integers is unsupported.
+//! - An If inside of an If is unsupported, unless it is in a function that a branch of the outer one
+//!   calls. So are sparse tensors and weights in external data files.
+//! - A function with a graph among its attributes is unsupported. Functions call one another at most
+//!   64 deep. All calls of a model together become at most 262144 nodes, with the parts of the big
+//!   operators, and 1048576 names of inputs and outputs, and copy at most 1 GiB of attributes,
+//!   constants and names, 256 MiB where `usize` has 32 bits, as in a browser. [`Runner::new`] refuses
+//!   more.
 //! - A tensor has at most 32 dimensions.
 //!
 //! The values of one run take at most [`RunnerOptions::memory`] bytes: more is an `Unsupported`
@@ -203,6 +225,7 @@
 //!
 //! These are the limits of a [`Session`].
 //!
+//! - A model that calls functions of its own is unsupported: a [`Runner`] runs it.
 //! - Conv and ConvTranspose are 1D or 2D, the pools 2D. The images of a batch times the channels
 //!   are at most 65535. The channels are those of the output, and in a Conv or ConvTranspose without
 //!   groups a quarter of them, rounded up. A GlobalAveragePool takes 64 times as many.
@@ -479,7 +502,9 @@ impl Model {
         &self.outputs
     }
 
-    /// The operators the model uses, sorted by name, whether they are supported or not.
+    /// The operators the model uses, sorted by name, whether they are supported or not. A call of a
+    /// function that the model defines is one of them, with the function's name after its domain; what
+    /// the function itself uses is not listed.
     pub fn operators(&self) -> &[Operator] {
         &self.operators
     }

@@ -1419,7 +1419,7 @@ fn numbers_that_are_all_the_same_become_zeros() {
                     assert_eq!(places(&runner), "G", "{:?}", runner.report());
                     let y = y[0].1.array().unwrap().to_vec::<f32>().unwrap();
                     // Not `max`, which drops a NaN.
-                    if let Some(y) = y.iter().find(|y| !(y.abs() <= 1e-5)) {
+                    if let Some(y) = y.iter().find(|y| y.is_nan() || y.abs() > 1e-5) {
                         wrong.push(format!("{op} {opset} of {number} at {h}x{w}: {y}"));
                     }
                 }
