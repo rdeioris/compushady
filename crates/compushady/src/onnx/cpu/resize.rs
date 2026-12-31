@@ -1,6 +1,6 @@
 //! Resize, one axis after the other, in every mode ONNX has.
 
-use super::{Call, signed, strides, walk};
+use super::{Call, Room, signed, strides, walk};
 use crate::Result;
 use crate::onnx::ElementType;
 use crate::onnx::graph::few_dimensions;
@@ -156,15 +156,28 @@ pub(crate) fn nearest_places(
 }
 
 /// One pass along an axis of a tensor of `shape`, which becomes `next`: `f` makes each element
-/// from the offset of the first one of its line and from its place along the axis.
-fn pass<T>(shape: &[usize], next: &[usize], axis: usize, f: impl Fn(usize, usize) -> T) -> Vec<T> {
+/// from the offset of the first one of its line and from its place along the axis, in `each` steps.
+fn pass<T>(
+    room: &Room,
+    [shape, next]: [&[usize]; 2],
+    axis: usize,
+    each: usize,
+    f: impl Fn(usize, usize) -> T,
+) -> Result<Vec<T>> {
     let mut firsts = signed(strides(shape));
     firsts[axis] = 0;
     let after: usize = next[axis + 1..].iter().product();
-    let firsts = walk(next, 0, &firsts).into_iter().enumerate();
-    firsts
-        .map(|(at, first)| f(first, at / after % next[axis]))
-        .collect()
+    let firsts = walk(next, 0, &firsts);
+    let one = |(at, first)| f(first, at / after % next[axis]);
+    // In proportion to the elements, and then faster in one go.
+    if each <= 4 {
+        return Ok(firsts.into_iter().enumerate().map(one).collect());
+    }
+    let mut made = Vec::with_capacity(firsts.len());
+    for part in room.rounds(firsts.len(), each) {
+        made.extend(part?.map(|at| one((at, firsts[at]))));
+    }
+    Ok(made)
 }
 
 /// How many elements of the input [`weights`] gives a weight to.
@@ -412,18 +425,32 @@ pub(super) fn resize(call: &Call) -> Result<Vec<Value>> {
         let step = strides(&shape)[axes[i]];
         let taps: Vec<_> = (0..to).map(|at| taps(&axis, at, &modes)).collect();
         if nearest {
-            picked = pass(&shape, &next, axes[i], |first, at| match &taps[at] {
-                Some(taps) => picked[first + taps[0].0 * step],
-                None => usize::MAX,
-            });
+            picked = pass(
+                call.room,
+                [&shape, &next],
+                axes[i],
+                1,
+                |first, at| match &taps[at] {
+                    Some(taps) => picked[first + taps[0].0 * step],
+                    None => usize::MAX,
+                },
+            )?;
         } else {
-            values = pass(&shape, &next, axes[i], |first, at| match &taps[at] {
-                Some(taps) => taps
-                    .iter()
-                    .map(|(place, weight)| values[first + place * step] * weight)
-                    .sum(),
-                None => outside,
-            });
+            // A region can be larger than the input, and has far more taps then.
+            let each = taps.iter().flatten().map(Vec::len).max().unwrap_or(0);
+            values = pass(
+                call.room,
+                [&shape, &next],
+                axes[i],
+                each,
+                |first, at| match &taps[at] {
+                    Some(taps) => taps
+                        .iter()
+                        .map(|(place, weight)| values[first + place * step] * weight)
+                        .sum(),
+                    None => outside,
+                },
+            )?;
         }
         shape = next;
     }

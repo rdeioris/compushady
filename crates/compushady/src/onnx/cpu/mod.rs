@@ -21,6 +21,7 @@ mod scatter;
 mod window;
 
 use std::cell::Cell;
+use std::ops::Range;
 
 use super::graph::few_dimensions;
 use super::value::{Array, Numbers, Value, count, element_size};
@@ -62,6 +63,7 @@ pub(crate) struct Attribute {
 pub(crate) struct Room {
     pub left: Cell<u64>,
     passes: Cell<u64>,
+    /// When the time of the run is over, if there is a limit.
     end: Option<Moment>,
     /// How much is computed until the next look at the clock.
     until: Cell<usize>,
@@ -77,11 +79,14 @@ struct Moment(f64);
 impl Moment {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn now() -> Moment {
+        #[cfg(test)]
+        tests::ASKED.set(tests::ASKED.get() + 1);
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         let start = START.get_or_init(std::time::Instant::now);
         Moment(start.elapsed().as_secs_f64() * 1e3)
     }
 
+    /// The clock of the system, which every kind of worker has. It may be set while a model runs.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     fn now() -> Moment {
         Moment(js_sys::Date::now())
@@ -121,27 +126,53 @@ impl Room {
     /// An error once the time of the run is over.
     pub fn in_time(&self) -> Result<()> {
         match self.end {
-            Some(end) if Moment::now().0 > end.0 => Err(Error::Unsupported(
+            // Not only after it: with no time at all the clock may not have moved yet.
+            Some(end) if Moment::now().0 >= end.0 => Err(Error::Unsupported(
                 "the run takes more time than it may".into(),
             )),
             _ => Ok(()),
         }
     }
 
-    /// Counts the multiplications that a kernel is about to do, and looks at the clock now and then.
-    /// Kernels whose work is in proportion to their inputs and outputs need not: the memory that a
-    /// run may take is a limit to those.
+    /// Counts the multiplications that a kernel is about to do, or what takes as long, and looks at
+    /// the clock now and then. Kernels whose work is in proportion to the memory of their inputs and
+    /// outputs need not: what a run may take is a limit to those. Products for `steps` saturate, as
+    /// a usize can have 32 bits.
+    #[inline]
     pub fn work(&self, steps: usize) -> Result<()> {
         match self.until.get().checked_sub(steps) {
             Some(left) => {
                 self.until.set(left);
                 Ok(())
             }
-            None => {
-                self.until.set(WORK);
-                self.in_time()
-            }
+            None => self.enough_work(),
         }
+    }
+
+    #[cold]
+    fn enough_work(&self) -> Result<()> {
+        self.until.set(WORK);
+        self.in_time()
+    }
+
+    /// `count` times `each` steps, in parts that each count as [`work`](Self::work) before they are
+    /// done: small steps would take longer to count than to do.
+    #[inline]
+    pub fn rounds(&self, count: usize, each: usize) -> impl Iterator<Item = Result<Range<usize>>> {
+        // Mostly they are few: no division then.
+        let most = match count.saturating_mul(each) {
+            ..=WORK => count,
+            _ => (WORK / each).max(1),
+        };
+        let mut from = 0usize;
+        std::iter::from_fn(move || {
+            let part = from..count.min(from.saturating_add(most));
+            from = part.end;
+            (!part.is_empty()).then(|| {
+                self.work(part.len().saturating_mul(each))?;
+                Ok(part)
+            })
+        })
     }
 
     /// Takes the bytes of a value from what is left.
@@ -670,6 +701,12 @@ pub(crate) mod tests {
     use crate::onnx::testing::{Attr, ModelBuilder};
     use crate::onnx::value::Scalar;
     use crate::onnx::{Model, Runner, RunnerOptions};
+    use std::time::Duration;
+
+    thread_local! {
+        /// How often this thread has looked at the clock.
+        pub static ASKED: Cell<usize> = const { Cell::new(0) };
+    }
 
     /// The `outputs` values of one node of `op` over `inputs`, with `memory` bytes to run in.
     pub(crate) fn run_in(
@@ -822,6 +859,67 @@ pub(crate) mod tests {
             "{op}: {message}"
         );
         run_in(1 << 20, opset, op, inputs, attributes, 1).unwrap();
+    }
+
+    #[test]
+    fn only_a_limit_looks_at_the_clock() {
+        let asked = |time: Option<Duration>| {
+            let before = ASKED.get();
+            let room = Room::limited(1000, u64::MAX, time);
+            let start = ASKED.get();
+            for _ in 0..4 * WORK {
+                room.work(1).unwrap();
+            }
+            let small = ASKED.get();
+            room.work(usize::MAX).unwrap();
+            room.pass().unwrap();
+            room.in_time().unwrap();
+            [start - before, small - start, ASKED.get() - small]
+        };
+        assert_eq!(asked(None), [0, 0, 0]);
+        // Once for each `WORK` steps, or a little less often.
+        assert_eq!(asked(Some(Duration::MAX)), [1, 3, 3]);
+        // Nor does a run.
+        let mut b = ModelBuilder::new(21);
+        b.input("x", &[-1, -1]).output("y", &[-1, -1]);
+        b.node("MatMul", &["x", "x"], &["y"], &[]);
+        let run = |options: RunnerOptions| {
+            let runner = Runner::new(&Model::load(&b.build()).unwrap(), options).unwrap();
+            let before = ASKED.get();
+            runner.run(&[("x", counting(&[128, 128]))]).unwrap();
+            ASKED.get() - before
+        };
+        assert_eq!(run(RunnerOptions::default()), 0);
+        // At the start, before the node, and after 2^20 of 2^21 multiplications.
+        assert_eq!(run(RunnerOptions::default().time(Duration::MAX)), 3);
+    }
+
+    #[test]
+    fn rounds_come_in_parts() {
+        let room = Room::limited(1000, u64::MAX, Some(Duration::MAX));
+        let parts = |count: usize, each: usize| {
+            let parts = room.rounds(count, each).map(Result::unwrap);
+            parts.collect::<Vec<_>>()
+        };
+        assert_eq!(parts(0, 5), []);
+        assert_eq!(parts(5, 0), [0..5]);
+        assert_eq!(parts(5, WORK / 2), [0..2, 2..4, 4..5]);
+        assert_eq!(parts(2, usize::MAX), [0..1, 1..2]);
+        let mut most = room.rounds(usize::MAX, usize::MAX);
+        assert_eq!(most.next().unwrap().unwrap(), 0..1);
+        let late = Room::limited(1000, u64::MAX, Some(Duration::ZERO));
+        assert!(late.rounds(3, WORK).any(|part| part.is_err()));
+    }
+
+    #[test]
+    fn a_time_limit_ends_the_work() {
+        let room = Room::limited(1000, u64::MAX, Some(Duration::ZERO));
+        assert!(room.in_time().is_err());
+        assert!(room.pass().is_err());
+        assert!((0..=WORK).any(|_| room.work(1).is_err()));
+        let room = Room::limited(1000, 1, Some(Duration::MAX));
+        room.pass().unwrap();
+        assert!(room.pass().unwrap_err().to_string().contains("passes"));
     }
 
     #[test]

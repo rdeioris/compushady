@@ -155,8 +155,10 @@ pub(super) fn arithmetic(call: &Call) -> Result<Vec<Value>> {
     let fmod = op == "Mod" && call.flag("fmod", false)?;
     let shapes: Vec<&[usize]> = arrays.iter().map(|a| a.shape()).collect();
     let shape = call.broadcast(&shapes)?;
-    call.elements(&shape)?;
+    let count = call.elements(&shape)?;
     let spread_to = |array: &Array| -> Result<Numbers> {
+        // One tensor can be here any number of times.
+        call.room.work(count.saturating_add(array.len()))?;
         let numbers = call.numbers(array)?;
         Ok(spread_numbers(numbers, array.shape(), &shape))
     };

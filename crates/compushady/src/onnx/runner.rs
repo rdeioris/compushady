@@ -127,8 +127,12 @@ impl RunnerOptions {
     }
 
     /// The most time a run may take, or it is an [`Error::Unsupported`]. The CPU looks at it before
-    /// each node and each pass of a loop, and during the operators that multiply much. What a
-    /// device computes or compiles is waited for to its end. No limit unless given.
+    /// each node and each pass of a loop, and during the operators whose work is not in proportion
+    /// to their data. The others, and what a device computes or compiles, are waited for to their
+    /// end, and count: a run that has to compile takes longer than those after it. The `Runner` can
+    /// run again after such an error.
+    ///
+    /// No limit unless given: with [`passes`](Self::passes) alone, a file can still ask for hours.
     pub fn time(mut self, most: Duration) -> Self {
         self.time = Some(most);
         self
@@ -948,11 +952,11 @@ impl<'a> Going<'a> {
     /// Runs the nodes up to the next one that has graphs of its own, which it gives.
     async fn to_next_graph(&mut self) -> Result<Option<&'a Node>> {
         while self.index < self.graph.nodes.len() {
-            self.room.in_time()?;
+            let node = &self.graph.nodes[self.index];
+            self.room.in_time().map_err(|error| blame(error, node))?;
             if self.on_gpu()? {
                 continue;
             }
-            let node = &self.graph.nodes[self.index];
             let Some(kernel) = cpu::kernel(&node.op) else {
                 return Ok(Some(node));
             };

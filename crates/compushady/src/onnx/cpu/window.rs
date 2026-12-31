@@ -133,7 +133,8 @@ impl Window {
 
     /// Calls `f` for each place of the window with the taps that are inside the input, as pairs of
     /// offsets into one channel and into the kernel. The taps in the padding are not walked: a
-    /// kernel can be far larger than the input.
+    /// kernel can be far larger than the input. The work to find the taps counts here, that of `f`
+    /// there.
     fn slide(
         &self,
         call: &Call,
@@ -157,6 +158,8 @@ impl Window {
             if !empty {
                 inside.push((0, 0));
             }
+            // Those of the first dimensions are found also where the last one has none.
+            let mut walked = 0usize;
             for axis in 0..input.len() {
                 let (at, before) = (place[axis] * self.strides[axis], self.pads[axis][0]);
                 let dilation = self.dilations[axis];
@@ -171,8 +174,10 @@ impl Window {
                         (offset + found * offsets[axis], tap)
                     }));
                 }
+                walked = walked.saturating_add(next.len());
                 std::mem::swap(&mut inside, &mut next);
             }
+            call.room.work(walked)?;
             f(index, &inside)?;
         }
         Ok(())
@@ -301,17 +306,19 @@ pub(super) fn conv(call: &Call) -> Result<Vec<Value>> {
         return call.result(array, shape, out);
     }
     window.slide(call, rest, &steps, |place, inside| {
-        for (at, bias) in (0..batch * made).map(|at| (at, bias[at % made])) {
-            let (n, m) = (at / made, at % made);
-            let first = m / (made / group) * per_group;
-            let mut sum = bias;
-            call.room.work(per_group * inside.len())?;
-            for c in 0..per_group {
-                let x = &x[(n * channels + first + c) * size..][..size];
-                let w = &w[(m * per_group + c) * taps..][..taps];
-                sum += inside.iter().map(|(i, t)| x[*i] * w[*t]).sum::<f64>();
+        let each = per_group.saturating_mul(inside.len().max(1));
+        for part in call.room.rounds(batch * made, each) {
+            for (at, bias) in part?.map(|at| (at, bias[at % made])) {
+                let (n, m) = (at / made, at % made);
+                let first = m / (made / group) * per_group;
+                let mut sum = bias;
+                for c in 0..per_group {
+                    let x = &x[(n * channels + first + c) * size..][..size];
+                    let w = &w[(m * per_group + c) * taps..][..taps];
+                    sum += inside.iter().map(|(i, t)| x[*i] * w[*t]).sum::<f64>();
+                }
+                out[at * places + place] = sum;
             }
-            out[at * places + place] = sum;
         }
         Ok(())
     })?;
@@ -439,7 +446,8 @@ pub(super) fn conv_transpose(call: &Call) -> Result<Vec<Value>> {
             for (n, c) in (0..batch * channels).map(|at| (at / channels, at % channels)) {
                 let value = x[(n * channels + c) * size + index];
                 let first = c / (channels / group) * per_group;
-                call.room.work(per_group * reached.len())?;
+                call.room
+                    .work(per_group.saturating_mul(reached.len().max(1)))?;
                 for m in 0..per_group {
                     let out = &mut out[(n * made + first + m) * places..][..places];
                     let w = &w[(c * per_group + m) * taps..][..taps];
@@ -496,15 +504,16 @@ pub(super) fn max_pool(call: &Call) -> Result<Vec<Value>> {
     let mut picked = vec![0; count(&shape).unwrap_or(0)];
     let mut empty = false;
     window.slide(call, rest, &steps, |place, inside| {
-        for lane in 0..shape[0] * shape[1] {
-            call.room.work(inside.len())?;
-            let mut taps = inside.iter().map(|(i, _)| lane * size + i);
-            let Some(first) = taps.next() else {
-                empty = true;
-                return Ok(());
-            };
-            picked[lane * places + place] =
-                taps.fold(first, |best, at| if larger(at, best) { at } else { best });
+        for lanes in call.room.rounds(shape[0] * shape[1], inside.len()) {
+            for lane in lanes? {
+                let mut taps = inside.iter().map(|(i, _)| lane * size + i);
+                let Some(first) = taps.next() else {
+                    empty = true;
+                    return Ok(());
+                };
+                picked[lane * places + place] =
+                    taps.fold(first, |best, at| if larger(at, best) { at } else { best });
+            }
         }
         Ok(())
     })?;
@@ -558,10 +567,11 @@ pub(super) fn average_pool(call: &Call) -> Result<Vec<Value>> {
         } else {
             inside.len() as f64
         };
-        for lane in 0..shape[0] * shape[1] {
-            call.room.work(inside.len())?;
-            let sum: f64 = inside.iter().map(|(i, _)| x[lane * size + i]).sum();
-            out[lane * places + place] = sum / taps;
+        for lanes in call.room.rounds(shape[0] * shape[1], inside.len()) {
+            for lane in lanes? {
+                let sum: f64 = inside.iter().map(|(i, _)| x[lane * size + i]).sum();
+                out[lane * places + place] = sum / taps;
+            }
         }
         Ok(())
     })?;

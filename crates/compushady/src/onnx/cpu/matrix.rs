@@ -13,12 +13,13 @@ fn product(
     room: &Room,
 ) -> Result<Vec<f64>> {
     let mut out = vec![0.0; rows * columns];
-    for row in 0..rows {
-        room.work(inner * columns)?;
-        for i in 0..inner {
-            let factor = a(row, i);
-            for column in 0..columns {
-                out[row * columns + column] += factor * b(i, column);
+    for part in room.rounds(rows, inner.saturating_mul(columns)) {
+        for row in part? {
+            for i in 0..inner {
+                let factor = a(row, i);
+                for column in 0..columns {
+                    out[row * columns + column] += factor * b(i, column);
+                }
             }
         }
     }
@@ -241,13 +242,14 @@ pub(super) fn local_response(call: &Call) -> Result<Vec<Value>> {
     let mut out = vec![0.0; count];
     let (before, after) = ((size - 1) / 2, size - 1 - (size - 1) / 2);
     for first in lines.firsts {
-        for channel in 0..lines.length {
-            let end = channel.saturating_add(after).min(lines.length - 1);
-            let near = channel.saturating_sub(before)..=end;
-            call.room.work(size.min(lines.length))?;
-            let sum: f64 = near.map(|c| values[first + c * lines.step].powi(2)).sum();
-            let at = first + channel * lines.step;
-            out[at] = values[at] / (bias + alpha / size as f64 * sum).powf(beta);
+        for channels in call.room.rounds(lines.length, size.min(lines.length)) {
+            for channel in channels? {
+                let end = channel.saturating_add(after).min(lines.length - 1);
+                let near = channel.saturating_sub(before)..=end;
+                let sum: f64 = near.map(|c| values[first + c * lines.step].powi(2)).sum();
+                let at = first + channel * lines.step;
+                out[at] = values[at] / (bias + alpha / size as f64 * sum).powf(beta);
+            }
         }
     }
     call.result(array, shape.to_vec(), out)

@@ -399,6 +399,8 @@ pub(super) fn concat(call: &Call) -> Result<Vec<Value>> {
         let after: usize = shape[axis + 1..].iter().product();
         let before: usize = shape[..axis].iter().product();
         for row in 0..before {
+            // Any number of them can be empty.
+            call.room.work(arrays.len())?;
             let mut start = 0;
             for array in &arrays {
                 let block = array.shape()[axis] * after;

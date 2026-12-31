@@ -59,7 +59,13 @@ pub(super) fn compare(call: &Call) -> Result<Vec<Value>> {
     };
     let pairs = at_a.into_iter().zip(at_b);
     let made: Vec<bool> = if let (Some(a), Some(b)) = (a.strings(), b.strings()) {
-        pairs.map(|(i, j)| holds(a[i].partial_cmp(&b[j]))).collect()
+        let compared = |(i, j): (usize, usize)| {
+            // Long ones can be broadcast to many places. 16 bytes take as long as a number.
+            let (a, b): (&String, &String) = (&a[i], &b[j]);
+            call.room.work(a.len().min(b.len()) / 16)?;
+            Ok(holds(a.partial_cmp(b)))
+        };
+        pairs.map(compared).collect::<Result<_>>()?
     } else {
         match (call.numbers(a)?, call.numbers(b)?) {
             (Numbers::Floats(a), Numbers::Floats(b)) => {
