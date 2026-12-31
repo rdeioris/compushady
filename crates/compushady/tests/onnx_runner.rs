@@ -1312,6 +1312,82 @@ fn an_attention_with_masks_and_a_device() {
     }
 }
 
+/// Around the masks nothing else is on the CPU: a shape made before them, and joined with another
+/// after them, would cut the part on the GPU in two.
+#[test]
+fn an_attention_is_cut_only_at_its_masks() {
+    let of = |shape: &[usize]| {
+        let count = shape.iter().product::<usize>();
+        let numbers: Vec<f32> = (0..count).map(|i| (i % 7) as f32 / 4.0).collect();
+        array(shape, &numbers)
+    };
+    let mut wrong = Vec::new();
+    // Heads of queries and of keys, and whether the inputs are packed.
+    for (heads, key_heads, packed) in [(4, 2, true), (2, 2, true), (4, 2, false), (2, 2, false)] {
+        for past in [false, true] {
+            // Of the masks, and what the fourth output is, if there is one.
+            for (masked, causal) in [(true, false), (false, true), (true, true)] {
+                for mode in [None, Some(0), Some(1), Some(2), Some(3)] {
+                    let input = |heads: usize, length: usize, width: usize| match packed {
+                        true => of(&[2, length, heads * width]),
+                        false => of(&[2, heads, length, width]),
+                    };
+                    let mut given = vec![
+                        ("q", input(heads, 3, 8)),
+                        ("k", input(key_heads, 5, 8)),
+                        ("v", input(key_heads, 5, 6)),
+                    ];
+                    let mut names = ["q", "k", "v", "", "", ""];
+                    if masked {
+                        names[3] = "m";
+                        given.push(("m", array(&[3, 1], &[true, false, true])));
+                    }
+                    if past {
+                        (names[4], names[5]) = ("pk", "pv");
+                        given.push(("pk", of(&[2, key_heads, 2, 8])));
+                        given.push(("pv", of(&[2, key_heads, 2, 6])));
+                    }
+                    let mut attributes = vec![
+                        Attr::Int("is_causal", causal.into()),
+                        Attr::Int("qk_matmul_output_mode", mode.unwrap_or(0)),
+                    ];
+                    if packed {
+                        attributes.push(Attr::Int("q_num_heads", heads as i64));
+                        attributes.push(Attr::Int("kv_num_heads", key_heads as i64));
+                    }
+                    let mut b = ModelBuilder::new(23);
+                    for (name, _) in &given {
+                        b.input_of(name, 0, None);
+                    }
+                    let outputs = &["y", "key", "value", "s"][..if mode.is_some() { 4 } else { 1 }];
+                    for name in outputs {
+                        b.output_of(name, 0, None);
+                    }
+                    b.node("Attention", &names, outputs, &attributes);
+                    // Four dimensions without a past have nothing to compute before the masks.
+                    let islands = if packed || past { 2 } else { 1 };
+                    for device in devices() {
+                        let runner = on(&b, &device);
+                        check(&runner, &b, &given);
+                        let found = (runner.compiled(), runner.report()[0].why.clone());
+                        if found != (islands, "its masks are made on the CPU".to_string()) {
+                            let what = format!("{heads} by {key_heads}, packed {packed}");
+                            let what = format!("{what}, past {past}, {masked} {causal} {mode:?}");
+                            wrong.push(format!("{what}: {found:?}, not {islands}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// A mean in 32 bits is not quite the number that all are, and what is left of them is divided by
 /// next to nothing.
 #[test]

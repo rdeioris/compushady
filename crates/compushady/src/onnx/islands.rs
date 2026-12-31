@@ -22,7 +22,7 @@ const MOST_MISSES: u32 = 8;
 /// The compiled islands of one set of shapes that wait for a run: more were for as many threads.
 const MOST_IDLE: usize = 2;
 const NO_ROOM: &str = "more memory than the run may take";
-const NOTHING: &str = "nothing to compute on the GPU";
+pub(super) const NOTHING: &str = "nothing to compute on the GPU";
 const NEW_SHAPES: &str = "its shapes change with every run, or what a session needs as constants";
 
 /// A value of a run: in the memory of the CPU, on the GPU, or both. Its clones share them.

@@ -259,6 +259,9 @@ impl<'g> Stretch<'g> {
         if node.op == "If" {
             return Err("an If");
         }
+        if node.op == rewrite::ATTENTION_BIAS {
+            return Err("its masks are made on the CPU");
+        }
         // A session has one.
         if self.opset.is_some_and(|opset| opset != node.opset) {
             return Err("another operator set than the nodes before it");

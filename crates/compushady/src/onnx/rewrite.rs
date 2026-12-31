@@ -646,26 +646,25 @@ fn attention(b: &mut Body) -> Result<()> {
     // Queries that share a key: [batch, key heads, sharing, length, width], times keys of
     // [batch, key heads, 1, length, width].
     let shared = heads.is_none_or(|(q, kv)| q != kv);
-    let leading = shared.then(|| {
+    // Both shapes are made before the bias. After it, a list from before it would be data to join,
+    // which the GPU does, and a shape has to be known.
+    let apart = shared.then(|| {
         let batch = b.sizes(&query, 0, Some(1));
         let heads = b.sizes(&query, 1, Some(2));
         let key_heads = b.sizes(&key, 1, Some(2));
         let sharing = b.op("Div", &[&heads, &key_heads]);
         let whole = b.op("Mul", &[&sharing, &key_heads]);
         b.same(not_multiple, &heads, &whole);
-        b.joined(&[&batch, &key_heads, &sharing])
+        let leading = b.joined(&[&batch, &key_heads, &sharing]);
+        let rest = b.sizes(&query, 2, None);
+        let of_queries = b.joined(&[&leading, &rest]);
+        let (length, keys) = (b.sizes(&query, 2, Some(3)), b.sizes(&key, 2, Some(3)));
+        let of_scores = b.joined(&[&leading, &length, &keys]);
+        (b.shaped(&query, &of_queries), of_scores)
     });
     let together = |b: &mut Body, value: &str| match shared {
         true => b.unsqueezed(value, 2),
         false => value.to_string(),
-    };
-    let apart = |b: &mut Body, value: &str| match &leading {
-        Some(leading) => {
-            let rest = b.sizes(value, 2, None);
-            let sizes = b.joined(&[leading, &rest]);
-            b.shaped(value, &sizes)
-        }
-        None => value.to_string(),
     };
     // A product of the two, with the heads of the queries again.
     let by_query = |b: &mut Body, product: &str| match shared {
@@ -716,8 +715,8 @@ fn attention(b: &mut Body) -> Result<()> {
         b.node(ATTENTION_BIAS, &inputs, attributes, outputs)
     });
 
-    let queries = apart(b, &query);
-    let queries = b.op("Mul", &[&queries, &scale]);
+    let queries = apart.as_ref().map_or(&query, |(queries, _)| queries);
+    let queries = b.op("Mul", &[queries, &scale]);
     let keys = b.with("Transpose", &[&key], vec![ints("perm", &[0, 1, 3, 2])]);
     let keys = b.op("Mul", &[&keys, &scale]);
     let keys = together(b, &keys);
@@ -763,7 +762,9 @@ fn attention(b: &mut Body) -> Result<()> {
     if mode == 3 {
         b.give(3, &parts);
     }
-    let parts = apart(b, &parts);
+    if let Some((_, of_scores)) = &apart {
+        parts = b.shaped(&parts, of_scores);
+    }
     let values = b.op("CastLike", &[&value, &q]);
     let values = together(b, &values);
     let y = b.op("MatMul", &[&parts, &values]);

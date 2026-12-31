@@ -158,6 +158,9 @@ fn numbers(call: &Call, mask: &Array, kind: ElementType) -> Result<Vec<f64>> {
 /// Puts other numbers in the place of minus infinity, for the same Softmax: 0 where all are, and
 /// else the lowest float. Numbers of a mask that are near to that one, as many models have them,
 /// must stay larger: half of it is enough to be all that counts next to it.
+///
+/// It is not the same where the scores of all keys that are seen are minus infinity, or become it
+/// in the sum: ONNX has a NaN there, and here the hidden keys can be all that counts.
 fn finite(line: &mut [f64]) {
     let lowest = f64::from(f32::MIN);
     let most = line.iter().copied().fold(f64::NEG_INFINITY, f64::max);
