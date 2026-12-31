@@ -543,7 +543,9 @@ impl Nodes<'_, '_> {
         // Also of a call that is not in a function itself: many can be of one large function.
         let id = name_bytes(&[from.domain, from.op_type, from.overload]);
         let bytes = name_bytes(&from.inputs) + from.name.len() + id;
-        (self.reading).spend(1, from.inputs.len(), size_of::<Frame>() + bytes)?;
+        // `give` goes over all outputs, and counts the nodes that it makes for those with a name.
+        let names = from.inputs.len() + from.outputs.len();
+        self.reading.spend(1, names, size_of::<Frame>() + bytes)?;
         let mut attributes = HashMap::new();
         for a in &from.attributes {
             if let Some(given) = self.attribute(a)? {
@@ -1046,6 +1048,15 @@ impl Runner {
             no_names_of_ours(names_of(&proto.nodes).chain(names))?;
             if inputs.len() < proto.inputs.len() {
                 let what = format!("ONNX function {:?} has two inputs of one name", proto.name);
+                return Err(Error::Value(what));
+            }
+            // Each call goes over the defaults: those it does not use are then as many as the
+            // attributes it gives.
+            let mut names = HashSet::new();
+            let defaults = proto.defaults.iter().map(|a| a.name);
+            let mut all = proto.attributes.iter().copied().chain(defaults);
+            if let Some(name) = all.find(|name| !names.insert(*name)) {
+                let what = format!("ONNX function {:?} has two attributes {name:?}", proto.name);
                 return Err(Error::Value(what));
             }
         }

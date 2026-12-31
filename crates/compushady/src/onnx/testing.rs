@@ -239,6 +239,13 @@ impl ModelBuilder {
         self
     }
 
+    /// Gives the last function an attribute without a default.
+    pub fn function_attribute(&mut self, name: &str) -> &mut Self {
+        let last = self.functions.last_mut().expect("a function");
+        bytes_field(last, 6, name.as_bytes());
+        self
+    }
+
     /// Makes the last function one of several of its name.
     pub fn overload(&mut self, overload: &str) -> &mut Self {
         let last = self.functions.last_mut().expect("a function");

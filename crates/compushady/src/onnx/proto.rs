@@ -594,7 +594,9 @@ pub(crate) struct FunctionProto<'a> {
     pub overload: &'a str,
     pub inputs: Vec<&'a str>,
     pub outputs: Vec<&'a str>,
-    /// What a call may leave out.
+    /// The names of the attributes without a default.
+    pub attributes: Vec<&'a str>,
+    /// The other attributes.
     pub defaults: Vec<AttributeProto<'a>>,
     pub nodes: Vec<NodeProto<'a>>,
     /// The version of the default operator set, if it gives one.
@@ -615,6 +617,7 @@ fn parse_function(data: &[u8]) -> Result<FunctionProto<'_>> {
             (1, Field::Bytes(b)) => f.name = text(b)?,
             (4, Field::Bytes(b)) => f.inputs.push(text(b)?),
             (5, Field::Bytes(b)) => f.outputs.push(text(b)?),
+            (6, Field::Bytes(b)) => f.attributes.push(text(b)?),
             (7, Field::Bytes(b)) => f.nodes.push(parse_node(b, false)?),
             (9, Field::Bytes(b)) => {
                 let (domain, version) = parse_opset(b)?;

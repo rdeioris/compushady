@@ -2706,6 +2706,68 @@ fn functions_that_look_too_much_up() {
     }
 }
 
+/// One default for each attribute: each call goes over all of them.
+#[test]
+fn defaults_of_one_name() {
+    let one = body(|b| {
+        b.node(
+            "Constant",
+            &[],
+            &["w"],
+            &[Attr::Of("value_float", "a", FLOAT)],
+        );
+    });
+    let default = || Attr::Float("a", 1.0);
+    let many: Vec<Attr> = (0..10_000).map(|_| default()).collect();
+    let b = calls_of_calls(2, 360, |b| {
+        b.function("own", "F2", &[], &["w"], &many, &one);
+    });
+    let wanted = "function \"F2\" has two attributes \"a\"";
+    let error = refused_soon(&b);
+    assert!(error.contains(wanted), "{error}");
+    // An attribute has a default or none, not both.
+    let with_names = |names: &[&str]| {
+        calls_of_calls(1, 1, |b| {
+            b.function("own", "F1", &[], &["w"], &[default()], &one);
+            names.iter().for_each(|name| {
+                b.function_attribute(name);
+            });
+        })
+    };
+    let error = error_of(&with_names(&["b", "a"]));
+    assert!(
+        error.contains("function \"F1\" has two attributes \"a\""),
+        "{error}"
+    );
+    let runner = with(&with_names(&["b", "c"]), RunnerOptions::default());
+    let made = runner.run(&[("x", list(&[0.0f32]))]).unwrap();
+    assert_eq!(made[0].1.array().unwrap().to_vec::<f32>().unwrap(), [1.0]);
+    // Nothing calls this one.
+    let mut b = calling(&["y"]);
+    b.function("own", "F", &[], &["w"], &[default(), default()], &one);
+    b.node("Neg", &["x"], &["y"], &[]);
+    assert_eq!(floats_of(&b, &[1.0]), [[-1.0]]);
+}
+
+#[test]
+fn outputs_that_many_calls_leave_out() {
+    let empty = vec![""; 200_000];
+    let names: Vec<String> = (0..200_000).map(|at| format!("o{at}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let calls = body(|b| {
+        b.node_in("own", "G", &[], &empty, &[]);
+    });
+    let one = body(|b| {
+        b.node("Constant", &[], &["w"], &[Attr::Float("value_float", 1.0)]);
+    });
+    let b = calls_of_calls(2, 250, |b| {
+        b.function("own", "F2", &[], &["w"], &[], &calls);
+        b.function("own", "G", &[], &names, &[], &one);
+    });
+    let error = refused_soon(&b);
+    assert!(error.contains("too many names"), "{error}");
+}
+
 #[test]
 fn a_function_that_a_model_calls_often() {
     let chain = body(|b| {
