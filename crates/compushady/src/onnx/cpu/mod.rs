@@ -62,6 +62,30 @@ pub(crate) struct Attribute {
 pub(crate) struct Room {
     pub left: Cell<u64>,
     passes: Cell<u64>,
+    end: Option<Moment>,
+    /// How much is computed until the next look at the clock.
+    until: Cell<usize>,
+}
+
+/// The multiplications between two looks at the clock: a few milliseconds.
+const WORK: usize = 1 << 20;
+
+/// A point in time, in milliseconds from another one.
+#[derive(Clone, Copy)]
+struct Moment(f64);
+
+impl Moment {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn now() -> Moment {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let start = START.get_or_init(std::time::Instant::now);
+        Moment(start.elapsed().as_secs_f64() * 1e3)
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    fn now() -> Moment {
+        Moment(js_sys::Date::now())
+    }
 }
 
 impl Room {
@@ -70,13 +94,17 @@ impl Room {
         Room {
             left: Cell::new(bytes),
             passes: Cell::new(u64::MAX),
+            end: None,
+            until: Cell::new(WORK),
         }
     }
 
-    /// With at most so many passes of loops.
-    pub fn limited(bytes: u64, passes: u64) -> Room {
+    /// With at most so many passes of loops, and an end to its time.
+    pub fn limited(bytes: u64, passes: u64, time: Option<std::time::Duration>) -> Room {
+        let end = time.map(|time| Moment(Moment::now().0 + time.as_secs_f64() * 1e3));
         Room {
             passes: Cell::new(passes),
+            end,
             ..Room::new(bytes)
         }
     }
@@ -87,7 +115,33 @@ impl Room {
             Error::Unsupported("the loops of the run make more passes than they may".into())
         })?;
         self.passes.set(left);
-        Ok(())
+        self.in_time()
+    }
+
+    /// An error once the time of the run is over.
+    pub fn in_time(&self) -> Result<()> {
+        match self.end {
+            Some(end) if Moment::now().0 > end.0 => Err(Error::Unsupported(
+                "the run takes more time than it may".into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Counts the multiplications that a kernel is about to do, and looks at the clock now and then.
+    /// Kernels whose work is in proportion to their inputs and outputs need not: the memory that a
+    /// run may take is a limit to those.
+    pub fn work(&self, steps: usize) -> Result<()> {
+        match self.until.get().checked_sub(steps) {
+            Some(left) => {
+                self.until.set(left);
+                Ok(())
+            }
+            None => {
+                self.until.set(WORK);
+                self.in_time()
+            }
+        }
     }
 
     /// Takes the bytes of a value from what is left.

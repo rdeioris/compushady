@@ -60,7 +60,7 @@ html = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:blitz-paint"
 html-reference = ["html", "dep:anyrender_vello_cpu"]
 # compushady::onnx: ONNX vision models on compute shaders. The generated WGSL goes through naga on
 # every backend; D3D12 then needs `dxc` and Metal `spirv-cross`, both default features.
-onnx = ["naga"]
+onnx = ["naga", "dep:js-sys"]
 
 [dependencies]
 thiserror.workspace = true

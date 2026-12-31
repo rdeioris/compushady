@@ -1,6 +1,6 @@
 //! Einsum, of any number of inputs: a sum over every place of all the letters together.
 
-use super::{Call, strides, walk};
+use super::{Call, Room, strides, walk};
 use crate::Result;
 use crate::onnx::graph::few_dimensions;
 use crate::onnx::value::{Array, Numbers, Value};
@@ -103,8 +103,10 @@ fn sum(
     others: &[Vec<usize>],
     total: usize,
     count: usize,
-) -> Numbers {
-    if matches!(numbers[0], Numbers::Integers(_)) {
+    room: &Room,
+) -> Result<Numbers> {
+    let each = count.saturating_mul(numbers.len());
+    Ok(if matches!(numbers[0], Numbers::Integers(_)) {
         let factor = |i: usize, at: usize, s: usize| match &numbers[i] {
             Numbers::Integers(v) => v[firsts[i][at] + others[i][s]],
             Numbers::Floats(_) => unreachable!("they are of one type"),
@@ -112,13 +114,14 @@ fn sum(
         Numbers::Integers(
             (0..total)
                 .map(|at| {
-                    (0..count).fold(0i128, |sum, s| {
+                    room.work(each)?;
+                    Ok((0..count).fold(0i128, |sum, s| {
                         sum.wrapping_add(
                             (0..numbers.len()).fold(1i128, |p, i| p.wrapping_mul(factor(i, at, s))),
                         )
-                    })
+                    }))
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
         )
     } else {
         let factor = |i: usize, at: usize, s: usize| match &numbers[i] {
@@ -128,18 +131,19 @@ fn sum(
         Numbers::Floats(
             (0..total)
                 .map(|at| {
-                    (0..count)
+                    room.work(each)?;
+                    Ok((0..count)
                         .map(|s| {
                             (0..numbers.len())
                                 .map(|i| factor(i, at, s))
                                 .product::<f64>()
                         })
                         // Not `sum`: that of nothing is -0.
-                        .fold(0.0, |sum, v| sum + v)
+                        .fold(0.0, |sum, v| sum + v))
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
         )
-    }
+    })
 }
 
 pub(super) fn einsum(call: &Call) -> Result<Vec<Value>> {
@@ -224,7 +228,7 @@ pub(super) fn einsum(call: &Call) -> Result<Vec<Value>> {
         .iter()
         .map(|a| call.numbers(a))
         .collect::<Result<Vec<_>>>()?;
-    let made = sum(&numbers, &firsts, &others, total, count);
+    let made = sum(&numbers, &firsts, &others, total, count, call.room)?;
     Ok(vec![
         Array::of_numbers(arrays[0].element_type(), shape, &made)?.into(),
     ])

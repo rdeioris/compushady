@@ -6,6 +6,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use super::control::{self, Around};
 use super::cpu::{self, Attribute, Call, Node, Room};
@@ -47,6 +48,7 @@ pub struct RunnerOptions {
     device: Option<Device>,
     gpu_work: u64,
     passes: u64,
+    time: Option<Duration>,
 }
 
 impl Default for RunnerOptions {
@@ -61,6 +63,7 @@ impl Default for RunnerOptions {
             device: None,
             gpu_work: GPU_WORK,
             passes: PASSES,
+            time: None,
         }
     }
 }
@@ -120,6 +123,14 @@ impl RunnerOptions {
     /// operator set 8, a part of the batch without a pass counts as one. 16777216 unless given.
     pub fn passes(mut self, most: u64) -> Self {
         self.passes = most;
+        self
+    }
+
+    /// The most time a run may take, or it is an [`Error::Unsupported`]. The CPU looks at it before
+    /// each node and each pass of a loop, and during the operators that multiply much. What a
+    /// device computes or compiles is waited for to its end. No limit unless given.
+    pub fn time(mut self, most: Duration) -> Self {
+        self.time = Some(most);
         self
     }
 }
@@ -937,6 +948,7 @@ impl<'a> Going<'a> {
     /// Runs the nodes up to the next one that has graphs of its own, which it gives.
     async fn to_next_graph(&mut self) -> Result<Option<&'a Node>> {
         while self.index < self.graph.nodes.len() {
+            self.room.in_time()?;
             if self.on_gpu()? {
                 continue;
             }
@@ -1241,7 +1253,7 @@ impl Runner {
             values.push(Slot::from(value.clone()));
         }
         let options = &self.options;
-        let room = Room::limited(options.memory, options.passes);
+        let room = Room::limited(options.memory, options.passes, options.time);
         let mut report = Vec::new();
         self.graph.report(&mut report);
         let report = RefCell::new(report);
@@ -2003,7 +2015,7 @@ mod tests {
                 assert_eq!(left_of(&runner, given(2), whole), (false, whole), "{name}");
                 // Each pass is one too many.
                 for passes in 0..=5 {
-                    let room = Room::limited(whole, passes);
+                    let room = Room::limited(whole, passes, None);
                     let left = left_in(&runner, given(5), room);
                     assert_eq!(left, (passes == 5, whole), "{name}: {passes} passes");
                 }

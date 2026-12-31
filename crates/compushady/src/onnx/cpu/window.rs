@@ -139,7 +139,7 @@ impl Window {
         call: &Call,
         input: &[usize],
         steps: &[usize],
-        mut f: impl FnMut(usize, &[(usize, usize)]),
+        mut f: impl FnMut(usize, &[(usize, usize)]) -> Result<()>,
     ) -> Result<()> {
         let offsets = strides(input);
         // Saturates only for a kernel that no weights can be of, and then it is not read.
@@ -173,7 +173,7 @@ impl Window {
                 }
                 std::mem::swap(&mut inside, &mut next);
             }
-            f(index, &inside);
+            f(index, &inside)?;
         }
         Ok(())
     }
@@ -305,6 +305,7 @@ pub(super) fn conv(call: &Call) -> Result<Vec<Value>> {
             let (n, m) = (at / made, at % made);
             let first = m / (made / group) * per_group;
             let mut sum = bias;
+            call.room.work(per_group * inside.len())?;
             for c in 0..per_group {
                 let x = &x[(n * channels + first + c) * size..][..size];
                 let w = &w[(m * per_group + c) * taps..][..taps];
@@ -312,6 +313,7 @@ pub(super) fn conv(call: &Call) -> Result<Vec<Value>> {
             }
             out[at * places + place] = sum;
         }
+        Ok(())
     })?;
     call.result(array, shape, out)
 }
@@ -418,6 +420,7 @@ pub(super) fn conv_transpose(call: &Call) -> Result<Vec<Value>> {
         let (mut place, mut tap) = (vec![0; rank], vec![0; rank]);
         let mut reached = Vec::new();
         for index in 0..size {
+            call.room.work(taps)?;
             unravel(index, rest, &mut place);
             reached.clear();
             'taps: for t in 0..taps {
@@ -436,6 +439,7 @@ pub(super) fn conv_transpose(call: &Call) -> Result<Vec<Value>> {
             for (n, c) in (0..batch * channels).map(|at| (at / channels, at % channels)) {
                 let value = x[(n * channels + c) * size + index];
                 let first = c / (channels / group) * per_group;
+                call.room.work(per_group * reached.len())?;
                 for m in 0..per_group {
                     let out = &mut out[(n * made + first + m) * places..][..places];
                     let w = &w[(c * per_group + m) * taps..][..taps];
@@ -493,14 +497,16 @@ pub(super) fn max_pool(call: &Call) -> Result<Vec<Value>> {
     let mut empty = false;
     window.slide(call, rest, &steps, |place, inside| {
         for lane in 0..shape[0] * shape[1] {
+            call.room.work(inside.len())?;
             let mut taps = inside.iter().map(|(i, _)| lane * size + i);
             let Some(first) = taps.next() else {
                 empty = true;
-                return;
+                return Ok(());
             };
             picked[lane * places + place] =
                 taps.fold(first, |best, at| if larger(at, best) { at } else { best });
         }
+        Ok(())
     })?;
     if empty {
         return Err(call.unsupported("a window over padding alone"));
@@ -553,9 +559,11 @@ pub(super) fn average_pool(call: &Call) -> Result<Vec<Value>> {
             inside.len() as f64
         };
         for lane in 0..shape[0] * shape[1] {
+            call.room.work(inside.len())?;
             let sum: f64 = inside.iter().map(|(i, _)| x[lane * size + i]).sum();
             out[lane * places + place] = sum / taps;
         }
+        Ok(())
     })?;
     if empty && !counts_pads {
         return Err(call.unsupported("a window over padding alone"));

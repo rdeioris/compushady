@@ -1,6 +1,6 @@
 //! Products of matrices, and normalisations.
 
-use super::{Call, nothing, spread};
+use super::{Call, Room, nothing, spread};
 use crate::Result;
 use crate::onnx::ElementType;
 use crate::onnx::value::{Array, Numbers, Value, count};
@@ -10,9 +10,11 @@ fn product(
     a: impl Fn(usize, usize) -> f64,
     b: impl Fn(usize, usize) -> f64,
     [rows, inner, columns]: [usize; 3],
-) -> Vec<f64> {
+    room: &Room,
+) -> Result<Vec<f64>> {
     let mut out = vec![0.0; rows * columns];
     for row in 0..rows {
+        room.work(inner * columns)?;
         for i in 0..inner {
             let factor = a(row, i);
             for column in 0..columns {
@@ -20,7 +22,7 @@ fn product(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn gemm(call: &Call) -> Result<Vec<Value>> {
@@ -83,7 +85,8 @@ pub(super) fn gemm(call: &Call) -> Result<Vec<Value>> {
             |r, i| left[if turn_a { i * a1 + r } else { r * a1 + i }],
             |i, c| right[if turn_b { c * b1 + i } else { i * b1 + c }],
             [rows, inner, columns],
-        ));
+            call.room,
+        )?);
     }
     out.iter_mut().for_each(|v| *v *= alpha);
     if let Some(bias) = bias.filter(|_| beta != 0.0) {
@@ -143,7 +146,8 @@ pub(super) fn mat_mul(call: &Call) -> Result<Vec<Value>> {
                     |r, i| x[r * sizes[1] + i],
                     |i, c| y[i * sizes[2] + c],
                     sizes,
-                ));
+                    call.room,
+                )?);
             }
             call.result(a, shape, out)
         }
@@ -152,6 +156,7 @@ pub(super) fn mat_mul(call: &Call) -> Result<Vec<Value>> {
             for (i, j) in places {
                 let (x, y) = (&x[i * sizes[0] * sizes[1]..], &y[j * sizes[1] * sizes[2]..]);
                 for at in 0..sizes[0] * sizes[2] {
+                    call.room.work(sizes[1])?;
                     let (r, c) = (at / sizes[2], at % sizes[2]);
                     let terms = (0..sizes[1])
                         .map(|i| x[r * sizes[1] + i].wrapping_mul(y[i * sizes[2] + c]));
@@ -239,6 +244,7 @@ pub(super) fn local_response(call: &Call) -> Result<Vec<Value>> {
         for channel in 0..lines.length {
             let end = channel.saturating_add(after).min(lines.length - 1);
             let near = channel.saturating_sub(before)..=end;
+            call.room.work(size.min(lines.length))?;
             let sum: f64 = near.map(|c| values[first + c * lines.step].powi(2)).sum();
             let at = first + channel * lines.step;
             out[at] = values[at] / (bias + alpha / size as f64 * sum).powf(beta);
@@ -309,10 +315,10 @@ pub(super) fn det(call: &Call) -> Result<Vec<Value>> {
     let total = call.elements(batch)?;
     let mut v = call.floats(0)?;
     let n = rows;
-    let one = |m: &mut [f64]| {
+    let one = |m: &mut [f64]| -> Result<f64> {
         // Also where the elimination would stop before it.
         if m.iter().any(|v| v.is_nan()) {
-            return f64::NAN;
+            return Ok(f64::NAN);
         }
         let mut made = 1.0;
         for i in 0..n {
@@ -329,19 +335,20 @@ pub(super) fn det(call: &Call) -> Result<Vec<Value>> {
             // On the way it may leave the range of an f64, as numpy's does.
             made *= pivot;
             if pivot == 0.0 {
-                return made;
+                return Ok(made);
             }
             for row in i + 1..n {
+                call.room.work(n - i)?;
                 let by = m[row * n + i] / pivot;
                 (i..n).for_each(|k| m[row * n + k] -= by * m[i * n + k]);
             }
         }
-        made
+        Ok(made)
     };
     // Without elements there are no matrices, or the determinant of each is 1.
     let made = match v.is_empty() {
         true => vec![1.0; total],
-        false => v.chunks_mut(n * n).map(one).collect(),
+        false => v.chunks_mut(n * n).map(one).collect::<Result<_>>()?,
     };
     call.result(array, batch.to_vec(), made)
 }

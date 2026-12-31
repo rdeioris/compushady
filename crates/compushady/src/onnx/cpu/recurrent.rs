@@ -133,6 +133,7 @@ pub(super) fn linear_attention(call: &Call) -> Result<Vec<Value>> {
         for t in 0..length {
             let at = b * length + t;
             for (head, state) in state.chunks_mut(d_k * d_v).enumerate() {
+                call.room.work(d_k * d_v)?;
                 let key_head = head / (states / key_heads);
                 let k = &k[(at * key_heads + key_head) * d_k..][..d_k];
                 let v = &v[(at * states + head) * d_v..][..d_v];
@@ -162,6 +163,7 @@ pub(super) fn linear_attention(call: &Call) -> Result<Vec<Value>> {
                 .chunks_mut(d_v)
                 .enumerate()
             {
+                call.room.work(d_k * d_v)?;
                 let q = &q[(at * query_heads + head / (out_heads / query_heads)) * d_k..][..d_k];
                 let state = &state[head / (out_heads / states) * d_k * d_v..];
                 for (j, out) in out.iter_mut().enumerate() {
@@ -245,6 +247,7 @@ pub(super) fn causal_conv(call: &Call) -> Result<Vec<Value>> {
         let weights = &weights[channel * kernel..][..kernel];
         let bias = bias.as_ref().map_or(0.0, |bias| bias[channel]);
         for t in 0..length {
+            call.room.work(kernel)?;
             let taps = weights.iter().enumerate();
             let sum: f64 = taps.map(|(j, w)| w * all[t + j * dilation]).sum();
             let z = sum + bias;
@@ -295,6 +298,7 @@ pub(super) fn grouped_mat_mul(call: &Call) -> Result<Vec<Value>> {
         let group = group.ok_or_else(|| call.invalid(format!("group {pick} of {groups}")))?;
         let row = &x[at / each * inner..][..inner];
         for column in 0..columns {
+            call.room.work(inner)?;
             let first = group * (a * b) + column * across;
             let sum: f64 = row
                 .iter()

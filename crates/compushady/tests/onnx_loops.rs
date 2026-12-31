@@ -3,7 +3,7 @@
 use compushady::onnx::testing::{Attr, ModelBuilder};
 use compushady::onnx::{Array, Model, Place, Runner, RunnerOptions, Scalar, Value};
 use compushady::{Device, Error};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 mod debug_common;
 
@@ -441,6 +441,91 @@ fn a_loop_that_never_ends_is_an_error() {
     let what = refused(with(&b, cpu().passes(100_000)).unwrap().run(&x));
     println!("100000 passes of one node: {:?}", start.elapsed());
     assert!(what.contains("passes"), "{what}");
+    let start = Instant::now();
+    let time = Duration::from_millis(200);
+    let what = refused(with(&b, cpu().time(time)).unwrap().run(&x));
+    assert!(
+        what.contains("time") && start.elapsed() < Duration::from_secs(5),
+        "{what}"
+    );
+}
+
+#[test]
+fn a_large_node_stops_in_time() {
+    let ones = |shape: &[usize]| array(shape, &vec![1.0f32; shape.iter().product()]);
+    let kernel = Attr::Ints("kernel_shape", &[4001]);
+    let pads = || Attr::Ints("pads", &[2000, 2000]);
+    let equation = Attr::Str("equation", "ab,cb,db->acd");
+    // Each is minutes of work in a debug build.
+    let cases: Vec<(&str, i64, Vec<Value>, Vec<Attr>)> = vec![
+        (
+            "MatMul",
+            21,
+            vec![ones(&[1500, 1500]), ones(&[1500, 1500])],
+            vec![],
+        ),
+        (
+            "Gemm",
+            21,
+            vec![ones(&[1500, 1500]), ones(&[1500, 1500])],
+            vec![],
+        ),
+        (
+            "Einsum",
+            21,
+            vec![ones(&[200, 200]), ones(&[200, 200]), ones(&[200, 200])],
+            vec![equation],
+        ),
+        (
+            "Conv",
+            21,
+            vec![ones(&[1, 1, 1 << 20]), ones(&[1, 1, 4001])],
+            vec![pads()],
+        ),
+        (
+            "ConvTranspose",
+            21,
+            vec![ones(&[1, 1, 1 << 20]), ones(&[1, 1, 4001])],
+            vec![pads()],
+        ),
+        (
+            "MaxPool",
+            21,
+            vec![ones(&[1, 1, 1 << 20])],
+            vec![kernel, pads()],
+        ),
+        (
+            "AveragePool",
+            21,
+            vec![ones(&[1, 1, 1 << 20])],
+            vec![Attr::Ints("kernel_shape", &[4001]), pads()],
+        ),
+        (
+            "LRN",
+            21,
+            vec![ones(&[1, 100_000])],
+            vec![Attr::Int("size", 50_001)],
+        ),
+        ("Det", 21, vec![ones(&[1500, 1500])], vec![]),
+    ];
+    for (op, opset, inputs, attributes) in cases {
+        let names: Vec<String> = (0..inputs.len()).map(|at| format!("x{at}")).collect();
+        let mut b = ModelBuilder::new(opset);
+        for name in &names {
+            b.input_of(name, FLOAT, None);
+        }
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        b.node(op, &names, &["y"], &attributes).output("y", &[-1]);
+        let given: Vec<(&str, Value)> = names.iter().copied().zip(inputs).collect();
+        let runner = with(&b, cpu().time(Duration::from_millis(100))).unwrap();
+        let start = Instant::now();
+        let what = refused(runner.run(&given));
+        println!("{op}: {:?}", start.elapsed());
+        assert!(
+            what.contains("time") && start.elapsed() < Duration::from_secs(5),
+            "{what}"
+        );
+    }
 }
 
 /// `count` graphs in one another, with an Identity in the last.
