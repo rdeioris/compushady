@@ -7,11 +7,11 @@
 use std::cell::RefCell;
 use std::pin::Pin;
 
-use super::cpu::{Call, Node, Room, signed, strides, walk};
+use super::cpu::{Call, Holding, Node, Room, signed, strides, walk};
 use super::islands::{Gpu, Slot};
 use super::proto::AttributeType;
 use super::runner::{Graph, NodeReport, Scope};
-use super::value::{Array, Value, element_size};
+use super::value::{Array, Value, count, element_size};
 use super::{Dim, ElementType};
 use crate::Result;
 
@@ -122,7 +122,8 @@ impl<'a> Running<'a> {
     }
 }
 
-/// What an operator does between the passes of its body.
+/// What an operator does between the passes of its body. What it has taken of the room goes back when
+/// it is dropped, wherever the node fails.
 trait Passes {
     /// The inputs of the next pass, or none after the last one.
     fn next(&mut self, call: &Call) -> Result<Option<Vec<Slot>>>;
@@ -242,12 +243,12 @@ struct Loop<'g> {
     on: bool,
     /// Whether the node has a condition. ONNX: without it, that of the body is not looked at.
     asks: bool,
-    carried: Carried,
-    stacks: Vec<Stack>,
+    carried: Carried<'g>,
+    stacks: Vec<Stack<'g>>,
 }
 
 impl<'g> Loop<'g> {
-    fn new(call: &Call, slots: &[Option<&Slot>], body: &'g Graph) -> Result<Loop<'g>> {
+    fn new(call: &Call<'g>, slots: &[Option<&Slot>], body: &'g Graph) -> Result<Loop<'g>> {
         let states = slots.len().saturating_sub(2);
         check_body(call, body, 2 + states, 1 + states, 1)?;
         let most = match call.optional(0)? {
@@ -264,8 +265,8 @@ impl<'g> Loop<'g> {
             most,
             on: asks.map_or(Ok(true), |array| truth(call, array))?,
             asks: asks.is_some(),
-            carried: Carried::new(initial(call, slots, 2..2 + states)?),
-            stacks: stacks(1 + states..body.outputs.len()),
+            carried: Carried::new(call.room, initial(call, slots, 2..2 + states)?),
+            stacks: stacks(call.room, call.node, 1 + states..body.outputs.len(), 1),
         })
     }
 }
@@ -297,7 +298,7 @@ impl Passes for Loop<'_> {
             self.on = truth(call, condition)?;
         }
         let names = &self.body.outputs[1..];
-        self.carried.next(call, &mut made, names)?;
+        self.carried.next(&mut made, names)?;
         stack_all(
             call,
             &mut self.stacks,
@@ -308,11 +309,11 @@ impl Passes for Loop<'_> {
 
     fn done(self: Box<Self>, call: &Call) -> Result<Vec<Slot>> {
         let first = 1 + self.carried.slots.len();
-        let mut made = self.carried.done(call);
+        let mut made = self.carried.slots;
         for (index, stack) in self.stacks.into_iter().enumerate() {
             let length = stack.count;
             let like = |call: &Call| declared(call, self.body, first + index);
-            made.push(Slot::from(Value::from(stack.joined(call, length, &like)?)));
+            made.push(stack.given(call, length, &like)?);
         }
         Ok(made)
     }
@@ -327,31 +328,33 @@ struct Walk<'g> {
     length: usize,
     at: usize,
     /// What the elements of this pass take.
-    held: u64,
-    carried: Carried,
+    held: Holding<'g>,
+    carried: Carried<'g>,
     /// The type and shape of each state.
     like: Vec<Option<(ElementType, Vec<usize>)>>,
-    stacks: Vec<Stack>,
+    stacks: Vec<Stack<'g>>,
 }
 
 impl<'g> Walk<'g> {
     fn new(
+        node: &Node,
         body: &'g Graph,
-        states: Vec<Slot>,
+        carried: Carried<'g>,
         arrays: Vec<Array>,
         ways: Vec<(usize, bool)>,
         length: usize,
     ) -> Walk<'g> {
+        let room = carried.held.room;
         Walk {
             body,
             arrays,
             ways,
             length,
             at: 0,
-            held: 0,
-            like: states.iter().map(Slot::tensor).collect(),
-            stacks: stacks(states.len()..body.outputs.len()),
-            carried: Carried::new(states),
+            held: room.holding(),
+            like: carried.slots.iter().map(Slot::tensor).collect(),
+            stacks: stacks(room, node, carried.slots.len()..body.outputs.len(), 0),
+            carried,
         }
     }
 
@@ -366,8 +369,7 @@ impl<'g> Walk<'g> {
                 false => self.at,
             };
             let slot = Slot::from(Value::from(element(call, array, *axis, at)?));
-            call.room.take(slot.bytes(), "an element of a scan")?;
-            self.held += slot.bytes();
+            self.held.take(slot.bytes(), "an element of a scan")?;
             inputs.push(slot);
         }
         self.at += 1;
@@ -375,10 +377,10 @@ impl<'g> Walk<'g> {
     }
 
     fn take(&mut self, call: &Call, made: Vec<Slot>) -> Result<()> {
-        call.room.give(std::mem::take(&mut self.held));
+        self.held.clear();
         let mut made = made.into_iter();
         let names = &self.body.outputs;
-        self.carried.next(call, &mut made, names)?;
+        self.carried.next(&mut made, names)?;
         for ((slot, like), name) in self.carried.slots.iter().zip(&self.like).zip(names) {
             let now = slot.tensor();
             if now.is_none() || now != *like {
@@ -427,7 +429,7 @@ struct Scan<'g> {
 }
 
 impl<'g> Scan<'g> {
-    fn new(call: &Call, slots: &[Option<&Slot>], body: &'g Graph) -> Result<Scan<'g>> {
+    fn new(call: &Call<'g>, slots: &[Option<&Slot>], body: &'g Graph) -> Result<Scan<'g>> {
         let (states, count) = walked_inputs(call, 0)?;
         check_body(call, body, states + count, states, 0)?;
         let others = body.outputs.len() - states;
@@ -446,9 +448,9 @@ impl<'g> Scan<'g> {
         if lengths.iter().any(|length| *length != lengths[0]) {
             return Err(call.invalid(format!("scans {lengths:?} elements")));
         }
-        let given = initial(call, slots, 0..states)?;
+        let carried = Carried::new(call.room, initial(call, slots, 0..states)?);
         Ok(Scan {
-            walk: Walk::new(body, given, arrays, ways, lengths[0]),
+            walk: Walk::new(call.node, body, carried, arrays, ways, lengths[0]),
             ways: to_axes.into_iter().zip(to_backs).collect(),
         })
     }
@@ -476,8 +478,12 @@ impl Passes for Scan<'_> {
             like: states,
             ..
         } = self.walk;
-        let mut made = carried.done(call);
+        let mut made = carried.slots;
         for (index, (stack, (axis, back))) in stacks.into_iter().zip(self.ways).enumerate() {
+            if !stack.wanted {
+                made.push(Slot::from(Value::Nothing));
+                continue;
+            }
             let like = |call: &Call| declared(call, body, states.len() + index);
             let array = stack.joined(call, length, &like)?;
             let axis = call.axis(axis, array.shape().len())?;
@@ -499,12 +505,14 @@ struct Batches<'g> {
     /// The part of the batch that is walked now, after `walked` others.
     walk: Option<Walk<'g>>,
     walked: usize,
-    finals: Vec<Stack>,
-    others: Vec<Stack>,
+    /// What the tensors of that part take: they are copies.
+    held: Holding<'g>,
+    finals: Vec<Stack<'g>>,
+    others: Vec<Stack<'g>>,
 }
 
 impl<'g> Batches<'g> {
-    fn new(call: &Call, body: &'g Graph) -> Result<Batches<'g>> {
+    fn new(call: &Call<'g>, body: &'g Graph) -> Result<Batches<'g>> {
         let (states, count) = walked_inputs(call, 1)?;
         check_body(call, body, states + count, states, 0)?;
         let backs = directions(call, "directions", count)?;
@@ -522,6 +530,8 @@ impl<'g> Batches<'g> {
             let what = format!("a state of {:?} in a batch of {batch}", array.shape());
             return Err(call.invalid(what));
         }
+        // Tensors of no elements can have any number of parts.
+        call.elements(&[batch])?;
         let lengths = match call.optional(0)? {
             None => vec![longest; batch],
             Some(array) => {
@@ -541,8 +551,9 @@ impl<'g> Batches<'g> {
             lengths: lengths.into_iter(),
             walk: None,
             walked: 0,
-            finals: stacks(0..states),
-            others: stacks(states..body.outputs.len()),
+            held: call.room.holding(),
+            finals: stacks(call.room, call.node, 0..states, 0),
+            others: stacks(call.room, call.node, states..body.outputs.len(), 0),
             initial,
             arrays,
         })
@@ -550,24 +561,41 @@ impl<'g> Batches<'g> {
 
     /// Begins with the next part of the batch.
     fn begin(&mut self, call: &Call, length: usize) -> Result<Walk<'g>> {
-        let part = |array: &Array| element(call, array, 0, self.walked);
-        let states = self.initial.iter().map(part).collect::<Result<Vec<_>>>()?;
-        let states = states.into_iter().map(|a| Slot::from(Value::from(a)));
-        let arrays = self.arrays.iter().map(part).collect::<Result<Vec<_>>>()?;
+        const PART: &str = "a part of a batch";
+        self.held.clear();
+        let mut carried = Carried::new(self.held.room, Vec::new());
+        for array in &self.initial {
+            let state = Slot::from(Value::from(element(call, array, 0, self.walked)?));
+            carried.held.take(state.bytes(), PART)?;
+            carried.slots.push(state);
+        }
+        let mut arrays = Vec::new();
+        for array in &self.arrays {
+            let array = element(call, array, 0, self.walked)?;
+            self.held.take(Value::from(array.clone()).bytes(), PART)?;
+            arrays.push(array);
+        }
         let ways = self.backs.iter().map(|back| (0, *back)).collect();
         self.walked += 1;
-        Ok(Walk::new(self.body, states.collect(), arrays, ways, length))
+        Ok(Walk::new(
+            call.node, self.body, carried, arrays, ways, length,
+        ))
     }
 
     /// Puts what a part has made beside that of those before it.
     fn end(&mut self, call: &Call, walk: Walk) -> Result<()> {
         let names = &self.body.outputs;
         let states = self.initial.len();
-        stack_all(call, &mut self.finals, walk.carried.done(call), names)?;
+        stack_all(call, &mut self.finals, walk.carried.slots, names)?;
         for (index, stack) in walk.stacks.into_iter().enumerate() {
+            let name = &names[states + index];
+            if stack.count == 0 {
+                self.others[index].skip(call, name)?;
+                continue;
+            }
             let like = |call: &Call| declared(call, self.body, states + index);
             let array = stack.joined(call, self.longest, &like)?;
-            self.others[index].add(call, &names[states + index], &array.into())?;
+            self.others[index].add(call, name, &array.into())?;
         }
         Ok(())
     }
@@ -586,6 +614,10 @@ impl Passes for Batches<'_> {
             let Some(length) = self.lengths.next() else {
                 return Ok(None);
             };
+            if length == 0 {
+                // It takes its time too, and there can be very many.
+                call.room.pass()?;
+            }
             self.walk = Some(self.begin(call, length)?);
         }
     }
@@ -604,7 +636,7 @@ impl Passes for Batches<'_> {
         let mut made = Vec::new();
         for (stack, state) in self.finals.into_iter().zip(&self.initial) {
             let like = |_: &Call| Ok((state.element_type(), state.shape()[1..].to_vec()));
-            made.push(Slot::from(Value::from(stack.joined(call, batch, &like)?)));
+            made.push(stack.given(call, batch, &like)?);
         }
         for (index, stack) in self.others.into_iter().enumerate() {
             let like = |call: &Call| {
@@ -612,7 +644,7 @@ impl Passes for Batches<'_> {
                 shape.insert(0, self.longest);
                 Ok((kind, shape))
             };
-            made.push(Slot::from(Value::from(stack.joined(call, batch, &like)?)));
+            made.push(stack.given(call, batch, &like)?);
         }
         Ok(made)
     }
@@ -625,11 +657,11 @@ struct Mapped<'g> {
     length: usize,
     at: usize,
     made: Vec<Vec<Value>>,
-    held: u64,
+    held: Holding<'g>,
 }
 
 impl<'g> Mapped<'g> {
-    fn new(call: &Call, slots: &[Option<&Slot>], body: &'g Graph) -> Result<Mapped<'g>> {
+    fn new(call: &Call<'g>, slots: &[Option<&Slot>], body: &'g Graph) -> Result<Mapped<'g>> {
         check_body(call, body, slots.len(), 1, 0)?;
         let inputs = initial(call, slots, 0..slots.len())?;
         let length = |slot: &Slot| match slot.value() {
@@ -641,13 +673,23 @@ impl<'g> Mapped<'g> {
         if let Some(other) = inputs.iter().filter_map(length).find(|n| *n != first) {
             return Err(call.invalid(format!("sequences of {first} and {other}")));
         }
+        for (at, slot) in inputs.iter().enumerate() {
+            let tensors = match slot.value() {
+                Value::Sequence(all) => all.iter().all(|value| value.array().is_some()),
+                value => value.array().is_some(),
+            };
+            if !tensors {
+                let what = format!("input {at} is or has something that is no tensor");
+                return Err(call.invalid(what));
+            }
+        }
         Ok(Mapped {
             body,
             inputs,
             length: first,
             at: 0,
             made: body.outputs.iter().map(|_| Vec::new()).collect(),
-            held: 0,
+            held: call.room.holding(),
         })
     }
 }
@@ -671,28 +713,36 @@ impl Passes for Mapped<'_> {
     }
 
     fn take(&mut self, call: &Call, made: Vec<Slot>) -> Result<()> {
-        for ((list, slot), name) in self.made.iter_mut().zip(made).zip(&self.body.outputs) {
-            call.room.take(slot.bytes(), name)?;
-            self.held += slot.bytes();
-            list.push(slot.value().clone());
+        for (index, (slot, name)) in made.iter().zip(&self.body.outputs).enumerate() {
+            if !wants(call.node, index) {
+                continue;
+            }
+            if slot.value().array().is_none() {
+                return Err(call.invalid(format!("{name:?} of its body is no tensor")));
+            }
+            self.held.take(slot.bytes(), name)?;
+            self.made[index].push(slot.value().clone());
         }
         Ok(())
     }
 
-    fn done(self: Box<Self>, call: &Call) -> Result<Vec<Slot>> {
-        call.room.give(self.held);
+    fn done(self: Box<Self>, _: &Call) -> Result<Vec<Slot>> {
         let made = self.made.into_iter();
         Ok(made.map(|v| Slot::from(Value::Sequence(v))).collect())
     }
 }
 
 /// Elements of one type and shape, put one after another.
-struct Stack {
+struct Stack<'g> {
+    /// The node gives them. Else nothing is kept.
+    wanted: bool,
     like: Option<(ElementType, Vec<usize>)>,
     count: usize,
+    /// How many of zeros come before the first one.
+    skipped: usize,
     bytes: Vec<u8>,
     strings: Vec<String>,
-    held: u64,
+    held: Holding<'g>,
 }
 
 /// The element at `at` along `axis` of a tensor, without that axis.
@@ -702,16 +752,26 @@ fn element(call: &Call, array: &Array, axis: usize, at: usize) -> Result<Array> 
     shape.remove(axis);
     let step = steps.remove(axis);
     call.elements(&shape)?;
+    if array.len() == 0 {
+        // The other sizes can be so large that a place has no number.
+        return Ok(array.reshaped(shape));
+    }
     let offsets = walk(&shape, (at * step) as isize, &signed(steps));
     call.take(array, shape, &offsets, None)
 }
 
 /// A tensor whose first axis comes to stand at `axis`, from its end if `back`.
 fn placed(call: &Call, array: Array, axis: usize, back: bool) -> Result<Array> {
-    if axis == 0 && (!back || array.len() == 0) {
+    if axis == 0 && !back {
         return Ok(array);
     }
     let mut shape = array.shape().to_vec();
+    if array.len() == 0 {
+        // As in `element`.
+        let length = shape.remove(0);
+        shape.insert(axis, length);
+        return Ok(array.reshaped(shape));
+    }
     let mut steps = signed(strides(&shape));
     let (length, step) = (shape.remove(0), steps.remove(0));
     shape.insert(axis, length);
@@ -726,14 +786,16 @@ fn placed(call: &Call, array: Array, axis: usize, back: bool) -> Result<Array> {
     call.take(&array, shape, &offsets, None)
 }
 
-impl Stack {
-    fn new() -> Stack {
+impl<'g> Stack<'g> {
+    fn new(room: &'g Room, wanted: bool) -> Stack<'g> {
         Stack {
+            wanted,
             like: None,
             count: 0,
+            skipped: 0,
             bytes: Vec::new(),
             strings: Vec::new(),
-            held: 0,
+            held: room.holding(),
         }
     }
 
@@ -750,21 +812,60 @@ impl Stack {
                 )));
             }
             Some(_) => {}
-            None => self.like = Some(like),
+            None => {
+                self.like = Some(like);
+                for _ in 0..std::mem::take(&mut self.skipped) {
+                    self.zeros(call, name)?;
+                }
+            }
         }
-        call.room.take(value.bytes(), name)?;
-        self.held += value.bytes();
+        self.held.take(value.bytes(), name)?;
         self.count += 1;
         match (array.bytes(), array.strings()) {
-            (Some(bytes), _) => self.bytes.extend_from_slice(bytes),
-            (_, strings) => self.strings.extend_from_slice(strings.unwrap_or_default()),
+            (Some(bytes), _) => {
+                grow(call, &mut self.bytes, bytes.len())?;
+                self.bytes.extend_from_slice(bytes);
+            }
+            (_, strings) => {
+                let strings = strings.unwrap_or_default();
+                grow(call, &mut self.strings, strings.len())?;
+                self.strings.extend_from_slice(strings);
+            }
         }
+        Ok(())
+    }
+
+    /// Adds one of zeros, of the type and shape of the others: they can come later.
+    fn skip(&mut self, call: &Call, name: &str) -> Result<()> {
+        if self.like.is_some() {
+            return self.zeros(call, name);
+        }
+        self.skipped += 1;
+        Ok(())
+    }
+
+    fn zeros(&mut self, call: &Call, name: &str) -> Result<()> {
+        let (kind, shape) = self.like.as_ref().expect("there is another one");
+        // As many as one that is in memory has.
+        let total = count(shape).expect("it is in memory");
+        self.count += 1;
+        let Some(size) = element_size(*kind) else {
+            self.held.take(24 * total as u64, name)?;
+            grow(call, &mut self.strings, total)?;
+            self.strings
+                .resize(self.strings.len() + total, String::new());
+            return Ok(());
+        };
+        self.held.take((total * size) as u64, name)?;
+        grow(call, &mut self.bytes, total * size)?;
+        self.bytes.resize(self.bytes.len() + total * size, 0);
         Ok(())
     }
 
     /// All of them in one tensor, up to `length` of them with zeros. `like` is for none.
     fn joined(mut self, call: &Call, length: usize, like: Like) -> Result<Array> {
-        call.room.give(self.held);
+        // The tensor takes their place.
+        self.held.clear();
         let (kind, inner) = match self.like.take() {
             Some(like) => like,
             None => like(call)?,
@@ -773,6 +874,7 @@ impl Stack {
         shape.extend(inner);
         let total = call.elements(&shape)?;
         if kind == ElementType::String {
+            call.bytes_fit((total as u64).saturating_mul(24), &shape)?;
             self.strings.resize(total, String::new());
             self.strings.shrink_to_fit();
             return Array::from_strings(&shape, self.strings);
@@ -783,13 +885,52 @@ impl Stack {
         self.bytes.shrink_to_fit();
         Array::from_bytes(kind, &shape, self.bytes)
     }
+
+    /// [`joined`](Self::joined) as an output of the node.
+    fn given(self, call: &Call, length: usize, like: Like) -> Result<Slot> {
+        Ok(Slot::from(match self.wanted {
+            true => self.joined(call, length, like)?.into(),
+            false => Value::Nothing,
+        }))
+    }
+}
+
+/// Makes a list ready for `more`. It is copied to a longer one, if there is room for that: twice as
+/// long, or near the end of the room a little longer, so that the copies stay few.
+fn grow<T>(call: &Call, list: &mut Vec<T>, more: usize) -> Result<()> {
+    let needed = list.len() + more;
+    if needed <= list.capacity() {
+        return Ok(());
+    }
+    let size = |length: usize| (length as u64).saturating_mul(size_of::<T>() as u64);
+    let fits = |length: usize| call.bytes_fit(size(length), [needed]);
+    let twice = needed.max(list.len().saturating_mul(2));
+    let little = needed.saturating_add(list.len() / 8);
+    let length = if fits(twice).is_ok() { twice } else { little };
+    fits(length)?;
+    list.reserve_exact(length - list.len());
+    Ok(())
 }
 
 /// What the elements would be when there are none.
 type Like<'l> = &'l dyn Fn(&Call) -> Result<(ElementType, Vec<usize>)>;
 
-fn stacks(outputs: std::ops::Range<usize>) -> Vec<Stack> {
-    outputs.map(|_| Stack::new()).collect()
+/// One for each of these outputs of the body, of which the first `own` are not of the node.
+fn stacks<'g>(
+    room: &'g Room,
+    node: &Node,
+    outputs: std::ops::Range<usize>,
+    own: usize,
+) -> Vec<Stack<'g>> {
+    let stack = |output| Stack::new(room, wants(node, output - own));
+    outputs.map(stack).collect()
+}
+
+/// Whether the node gives this output a name.
+fn wants(node: &Node, output: usize) -> bool {
+    node.outputs
+        .get(output)
+        .is_some_and(|name| !name.is_empty())
 }
 
 /// Puts one more on each stack.
@@ -800,46 +941,38 @@ fn stack_all(
     names: &[String],
 ) -> Result<()> {
     for ((stack, slot), name) in stacks.iter_mut().zip(made).zip(names) {
-        stack.add(call, name, slot.value())?;
+        if stack.wanted {
+            stack.add(call, name, slot.value())?;
+        }
     }
     Ok(())
 }
 
 /// The states that go from one pass to the next, and the bytes that they take.
-struct Carried {
+struct Carried<'g> {
     slots: Vec<Slot>,
-    held: u64,
+    held: Holding<'g>,
 }
 
-impl Carried {
-    /// The first ones are held by the graph around.
-    fn new(slots: Vec<Slot>) -> Carried {
-        Carried { slots, held: 0 }
+impl<'g> Carried<'g> {
+    /// The first ones are held by the graph around, as are the last ones once the node is done.
+    fn new(room: &'g Room, slots: Vec<Slot>) -> Carried<'g> {
+        Carried {
+            slots,
+            held: room.holding(),
+        }
     }
 
     /// Takes as many from `made`, whose names these are.
-    fn next(
-        &mut self,
-        call: &Call,
-        made: &mut impl Iterator<Item = Slot>,
-        names: &[String],
-    ) -> Result<()> {
+    fn next(&mut self, made: &mut impl Iterator<Item = Slot>, names: &[String]) -> Result<()> {
         let slots: Vec<Slot> = made.take(self.slots.len()).collect();
         // Those before go once these are there.
-        let mut held = 0;
+        let mut held = self.held.room.holding();
         for (slot, name) in slots.iter().zip(names) {
-            call.room.take(slot.bytes(), name)?;
-            held += slot.bytes();
+            held.take(slot.bytes(), name)?;
         }
-        call.room.give(self.held);
         (self.slots, self.held) = (slots, held);
         Ok(())
-    }
-
-    /// The last ones. The graph around counts them again.
-    fn done(self, call: &Call) -> Vec<Slot> {
-        call.room.give(self.held);
-        self.slots
     }
 }
 

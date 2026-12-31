@@ -1060,9 +1060,7 @@ fn float_count(values: &[Value]) -> usize {
 }
 
 /// The graphs of an If; none for another operator.
-pub(super) fn branches<'n, 'a>(
-    node: &'n NodeProto<'a>,
-) -> impl Iterator<Item = &'n GraphProto<'a>> {
+fn branches<'n, 'a>(node: &'n NodeProto<'a>) -> impl Iterator<Item = &'n GraphProto<'a>> {
     let graphs = node.attributes.iter().filter_map(|a| a.g.as_deref());
     graphs.filter(|_| node.op_type == "If")
 }

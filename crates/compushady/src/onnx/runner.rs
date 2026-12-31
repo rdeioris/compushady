@@ -113,8 +113,8 @@ impl RunnerOptions {
     }
 
     /// The most passes that all Loop, Scan and SequenceMap of one run make together: a model that
-    /// asks for more, as one that never ends does, is an [`Error::Unsupported`]. 16777216 unless
-    /// given.
+    /// asks for more, as one that never ends does, is an [`Error::Unsupported`]. In the Scan of
+    /// operator set 8, a part of the batch without a pass counts as one. 16777216 unless given.
     pub fn passes(mut self, most: u64) -> Self {
         self.passes = most;
         self
@@ -737,9 +737,12 @@ impl Graph {
         let mut declared = Vec::new();
         for output in &from.outputs {
             around.spend(0, 1, name_bytes(&[output.name]))?;
+            let sizes = output.dims.iter().flatten().map(|d| match d {
+                proto::DimProto::Param(name) => name_bytes(&[name]),
+                _ => size_of::<Dim>(),
+            });
+            around.spend(0, 0, sizes.sum())?;
             let info = super::info(output);
-            let dims = info.shape.as_ref().map_or(0, Vec::len);
-            around.spend(0, 0, dims * size_of::<Dim>())?;
             declared.push((info.element_type, info.shape));
             outputs.push(around.renamed(output.name)?);
         }
@@ -1830,7 +1833,10 @@ mod tests {
 
     /// Whether a run on this much memory succeeds, and how much is left after it.
     fn left_of(runner: &Runner, inputs: Vec<Slot>, bytes: u64) -> (bool, u64) {
-        let room = Room::new(bytes);
+        left_in(runner, inputs, Room::new(bytes))
+    }
+
+    fn left_in(runner: &Runner, inputs: Vec<Slot>, room: Room) -> (bool, u64) {
         let report = RefCell::new(runner.report());
         let gpu = runner.islands.as_ref().map(|islands| islands.start(true));
         let run = runner.graph.run(inputs, None, &room, gpu.as_ref(), &report);
@@ -1896,5 +1902,151 @@ mod tests {
                 assert_eq!(left_of(&runner, given(true), bytes), (false, bytes));
             }
         }
+    }
+
+    /// Nodes of a body: `next` and `out` of the state `s`, one of 100 floats, and of `e`, another.
+    /// The third pass fails if `picks` has two elements. The passes are counted in `c`.
+    fn passing(b: &mut ModelBuilder) {
+        // Of doubles, which only the CPU takes: a GPU does not refuse a wrong index.
+        b.node("Gather", &["picks", "c"], &["picked"], &[]);
+        b.node("Cast", &["picked"], &["pick"], &[Attr::Int("to", 1)]);
+        b.node("Add", &["c", "one"], &["counted"], &[]);
+        b.node("Exp", &["e"], &["held"], &[]);
+        b.node("Add", &["s", "held"], &["sum"], &[]);
+        b.node("Mul", &["sum", "pick"], &["next"], &[]);
+        b.node("Tanh", &["next"], &["out"], &[]);
+    }
+
+    /// Models of one input `x` of 5 x 100 floats, with a node of 5 passes whose values are of 400
+    /// bytes, and an Exp before and after it.
+    fn models_of_passes() -> Vec<(&'static str, ModelBuilder)> {
+        let around = |opset: i64, inner: &dyn Fn(&mut ModelBuilder)| {
+            let mut b = ModelBuilder::new(opset);
+            b.input("x", &[5, 100]).input_of("picks", 11, None);
+            b.ints("one", &[], &[1]).ints("zero", &[], &[0]);
+            b.ints("n", &[], &[5]).floats("first", &[100], &[0.0; 100]);
+            b.node("Exp", &["x"], &["w"], &[]);
+            inner(&mut b);
+            b.output_of("y", 1, None).output_of("all", 1, None);
+            b
+        };
+        let mut looped = ModelBuilder::new(21);
+        looped.input_of("c", 7, Some(&[])).input_of("on", 9, None);
+        looped.input("s", &[100]).output_of("on", 9, None);
+        looped.output("next", &[100]).output("out", &[100]);
+        looped.node("Gather", &["w", "c"], &["e"], &[]);
+        passing(&mut looped);
+        let by_loop = around(21, &|b| {
+            let body = [Attr::Graph("body", &looped)];
+            b.node("Loop", &["n", "", "first"], &["last", "all"], &body);
+            b.node("Exp", &["last"], &["y"], &[]);
+        });
+        let scanned = |opset: i64| {
+            let mut inner = ModelBuilder::new(opset);
+            inner.input_of("c", 7, Some(&[])).input("s", &[100]);
+            inner.input("e", &[100]).output_of("counted", 7, Some(&[]));
+            inner.output("next", &[100]).output("out", &[100]);
+            passing(&mut inner);
+            inner
+        };
+        let inner = scanned(21);
+        let by_scan = around(21, &|b| {
+            let attributes = [
+                Attr::Graph("body", &inner),
+                Attr::Int("num_scan_inputs", 1),
+                Attr::Ints("scan_output_axes", &[1]),
+            ];
+            let outputs = ["count", "last", "all"];
+            b.node("Scan", &["zero", "first", "w"], &outputs, &attributes);
+            b.node("Exp", &["last"], &["y"], &[]);
+        });
+        // Two parts, of 3 passes and of 2.
+        let inner = scanned(8);
+        let by_batch = around(8, &|b| {
+            b.ints("lengths", &[2], &[3, 2])
+                .ints("zeros", &[2], &[0; 2]);
+            b.floats("firsts", &[2, 100], &[0.0; 200]);
+            b.node("Unsqueeze", &["w"], &["w1"], &[Attr::Ints("axes", &[0])]);
+            b.node("Concat", &["w1", "w1"], &["w2"], &[Attr::Int("axis", 0)]);
+            let attributes = [Attr::Graph("body", &inner), Attr::Int("num_scan_inputs", 1)];
+            let inputs = ["lengths", "zeros", "firsts", "w2"];
+            b.node("Scan", &inputs, &["count", "last", "all"], &attributes);
+            b.node("Exp", &["last"], &["y"], &[]);
+        });
+        vec![("Loop", by_loop), ("Scan", by_scan), ("Scan 8", by_batch)]
+    }
+
+    #[test]
+    fn the_room_comes_back_wherever_a_loop_fails() {
+        let (device, _) = crate::fake::fake(None);
+        for (name, b) in models_of_passes() {
+            let model = Model::load(&b.build()).unwrap();
+            for on_device in [false, true] {
+                let options = RunnerOptions::default().gpu_work(0);
+                let options = match on_device {
+                    true => options.device(&device),
+                    false => options,
+                };
+                let runner = Runner::new(&model, options).unwrap();
+                let given = |picks: usize| {
+                    let x = Array::new(&[5, 100], &[1.0f32; 500]).unwrap();
+                    let picks = Array::new(&[picks], &vec![1.0f64; picks]).unwrap();
+                    vec![Slot::from(Value::from(x)), Slot::from(Value::from(picks))]
+                };
+                let whole = 1 << 20;
+                assert_eq!(left_of(&runner, given(5), whole), (true, whole), "{name}");
+                // The third pass fails.
+                assert_eq!(left_of(&runner, given(2), whole), (false, whole), "{name}");
+                // Each pass is one too many.
+                for passes in 0..=5 {
+                    let room = Room::limited(whole, passes);
+                    let left = left_in(&runner, given(5), room);
+                    assert_eq!(left, (passes == 5, whole), "{name}: {passes} passes");
+                }
+                // The room ends in every place where something is taken.
+                let mut ran = [0, 0];
+                for bytes in (0..60_000).step_by(396) {
+                    let (runs, left) = left_of(&runner, given(5), bytes);
+                    assert_eq!(left, bytes, "{name}");
+                    ran[usize::from(runs)] += 1;
+                }
+                assert!(ran.iter().all(|n| *n > 20), "{name}: {ran:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_room_comes_back_from_a_sequence_map() {
+        let mut inner = ModelBuilder::new(21);
+        inner
+            .input("a", &[-1])
+            .output("y", &[-1])
+            .output("z", &[-1]);
+        inner.node("Exp", &["a"], &["y"], &[]);
+        // Fails for another size than 100.
+        inner.node("Add", &["y", "hundred"], &["z"], &[]);
+        let mut b = ModelBuilder::new(21);
+        b.input_of("s", 0, None)
+            .floats("hundred", &[100], &[0.0; 100]);
+        b.output_of("ys", 0, None).output_of("zs", 0, None);
+        let body = [Attr::Graph("body", &inner)];
+        b.node("SequenceMap", &["s"], &["ys", "zs"], &body);
+        let model = Model::load(&b.build()).unwrap();
+        let runner = Runner::new(&model, RunnerOptions::default()).unwrap();
+        let given = |sizes: &[usize]| {
+            let all = sizes.iter().map(|size| floats(&vec![1.0; *size]));
+            vec![Slot::from(Value::Sequence(all.collect()))]
+        };
+        let whole = 1 << 20;
+        assert_eq!(left_of(&runner, given(&[100; 5]), whole), (true, whole));
+        let failing = left_of(&runner, given(&[100, 100, 99]), whole);
+        assert_eq!(failing, (false, whole));
+        let mut ran = [0, 0];
+        for bytes in (0..12_000).step_by(196) {
+            let (runs, left) = left_of(&runner, given(&[100; 5]), bytes);
+            assert_eq!(left, bytes);
+            ran[usize::from(runs)] += 1;
+        }
+        assert!(ran.iter().all(|n| *n > 5), "{ran:?}");
     }
 }

@@ -107,6 +107,40 @@ impl Room {
     pub fn give(&self, bytes: u64) {
         self.left.set(self.left.get() + bytes);
     }
+
+    /// For values that go together.
+    pub fn holding(&self) -> Holding<'_> {
+        Holding {
+            room: self,
+            bytes: 0,
+        }
+    }
+}
+
+/// Bytes taken from a room, which has them back when this is dropped: also when a node fails.
+pub(crate) struct Holding<'a> {
+    pub room: &'a Room,
+    bytes: u64,
+}
+
+impl Holding<'_> {
+    /// Takes the bytes of one more value.
+    pub fn take(&mut self, bytes: u64, name: &str) -> Result<()> {
+        self.room.take(bytes, name)?;
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    /// Gives all of them back now.
+    pub fn clear(&mut self) {
+        self.room.give(std::mem::take(&mut self.bytes));
+    }
+}
+
+impl Drop for Holding<'_> {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 /// One node with the values it reads.

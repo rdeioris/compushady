@@ -108,11 +108,15 @@ fn attribute(attr: &Attr) -> Vec<u8> {
 
 /// `dims`: a negative number is a free dimension named `N`; `None` leaves the shape out.
 fn value_info(name: &str, elem_type: i64, dims: Option<&[i64]>) -> Vec<u8> {
+    value_info_with(name, elem_type, dims, "N")
+}
+
+fn value_info_with(name: &str, elem_type: i64, dims: Option<&[i64]>, free: &str) -> Vec<u8> {
     let mut shape = Vec::new();
     for dim in dims.unwrap_or_default() {
         let mut d = Vec::new();
         if *dim < 0 {
-            bytes_field(&mut d, 2, b"N");
+            bytes_field(&mut d, 2, free.as_bytes());
         } else {
             int_field(&mut d, 1, *dim);
         }
@@ -286,6 +290,13 @@ impl ModelBuilder {
     /// The counterpart of `input_of`.
     pub fn output_of(&mut self, name: &str, elem_type: i64, dims: Option<&[i64]>) -> &mut Self {
         bytes_field(&mut self.graph, 12, &value_info(name, elem_type, dims));
+        self
+    }
+
+    /// An output of one dimension that is free and has this name.
+    pub fn output_of_size(&mut self, name: &str, elem_type: i64, size: &str) -> &mut Self {
+        let info = value_info_with(name, elem_type, Some(&[-1]), size);
+        bytes_field(&mut self.graph, 12, &info);
         self
     }
 

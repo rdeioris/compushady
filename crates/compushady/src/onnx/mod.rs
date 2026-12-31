@@ -480,13 +480,12 @@ impl Model {
             .collect();
         let outputs = parsed.graph.outputs.iter().map(info).collect();
         let mut counts = std::collections::BTreeMap::new();
-        let nodes = &parsed.graph.nodes;
-        let inner = nodes
-            .iter()
-            .flat_map(graph::branches)
-            .flat_map(|g| &g.nodes);
-        for node in nodes.iter().chain(inner) {
-            *counts.entry(parsed.operator(node)).or_insert(0) += 1;
+        let mut graphs = vec![&parsed.graph];
+        while let Some(graph) = graphs.pop() {
+            for node in &graph.nodes {
+                *counts.entry(parsed.operator(node)).or_insert(0) += 1;
+                graphs.extend(node.attributes.iter().filter_map(|a| a.g.as_deref()));
+            }
         }
         Ok(Model {
             bytes: bytes.to_vec(),
@@ -509,7 +508,8 @@ impl Model {
         &self.outputs
     }
 
-    /// The operators the model uses, sorted by name, whether they are supported or not. A call of a
+    /// The operators the model uses, sorted by name, whether they are supported or not, with those of
+    /// the graphs that its nodes have, as the branches of an If and the body of a Loop. A call of a
     /// function that the model defines is one of them, with the function's name after its domain; what
     /// the function itself uses is not listed.
     pub fn operators(&self) -> &[Operator] {
