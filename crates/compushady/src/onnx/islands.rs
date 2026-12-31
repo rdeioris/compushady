@@ -11,7 +11,7 @@ use super::runner::{Graph, Scope};
 use super::stretch::{Key, Prepared, Refused, Stop, Stretch, Takes, prepare, takes, work};
 use super::value::{Array, Value, count};
 use super::{ElementType, Session};
-use crate::{Buffer, BufferDesc, CopyRegion, Device, Error, HeapType, Result};
+use crate::{Buffer, BufferDesc, CopyRegion, Device, Error, Fence, HeapType, Result};
 
 /// The most nodes of a stretch: it is looked for again after every node that is refused.
 const MOST_NODES: usize = 1024;
@@ -19,8 +19,10 @@ const MOST_NODES: usize = 1024;
 const MOST_KEPT: usize = 4;
 /// After this many runs in a row that found no compiled island, there are no more tries.
 const MOST_MISSES: u32 = 8;
-/// The compiled islands of one set of shapes that wait for a run: more were for as many threads.
-const MOST_IDLE: usize = 2;
+/// The compiled islands of one set of shapes that wait for a run: more were for as many threads. A
+/// loop uses three: what one has made is read by the next one, and a value from outside stays where
+/// the first pass has put it.
+const MOST_IDLE: usize = 3;
 const NO_ROOM: &str = "more memory than the run may take";
 pub(super) const NOTHING: &str = "nothing to compute on the GPU";
 const NEW_SHAPES: &str = "its shapes change with every run, or what a session needs as constants";
@@ -142,6 +144,8 @@ struct Compiled {
     uploads: Vec<Upload>,
     /// For each output of the session.
     readbacks: Vec<Option<Buffer>>,
+    /// Of its last submission.
+    fence: Option<Fence>,
 }
 
 /// For an input of a session.
@@ -251,14 +255,19 @@ pub(crate) struct Gpu<'a> {
     /// The bytes of the buffers that this run has in use.
     held: Cell<u64>,
     lent: RefCell<Vec<Loan>>,
-    /// The number of the run.
-    run: u64,
+    /// The number of the run, or of the pass of a loop that it is in: each is counted as a run.
+    run: Cell<u64>,
     /// The CPU has begun to read what is on the GPU, and not ended.
     reading: Cell<bool>,
 }
 
-/// A place and the number of its entry, whose island it is.
-type Loan = (usize, u64, Arc<Lent>);
+/// An island in use, the place and the number of its entry, and what its buffers take.
+struct Loan {
+    place: usize,
+    id: u64,
+    bytes: u64,
+    lent: Arc<Lent>,
+}
 
 /// The nodes before this one stay on the CPU, and why.
 type Stay = (usize, String);
@@ -323,14 +332,33 @@ impl Islands {
         drop(old);
     }
 
+    fn next_run(&self) -> u64 {
+        self.runs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     pub fn start(&self, block: bool) -> Gpu<'_> {
         Gpu {
             islands: self,
             block,
             held: Cell::new(0),
             lent: RefCell::default(),
-            run: self.runs.fetch_add(1, Ordering::Relaxed) + 1,
+            run: Cell::new(self.next_run()),
             reading: Cell::new(false),
+        }
+    }
+
+    /// Keeps an island that nothing uses now for the next one who asks, or drops it.
+    fn give_back(&self, place: usize, id: u64, compiled: Compiled) {
+        let mut places = self.places();
+        let entries = places.get_mut(&place).map(|here| &mut here.entries);
+        let entry = entries.and_then(|entries| entries.iter_mut().find(|e| e.id == id));
+        if let Some(Entry {
+            what: What::Gpu { idle, .. },
+            ..
+        }) = entry
+            && idle.len() < MOST_IDLE
+        {
+            idle.push(compiled);
         }
     }
 
@@ -390,6 +418,7 @@ impl Islands {
         built.compiled = Some(Compiled {
             uploads: uploads.collect(),
             readbacks: session.outputs().map(|_| None).collect(),
+            fence: None,
             session,
         });
         Ok(Ok(built))
@@ -475,13 +504,65 @@ impl Gpu<'_> {
                 };
                 made.push((names[name].0, slot));
             }
-            self.lent.borrow_mut().push((place, id, lent.clone()));
+            self.lent.borrow_mut().push(Loan {
+                place,
+                id,
+                bytes: built.takes.buffers,
+                lent: lent.clone(),
+            });
         }
         Ok(Island {
             end,
             made: Some(made),
             why: String::new(),
         })
+    }
+
+    /// How many islands are in use, for a loop that begins: see [`next_pass`](Self::next_pass).
+    pub fn in_use(&self) -> usize {
+        self.lent.borrow().len()
+    }
+
+    /// Between two passes of a loop: gives back the islands that were lent since there were
+    /// `before` of them and whose values nothing holds any more.
+    pub async fn next_pass(&self, before: usize) -> Result<()> {
+        self.run.set(self.islands.next_run());
+        let since = self.lent.borrow_mut().split_off(before);
+        for loan in since {
+            let Loan {
+                place,
+                id,
+                bytes,
+                lent,
+            } = loan;
+            let mut lent = match Arc::try_unwrap(lent) {
+                Ok(lent) => lent,
+                Err(lent) => {
+                    let loan = Loan {
+                        place,
+                        id,
+                        bytes,
+                        lent,
+                    };
+                    self.lent.borrow_mut().push(loan);
+                    continue;
+                }
+            };
+            self.held.set(self.held.get().saturating_sub(bytes));
+            let Some(mut compiled) = lent.compiled.take() else {
+                continue;
+            };
+            // The next pass writes into the buffers that this work reads. To wait for it also keeps
+            // a loop from being ahead of the GPU by more than a pass or two.
+            if let Some(fence) = compiled.fence.take() {
+                match self.block {
+                    true => Device::finish(fence)?,
+                    false => fence.await?,
+                }
+            }
+            self.islands.give_back(place, id, compiled);
+        }
+        Ok(())
     }
 
     fn grow<'g>(&self, stretch: &mut Stretch<'g>, graph: &'g Graph, scope: &Scope, end: usize) {
@@ -506,7 +587,7 @@ impl Gpu<'_> {
         let here = places.entry(graph.first + start).or_default();
         if !here.refused.iter().any(|(key, _)| key.matches(scope)) {
             here.refuse(alone.key(), why.clone());
-            here.refusals.add(self.islands, self.run);
+            here.refusals.add(self.islands, self.run.get());
         }
         (start + 1, why)
     }
@@ -531,7 +612,11 @@ impl Gpu<'_> {
                 Kept::Nothing
             };
         };
-        (here.misses.count, here.refusals.count) = (0, 0);
+        // Not after too many: a loop comes to the same few shapes in every run, and to others.
+        if !here.misses.too_many() {
+            here.misses.count = 0;
+        }
+        here.refusals.count = 0;
         here.entries[at..].rotate_left(1);
         let entry = here.entries.last_mut().unwrap();
         let (id, end) = (entry.id, entry.end);
@@ -651,7 +736,7 @@ impl Gpu<'_> {
         if let Some(entry) = here.entries.iter().find(same) {
             return entry.id;
         }
-        here.misses.add(self.islands, self.run);
+        here.misses.add(self.islands, self.run.get());
         here.refusals.count = 0;
         if here.entries.len() == MOST_KEPT {
             here.entries.remove(0);
@@ -686,6 +771,7 @@ impl Gpu<'_> {
             session,
             uploads,
             readbacks,
+            ..
         } = &mut compiled;
         for ((_, tensor), readback) in session.outputs().zip(readbacks) {
             if readback.is_none() {
@@ -741,7 +827,7 @@ impl Gpu<'_> {
             ));
         }
         session.record(&mut list)?;
-        device.submit(list)?;
+        compiled.fence = Some(device.submit(list)?);
         let lent = Arc::new(Lent {
             compiled: Some(compiled),
         });
@@ -815,26 +901,18 @@ impl Gpu<'_> {
 impl Drop for Gpu<'_> {
     /// Gives the islands back for the next run. By now no value of the run is on the GPU.
     fn drop(&mut self) {
-        let mut places = self.islands.places();
-        for (place, id, lent) in self.lent.get_mut().drain(..) {
-            let Ok(mut lent) = Arc::try_unwrap(lent) else {
+        for loan in self.lent.get_mut().drain(..) {
+            let Ok(mut lent) = Arc::try_unwrap(loan.lent) else {
                 continue;
             };
-            let entries = places.get_mut(&place).map(|here| &mut here.entries);
-            let entry = entries.and_then(|entries| entries.iter_mut().find(|e| e.id == id));
-            if let Some(Entry {
-                what: What::Gpu { idle, .. },
-                ..
-            }) = entry
-                && idle.len() < MOST_IDLE
-                && let Some(mut compiled) = lent.compiled.take()
-            {
-                // A buffer that a browser still maps, for a run that was dropped, is lost.
-                if self.reading.get() {
-                    compiled.readbacks.iter_mut().for_each(|b| *b = None);
-                }
-                idle.push(compiled);
+            let Some(mut compiled) = lent.compiled.take() else {
+                continue;
+            };
+            // A buffer that a browser still maps, for a run that was dropped, is lost.
+            if self.reading.get() {
+                compiled.readbacks.iter_mut().for_each(|b| *b = None);
             }
+            self.islands.give_back(loan.place, loan.id, compiled);
         }
     }
 }

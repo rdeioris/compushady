@@ -56,6 +56,8 @@ struct Running<'a> {
     made: Vec<Slot>,
     /// Of the next pass, if there is one.
     inputs: Option<Vec<Slot>>,
+    /// How many islands were in use before the first pass.
+    in_use: usize,
 }
 
 impl<'a> Running<'a> {
@@ -81,6 +83,7 @@ impl<'a> Running<'a> {
             passes,
             made: Vec::new(),
             inputs: Some(Vec::new()),
+            in_use: around.gpu.map_or(0, Gpu::in_use),
         };
         if running.passes.is_some() {
             running.next()?;
@@ -111,6 +114,9 @@ impl<'a> Running<'a> {
             gpu.fetch(read.map(|(_, slot)| slot)).await?;
         }
         passes.take(&self.call, made)?;
+        if let Some(gpu) = self.around.gpu {
+            gpu.next_pass(self.in_use).await?;
+        }
         self.next()
     }
 

@@ -50,6 +50,125 @@ fn body() -> ModelBuilder {
     b
 }
 
+/// `passes` passes over a square matrix `x`: each multiplies the state by `m` and adds what is
+/// around, and also gives the sum of the state.
+fn recurrence(passes: i64, size: i64) -> ModelBuilder {
+    let mut inner = body();
+    inner
+        .input("s", &[size, size])
+        .output("next", &[size, size])
+        .output("sum", &[size]);
+    inner.node("MatMul", &["s", "m"], &["sm"], &[]);
+    inner.node("Add", &["sm", "twice"], &["next"], &[]);
+    inner.node(
+        "ReduceSum",
+        &["next", "axis"],
+        &["sum"],
+        &[Attr::Int("keepdims", 0)],
+    );
+    let mut b = ModelBuilder::new(21);
+    b.input("x", &[size, size]).input("m", &[size, size]);
+    b.output("last", &[size, size]).output("sums", &[-1, size]);
+    b.ints("n", &[], &[passes]).ints("axis", &[1], &[1]);
+    b.node("Add", &["x", "x"], &["twice"], &[]);
+    b.node(
+        "Loop",
+        &["n", "", "x"],
+        &["last", "sums"],
+        &[Attr::Graph("body", &inner)],
+    );
+    b
+}
+
+fn matrices(size: usize) -> [(&'static str, Value); 2] {
+    let x: Vec<f32> = (0..size * size).map(|i| (i % 7) as f32 / 7.0).collect();
+    let m: Vec<f32> = (0..size * size)
+        .map(|i| {
+            if i % (size + 1) == 0 {
+                0.5
+            } else {
+                0.1 / size as f32
+            }
+        })
+        .collect();
+    [
+        ("x", array(&[size, size], &x)),
+        ("m", array(&[size, size], &m)),
+    ]
+}
+
+#[test]
+fn a_loop_compiles_its_body_once() {
+    let b = recurrence(40, 16);
+    let inputs = matrices(16);
+    let expected = with(&b, cpu()).unwrap().run(&inputs).unwrap();
+    for device in debug_common::devices() {
+        let runner = with(&b, on(&device)).unwrap();
+        let mut counts = Vec::new();
+        for _ in 0..4 {
+            let made = runner.run(&inputs).unwrap();
+            for ((_, a), (_, e)) in made.iter().zip(&expected) {
+                let ((shape, a), (wanted, e)) = (floats(a), floats(e));
+                assert_eq!(shape, wanted);
+                assert!(
+                    a.iter()
+                        .zip(&e)
+                        .all(|(a, e)| (a - e).abs() <= 1e-4 * e.abs().max(1.0))
+                );
+            }
+            counts.push(runner.compiled());
+        }
+        println!("{counts:?} {:?}", runner.report());
+        if device.capabilities().compute {
+            // The Add around it, and three of the body.
+            assert_eq!(counts, [4; 4]);
+            let of = |op: &str| {
+                runner
+                    .report()
+                    .into_iter()
+                    .find(|n| n.operator == op)
+                    .unwrap()
+            };
+            assert_eq!(of("MatMul").place, Place::Gpu);
+            assert_eq!(of("Loop").place, Place::Cpu);
+        }
+        debug_common::clean(&device);
+    }
+}
+
+#[test]
+fn a_loop_whose_shapes_change_stops_compiling() {
+    // Each pass makes the state longer by one.
+    let mut inner = body();
+    inner.input("s", &[-1]).output("next", &[-1]);
+    inner.node("Exp", &["s"], &["e"], &[]);
+    inner.node("Sigmoid", &["e"], &["g"], &[]);
+    inner.node("Concat", &["g", "one"], &["next"], &[Attr::Int("axis", 0)]);
+    let mut b = ModelBuilder::new(21);
+    b.input("x", &[-1]).output("last", &[-1]);
+    b.ints("n", &[], &[50]).floats("one", &[1], &[1.0]);
+    b.node(
+        "Loop",
+        &["n", "", "x"],
+        &["last"],
+        &[Attr::Graph("body", &inner)],
+    );
+    let inputs = [("x", array(&[2], &[1.0f32, 2.0]))];
+    let expected = with(&b, cpu()).unwrap().run(&inputs).unwrap();
+    for device in debug_common::devices() {
+        let runner = with(&b, on(&device)).unwrap();
+        for _ in 0..3 {
+            let made = runner.run(&inputs).unwrap();
+            let ((shape, a), (_, e)) = (floats(&made[0].1), floats(&expected[0].1));
+            assert_eq!(shape, [52]);
+            assert!(a.iter().zip(&e).all(|(a, e)| (a - e).abs() < 1e-5));
+        }
+        println!("compiled {}", runner.compiled());
+        assert!(runner.compiled() <= 8);
+        debug_common::clean(&device);
+    }
+}
+
 fn scan(attributes: &[Attr], x: Value) -> Result<Vec<(String, Value)>, Error> {
     let mut inner = ModelBuilder::new(21);
     inner.input("s", &[]).input("e", &[-1]);
@@ -295,6 +414,91 @@ fn the_passes_of_a_loop_take_the_memory_of_one() {
     for (bytes, fits) in [(24_000, true), (16_000, false)] {
         let made = with(&b, cpu().memory(bytes)).unwrap().run(&x);
         assert_eq!(made.is_ok(), fits, "{bytes}");
+    }
+    for device in debug_common::devices() {
+        // What stays on the GPU is held once, not a thousand times.
+        let runner = with(&b, on(&device).memory(100_000)).unwrap();
+        runner.run(&x).unwrap();
+        let report = runner.report();
+        println!("{report:?}");
+        if device.capabilities().compute {
+            assert!(report.iter().any(|n| n.place == Place::Gpu));
+            assert!(report.iter().all(|n| !n.why.contains("memory")));
+        }
+        debug_common::clean(&device);
+    }
+}
+
+/// How long loops take, for the documentation. Set SPEED to run it.
+#[test]
+#[ignore]
+fn speed() {
+    if std::env::var("SPEED").is_err() {
+        return;
+    }
+    let time = |what: &str, passes: i64, runner: &Runner, x: &[(&str, Value)]| {
+        runner.run(x).unwrap();
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let start = Instant::now();
+            runner.run(x).unwrap();
+            best = best.min(start.elapsed().as_secs_f64());
+        }
+        println!(
+            "{what}: {:.3} ms, {:.2} us per pass",
+            best * 1e3,
+            best * 1e6 / passes as f64
+        );
+    };
+    let mut inner = body();
+    inner.input("s", &[]).output("next", &[]);
+    inner.node("Add", &["s", "s"], &["next"], &[]);
+    let mut b = ModelBuilder::new(21);
+    b.input("x", &[])
+        .output("last", &[])
+        .ints("n", &[], &[100_000]);
+    b.node(
+        "Loop",
+        &["n", "", "x"],
+        &["last"],
+        &[Attr::Graph("body", &inner)],
+    );
+    let x = [("x", array(&[], &[0.0f32]))];
+    time("a scalar Add, CPU", 100_000, &with(&b, cpu()).unwrap(), &x);
+    let mut mat = ModelBuilder::new(21);
+    mat.input("x", &[-1, -1])
+        .input("m", &[-1, -1])
+        .output("y", &[-1, -1]);
+    mat.node("MatMul", &["x", "m"], &["y"], &[]);
+    let runner = with(&mat, cpu()).unwrap();
+    time("MatMul 400", 1, &runner, &matrices(400));
+    let ones = |shape: &[usize]| array(shape, &vec![1.0f32; shape.iter().product()]);
+    time(
+        "MatMul 2000 x 1",
+        1,
+        &runner,
+        &[("x", ones(&[2000, 2000])), ("m", ones(&[2000, 1]))],
+    );
+    for size in [64, 256] {
+        let b = recurrence(100, size);
+        let x = matrices(size as usize);
+        time(
+            &format!("recurrence {size}, CPU"),
+            100,
+            &with(&b, cpu()).unwrap(),
+            &x,
+        );
+        for device in debug_common::devices() {
+            let runner = with(&b, on(&device)).unwrap();
+            time(
+                &format!("recurrence {size}, {:?}", device.backend()),
+                100,
+                &runner,
+                &x,
+            );
+            println!("compiled {}", runner.compiled());
+            debug_common::clean(&device);
+        }
     }
 }
 
