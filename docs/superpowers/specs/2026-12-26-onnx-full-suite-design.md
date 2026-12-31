@@ -67,9 +67,22 @@ CPU kernels are plain Rust loops, written for correctness, with no threads or SI
 
 ### Big operators are rewritten as small ones
 
-Attention, LayerNormalization, Gelu, SoftmaxCrossEntropyLoss and the like are defined by ONNX as
-graphs of simpler operators. We rewrite them that way in our own graph, once. They then work on the
-CPU and, where the simpler operators have kernels, on the GPU too, with no kernel of their own.
+Many big operators are defined by ONNX as graphs of simpler ones. We rewrite seven of them that way in
+our own graph, when the model is read: Attention, RotaryEmbedding, LayerNormalization,
+RMSNormalization, InstanceNormalization, GroupNormalization and MeanVarianceNormalization. They work
+on the CPU and, as the simpler operators have kernels, on the GPU too, with no kernel of their own.
+
+The others are one CPU function each: the losses, the windows, LpNormalization, LRN, AffineGrid,
+GeGLU, SwiGLU, LinearAttention, CausalConvWithState and GroupedMatMul, and since part 1 Gelu, Swish and
+the like. They are used in training, run once, or have no kernels for their parts. On the CPU one
+function is shorter and faster than a graph.
+
+- The masks of an Attention are made on the CPU, by a node of our own that no file can name. So an
+  Attention with a mask is followed by an island, or has one on each side, and its line in the report is
+  always `Cpu`, with "its masks are made on the CPU".
+- The normalisations subtract the mean twice, except RMSNormalization, which has none. A mean in 32
+  bits is off by a rounding, and numbers that are all the same became up to 1 on the GPU instead of
+  0. What that costs is below, under "Speed".
 
 ## How a run works
 
@@ -175,14 +188,15 @@ Step 11 is by far the largest and is split into several plans by family:
 |---|---|---|
 | 1 | 63 small operators: comparisons, booleans, bits, activations, reductions, running totals (done) | 1288 |
 | 2 | Moving data by index: GatherElements, GatherND, the Scatters, TopK, Unique, NonZero, OneHot, Tile, Trilu, Compress and the like (done) | 1404 |
-| 3 | Big operators rewritten as small ones (Attention, the normalisations, the losses, RotaryEmbedding, the windows), and model-local functions | up to 1757 |
+| 3 | Big operators (Attention, the normalisations, the losses, RotaryEmbedding, the windows), seven of them rewritten as small ones, and model-local functions (done) | 1747 |
 | 4 | Loop, Scan, an If inside of an If, and a limit on the time of a run | up to 1802 |
 | 5 | What needs loops of its own: GridSample, NonMaxSuppression, DFT and STFT, RNN, GRU and LSTM, the other pools, RoiAlign, DeformConv | up to 1905 |
 
-Parts 1 and 2 are done and their scores measured. 4 more cases, of AffineGrid, have all their
-operators since part 2, but an If inside of an If: they wait for part 4. The other parts count the
-cases whose operators we would then all have; some will stay open for their number types until
-step 12.
+Parts 1 to 3 are done and their scores measured. 4 more cases, of AffineGrid, have all their
+operators since part 2, but an If inside of an If: they wait for part 4. Part 3 was to pass up to 1757:
+what is missing are these 4 and 6 of Attention in 16-bit floats, which are off by one step of such a
+float, as their forms spelled out are, and wait for step 12. The other parts count the cases whose
+operators we would then all have; some will stay open for their number types until step 12.
 
 Passing the suite and being fast are separate: after step 14 the suite passes, and step 15 onwards
 moves work to the GPU.
@@ -199,18 +213,14 @@ What step 10 leaves:
   `Device::debug_messages`.
 - Nothing limits the time of a run. Step 11.
 
-Open, to solve before or with part 3 of step 11 (Attention):
+What part 3 of step 11 leaves for step 15:
 
-- **Small computed masks.** The condition of a Where, passed or computed on the CPU and of at most 1024
-  elements, is built into the island, so a mask that changes compiles again. On WARP, Less, Where and then four
-  MatMul with Relu, with a mask of 64 elements: 28 ms a run with one mask, 90 to 100 ms with a new
-  mask each run, and 1.7 s a run from the 9th on, with 0 nodes on the GPU. Two ways out: the
-  condition is a buffer, or the island ends at such a Where and goes on after it. The report's reason
-  there, "its shapes change with every run", is wrong: the shapes stay.
+- The masks of an Attention inside of the island, so that it is not cut in two there.
+- Kernels of Gelu and Swish, which stand between the MatMul of most transformers.
 
 ## Costs and risks
 
-- **Size.** The suite needs about 150 more operators, of which step 11 has added 82 so far. The browser
+- **Size.** The suite needs about 150 more operators, of which step 11 has added 102 so far. The browser
   file grows for everyone who loads `./onnx`; step 9 measures by how much, and the CPU part can be its own Cargo feature
   (`onnx-cpu`, on by default) if that matters. Measured after step 10, against a `main` that exports no
   `Runner` to JavaScript: 3,391,149 to 3,723,160 bytes, with gzip 1,139,245 to 1,261,113 (11% more),
@@ -219,9 +229,34 @@ Open, to solve before or with part 3 of step 11 (Attention):
   from 1,262,175 to 1,279,368 (1.4% more), measured the same way against 153713a.
   The operators by index (part 2) take it from 3,769,110 to 3,844,128 bytes, with gzip -9 from
   1,279,368 to 1,304,721 (2.0% more), measured the same way against d01a8ad.
+  The big operators and the functions (part 3) take it from 3,844,163 to 3,986,020 bytes, with gzip -9
+  from 1,304,732 to 1,358,297 (4.1% more), measured the same way against 2674326.
 - **Speed.** A model that jumps between CPU and GPU can be slower than either alone. The report
   shows where. Very small islands stay on the CPU: step 10 measured where the GPU starts to win and
   set `gpu_work` by it.
+  What rewriting is worth (part 3 of step 11): 4 blocks of LayerNormalization, three MatMul, causal
+  Attention, Add and RMSNormalization, length 256, width 512, 8 heads, one batch. Release build,
+  milliseconds a run with the copies to the GPU and back, the median of 20 runs after the first, and
+  of three such medians, but one for the CPU. Other work kept the processor of the two Linux cards
+  busy: its CPU times went down to half of these in some runs.
+
+  | | RX 6650 XT | GTX 1070 Ti | Apple M2 Pro |
+  |---|---|---|---|
+  | CPU alone | 2879 | 2942 | 734 |
+  | With the device | 9.08 | 6.41 | 5.26 |
+  | The same model written in small operators, on the commit before (9b92ad6), with the device | 7.86 | 7.10 | 5.17 |
+  | With the device, the mean subtracted once | 8.57 | 6.27 | 5.19 |
+
+  So the rewritten model is about as fast as one that an exporter has spelled out: 16% slower on the
+  first card, 10% faster on the second. The spelled-out one has its mask as a constant and is one
+  island; ours is five, with four masks made on the CPU.
+
+  The second mean matters where there is little else. Eight normalisations in a row, once and twice:
+
+  | | RX 6650 XT | GTX 1070 Ti | Apple M2 Pro |
+  |---|---|---|---|
+  | LayerNormalization of 1x256x512 | 3.22, 3.83 | 1.75, 2.10 | 0.66, 0.79 |
+  | InstanceNormalization of 1x32x256x256 | 87.6, 152.7 | 41.2, 59.1 | 28.1, 40.9 |
 - **Dependencies.** `ImageDecoder` (9 cases) reads seven kinds of file. `utils-image` has PNG, JPEG
   and TIFF; BMP and PNM are small to write; JPEG 2000 and WebP need a decoder each. `RegexFullMatch`
   (3 cases) needs a regular expression engine. Proposed: one optional Cargo feature for all of it,
