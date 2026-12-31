@@ -108,9 +108,12 @@ function is shorter and faster than a graph.
 5. If `Session` refuses a node of an island, that node becomes CPU and the island is split there.
 6. A value is copied between CPU and GPU only when the other side reads it, and at most once.
 7. `If`, `Loop`, `Scan` and `SequenceMap` run their bodies the same way, and may see values of the
-   graph around them. A pass of a loop counts as a run: islands go back after it and serve the next
-   one, so a body whose shapes stay the same is compiled once. States stay on the GPU from pass to
-   pass; a condition that the body computes and what is stacked are read back in each.
+   graph around them. A pass of a loop counts as a run: islands go back after it, but for
+   those whose values the next pass still reads. So the first passes compile up to three copies of a
+   body, or more for a loop inside of another, each with its own weights, and later passes and runs of
+   the same shapes compile nothing. States stay on the GPU from pass to pass. What is stacked is read
+   back in each pass. So is what the body computes its condition from, also if the node has no
+   condition input: a condition is computed on the CPU.
 
 **Where the GPU's answer may differ, the CPU is used.** int64 values go to the GPU only through
 operators that move data, and only if they fit 32 bits; int64 arithmetic stays on the CPU.
@@ -236,8 +239,8 @@ What part 4 of step 11 leaves for step 15:
   and 52 were not done at all. Loop, Scan and SequenceMap leave 49 not done.
 - A Slice whose bounds come from the number of the pass, inside the island: they are constants of a
   session, so every pass has others, and after 8 of them the nodes around it run on the CPU too. A
-  Gather with that number as its index is inside already.
-- The condition of a loop without a read back in every pass.
+  Gather with that number as its index needs no new set and is inside already.
+- The condition of a loop without reading back what it is computed from in every pass.
 
 What it leaves open besides:
 

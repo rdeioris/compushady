@@ -481,8 +481,6 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     await run(new native.OnnxRunner(model));
     const device = cs.getCurrentDevice();
     const runner = native.OnnxRunner.onDevice(model, device.handle, 0);
-    await run(runner);
-    // What the first run has compiled serves the passes of the others.
     const { createComputePipeline } = globalThis.GPUDevice?.prototype ?? {};
     let compiled = 0;
     if (device.compute) {
@@ -492,11 +490,15 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
       };
     }
     try {
+      await run(runner);
+      assert(compiled > 0 === device.compute, `${compiled} pipelines in the first run`);
+      // What it has compiled serves the passes of the others.
+      compiled = 0;
       for (let round = 0; round < 3; round++) await run(runner);
+      assert(compiled === 0, `${compiled} pipelines after the first run`);
     } finally {
       if (device.compute) GPUDevice.prototype.createComputePipeline = createComputePipeline;
     }
-    assert(compiled === 0, `${compiled} pipelines after the first run`);
     const places = Object.fromEntries(runner.report().map(([operator, , place]) => [operator, place]));
     same([places.Loop, places.MatMul], ['cpu', device.compute ? 'gpu' : 'cpu'], 'places');
   });

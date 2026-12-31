@@ -138,7 +138,7 @@ fn loop_in_a_loop(size: i64) -> ModelBuilder {
 }
 
 #[test]
-fn a_loop_in_a_loop_compiles_both_bodies_once() {
+fn later_runs_of_a_loop_in_a_loop_compile_nothing() {
     let b = loop_in_a_loop(8);
     let run = |runner: &Runner, passes: i64| {
         let [x, m] = matrices(8);
@@ -283,7 +283,7 @@ fn a_run_that_is_dropped_in_a_loop() {
 }
 
 #[test]
-fn a_loop_compiles_its_body_once() {
+fn a_loop_compiles_three_copies_of_its_body() {
     let b = recurrence(40, 16);
     let inputs = matrices(16);
     let expected = with(&b, cpu()).unwrap().run(&inputs).unwrap();
@@ -309,6 +309,59 @@ fn a_loop_compiles_its_body_once() {
             assert_eq!(of("Loop").place, Place::Cpu);
         }
         debug_common::clean(&device);
+    }
+}
+
+#[test]
+fn places_from_the_number_of_the_pass() {
+    // Each pass adds a row of `table`: a Gather reads its place from a buffer, and the bounds of a
+    // Slice are constants of a session.
+    let gather = |inner: &mut ModelBuilder| {
+        inner.node("Gather", &["table", "i"], &["row"], &[]);
+    };
+    let slice = |inner: &mut ModelBuilder| {
+        inner.node("Unsqueeze", &["i", "zero"], &["from"], &[]);
+        inner.node("Add", &["from", "one"], &["to"], &[]);
+        inner.node("Slice", &["table", "from", "to", "zero"], &["row"], &[]);
+    };
+    let bodies: [(&str, &dyn Fn(&mut ModelBuilder), u64, Place); 2] = [
+        ("Gather", &gather, 3, Place::Gpu),
+        ("Slice", &slice, 8, Place::Cpu),
+    ];
+    let table: Vec<f32> = (0..40 * 16).map(|i| (i % 11) as f32 / 8.0 - 0.5).collect();
+    let inputs = [
+        ("x", array(&[1, 16], &[0.5f32; 16])),
+        ("table", array(&[40, 16], &table)),
+    ];
+    for (op, row, compiled, place) in bodies {
+        let mut inner = body();
+        inner.input("s", &[1, 16]).output("next", &[1, 16]);
+        row(&mut inner);
+        inner.node("Add", &["s", "row"], &["sum"], &[]);
+        inner.node("Sigmoid", &["sum"], &["next"], &[]);
+        let mut b = ModelBuilder::new(21);
+        b.input("x", &[1, 16]).input("table", &[40, 16]);
+        b.output("last", &[1, 16]).ints("n", &[], &[40]);
+        b.ints("zero", &[1], &[0]).ints("one", &[1], &[1]);
+        let attributes = [Attr::Graph("body", &inner)];
+        b.node("Loop", &["n", "", "x"], &["last"], &attributes);
+        let expected = with(&b, cpu()).unwrap().run(&inputs).unwrap();
+        for device in debug_common::devices() {
+            let runner = with(&b, on(&device)).unwrap();
+            for _ in 0..2 {
+                assert_close(&runner.run(&inputs).unwrap(), &expected);
+                if device.capabilities().compute {
+                    assert_eq!(runner.compiled(), compiled, "{op}");
+                    for of in [op, "Sigmoid"] {
+                        let report = runner.report();
+                        let node = report.iter().find(|n| n.operator == of).unwrap();
+                        assert_eq!(node.place, place, "{op}: {node:?}");
+                        assert_eq!(node.why.contains("shapes change"), place == Place::Cpu);
+                    }
+                }
+            }
+            debug_common::clean(&device);
+        }
     }
 }
 

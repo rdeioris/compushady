@@ -166,13 +166,16 @@
 //!   part of the set: others compile again. The last 4 sets are kept, each with up to three compiled
 //!   copies, or as many as one run had in use at once if that is more. Nodes that meet a new set in
 //!   8 runs in a row are not compiled for others any more, and run on the CPU.
-//! - The nodes in the body of a Loop or Scan are compiled once for all passes if their shapes stay
-//!   the same, and each pass counts as a run. So a Slice whose bounds come from the number of the
-//!   pass meets a new set in every pass, and is soon on the CPU with the nodes compiled with it. A
-//!   Gather that takes that number as its index is compiled once.
-//! - What is only carried from pass to pass stays on the GPU. A condition that the body computes, and
-//!   what is stacked, is read back in every pass, but not what the node leaves out. The elements that
-//!   a Scan walks along come from the CPU in every pass.
+//! - Each pass of a loop counts as a run. A pass cannot use a compiled copy whose values the next one
+//!   still reads, so the first passes compile up to three copies of the same nodes, or more for a loop
+//!   inside of another, each with its own weights. Later passes and runs of the same shapes compile
+//!   nothing. A Slice whose bounds come from the number of the pass meets a new set in every pass, and
+//!   is soon on the CPU with the nodes compiled with it. A Gather that takes that number as its index
+//!   needs no new set.
+//! - What is only carried from pass to pass stays on the GPU. What is stacked is read back in every
+//!   pass, but not what the node leaves out. A condition is computed on the CPU, so what the body
+//!   computes it from is read back in every pass, also if the node has no condition input. The
+//!   elements that a Scan walks along come from the CPU in every pass.
 //! - A `past_key` and `past_value` that grow by a token make every run such a set, and not only for
 //!   the Attention: the nodes around it are compiled together with its parts. After 8 of these runs
 //!   whole transformer blocks run on the CPU. A cache of one size does not change the shapes, with
