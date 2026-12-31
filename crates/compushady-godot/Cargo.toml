@@ -1,6 +1,6 @@
 [package]
 name = "compushady-godot"
-version = "1.0.0-alpha.5"
+version = "1.0.0-alpha.6"
 edition = "2024"
 rust-version = "1.88"
 description = "compushady for Godot 4: ONNX models on Godot's own RenderingDevice"

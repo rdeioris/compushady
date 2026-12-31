@@ -79,8 +79,11 @@ needs the NDK on this machine, iOS needs Xcode on the Mac:
 
 ```
 python scripts/release_godot.py build        # --ref v1.0.0a1, --only macos,ios
-python scripts/release_godot.py pack         # dist/release/<version>/compushady-godot-<version>.zip
+python scripts/release_godot.py pack         # dist/release/godot-<version>/compushady-godot-<version>.zip
 ```
+
+The addon has its own version, in `crates/compushady-godot/Cargo.toml`, and its own GitHub releases, with
+tags like `godot-v1.0.0-alpha.6`.
 
 After a change of its Cargo.lock run `python scripts/licenses.py`: the zip carries the licence texts.
 

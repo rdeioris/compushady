@@ -12,7 +12,8 @@ scripts/release.local.json. Several `build` may run at once for different platfo
   android, android-x64    this machine, with the NDK (ANDROID_NDK_HOME, else the newest of the SDK)
   ios                     over ssh on the Mac: an xcframework for devices and simulators, iOS 14+
 
-`pack` writes dist/release/<version>/compushady-godot-<version>.zip, to unpack into a project.
+`pack` writes dist/release/godot-<version>/compushady-godot-<version>.zip, to unpack into a project.
+The version is that of crates/compushady-godot/Cargo.toml: the addon has releases of its own.
 """
 import argparse
 import glob
@@ -217,8 +218,9 @@ def main():
         sys.exit("the Windows libraries are built on this machine, which must be Windows")
     source, _ = release.source_archive(args.ref, False)
     with tarfile.open(fileobj=io.BytesIO(source)) as archive:
-        version, pep440 = release.version_of(archive.extractfile("Cargo.toml").read().decode("utf8"))
-    out = release.dist_dir(pep440)
+        version, _ = release.version_of(archive.extractfile(CRATE + "/Cargo.toml").read().decode("utf8"))
+    log("compushady-godot", version)
+    out = release.dist_dir("godot-" + version)
     bin_dir = os.path.join(out, "godot-bin")
     os.makedirs(bin_dir, exist_ok=True)
     if args.command == "pack":

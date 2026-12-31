@@ -22,7 +22,9 @@ func _process(_delta: float) -> void:
 
 ## Install
 
-Unpack `compushady-godot-<version>.zip` into your project: it is one folder, `addons/compushady`, with
+Download `compushady-godot-<version>.zip` from the
+[releases](https://github.com/rdeioris/compushady/releases) (those named "compushady for Godot") and
+unpack it into your project: it is one folder, `addons/compushady`, with
 a library for each platform. There is nothing to switch on. Exported games get the library of their
 platform.
 
