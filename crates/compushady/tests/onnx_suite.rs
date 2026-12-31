@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod debug_common;
 
 /// How many cases of onnx 1.24.0 pass. A change that makes more of them pass raises it.
-const PASSED: usize = 1747;
+const PASSED: usize = 1751;
 /// How many of them with every node on the GPU, on a device with compute shaders.
 const ON_THE_GPU: usize = 324;
 

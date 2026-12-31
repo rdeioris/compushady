@@ -63,6 +63,32 @@ pub(crate) struct Room {
     pub left: Cell<u64>,
 }
 
+impl Room {
+    pub fn new(bytes: u64) -> Room {
+        Room {
+            left: Cell::new(bytes),
+        }
+    }
+
+    /// Takes the bytes of a value from what is left.
+    pub fn take(&self, bytes: u64, name: &str) -> Result<()> {
+        let left = self.left.get().checked_sub(bytes).ok_or_else(|| {
+            let what = match name.starts_with(super::rewrite::INSIDE) {
+                true => "a value inside of it".to_string(),
+                false => format!("ONNX value {name:?}"),
+            };
+            Error::Unsupported(format!("{what}: the run takes more memory than it may"))
+        })?;
+        self.left.set(left);
+        Ok(())
+    }
+
+    /// Gives them back.
+    pub fn give(&self, bytes: u64) {
+        self.left.set(self.left.get() + bytes);
+    }
+}
+
 /// One node with the values it reads.
 pub(crate) struct Call<'a> {
     pub node: &'a Node,
@@ -437,9 +463,9 @@ fn nothing(element_type: ElementType, shape: Vec<usize>) -> Result<Value> {
     Ok(Array::of_numbers(element_type, shape, &Numbers::Integers(Vec::new()))?.into())
 }
 
-type Kernel = fn(&Call) -> Result<Vec<Value>>;
+pub(crate) type Kernel = fn(&Call) -> Result<Vec<Value>>;
 
-/// The function of an operator of ONNX's own domain. If is the runner's.
+/// The function of an operator of ONNX's own domain. Those with graphs are `control`'s.
 pub(crate) fn kernel(op: &str) -> Option<Kernel> {
     Some(match op {
         "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Pow" | "Max" | "Min" | "Sum" | "Mean" => {
@@ -587,9 +613,7 @@ pub(crate) mod tests {
             part_of: 0,
             file_op: "Op".into(),
         };
-        let room = Room {
-            left: Cell::new(1000),
-        };
+        let room = Room::new(1000);
         test(&Call {
             node: &node,
             inputs: Vec::new(),

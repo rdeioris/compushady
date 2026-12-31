@@ -863,9 +863,7 @@ mod tests {
     }
 
     fn free(bytes: u64) -> Room {
-        Room {
-            left: Cell::new(bytes),
-        }
+        Room::new(bytes)
     }
 
     fn relu() -> ModelBuilder {

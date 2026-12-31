@@ -286,6 +286,7 @@
 //! with a device compiles in the same way, during its runs. Run models you do not trust in a
 //! process, and on a device, that you can afford to lose.
 
+mod control;
 mod cpu;
 mod graph;
 mod image;

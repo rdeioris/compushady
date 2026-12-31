@@ -204,8 +204,3 @@ is 0.0 instead of
  test_logsoftmax_small_log_probability_float64_axis_0_expanded_ver18
  test_logsoftmax_small_log_probability_float64_axis_1_expanded
  test_logsoftmax_small_log_probability_float64_axis_1_expanded_ver18
-an If inside else_branch
- test_affine_grid_2d_align_corners_expanded
- test_affine_grid_2d_expanded
- test_affine_grid_3d_align_corners_expanded
- test_affine_grid_3d_expanded

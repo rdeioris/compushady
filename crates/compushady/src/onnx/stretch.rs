@@ -563,9 +563,7 @@ impl Lowered<'_> {
         }
         let given = node.inputs.iter();
         let given: Vec<_> = (given.map(|name| self.array(name).map(Value::from))).collect();
-        let room = Room {
-            left: Cell::new(u64::MAX),
-        };
+        let room = Room::new(u64::MAX);
         let call = Call {
             node,
             inputs: given.iter().map(Option::as_ref).collect(),

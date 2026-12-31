@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Mutex;
 
+use super::control::{self, Around};
 use super::cpu::{self, Attribute, Call, Node, Room};
 use super::islands::{Gpu, Islands, NOTHING, Slot};
 use super::proto::{self, AttributeProto, FunctionId, FunctionProto, GraphProto, NodeProto};
@@ -108,7 +109,7 @@ impl RunnerOptions {
     }
 }
 
-/// The nodes of a model, or of a branch of an If.
+/// The nodes of a model, or of a graph that a node of one runs.
 pub(crate) struct Graph {
     pub nodes: Vec<Node>,
     /// The number of its first node among those of the model and of its branches.
@@ -124,7 +125,7 @@ pub(crate) struct Graph {
     inputs: Vec<String>,
     /// The names in `inputs`.
     input_names: HashSet<String>,
-    outputs: Vec<String>,
+    pub outputs: Vec<String>,
     /// Of a branch: the values of the graphs around it that it reads, or a branch inside of it,
     /// each once.
     outside: Vec<String>,
@@ -311,10 +312,6 @@ impl<'a> Reading<'a> {
         self.functions.get(&node.calls())
     }
 
-    fn is_if(&self, node: &NodeProto) -> bool {
-        node.op_type == "If" && self.function(node).is_none()
-    }
-
     /// Counts what a call becomes, before it is made.
     fn spend(&self, nodes: usize, names: usize, bytes: usize) -> Result<()> {
         self.called.set(self.called.get().saturating_add(nodes));
@@ -350,6 +347,8 @@ struct Nodes<'a, 'f> {
     frame: Option<&'f Frame<'f>>,
     opset: i64,
     part_of: usize,
+    /// How many graphs that are attributes of nodes they are in.
+    depth: usize,
 }
 
 /// The bytes of an attribute of the file, without a graph.
@@ -424,9 +423,17 @@ impl Nodes<'_, '_> {
     /// The graphs of the attributes of a node, with the places of those.
     fn graphs(&self, of: &NodeProto) -> Result<HashMap<usize, Graph>> {
         let mut graphs = HashMap::new();
+        let inside = Nodes {
+            depth: self.depth + 1,
+            ..*self
+        };
         for (at, a) in of.attributes.iter().enumerate() {
             if let Some(graph) = &a.g {
-                graphs.insert(at, Graph::branch(graph, self)?);
+                // Functions in one another can nest more than the file does.
+                if self.depth == proto::MOST_GRAPHS {
+                    return Err(proto::too_many_graphs());
+                }
+                graphs.insert(at, Graph::branch(graph, &inside)?);
             }
         }
         Ok(graphs)
@@ -655,6 +662,7 @@ impl Graph {
             frame: None,
             opset,
             part_of: 0,
+            depth: 0,
         };
         Graph::read(from, &around)
     }
@@ -737,7 +745,8 @@ impl Graph {
     fn reads_outside(&self, around: &Nodes) -> Result<Vec<String>> {
         // Those that are found here, and those that were outside when they were read: what is
         // written after that is another value.
-        let mut known: HashSet<&str> = self.constants.keys().map(String::as_str).collect();
+        let own = self.constants.keys().chain(&self.inputs);
+        let mut known: HashSet<&str> = own.map(String::as_str).collect();
         let mut outside = Vec::new();
         for node in &self.nodes {
             outside.extend(reads(node).filter(|name| !name.is_empty() && known.insert(name)));
@@ -822,14 +831,18 @@ impl Graph {
 
     /// [`run`](Self::run), made apart: before it is on the heap it takes a lot of the stack, which
     /// has to hold the runs of all the branches in one another.
-    fn run_branch<'a>(
+    pub(crate) fn run_inside<'a>(
         &'a self,
-        outer: &'a Scope<'a>,
-        room: &'a Room,
-        gpu: Option<&'a Gpu<'a>>,
-        report: &'a RefCell<Vec<NodeReport>>,
+        inputs: Vec<Slot>,
+        around: Around<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<Slot>>> + 'a>> {
-        Box::pin(self.run(vec![], Some(outer), room, gpu, report))
+        let Around {
+            scope,
+            room,
+            gpu,
+            report,
+        } = around;
+        Box::pin(self.run(inputs, Some(scope), room, gpu, report))
     }
 
     async fn run(
@@ -840,160 +853,189 @@ impl Graph {
         gpu: Option<&Gpu<'_>>,
         report: &RefCell<Vec<NodeReport>>,
     ) -> Result<Vec<Slot>> {
-        let mut scope = self.scope(inputs, outer);
-        let tell = |index: usize, place: Place, why: &str| {
-            let node = &self.nodes[index];
-            let told = &mut report.borrow_mut()[self.first_reported + node.part_of];
-            // The first part on the CPU speaks for all of them. That there was nothing to compute in
-            // those before, which only made shapes, is no reason if a later one has another.
-            let better = place == Place::Cpu && told.why.ends_with(NOTHING) && why != NOTHING;
-            if told.place != Place::Cpu || better {
-                // Without a device the reason is not the part's.
-                let whole = node.op == told.operator || why.is_empty() || gpu.is_none();
-                told.why = match whole {
-                    true => rewrite::told(why),
-                    false => of_part(&node.op, &rewrite::told(why)),
-                };
-                told.place = place;
-            }
-        };
-        let free = |scope: &mut Scope, index: usize| {
-            for name in &self.done[index] {
-                // The inputs were not counted.
-                if let Some(value) = scope.values.remove(name.as_str())
-                    && !self.input_names.contains(name)
-                {
-                    room.left.set(room.left.get() + value.bytes());
-                }
-            }
-        };
-        // The nodes before this one stay on the CPU, and why.
-        let (mut held_back, mut why) = (0, String::from("no device was given"));
-        let mut index = 0;
-        while index < self.nodes.len() {
-            if let Some(gpu) = gpu.filter(|_| index >= held_back) {
-                let island = gpu.island(self, index, &scope, room)?;
-                if let Some(made) = island.made {
-                    for (name, slot) in made {
-                        // There is room: `island` has looked.
-                        take(room, slot.bytes(), name)?;
-                        scope.values.insert(name, slot);
-                    }
-                    for at in index..island.end {
-                        tell(at, Place::Gpu, "");
-                        free(&mut scope, at);
-                    }
-                    index = island.end;
-                    continue;
-                }
-                (held_back, why) = (island.end, island.why);
-            }
-            let node = &self.nodes[index];
-            let find = |name: &str| {
-                scope.get(name).ok_or_else(|| {
-                    Error::Value(format!(
-                        "ONNX node {:?} reads {name:?}, which nothing wrote",
-                        node.name
-                    ))
-                })
+        // This is on the stack as often as graphs are in one another, so it holds as little as it
+        // can: all that does not wait for another graph is in functions of its own.
+        let mut going = Box::new(Going {
+            graph: self,
+            scope: self.scope(inputs, outer),
+            index: 0,
+            held_back: 0,
+            why: String::from("no device was given"),
+            room,
+            gpu,
+            report,
+        });
+        while let Some(node) = Box::pin(going.to_next_graph()).await? {
+            let made = {
+                let slots = read(&going.scope, node)?;
+                control::run(node, &slots, going.around()).await
             };
-            let mut slots = Vec::new();
-            for name in &node.inputs {
-                slots.push(match name.as_str() {
-                    "" => None,
-                    name => Some(find(name)?),
-                });
+            going.keep(node, made)?;
+        }
+        going.outputs()
+    }
+}
+
+/// A graph that runs.
+struct Going<'a> {
+    graph: &'a Graph,
+    scope: Scope<'a>,
+    /// The next node.
+    index: usize,
+    /// The nodes before this one stay on the CPU, and why.
+    held_back: usize,
+    why: String,
+    room: &'a Room,
+    gpu: Option<&'a Gpu<'a>>,
+    report: &'a RefCell<Vec<NodeReport>>,
+}
+
+impl<'a> Going<'a> {
+    fn around(&self) -> Around<'_> {
+        Around {
+            scope: &self.scope,
+            room: self.room,
+            gpu: self.gpu,
+            report: self.report,
+        }
+    }
+
+    /// Runs the nodes up to the next one that has graphs of its own, which it gives.
+    async fn to_next_graph(&mut self) -> Result<Option<&'a Node>> {
+        while self.index < self.graph.nodes.len() {
+            if self.on_gpu()? {
+                continue;
             }
-            if let Some(gpu) = gpu {
+            let node = &self.graph.nodes[self.index];
+            let Some(kernel) = cpu::kernel(&node.op) else {
+                return Ok(Some(node));
+            };
+            let slots = read(&self.scope, node)?;
+            if let Some(gpu) = self.gpu {
                 gpu.fetch(slots.iter().flatten().copied()).await?;
             }
-            let inputs = slots.iter().map(|slot| slot.map(Slot::value)).collect();
-            let call = Call { node, inputs, room };
-            let at = |error| blame(error, node);
-            let made = match cpu::kernel(&node.op) {
-                Some(kernel) => {
-                    let fixed = node.op == "Constant";
-                    let slot = if fixed { Slot::fixed } else { Slot::from };
-                    kernel(&call).map(|made| made.into_iter().map(slot).collect())
-                }
-                None => match branch(&call) {
-                    Ok(taken) => {
-                        let made = taken.run_branch(&scope, room, gpu, report).await;
-                        made.map(|made| made.into_iter().map(Slot::of_this_run).collect())
-                    }
-                    Err(error) => Err(error),
-                },
-            };
-            let made: Vec<Slot> = made.map_err(at)?;
-            tell(index, Place::Cpu, &why);
-            let wanted = node
-                .outputs
-                .iter()
-                .rposition(|name| !name.is_empty())
-                .map_or(0, |i| i + 1);
-            if made.len() < wanted {
-                return Err(call.unsupported(format!("{wanted} outputs, computes {}", made.len())));
-            }
-            let named = node.outputs.iter().zip(made);
-            for (name, slot) in named.filter(|(name, _)| !name.is_empty()) {
-                take(room, slot.bytes(), name).map_err(at)?;
-                scope.values.insert(name, slot);
-            }
-            free(&mut scope, index);
-            index += 1;
+            let made = compute(node, kernel, &slots, self.room);
+            self.keep(node, made)?;
         }
+        Ok(None)
+    }
+
+    /// Whether the GPU has run the next nodes.
+    fn on_gpu(&mut self) -> Result<bool> {
+        let Some(gpu) = self.gpu.filter(|_| self.index >= self.held_back) else {
+            return Ok(false);
+        };
+        let island = gpu.island(self.graph, self.index, &self.scope, self.room)?;
+        let Some(made) = island.made else {
+            (self.held_back, self.why) = (island.end, island.why);
+            return Ok(false);
+        };
+        for (name, slot) in made {
+            // There is room: `island` has looked.
+            self.room.take(slot.bytes(), name)?;
+            self.scope.values.insert(name, slot);
+        }
+        while self.index < island.end {
+            self.tell(Place::Gpu, "");
+            self.free();
+            self.index += 1;
+        }
+        Ok(true)
+    }
+
+    /// Puts what the next node has made beside the other values, and goes on to the one after it.
+    fn keep(&mut self, node: &'a Node, made: Result<Vec<Slot>>) -> Result<()> {
+        let at = |error| blame(error, node);
+        let made = made.map_err(at)?;
+        self.tell(Place::Cpu, &self.why);
+        let wanted = node.outputs.iter().rposition(|name| !name.is_empty());
+        let wanted = wanted.map_or(0, |i| i + 1);
+        if made.len() < wanted {
+            let what = format!("{wanted} outputs, computes {}", made.len());
+            return Err(at(Error::Unsupported(what)));
+        }
+        let named = node.outputs.iter().zip(made);
+        for (name, slot) in named.filter(|(name, _)| !name.is_empty()) {
+            self.room.take(slot.bytes(), name).map_err(at)?;
+            self.scope.values.insert(name, slot);
+        }
+        self.free();
+        self.index += 1;
+        Ok(())
+    }
+
+    /// Writes down where the next node ran.
+    fn tell(&self, place: Place, why: &str) {
+        let node = &self.graph.nodes[self.index];
+        let told = &mut self.report.borrow_mut()[self.graph.first_reported + node.part_of];
+        // The first part on the CPU speaks for all of them. That there was nothing to compute in
+        // those before, which only made shapes, is no reason if a later one has another.
+        let better = place == Place::Cpu && told.why.ends_with(NOTHING) && why != NOTHING;
+        if told.place != Place::Cpu || better {
+            // Without a device the reason is not the part's.
+            let whole = node.op == told.operator || why.is_empty() || self.gpu.is_none();
+            told.why = match whole {
+                true => rewrite::told(why),
+                false => of_part(&node.op, &rewrite::told(why)),
+            };
+            told.place = place;
+        }
+    }
+
+    /// Drops the values that the next node is the last to read.
+    fn free(&mut self) {
+        for name in &self.graph.done[self.index] {
+            // The inputs were not counted.
+            if let Some(value) = self.scope.values.remove(name.as_str())
+                && !self.graph.input_names.contains(name)
+            {
+                self.room.give(value.bytes());
+            }
+        }
+    }
+
+    fn outputs(self) -> Result<Vec<Slot>> {
         let output = |name: &String| {
-            let found = scope.get(name).cloned();
+            let found = self.scope.get(name).cloned();
             found.ok_or_else(|| Error::Value(format!("ONNX output {name:?} is written by nothing")))
         };
-        let outputs = self.outputs.iter().map(output).collect();
-        // What the graph still holds goes with it. A branch's caller counts its outputs again.
-        for (name, value) in &scope.values {
-            if !self.input_names.contains(*name) {
-                room.left.set(room.left.get() + value.bytes());
+        let outputs = self.graph.outputs.iter().map(output).collect();
+        // What the graph still holds goes with it. The one around it counts its outputs again.
+        for (name, value) in &self.scope.values {
+            if !self.graph.input_names.contains(*name) {
+                self.room.give(value.bytes());
             }
         }
         outputs
     }
 }
 
-fn take(room: &Room, bytes: u64, name: &str) -> Result<()> {
-    let left = room.left.get().checked_sub(bytes).ok_or_else(|| {
-        let what = match name.starts_with(rewrite::INSIDE) {
-            true => "a value inside of it".to_string(),
-            false => format!("ONNX value {name:?}"),
-        };
-        Error::Unsupported(format!("{what}: the run takes more memory than it may"))
-    })?;
-    room.left.set(left);
-    Ok(())
+/// The values of a node's inputs.
+fn read<'s>(scope: &'s Scope, node: &Node) -> Result<Vec<Option<&'s Slot>>> {
+    let find = |name: &String| match name.as_str() {
+        "" => Ok(None),
+        name => scope.get(name).map(Some).ok_or_else(|| {
+            Error::Value(format!(
+                "ONNX node {:?} reads {name:?}, which nothing wrote",
+                node.name
+            ))
+        }),
+    };
+    node.inputs.iter().map(find).collect()
 }
 
-/// The branch an If takes.
-fn branch<'a>(call: &Call<'a>) -> Result<&'a Graph> {
-    let condition = call.array(0)?;
-    call.copies_fit(condition, 1)?;
-    let condition = condition.to_vec::<bool>()?;
-    let [condition] = condition[..] else {
-        return Err(call.invalid(format!("a condition of {} values", condition.len())));
-    };
-    let name = if condition {
-        "then_branch"
-    } else {
-        "else_branch"
-    };
-    let taken = call
-        .attribute(name, proto::AttributeType::Graph)?
-        .and_then(|a| a.graph.as_ref());
-    let taken = taken.ok_or_else(|| call.invalid(format!("no {name}")))?;
-    if taken.outputs.len() != call.node.outputs.len() {
-        return Err(call.invalid(format!(
-            "{} outputs, and {name} has {}",
-            call.node.outputs.len(),
-            taken.outputs.len()
-        )));
-    }
-    Ok(taken)
+/// Computes a node on the CPU, where all its inputs are.
+fn compute(
+    node: &Node,
+    kernel: cpu::Kernel,
+    slots: &[Option<&Slot>],
+    room: &Room,
+) -> Result<Vec<Slot>> {
+    let inputs = slots.iter().map(|slot| slot.map(Slot::value)).collect();
+    let made = kernel(&Call { node, inputs, room })?;
+    let fixed = node.op == "Constant";
+    let slot = if fixed { Slot::fixed } else { Slot::from };
+    Ok(made.into_iter().map(slot).collect())
 }
 
 impl Runner {
@@ -1025,7 +1067,7 @@ impl Runner {
                     }
                     continue;
                 }
-                let known = node.op_type == "If"
+                let known = control::knows(node.op_type)
                     || rewrite::knows(node.op_type)
                     || cpu::kernel(node.op_type).is_some();
                 // Only functions have overloads.
@@ -1060,22 +1102,12 @@ impl Runner {
                 return Err(Error::Value(what));
             }
         }
-        // The parser reads one level of graphs: an If in a branch would have none.
-        let nodes = lists.iter().flat_map(|(nodes, _)| *nodes);
-        for node in nodes.filter(|n| reading.is_if(n)) {
-            for attribute in &node.attributes {
-                let inner = attribute.g.as_ref().map_or(&[][..], |g| &g.nodes);
-                if inner.iter().any(|n| reading.is_if(n)) {
-                    let what = format!("an If inside {}", attribute.name);
-                    return Err(at_node(Error::Unsupported(what), &node.name, node.op_type));
-                }
-            }
-        }
         let file = Nodes {
             reading: &reading,
             frame: None,
             opset,
             part_of: 0,
+            depth: 0,
         };
         let mut graph = Graph::read(&parsed.graph, &file)?;
         graph.number(&mut 0, &mut 0, 0);
@@ -1167,9 +1199,7 @@ impl Runner {
             check(info, value)?;
             values.push(Slot::from(value.clone()));
         }
-        let room = Room {
-            left: Cell::new(self.options.memory),
-        };
+        let room = Room::new(self.options.memory);
         let mut report = Vec::new();
         self.graph.report(&mut report);
         let report = RefCell::new(report);
@@ -1651,33 +1681,6 @@ mod tests {
     }
 
     #[test]
-    fn an_if_inside_of_an_if_is_refused_before_it_runs() {
-        let mut innermost = ModelBuilder::new(13);
-        innermost.output("deep", &[-1]);
-        innermost.node("Identity", &["x"], &["deep"], &[]);
-        let branches = |branch| {
-            [
-                Attr::Graph("then_branch", branch),
-                Attr::Graph("else_branch", branch),
-            ]
-        };
-        let mut inner = ModelBuilder::new(13);
-        inner.output("inside", &[-1]);
-        inner.node("If", &["yes"], &["inside"], &branches(&innermost));
-        let mut b = ModelBuilder::new(13);
-        b.bools("yes", &[], &[true]);
-        b.input("x", &[-1]).output("y", &[-1]);
-        b.node("If", &["yes"], &["y"], &branches(&inner));
-        let error = runner(&b).map(|_| ()).unwrap_err();
-        assert!(matches!(error, Error::Unsupported(_)), "{error}");
-        let message = error.to_string();
-        assert!(
-            message.contains("\"If_y\" (If): an If inside then_branch"),
-            "{message}"
-        );
-    }
-
-    #[test]
     fn a_value_written_twice_or_never_is_an_error() {
         let mut b = ModelBuilder::new(13);
         b.input("x", &[-1]).output("y", &[-1]);
@@ -1775,9 +1778,7 @@ mod tests {
             };
             let runner = Runner::new(&model, options).unwrap();
             for _ in 0..3 {
-                let room = Room {
-                    left: Cell::new(1 << 20),
-                };
+                let room = Room::new(1 << 20);
                 let report = RefCell::new(runner.report());
                 let gpu = runner.islands.as_ref().map(|islands| islands.start(true));
                 let x = vec![Slot::from(floats(&[1.0; 100]))];

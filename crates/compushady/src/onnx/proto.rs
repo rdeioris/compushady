@@ -401,7 +401,6 @@ pub(crate) struct AttributeProto<'a> {
     pub f: f32,
     pub i: i64,
     pub t: Option<TensorProto<'a>>,
-    /// `None` also for a graph inside one of these: we read one level.
     pub g: Option<Box<GraphProto<'a>>>,
     pub floats: Vec<f32>,
     pub ints: Vec<i64>,
@@ -410,8 +409,18 @@ pub(crate) struct AttributeProto<'a> {
     pub reference: &'a str,
 }
 
-/// `inner`: the node is in a graph that is itself an attribute.
-fn parse_attribute(data: &[u8], inner: bool) -> Result<AttributeProto<'_>> {
+/// The most graphs that are attributes of nodes in one another. What reads and runs them calls
+/// itself for each.
+pub(crate) const MOST_GRAPHS: usize = 64;
+
+pub(crate) fn too_many_graphs() -> Error {
+    Error::Unsupported(format!(
+        "ONNX graphs inside of one another more than {MOST_GRAPHS} deep"
+    ))
+}
+
+/// `depth`: how many graphs that are attributes the node is in.
+fn parse_attribute(data: &[u8], depth: usize) -> Result<AttributeProto<'_>> {
     let mut a = AttributeProto::default();
     let mut reader = Reader::new(data);
     while let Some((number, field)) = reader.next()? {
@@ -421,8 +430,8 @@ fn parse_attribute(data: &[u8], inner: bool) -> Result<AttributeProto<'_>> {
             (3, Field::Varint(v)) => a.i = v as i64,
             (4, Field::Bytes(b)) => a.s = b,
             (5, Field::Bytes(b)) => a.t = Some(parse_tensor(b)?),
-            // Reading them all would nest as deep as the file says.
-            (6, Field::Bytes(b)) if !inner => a.g = Some(Box::new(parse_graph(b, true)?)),
+            (6, Field::Bytes(_)) if depth == MOST_GRAPHS => return Err(too_many_graphs()),
+            (6, Field::Bytes(b)) => a.g = Some(Box::new(parse_graph(b, depth + 1)?)),
             (7, f) => push_floats(&mut a.floats, f)?,
             (8, f) => push_ints(&mut a.ints, f)?,
             (20, Field::Varint(v)) => a.kind = v as i32,
@@ -462,7 +471,7 @@ impl<'a> NodeProto<'a> {
     }
 }
 
-fn parse_node(data: &[u8], inner: bool) -> Result<NodeProto<'_>> {
+fn parse_node(data: &[u8], depth: usize) -> Result<NodeProto<'_>> {
     let mut n = NodeProto::default();
     let mut reader = Reader::new(data);
     while let Some((number, field)) = reader.next()? {
@@ -471,7 +480,7 @@ fn parse_node(data: &[u8], inner: bool) -> Result<NodeProto<'_>> {
             (2, Field::Bytes(b)) => n.outputs.push(text(b)?),
             (3, Field::Bytes(b)) => n.name = text(b)?.into(),
             (4, Field::Bytes(b)) => n.op_type = text(b)?,
-            (5, Field::Bytes(b)) => n.attributes.push(parse_attribute(b, inner)?),
+            (5, Field::Bytes(b)) => n.attributes.push(parse_attribute(b, depth)?),
             (7, Field::Bytes(b)) => n.domain = text(b)?,
             (8, Field::Bytes(b)) => n.overload = text(b)?,
             _ => {}
@@ -570,12 +579,12 @@ pub(crate) struct GraphProto<'a> {
     pub sparse: bool,
 }
 
-fn parse_graph(data: &[u8], inner: bool) -> Result<GraphProto<'_>> {
+fn parse_graph(data: &[u8], depth: usize) -> Result<GraphProto<'_>> {
     let mut g = GraphProto::default();
     let mut reader = Reader::new(data);
     while let Some((number, field)) = reader.next()? {
         match (number, field) {
-            (1, Field::Bytes(b)) => g.nodes.push(parse_node(b, inner)?),
+            (1, Field::Bytes(b)) => g.nodes.push(parse_node(b, depth)?),
             (5, Field::Bytes(b)) => g.initializers.push(parse_tensor(b)?),
             (11, Field::Bytes(b)) => g.inputs.push(parse_value_info(b)?),
             (12, Field::Bytes(b)) => g.outputs.push(parse_value_info(b)?),
@@ -618,7 +627,7 @@ fn parse_function(data: &[u8]) -> Result<FunctionProto<'_>> {
             (4, Field::Bytes(b)) => f.inputs.push(text(b)?),
             (5, Field::Bytes(b)) => f.outputs.push(text(b)?),
             (6, Field::Bytes(b)) => f.attributes.push(text(b)?),
-            (7, Field::Bytes(b)) => f.nodes.push(parse_node(b, false)?),
+            (7, Field::Bytes(b)) => f.nodes.push(parse_node(b, 0)?),
             (9, Field::Bytes(b)) => {
                 let (domain, version) = parse_opset(b)?;
                 if is_default(domain) {
@@ -626,7 +635,7 @@ fn parse_function(data: &[u8]) -> Result<FunctionProto<'_>> {
                 }
             }
             (10, Field::Bytes(b)) => f.domain = text(b)?,
-            (11, Field::Bytes(b)) => f.defaults.push(parse_attribute(b, false)?),
+            (11, Field::Bytes(b)) => f.defaults.push(parse_attribute(b, 0)?),
             (13, Field::Bytes(b)) => f.overload = text(b)?,
             _ => {}
         }
@@ -692,7 +701,7 @@ pub(crate) fn parse_model(data: &[u8]) -> Result<ModelProto<'_>> {
     let mut reader = Reader::new(data);
     while let Some((number, field)) = reader.next()? {
         match (number, field) {
-            (7, Field::Bytes(b)) => graph = Some(parse_graph(b, false)?),
+            (7, Field::Bytes(b)) => graph = Some(parse_graph(b, 0)?),
             (8, Field::Bytes(b)) => {
                 let (domain, version) = parse_opset(b)?;
                 if is_default(domain) {
