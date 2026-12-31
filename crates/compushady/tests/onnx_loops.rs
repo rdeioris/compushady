@@ -442,26 +442,77 @@ fn a_loop_that_never_ends_is_an_error() {
     println!("100000 passes of one node: {:?}", start.elapsed());
     assert!(what.contains("passes"), "{what}");
     let start = Instant::now();
-    let time = Duration::from_millis(200);
-    let what = refused(with(&b, cpu().time(time)).unwrap().run(&x));
-    assert!(
-        what.contains("time") && start.elapsed() < Duration::from_secs(5),
-        "{what}"
-    );
+    let what = refused(with(&b, cpu().time(SOON)).unwrap().run(&x));
+    println!("a loop without an end: {:?}", start.elapsed());
+    assert!(what.contains(LATE) && start.elapsed() < ENOUGH, "{what}");
+}
+
+/// A limit of a run, the time in which it has to end then, and what it says.
+const SOON: Duration = Duration::from_millis(100);
+const ENOUGH: Duration = Duration::from_secs(5);
+const LATE: &str = "the run takes more time than it may";
+
+/// One node of any inputs. The model does not say what they are.
+fn one_node(opset: i64, op: &str, inputs: &[Value], attributes: &[Attr]) -> ModelBuilder {
+    let names: Vec<String> = (0..inputs.len()).map(|at| format!("x{at}")).collect();
+    let mut b = ModelBuilder::new(opset);
+    for name in &names {
+        b.input_of(name, 0, None);
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    b.node(op, &names, &["y"], attributes)
+        .output_of("y", 0, None);
+    b
+}
+
+/// The run ends soon after its limit, at the node of this operator.
+fn stops(b: &ModelBuilder, op: &str, inputs: &[Value]) {
+    let names: Vec<String> = (0..inputs.len()).map(|at| format!("x{at}")).collect();
+    let given = names.iter().map(String::as_str);
+    let given: Vec<(&str, Value)> = given.zip(inputs.iter().cloned()).collect();
+    let runner = with(b, cpu().time(SOON)).unwrap();
+    let start = Instant::now();
+    let result = runner.run(&given);
+    let took = start.elapsed();
+    println!("{op}: {took:?}");
+    let Err(Error::Unsupported(what)) = result else {
+        panic!("{op} is done after {took:?}: {:?}", result.map(|_| ()));
+    };
+    assert!(what.contains(LATE), "{what}");
+    assert!(what.contains(&format!("({op})")), "{what}");
+    assert!(took >= SOON && took < ENOUGH, "{op}: {took:?}");
 }
 
 #[test]
 fn a_large_node_stops_in_time() {
     let ones = |shape: &[usize]| array(shape, &vec![1.0f32; shape.iter().product()]);
-    let kernel = Attr::Ints("kernel_shape", &[4001]);
+    let whole = |shape: &[usize]| array(shape, &vec![1i64; shape.iter().product()]);
+    let none = |shape: &[usize]| array::<f32>(shape, &[]);
+    let texts = |shape: &[usize], length: usize| -> Value {
+        let texts = vec!["a".repeat(length); shape.iter().product()];
+        Array::from_strings(shape, texts).unwrap().into()
+    };
+    // Of full rank: of ones alone, the elimination ends after a column.
+    let side = 1500;
+    let mut full = vec![1.0f32; side * side];
+    full.iter_mut()
+        .step_by(side + 1)
+        .for_each(|v| *v = side as f32);
+    let kernel = || Attr::Ints("kernel_shape", &[4001]);
     let pads = || Attr::Ints("pads", &[2000, 2000]);
-    let equation = Attr::Str("equation", "ab,cb,db->acd");
-    // Each is minutes of work in a debug build.
+    let long = &[1, 1, 1 << 20][..];
+    // Each takes far longer than the limit, also in a release build.
     let cases: Vec<(&str, i64, Vec<Value>, Vec<Attr>)> = vec![
         (
             "MatMul",
             21,
             vec![ones(&[1500, 1500]), ones(&[1500, 1500])],
+            vec![],
+        ),
+        (
+            "MatMul",
+            21,
+            vec![whole(&[1000, 1000]), whole(&[1000, 1000])],
             vec![],
         ),
         (
@@ -474,57 +525,241 @@ fn a_large_node_stops_in_time() {
             "Einsum",
             21,
             vec![ones(&[200, 200]), ones(&[200, 200]), ones(&[200, 200])],
-            vec![equation],
+            vec![Attr::Str("equation", "ab,cb,db->ac")],
+        ),
+        (
+            "Einsum",
+            21,
+            vec![whole(&[1000, 1000]), whole(&[1000, 1000])],
+            vec![Attr::Str("equation", "ab,bc->ac")],
         ),
         (
             "Conv",
             21,
-            vec![ones(&[1, 1, 1 << 20]), ones(&[1, 1, 4001])],
+            vec![ones(long), ones(&[1, 1, 4001])],
             vec![pads()],
+        ),
+        // Nearly every window is over padding alone, which is seen only at its last dimension.
+        (
+            "Conv",
+            21,
+            vec![ones(&[1, 1, 4000, 1]), ones(&[1, 1, 4000, 1])],
+            vec![
+                Attr::Ints("pads", &[4000, 1000, 4000, 0]),
+                Attr::Ints("strides", &[1, 2]),
+            ],
         ),
         (
             "ConvTranspose",
             21,
-            vec![ones(&[1, 1, 1 << 20]), ones(&[1, 1, 4001])],
+            vec![ones(long), ones(&[1, 1, 4001])],
             vec![pads()],
         ),
+        // Of many channels, with nearly every place in the padding or cut off by it.
         (
-            "MaxPool",
+            "Conv",
             21,
-            vec![ones(&[1, 1, 1 << 20])],
-            vec![kernel, pads()],
+            vec![ones(&[1, 100_000, 1]), ones(&[1, 100_000, 1])],
+            vec![Attr::Ints("pads", &[1_000_000, 0])],
         ),
         (
-            "AveragePool",
+            "ConvTranspose",
             21,
-            vec![ones(&[1, 1, 1 << 20])],
-            vec![Attr::Ints("kernel_shape", &[4001]), pads()],
+            vec![ones(&[1, 1, 1_000_000]), ones(&[1, 100_000, 1])],
+            vec![Attr::Ints("pads", &[500_000, 499_999])],
         ),
+        ("MaxPool", 21, vec![ones(long)], vec![kernel(), pads()]),
+        ("AveragePool", 21, vec![ones(long)], vec![kernel(), pads()]),
         (
             "LRN",
             21,
             vec![ones(&[1, 100_000])],
             vec![Attr::Int("size", 50_001)],
         ),
-        ("Det", 21, vec![ones(&[1500, 1500])], vec![]),
+        ("Det", 21, vec![array(&[side, side], &full)], vec![]),
+        // A region far larger than the input, whose places are all on its only element.
+        (
+            "Resize",
+            21,
+            vec![
+                ones(&[100_000, 1]),
+                array(&[2], &[0.0f32, 1e6]),
+                array(&[1], &[1e-4f32]),
+            ],
+            vec![
+                Attr::Str("mode", "linear"),
+                Attr::Str("coordinate_transformation_mode", "tf_crop_and_resize"),
+                Attr::Int("antialias", 1),
+                Attr::Ints("axes", &[1]),
+            ],
+        ),
+        (
+            "LinearAttention",
+            29,
+            vec![
+                ones(&[1, 20_000, 200]),
+                ones(&[1, 20_000, 200]),
+                ones(&[1, 20_000, 200]),
+            ],
+            vec![
+                Attr::Int("q_num_heads", 1),
+                Attr::Int("kv_num_heads", 1),
+                Attr::Str("update_rule", "linear"),
+            ],
+        ),
+        (
+            "CausalConvWithState",
+            29,
+            vec![ones(long), ones(&[1, 1, 4001])],
+            vec![],
+        ),
+        (
+            "GroupedMatMul",
+            29,
+            vec![
+                ones(&[1500, 1500]),
+                ones(&[1, 1500, 1500]),
+                array(&[1500, 1], &[0i64; 1500]),
+            ],
+            vec![],
+        ),
+        // Two columns and rows of long strings that are all the same.
+        (
+            "Equal",
+            21,
+            vec![texts(&[2000, 1], 20_000), texts(&[2000], 20_000)],
+            vec![],
+        ),
     ];
-    for (op, opset, inputs, attributes) in cases {
-        let names: Vec<String> = (0..inputs.len()).map(|at| format!("x{at}")).collect();
-        let mut b = ModelBuilder::new(opset);
-        for name in &names {
-            b.input_of(name, FLOAT, None);
-        }
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        b.node(op, &names, &["y"], &attributes).output("y", &[-1]);
-        let given: Vec<(&str, Value)> = names.iter().copied().zip(inputs).collect();
-        let runner = with(&b, cpu().time(Duration::from_millis(100))).unwrap();
+    for (op, opset, inputs, attributes) in &cases {
+        stops(&one_node(*opset, op, inputs, attributes), op, inputs);
+    }
+    // One tensor many times: the file is small, and so is what it takes.
+    let many = |op: &str, first: &str, attributes: &[Attr]| {
+        let names = [&[first][..], &["x1"; 5000]].concat();
+        let mut b = ModelBuilder::new(21);
+        b.input_of("x0", FLOAT, None).input_of("x1", FLOAT, None);
+        b.node(op, &names, &["y"], attributes)
+            .output_of("y", FLOAT, None);
+        b
+    };
+    let large = [ones(&[1 << 20]), ones(&[1 << 20])];
+    for op in ["Sum", "Max"] {
+        stops(&many(op, "x0", &[]), op, &large);
+    }
+    let parts = [ones(&[1 << 21, 1]), none(&[1 << 21, 0])];
+    stops(
+        &many("Concat", "x0", &[Attr::Int("axis", 1)]),
+        "Concat",
+        &parts,
+    );
+}
+
+#[test]
+fn many_parts_of_a_batch_stop_in_time() {
+    let none = |shape: &[usize]| array::<f32>(shape, &[]);
+    // None of the parts has something to scan. The limit of the passes would come later.
+    let sizes = [(1usize << 40, vec![0, 1]), (1 << 24, vec![0, 1])];
+    for (batch, rest) in sizes {
+        let x = none(&[&[batch][..], &rest].concat());
+        let options = cpu().time(SOON).passes(u64::MAX);
         let start = Instant::now();
-        let what = refused(runner.run(&given));
-        println!("{op}: {:?}", start.elapsed());
-        assert!(
-            what.contains("time") && start.elapsed() < Duration::from_secs(5),
-            "{what}"
-        );
+        let what = refused(scan_8(options, None, none(&[batch, 0]), x, true));
+        println!("{batch} parts: {:?}", start.elapsed());
+        assert!(what.contains(LATE) && what.contains("(Scan)"), "{what}");
+        assert!(start.elapsed() < ENOUGH);
+    }
+}
+
+#[test]
+fn the_ends_of_a_time_limit() {
+    let x = [("x", array(&[1], &[-1.0f32]))];
+    let mut b = ModelBuilder::new(21);
+    b.input("x", &[-1]).output("y", &[-1]);
+    b.node("Relu", &["x"], &["y"], &[]);
+    // Often: the clock may not have moved since the start.
+    let none = with(&b, cpu().time(Duration::ZERO)).unwrap();
+    for _ in 0..10_000 {
+        let what = refused(none.run(&x));
+        assert!(what.contains(LATE) && what.contains("(Relu)"), "{what}");
+    }
+    let what = refused(
+        with(&nested(1), cpu().time(Duration::ZERO))
+            .unwrap()
+            .run(&x),
+    );
+    assert!(what.contains("(If)"), "{what}");
+    // More than can be added to a clock.
+    for time in [Duration::MAX, Duration::from_secs(u64::MAX)] {
+        let made = with(&b, cpu().time(time)).unwrap().run(&x).unwrap();
+        assert_eq!(floats(&made[0].1).1, [0.0]);
+        with(&nested_loops(3, "Loop"), cpu().time(time))
+            .unwrap()
+            .run(&x)
+            .unwrap();
+    }
+    // Nothing takes no time.
+    let mut b = ModelBuilder::new(21);
+    b.input("x", &[-1]).output("x", &[-1]);
+    let made = with(&b, cpu().time(Duration::ZERO)).unwrap().run(&x);
+    assert_eq!(floats(&made.unwrap()[0].1).1, [-1.0]);
+}
+
+/// The node that takes too long is named, and not the loops around it.
+#[test]
+fn a_large_node_in_a_loop_is_named() {
+    let side = 1500;
+    let mut inner = body();
+    inner.input("s", &[-1, -1]).output("next", &[-1, -1]);
+    inner.node("MatMul", &["s", "s"], &["next"], &[]);
+    let mut b = ModelBuilder::new(21);
+    b.input_of("x0", FLOAT, None).output_of("y", FLOAT, None);
+    b.ints("n", &[], &[3]);
+    b.node(
+        "Loop",
+        &["n", "", "x0"],
+        &["y"],
+        &[Attr::Graph("body", &inner)],
+    );
+    stops(
+        &b,
+        "MatMul",
+        &[array(&[side, side], &vec![1.0f32; side * side])],
+    );
+}
+
+#[test]
+fn a_run_after_one_that_took_too_long() {
+    let b = loop_in_a_loop(8);
+    let of = |passes: i64| {
+        let [x, m] = matrices(8);
+        [x, m, ("n", array(&[], &[passes]))]
+    };
+    let expected = with(&b, cpu()).unwrap().run(&of(4)).unwrap();
+    // Long enough for the few passes, also on a computer with much else to do.
+    let time = Duration::from_secs(2);
+    let runner = with(&b, cpu().time(time)).unwrap();
+    for _ in 0..2 {
+        let what = refused(runner.run(&of(1000)));
+        assert!(what.contains(LATE), "{what}");
+        assert_close(&runner.run(&of(4)).unwrap(), &expected);
+    }
+    for device in debug_common::devices() {
+        let runner = with(&b, on(&device).time(time)).unwrap();
+        // Compiling takes of the time too, but what is compiled stays: a later run has it.
+        let good = (0..20).find_map(|_| runner.run(&of(4)).ok());
+        assert_close(&good.expect("a run in time"), &expected);
+        let compiled = runner.compiled();
+        for _ in 0..2 {
+            let what = refused(runner.run(&of(1000)));
+            assert!(what.contains(LATE), "{what}");
+            assert!(what.starts_with("ONNX node "), "{what}");
+            let start = Instant::now();
+            assert_close(&runner.run(&of(4)).unwrap(), &expected);
+            println!("{what}, and then a run of {:?}", start.elapsed());
+        }
+        assert_eq!(runner.compiled(), compiled);
+        debug_common::clean(&device);
     }
 }
 
@@ -755,7 +990,7 @@ fn speed() {
         "MatMul 2000 x 1",
         1,
         &runner,
-        &[("x", ones(&[2000, 2000])), ("m", ones(&[2000, 1]))],
+        &[("x", ones(&[1500, 1500])), ("m", ones(&[2000, 1]))],
     );
     for size in [64, 256] {
         let b = recurrence(100, size);
