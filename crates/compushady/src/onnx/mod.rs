@@ -298,6 +298,7 @@ mod proto;
 mod rewrite;
 mod runner;
 mod session;
+mod stack;
 mod stretch;
 #[doc(hidden)]
 pub mod testing;
