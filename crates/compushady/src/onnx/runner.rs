@@ -73,15 +73,18 @@ impl RunnerOptions {
     /// each checked against what is left, but come on top: the process can take more than this.
     ///
     /// With a [`device`](Self::device) nodes go there only while their buffers fit in what the values
-    /// and the buffers before them leave, and else run on the CPU. The values made after them do not
-    /// count those buffers, which stay to the end of the run: a run can hold up to about twice this
-    /// in all. Besides, these are not counted:
+    /// and the buffers in use leave, and else run on the CPU. Buffers are in use to the end of the
+    /// run, or in a loop until a pass ends and nothing needs their values any more. The values made
+    /// after them do not count them: values and buffers in use can take up to about twice this
+    /// together. Besides, these are not counted, and a device needs memory for them too:
     ///
     /// - the weights on the GPU;
     /// - what it takes to compile, which copies the weights and computes what depends on shapes and
     ///   constants alone;
-    /// - what stays compiled between the runs: for each place in the model where nodes went to the
-    ///   GPU, up to two copies of the last four sets of shapes, with their weights.
+    /// - what stays compiled for later passes and runs, until the `Runner` is dropped: for each
+    ///   place in the model where nodes went to the GPU, the last four sets of shapes, and of each
+    ///   set up to three copies, or as many as one run had in use at once if that is more. Every
+    ///   copy has its own buffers and weights.
     ///
     /// The device is not asked how much memory it has: give less than the default for a small one.
     /// The values on the CPU need to fit too, or the run fails.
@@ -1177,7 +1180,8 @@ impl Runner {
 
     /// [`run`](Self::run) as a future, which waits for the GPU without blocking the thread. The
     /// CPU's part and the compiling do block it. The future is not `Send`: await it on the thread
-    /// that made it.
+    /// that made it. Outside of a browser it can also block for a moment, until the GPU has finished
+    /// earlier work with the same buffers, whether the run before it succeeded or not.
     ///
     /// A browser tells of missing GPU memory only after the work was given to it. The run is then
     /// not done again on the CPU: it fails, or its numbers are wrong and

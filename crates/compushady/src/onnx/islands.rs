@@ -370,6 +370,7 @@ impl Islands {
         }
         // It keeps the buffers of the islands before it.
         compiled.fence.take_if(|fence| fence.is_done());
+        // An island that is not kept is dropped after the lock, which is younger.
         let mut places = self.places();
         if let Some(What::Gpu { idle, most, .. }) = entry(&mut places, loan.place, loan.id)
             && idle.len() < *most
@@ -621,7 +622,7 @@ impl Gpu<'_> {
             return Kept::Nothing;
         };
         if let Some((_, why)) = here.refused.iter().find(|(key, _)| key.matches(scope)) {
-            here.refusals.count = 0;
+            // The count of those in a row stays: a loop that grows meets some of them in every run.
             return Kept::Cpu((start + 1, why.clone()));
         }
         let Some(at) = here.entries.iter().rposition(|e| e.matches(scope)) else {
@@ -750,6 +751,8 @@ impl Gpu<'_> {
         scope: &Scope,
         what: &std::result::Result<Built, String>,
     ) -> u64 {
+        // Dropped after the lock: to drop a session can wait for the GPU.
+        let _old;
         let mut places = self.islands.places();
         let here = places.entry(place).or_default();
         // Another run may have been sooner.
@@ -760,7 +763,7 @@ impl Gpu<'_> {
         here.misses.add(self.islands, self.run.get());
         here.refusals.count = 0;
         if here.entries.len() == MOST_KEPT {
-            here.entries.remove(0);
+            _old = here.entries.remove(0);
         }
         let id = self.islands.entries.fetch_add(1, Ordering::Relaxed);
         here.entries.push(Entry {
@@ -1348,6 +1351,28 @@ mod tests {
             assert!((9..=11).all(|more| !on_gpu(65535 + more, 2)));
             assert!(on_gpu(1, 3), "again {again}");
         }
+    }
+
+    /// As a loop that grows does in every run.
+    #[test]
+    fn a_kept_refusal_gives_no_more_tries() {
+        let (device, _) = fake(None);
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[-1, 1, 1, 2]).output("y", &[-1, 1, 1, 1]);
+        let kernel = [Attr::Ints("kernel_shape", &[1, 2])];
+        b.node("MaxPool", &["x"], &["y"], &kernel);
+        let runner = runner(&b, &device);
+        let walked = || {
+            for batch in 65537..=65548 {
+                let x = Array::new(&[batch, 1, 1, 2], &vec![1.0f32; batch * 2]).unwrap();
+                runner.run(&[("x", x.into())]).unwrap();
+            }
+            let islands = runner.islands().unwrap();
+            islands.walked.swap(0, Ordering::Relaxed)
+        };
+        assert!(walked() > 0);
+        // The last four of the eight that were tried are kept, and the others are not tried.
+        assert_eq!([walked(), walked()], [0, 0]);
     }
 
     #[test]

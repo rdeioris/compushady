@@ -64,7 +64,8 @@ impl Stop {
 /// The bytes of an island.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Takes {
-    /// Of its buffers, without the weights: they are kept to the end of the run.
+    /// Of its buffers, without the weights: they are in use to the end of the run, or in a loop
+    /// until a pass ends and nothing holds their values.
     pub buffers: u64,
     /// Of the values it makes, as the run counts them.
     pub values: u64,
