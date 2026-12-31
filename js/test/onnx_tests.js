@@ -433,6 +433,74 @@ export function addTests({ test, STORAGE, assert, assertEqual, assertRejects, co
     await assertRejects(() => runnerOf(nested(65)), /64 deep/);
   });
 
+  test('onnx: a loop', async () => {
+    // As `recurrence` in onnx_loops.rs: each pass multiplies the state by `m` and adds what is around,
+    // and gives the sum of each row too.
+    const [passes, size] = [40, 16];
+    const square = [size, size];
+    const body = graphOf({
+      nodes: [
+        node('Identity', ['on'], ['still']),
+        node('MatMul', ['s', 'm'], ['sm']),
+        node('Add', ['sm', 'twice'], ['next']),
+        node('ReduceSum', ['next', 'axis'], ['sum'], { keepdims: 0 }),
+      ],
+      inputs: [['i', [], 7], ['on', [], 9], ['s', square]],
+      outputs: [['still', [], 9], ['next', square], ['sum', [size]]],
+    });
+    const file = onnxFile({
+      nodes: [node('Add', ['x', 'x'], ['twice']), node('Loop', ['n', '', 'x'], ['last', 'sums'], { body: { graph: body } })],
+      inputs: [['x', square], ['m', square], ['n', [], 7], ['axis', [1], 7]],
+      outputs: [['last', square], ['sums', ['passes', size]]],
+      opset: 21,
+    });
+    const x = Float32Array.from({ length: size * size }, (_, i) => (i % 7) / 7);
+    const m = Float32Array.from(x, (_, i) => (i % (size + 1) ? 0.1 / size : 0.5));
+    let last = Array.from(x);
+    const sums = [];
+    for (let pass = 0; pass < passes; pass++) {
+      last = last.map((_, at) => {
+        const [row, column] = [at - (at % size), at % size];
+        let sum = 2 * x[at];
+        for (let k = 0; k < size; k++) sum += last[row + k] * m[k * size + column];
+        return sum;
+      });
+      for (let row = 0; row < size; row++) sums.push(last.slice(row * size, (row + 1) * size).reduce((a, b) => a + b));
+    }
+    const run = async (runner) => {
+      const given = new native.OnnxValues();
+      for (const [name, type, shape, array] of [['x', 1, square, x], ['m', 1, square, m], ['n', 7, [], BigInt64Array.of(BigInt(passes))], ['axis', 7, [1], BigInt64Array.of(1n)]]) {
+        given.add(name, type, Float64Array.from(shape), new Uint8Array(array.buffer.slice(0)));
+      }
+      const made = (await runner.run(given)).all();
+      same(made.map(([name, type, shape]) => [name, type, [...shape]]), [['last', 'float', square], ['sums', 'float', [passes, size]]], 'outputs');
+      close(f32(made[0][3]), last, 1e-4);
+      close(f32(made[1][3]), sums, 1e-3);
+    };
+    const model = new native.OnnxModel(file);
+    await run(new native.OnnxRunner(model));
+    const device = cs.getCurrentDevice();
+    const runner = native.OnnxRunner.onDevice(model, device.handle, 0);
+    await run(runner);
+    // What the first run has compiled serves the passes of the others.
+    const { createComputePipeline } = globalThis.GPUDevice?.prototype ?? {};
+    let compiled = 0;
+    if (device.compute) {
+      GPUDevice.prototype.createComputePipeline = function (desc) {
+        compiled++;
+        return createComputePipeline.call(this, desc);
+      };
+    }
+    try {
+      for (let round = 0; round < 3; round++) await run(runner);
+    } finally {
+      if (device.compute) GPUDevice.prototype.createComputePipeline = createComputePipeline;
+    }
+    assert(compiled === 0, `${compiled} pipelines after the first run`);
+    const places = Object.fromEntries(runner.report().map(([operator, , place]) => [operator, place]));
+    same([places.Loop, places.MatMul], ['cpu', device.compute ? 'gpu' : 'cpu'], 'places');
+  });
+
   test('onnx: functions that copy too much', async () => {
     // Each call copies a tensor of 1 MiB: 200 fit in the 256 MiB there are in a browser, 300 do not.
     const elements = 1 << 18;
@@ -802,9 +870,9 @@ function difference([name, type, shape, bytes], expected, relative, absolute, fi
   return at < 0 ? null : `${name}: value ${at} is ${actual[at]} instead of ${reference[at]}`;
 }
 
-// Of the 1747 cases of onnx_suite.rs, those whose values are all numbers. A change that makes more
+// Of the 1802 cases of onnx_suite.rs, those whose values are all numbers. A change that makes more
 // of them pass raises these.
-const PASSED = 1743;
+const PASSED = 1792;
 /** How many of them with every node on the GPU. */
 const ON_THE_GPU = 324;
 // A shader's log(0) is a large negative number on some drivers. ONNX expects -Infinity here, and the
