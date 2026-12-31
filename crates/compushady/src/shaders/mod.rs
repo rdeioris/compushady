@@ -55,6 +55,8 @@ pub(crate) use reflect::spirv_push_constant;
 #[cfg(feature = "spirv-cross")]
 pub(crate) mod msl_int64;
 #[cfg(feature = "spirv-cross")]
+pub(crate) mod msl_private_reads;
+#[cfg(feature = "spirv-cross")]
 pub(crate) mod msl_user_ids;
 #[cfg(feature = "spirv-cross")]
 pub(crate) mod msl_view_index;

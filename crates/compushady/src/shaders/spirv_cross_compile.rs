@@ -92,6 +92,7 @@ fn msl_uncached(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, [u3
     let mut words = words(spirv)?;
     let helpers = crate::shaders::msl_int64::rewrite(&mut words)?;
     crate::shaders::msl_user_ids::rewrite(&mut words, !raw_user_ids);
+    crate::shaders::msl_private_reads::rewrite(&mut words);
     let mut compiler = Compiler::<Msl>::new(Module::from_words(&words)).map_err(err)?;
     let resources = compiler.shader_resources().map_err(err)?;
     let mut found: Vec<(u32, Kind)> = Vec::new();
