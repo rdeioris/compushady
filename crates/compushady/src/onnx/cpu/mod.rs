@@ -135,6 +135,18 @@ impl<'a> Call<'a> {
         }
     }
 
+    /// Refuses inputs of another type than the first one's.
+    pub fn same_type(&self, first: &Array, others: &[Option<&Array>]) -> Result<()> {
+        let kind = first.element_type();
+        let odd = |other: &&Array| other.element_type() != kind;
+        match others.iter().copied().flatten().find(odd) {
+            Some(other) => {
+                Err(self.invalid(format!("inputs of {kind} and {}", other.element_type())))
+            }
+            None => Ok(()),
+        }
+    }
+
     /// [`Array::numbers`], if there is room for them.
     pub fn numbers(&self, array: &Array) -> Result<Numbers> {
         let size = match array.element_type().is_float() {

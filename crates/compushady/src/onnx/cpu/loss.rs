@@ -24,6 +24,7 @@ pub(super) fn loss(call: &Call) -> Result<Vec<Value>> {
         let labels = labels.shape();
         return Err(call.invalid(format!("labels of {labels:?} for scores of {shape:?}")));
     }
+    call.same_type(scores, &[call.optional(2)?])?;
     let reduction = match call.text("reduction", "mean")? {
         "none" => Reduction::None,
         "sum" => Reduction::Sum,
@@ -53,7 +54,7 @@ pub(super) fn loss(call: &Call) -> Result<Vec<Value>> {
     };
     let labels = call.ints(1)?.expect("read above");
     let mut losses = Vec::with_capacity(count);
-    let mut total = 0.0;
+    let (mut sum, mut total) = (0.0, 0.0);
     for (at, label) in labels.into_iter().enumerate() {
         if Some(label) == ignored {
             losses.push(0.0);
@@ -63,10 +64,11 @@ pub(super) fn loss(call: &Call) -> Result<Vec<Value>> {
         let class = class.ok_or_else(|| call.invalid(format!("class {label} of {classes}")))?;
         let weight = weights.as_ref().map_or(1.0, |w| w[class]);
         let value = values[(at / after * classes + class) * after + at % after];
-        losses.push(-value * weight);
+        let loss = -value * weight;
+        losses.push(loss);
+        sum += loss;
         total += weight;
     }
-    let sum: f64 = losses.iter().sum();
     let mut made = match reduction {
         Reduction::None => call.result(scores, places, losses)?,
         Reduction::Sum => call.result(scores, vec![], vec![sum])?,
@@ -105,16 +107,25 @@ pub(super) fn window(call: &Call) -> Result<Vec<Value>> {
         length.saturating_sub(1)
     };
     let value = |n: usize| {
-        // A symmetric window of one element is its start.
-        let turn = std::f64::consts::TAU * n as f64 / period.max(1) as f64;
+        // 0 by 0 for a symmetric window of one element: a NaN, as ONNX's own form of it has.
+        let turn = std::f64::consts::TAU * n as f64 / period as f64;
         a - b * turn.cos() + c * (2.0 * turn).cos()
     };
     let to = call.int("output_datatype", 1)?;
     let kind = ElementType::from_onnx(i32::try_from(to).unwrap_or(0));
-    if kind == ElementType::Bool || super::element_size(kind).is_none() {
+    if matches!(
+        kind,
+        ElementType::Bool | ElementType::String | ElementType::Other(_)
+    ) {
         return Err(call.invalid(format!("output_datatype {to}")));
     }
-    let floats = Numbers::Floats((0..length).map(value).collect());
+    // An integer is cut from a 32-bit float, as in ONNX's own form: in 64 bits the 1 in the middle
+    // of a window may be a little less.
+    let floats = (0..length).map(value);
+    let floats = Numbers::Floats(match kind.is_float() {
+        true => floats.collect(),
+        false => floats.map(|v| f64::from(v as f32)).collect(),
+    });
     Ok(vec![Array::of_numbers(kind, vec![length], &floats)?.into()])
 }
 
@@ -140,8 +151,8 @@ pub(super) fn affine_grid(call: &Call) -> Result<Vec<Value>> {
     if count > 0 {
         let steps = super::strides(plane);
         let place = |at: usize, size: usize| match corners {
-            // The centre, where there is one place alone.
-            true if size == 1 => 0.0,
+            // The start, where there is one place alone: as the depth in ONNX's own form.
+            true if size == 1 => -1.0,
             true => 2.0 * at as f64 / (size - 1) as f64 - 1.0,
             false => (2.0 * at as f64 + 1.0) / size as f64 - 1.0,
         };

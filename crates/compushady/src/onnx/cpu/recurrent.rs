@@ -1,7 +1,8 @@
 //! What a model that makes one token after the other keeps between them, and the products by
 //! experts.
 
-use super::super::value::Value;
+use super::super::ElementType;
+use super::super::value::{Array, Value};
 use super::Call;
 use crate::Result;
 
@@ -17,9 +18,7 @@ fn width(call: &Call, name: &str, shape: &[usize], heads: usize) -> Result<usize
 pub(super) fn linear_attention(call: &Call) -> Result<Vec<Value>> {
     let heads = |name: &str| -> Result<usize> {
         let count = call.int(name, 0)?;
-        let found = usize::try_from(count)
-            .ok()
-            .filter(|count| (1..=1 << 20).contains(count));
+        let found = usize::try_from(count).ok().filter(|count| *count > 0);
         found.ok_or_else(|| call.invalid(format!("{name} {count}")))
     };
     let (query_heads, key_heads) = (heads("q_num_heads")?, heads("kv_num_heads")?);
@@ -50,6 +49,14 @@ pub(super) fn linear_attention(call: &Call) -> Result<Vec<Value>> {
     if decay.is_some() != gated || beta.is_some() != delta {
         return Err(call.invalid("decay or beta, against its update_rule"));
     }
+    call.same_type(query, &[Some(key), Some(value), decay, beta])?;
+    // Doubles are none of its types: the recurrence is in 32 bits.
+    for array in [Some(query), past].into_iter().flatten() {
+        let kind = array.element_type();
+        if !kind.is_float() || kind == ElementType::Float64 {
+            return Err(call.invalid(format!("an input of {kind}")));
+        }
+    }
     let d_k = width(call, "query", query.shape(), query_heads)?;
     let d_v = width(call, "value", value.shape(), states)?;
     let leading = &query.shape()[..2];
@@ -70,18 +77,22 @@ pub(super) fn linear_attention(call: &Call) -> Result<Vec<Value>> {
     if past.is_some_and(|past| past.shape() != state_shape) {
         return Err(call.invalid(format!("a past state that is not {state_shape:?}")));
     }
-    // One number for each head, or for each of `each` in it.
-    let gate = |name: &str, given: &super::Array, each: usize, or: usize| match *given.shape() {
-        [b, t, n] if [b, t] == *leading && (n == each || n == or) => Ok(n),
+    // One number for each head, or as many as `or`.
+    let gate = |name: &str, given: &Array, or: Option<usize>| match *given.shape() {
+        [b, t, n] if [b, t] == *leading && (n == states || Some(n) == or) => Ok(n),
         ref other => Err(call.invalid(format!("{name} of {other:?}"))),
     };
     let decays = decay
-        .map(|d| gate("decay", d, states, states * d_k))
+        .map(|d| gate("decay", d, states.checked_mul(d_k)))
         .transpose()?;
-    let betas = beta.map(|b| gate("beta", b, states, 1)).transpose()?;
+    let betas = beta.map(|b| gate("beta", b, Some(1))).transpose()?;
 
     let state_size = call.elements(&state_shape)?;
-    let out_shape = vec![batch, length, out_heads * d_v];
+    // With no tokens the sizes can be any: their products are taken only where there is a state.
+    let out_width = out_heads.checked_mul(d_v);
+    let out_width =
+        out_width.ok_or_else(|| call.invalid(format!("{out_heads} heads of {d_v} numbers")))?;
+    let out_shape = vec![batch, length, out_width];
     let out_size = call.elements(&out_shape)?;
     let trail_shape = vec![batch, length, states, d_k, d_v];
     let wants_trail = call
@@ -95,23 +106,28 @@ pub(super) fn linear_attention(call: &Call) -> Result<Vec<Value>> {
         0
     };
 
-    let (q, k, v) = (call.floats(0)?, call.floats(1)?, call.floats(2)?);
+    // ONNX has the recurrence in 32 bits, whatever the types.
+    let singles = |index: usize| -> Result<Vec<f32>> {
+        call.copies_fit(call.array(index)?, size_of::<f64>() + size_of::<f32>())?;
+        Ok(call.floats(index)?.into_iter().map(|v| v as f32).collect())
+    };
+    let (q, k, v) = (singles(0)?, singles(1)?, singles(2)?);
     let mut state = match past {
-        Some(_) => call.floats(3)?,
+        Some(_) => singles(3)?,
         None => vec![0.0; state_size],
     };
-    let decay = decay.map(|_| call.floats(4)).transpose()?;
-    let beta = beta.map(|_| call.floats(5)).transpose()?;
+    let decay = decay.map(|_| singles(4)).transpose()?;
+    let beta = beta.map(|_| singles(5)).transpose()?;
     let scale = match call.float("scale", 0.0)? {
-        0.0 => 1.0 / (d_k as f64).sqrt(),
-        given => given,
+        0.0 => 1.0 / (d_k as f32).sqrt(),
+        given => given as f32,
     };
     let mut out = vec![0.0; out_size];
     let mut trail = Vec::with_capacity(trail_size);
     // [batch][token], of tokens in turn; the batches do not see each other, but the trail is in
     // their order.
-    let block = states * d_k * d_v;
     for b in 0..batch {
+        let block = states * d_k * d_v;
         let state = &mut state[b * block..][..block];
         for t in 0..length {
             let at = b * length + t;
@@ -130,7 +146,7 @@ pub(super) fn linear_attention(call: &Call) -> Result<Vec<Value>> {
                 if let (Some(beta), Some(n)) = (&beta, betas) {
                     let rate = beta[at * n + if n == 1 { 0 } else { head }];
                     for (j, u) in update.iter_mut().enumerate() {
-                        let known: f64 = (0..d_k).map(|i| state[i * d_v + j] * k[i]).sum();
+                        let known: f32 = (0..d_k).map(|i| state[i * d_v + j] * k[i]).sum();
                         *u = rate * (*u - known);
                     }
                 }
@@ -141,24 +157,25 @@ pub(super) fn linear_attention(call: &Call) -> Result<Vec<Value>> {
             if wants_trail {
                 trail.extend_from_slice(state);
             }
-            for (head, out) in out[at * out_heads * d_v..][..out_heads * d_v]
+            for (head, out) in out[at * out_width..][..out_width]
                 .chunks_mut(d_v)
                 .enumerate()
             {
                 let q = &q[(at * query_heads + head / (out_heads / query_heads)) * d_k..][..d_k];
                 let state = &state[head / (out_heads / states) * d_k * d_v..];
                 for (j, out) in out.iter_mut().enumerate() {
-                    let sum: f64 = (0..d_k).map(|i| q[i] * state[i * d_v + j]).sum();
+                    let sum: f32 = (0..d_k).map(|i| q[i] * state[i * d_v + j]).sum();
                     *out = scale * sum;
                 }
             }
         }
     }
     let kept = past.unwrap_or(query);
-    let mut made = call.result(query, out_shape, out)?;
-    made.extend(call.result(kept, state_shape, state)?);
+    let wide = |v: Vec<f32>| v.into_iter().map(f64::from).collect();
+    let mut made = call.result(query, out_shape, wide(out))?;
+    made.extend(call.result(kept, state_shape, wide(state))?);
     if wants_trail {
-        made.extend(call.result(kept, trail_shape, trail)?);
+        made.extend(call.result(kept, trail_shape, wide(trail))?);
     }
     Ok(made)
 }
@@ -181,9 +198,12 @@ pub(super) fn causal_conv(call: &Call) -> Result<Vec<Value>> {
         [c, 1, kernel] if c == channels && kernel > 0 => kernel,
         _ => return Err(odd()),
     };
+    call.same_type(input, &[Some(weight), bias, past])?;
     let given = call.int("dilation", 1)?;
     let dilation = usize::try_from(given).ok().filter(|d| *d > 0);
+    // With the sample itself it has to fit in an int64.
     let kept = dilation.and_then(|d| (kernel - 1).checked_mul(d));
+    let kept = kept.filter(|kept| (*kept as u64) < i64::MAX as u64);
     let (Some(dilation), Some(kept)) = (dilation, kept) else {
         return Err(call.invalid(format!("dilation {given}")));
     };
@@ -202,15 +222,17 @@ pub(super) fn causal_conv(call: &Call) -> Result<Vec<Value>> {
     let too_long = || call.invalid(format!("dilation {given}"));
     let whole = kept.checked_add(length).ok_or_else(too_long)?;
     let all_size = call.elements(&[batch, channels, whole])?;
-    call.elements(&state_shape)?;
+    let state_size = call.elements(&state_shape)?;
     let count = call.elements(&[batch, channels, length])?;
     let (samples, weights) = (call.floats(0)?, call.floats(1)?);
     let bias = bias.map(|_| call.floats(2)).transpose()?;
     let past = past.map(|_| call.floats(3)).transpose()?;
     let mut all = Vec::with_capacity(all_size);
     let mut out = Vec::with_capacity(count);
-    let mut state = Vec::new();
-    for line in 0..batch.saturating_mul(channels) {
+    let mut state = Vec::with_capacity(state_size);
+    // Without a sample there can be any number of lines of nothing.
+    let lines = if all_size == 0 { 0 } else { batch * channels };
+    for line in 0..lines {
         let from = all.len();
         match &past {
             Some(past) => all.extend_from_slice(&past[line * kept..][..kept]),
@@ -256,6 +278,7 @@ pub(super) fn grouped_mat_mul(call: &Call) -> Result<Vec<Value>> {
     if depth != inner || same_rows != rows {
         return Err(odd());
     }
+    call.same_type(input, &[Some(weights), bias])?;
     if bias.is_some_and(|bias| bias.shape() != [groups, columns]) {
         return Err(call.invalid(format!("a bias that is not {:?}", [groups, columns])));
     }
@@ -271,7 +294,7 @@ pub(super) fn grouped_mat_mul(call: &Call) -> Result<Vec<Value>> {
         let group = group.ok_or_else(|| call.invalid(format!("group {pick} of {groups}")))?;
         let row = &x[at / each * inner..][..inner];
         for column in 0..columns {
-            let first = group * a * b + column * across;
+            let first = group * (a * b) + column * across;
             let sum: f64 = row
                 .iter()
                 .enumerate()
