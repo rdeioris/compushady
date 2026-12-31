@@ -11,6 +11,7 @@ const FLOAT: i64 = 1;
 const INT64: i64 = 7;
 const STRING: i64 = 8;
 const BOOL: i64 = 9;
+const DOUBLE: i64 = 11;
 
 fn array<T: Scalar>(shape: &[usize], elements: &[T]) -> Value {
     Array::new(shape, elements).unwrap().into()
@@ -158,15 +159,18 @@ fn nested(count: usize) -> ModelBuilder {
     inner
 }
 
-/// `count` loops of one pass in one another, around an Exp.
+/// `count` loops of one pass in one another, around an Exp. `op` "Scan 8" is the Scan of operator
+/// set 8.
 fn nested_loops(count: usize, op: &str) -> ModelBuilder {
+    let opset = if op == "Scan 8" { 8 } else { 21 };
     let mut inner: Option<ModelBuilder> = None;
     for depth in (0..=count).rev() {
         let (from, to) = (format!("s{depth}"), format!("t{depth}"));
-        let mut b = ModelBuilder::new(21);
+        let mut b = ModelBuilder::new(opset);
         if depth == 0 {
             b.ints("n", &[], &[1])
                 .floats("w", &[1], &[0.0])
+                .floats("w8", &[1, 1], &[0.0])
                 .input("x", &[1]);
             b.node("Identity", &["x"], &[&from], &[]);
         } else if op == "Loop" {
@@ -184,24 +188,48 @@ fn nested_loops(count: usize, op: &str) -> ModelBuilder {
             b.input(&from, &[1]).input(&format!("e{depth}"), &[]);
         }
         b.output(&to, &[1]);
-        match &inner {
-            None => b.node("Exp", &[&from], &[&to], &[]),
-            Some(body) if op == "Loop" => b.node(
-                "Loop",
-                &["n", "", &from],
-                &[&to],
-                &[Attr::Graph("body", body)],
-            ),
-            Some(body) => b.node(
-                "Scan",
-                &[&from, "w"],
-                &[&to],
-                &[Attr::Graph("body", body), Attr::Int("num_scan_inputs", 1)],
-            ),
+        let Some(body) = &inner else {
+            b.node("Exp", &[&from], &[&to], &[]);
+            inner = Some(b);
+            continue;
+        };
+        let scan = [Attr::Graph("body", body), Attr::Int("num_scan_inputs", 1)];
+        match op {
+            "Loop" => b.node("Loop", &["n", "", &from], &[&to], &scan[..1]),
+            "Scan" => b.node("Scan", &[&from, "w"], &[&to], &scan),
+            _ => {
+                // Its states and tensors have a batch, which is made here and taken away again.
+                let (batch, made) = (format!("b{depth}"), format!("m{depth}"));
+                let first = [Attr::Ints("axes", &[0])];
+                b.node("Unsqueeze", &[&from], &[&batch], &first);
+                b.node("Scan", &["", &batch, "w8"], &[&made], &scan);
+                b.node("Squeeze", &[&made], &[&to], &first)
+            }
         };
         inner = Some(b);
     }
     inner.unwrap()
+}
+
+/// `count` SequenceMap of one pass in one another, around an Exp. What one makes is a sequence,
+/// which the body around it cannot give: that gives its input.
+fn nested_maps(count: usize) -> ModelBuilder {
+    let mut inner = ModelBuilder::new(21);
+    inner.input("e", &[1]).output("e", &[1]);
+    inner.node("Exp", &["e"], &["last"], &[]);
+    for depth in (0..count).rev() {
+        let mut b = ModelBuilder::new(21);
+        if depth == 0 {
+            b.input_of("s", 0, None).output_of("t0", 0, None);
+        } else {
+            let name = format!("e{depth}");
+            b.input(&name, &[1]).output(&name, &[1]);
+        }
+        let body = [Attr::Graph("body", &inner)];
+        b.node("SequenceMap", &["s"], &[&format!("t{depth}")], &body);
+        inner = b;
+    }
+    inner
 }
 
 #[test]
@@ -210,6 +238,7 @@ fn graphs_in_one_another() {
         (nested(64), 1.0f32),
         (nested_loops(64, "Loop"), 1.0f32.exp()),
         (nested_loops(64, "Scan"), 1.0f32.exp()),
+        (nested_loops(64, "Scan 8"), 1.0f32.exp()),
     ] {
         let run = move || {
             let made = with(&b, cpu())
@@ -221,6 +250,18 @@ fn graphs_in_one_another() {
         let small = std::thread::Builder::new().stack_size(1 << 20);
         small.spawn(run).unwrap().join().unwrap();
     }
+    // The Exp in the last of them has run, after 64 passes.
+    let run = || {
+        let runner = with(&nested_maps(64), cpu().passes(64)).unwrap();
+        runner.run(&[("s", sequence(&[&[1.0]]))]).unwrap();
+        let report = runner.report();
+        let exp = report.iter().find(|n| n.operator == "Exp").unwrap();
+        assert_eq!(exp.place, Place::Cpu);
+    };
+    let small = std::thread::Builder::new().stack_size(1 << 20);
+    small.spawn(run).unwrap().join().unwrap();
+    let error = with(&nested_maps(65), cpu()).map(|_| ()).unwrap_err();
+    assert!(error.to_string().contains("more than 64 deep"), "{error}");
     for b in [nested(65), nested_loops(65, "Loop")] {
         let error = with(&b, cpu()).map(|_| ()).unwrap_err().to_string();
         assert!(error.contains("more than 64 deep"), "{error}");
@@ -584,7 +625,7 @@ fn a_loop_carries_sequences_and_strings() {
     inner
         .output_of("next", 0, None)
         .output_of("word", STRING, None)
-        .output_of("same", STRING, None);
+        .output_of("same", STRING, Some(&[-1]));
     inner.node(
         "SequenceMap",
         &["s"],
@@ -630,7 +671,7 @@ fn a_loop_carries_sequences_and_strings() {
     let made = run(0);
     assert_eq!(made[0].1, sequence(&[&[1.0], &[2.0, 3.0]]));
     assert_eq!(strings(&made[1].1), (vec![1], vec!["start".to_string()]));
-    assert_eq!(strings(&made[2].1), (vec![0], vec![]));
+    assert_eq!(strings(&made[2].1), (vec![0, 0], vec![]));
 }
 
 #[test]
@@ -955,15 +996,10 @@ fn batches_of_the_scan_of_operator_set_8() {
         assert_eq!(floats(&made[1].1), (vec![0, 2, 0], vec![]));
     }
     // Very many parts without a pass, in tensors of no elements: each counts as one.
-    for (batch, options, expected) in [
-        (1 << 40, cpu(), "memory"),
-        (1 << 20, cpu().passes(1000), "passes"),
-    ] {
-        let nothing = |shape: &[usize]| array::<f32>(shape, &[]);
-        let (s, x) = (nothing(&[batch, 0]), nothing(&[batch, 0, 1]));
-        let what = refused(scan_8(options, None, s, x, true));
-        assert!(what.contains(expected), "{what}");
-    }
+    let nothing = |shape: &[usize]| array::<f32>(shape, &[]);
+    let (states, parts) = (nothing(&[1 << 40, 0]), nothing(&[1 << 40, 0, 1]));
+    let what = refused(scan_8(cpu().passes(1000), None, states, parts, true));
+    assert!(what.contains("passes"), "{what}");
     // A state of another batch.
     let what = wrong(scan_8(cpu(), None, array(&[1, 1], &[0.0f32]), x(), true));
     assert!(what.contains("in a batch of 2"), "{what}");
@@ -1333,4 +1369,154 @@ fn damaged_loops() {
         assert!((100..1900).contains(&ran), "{ran} ran");
     }
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+#[test]
+fn no_pass_and_no_shape_in_the_file() {
+    // A scan output of a type but no shape is not one of scalars.
+    let mut inner = body();
+    inner.output_of("odd", FLOAT, None);
+    inner.node("Cast", &["i"], &["odd"], &[Attr::Int("to", FLOAT)]);
+    let mut b = ModelBuilder::new(21);
+    b.input("x", &[]).ints("n", &[], &[0]);
+    b.output_of("y", FLOAT, None);
+    b.node("Loop", &["n", ""], &["y"], &[Attr::Graph("body", &inner)]);
+    let looped = with(&b, cpu())
+        .unwrap()
+        .run(&[("x", array(&[], &[0.0f32]))]);
+    let scanned = |axes: &[i64]| {
+        let mut inner = ModelBuilder::new(21);
+        inner.input("e", &[-1]).output_of("odd", FLOAT, None);
+        inner.node("Neg", &["e"], &["odd"], &[]);
+        let mut b = ModelBuilder::new(21);
+        b.input("x", &[-1, -1]).output_of("y", FLOAT, None);
+        let attributes = [
+            Attr::Graph("body", &inner),
+            Attr::Int("num_scan_inputs", 1),
+            Attr::Ints("scan_output_axes", axes),
+        ];
+        b.node("Scan", &["x"], &["y"], &attributes);
+        with(&b, cpu())?.run(&[("x", array::<f32>(&[0, 3], &[]))])
+    };
+    let batches = with(&many_outputs(1, 0, None), cpu()).unwrap();
+    let batched = batches.run(&[("x", array(&[1, 1], &[0.0f32]))]);
+    for made in [looped, scanned(&[1]), scanned(&[0]), batched] {
+        let what = refused(made);
+        assert!(what.contains("does not give the shape of \"odd"), "{what}");
+    }
+}
+
+/// A Scan of operator set 8 over one element of `x` that makes `length` passes, whose body gives
+/// `count` outputs of doubles of this size in the file.
+fn many_outputs(count: usize, length: i64, size: Option<&[i64]>) -> ModelBuilder {
+    let mut inner = ModelBuilder::new(8);
+    inner.input("e", &[]);
+    let mut b = ModelBuilder::new(8);
+    b.input("x", &[1, 1]).ints("n", &[1], &[length]);
+    let names = (0..count).map(|at| format!("y{at}")).collect::<Vec<_>>();
+    for (at, name) in names.iter().enumerate() {
+        let odd = format!("odd{at}");
+        inner.output_of(&odd, DOUBLE, size);
+        inner.node("Cast", &["e"], &[&odd], &[Attr::Int("to", DOUBLE)]);
+        b.output_of(name, DOUBLE, None);
+    }
+    let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let attributes = [Attr::Graph("body", &inner), Attr::Int("num_scan_inputs", 1)];
+    b.node("Scan", &["n", "x"], &names, &attributes);
+    b
+}
+
+#[test]
+fn the_outputs_of_a_loop_count_as_they_are_made() {
+    // 262144 bytes each, in tensors of zeros, and 8 for the list of lengths. The fourth finds no room
+    // to be made: were they counted when all are there, the error would be of a value and not of a
+    // tensor that is asked for.
+    let x = [("x", array(&[1, 1], &[0.0f32]))];
+    let run = |count: usize| {
+        let b = many_outputs(count, 0, Some(&[1 << 15]));
+        with(&b, cpu().memory((1 << 20) + 64)).unwrap().run(&x)
+    };
+    assert_eq!(run(3).unwrap().len(), 3);
+    let what = refused(run(100));
+    assert!(what.contains("(Scan): a tensor of [1, 1, 32768]"), "{what}");
+}
+
+#[test]
+fn what_was_stacked_before_counts_when_the_next_is_joined() {
+    // 4000 bytes of the first output are there when the second one, of 2000 elements, asks for 16
+    // bytes for each. Neither is computed.
+    let both = |b: &mut ModelBuilder| {
+        b.floats("one", &[1000], &[0.0; 1000])
+            .floats("two", &[2000], &[0.0; 2000]);
+        b.output_of("y", FLOAT, None).output_of("z", FLOAT, None);
+    };
+    let mut inner = body();
+    inner.output("one", &[1000]).output("two", &[2000]);
+    let mut b = ModelBuilder::new(21);
+    b.ints("n", &[], &[1]);
+    both(&mut b);
+    b.node(
+        "Loop",
+        &["n", ""],
+        &["y", "z"],
+        &[Attr::Graph("body", &inner)],
+    );
+    let looped = least(&b, &[]);
+    // A Scan that puts its passes along another axis has the second one twice.
+    let mut inner = ModelBuilder::new(21);
+    inner.input("e", &[]);
+    inner.output("one", &[1000]).output("two", &[2000]);
+    let mut b = ModelBuilder::new(21);
+    b.floats("x", &[1], &[0.0]);
+    both(&mut b);
+    let attributes = [
+        Attr::Graph("body", &inner),
+        Attr::Int("num_scan_inputs", 1),
+        Attr::Ints("scan_output_axes", &[0, 1]),
+    ];
+    b.node("Scan", &["x"], &["y", "z"], &attributes);
+    let scanned = least(&b, &[]);
+    let expected = (36_000..36_100).contains(&looped) && (44_000..44_100).contains(&scanned);
+    assert!(expected, "{looped} {scanned}");
+}
+
+#[test]
+fn the_lengths_of_scans_in_one_another_count() {
+    const PARTS: usize = 1 << 16;
+    // Each goes over all of the same `x`, whose elements have no values.
+    let nested = |first: &str| {
+        let mut inner = ModelBuilder::new(8);
+        inner.input("e", &[0]).output("e", &[0]);
+        for depth in (0..10).rev() {
+            let mut b = ModelBuilder::new(8);
+            if depth == 0 {
+                b.input_of("n", INT64, None).input_of("x", FLOAT, None);
+                b.output_of("t0", FLOAT, None);
+            } else {
+                b.input("e", &[0]).output("e", &[0]);
+            }
+            let attributes = [Attr::Graph("body", &inner), Attr::Int("num_scan_inputs", 1)];
+            b.node("Scan", &[first, "x"], &[&format!("t{depth}")], &attributes);
+            inner = b;
+        }
+        inner
+    };
+    let run = |first: &str, memory: u64| {
+        let options = cpu().memory(memory).passes(100);
+        let x = [
+            ("n", array(&[PARTS], &[1i64; PARTS])),
+            ("x", array::<f32>(&[PARTS, 1, 0], &[])),
+        ];
+        refused(with(&nested(first), options).unwrap().run(&x))
+    };
+    // A list takes 512 KiB, and twice that to be read: the third finds no room. Were they not
+    // counted, all ten would be made and the passes would end.
+    let what = run("n", 2 << 20);
+    assert!(
+        what.contains("\"Scan_t2\"") && what.contains("memory"),
+        "{what}"
+    );
+    // Without lengths in the file there is no list.
+    let what = run("", 1 << 10);
+    assert!(what.contains("passes"), "{what}");
 }

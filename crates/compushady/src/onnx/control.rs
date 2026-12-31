@@ -310,10 +310,11 @@ impl Passes for Loop<'_> {
     fn done(self: Box<Self>, call: &Call) -> Result<Vec<Slot>> {
         let first = 1 + self.carried.slots.len();
         let mut made = self.carried.slots;
+        let mut held = call.room.holding();
         for (index, stack) in self.stacks.into_iter().enumerate() {
             let length = stack.count;
             let like = |call: &Call| declared(call, self.body, first + index);
-            made.push(stack.given(call, length, &like)?);
+            made.push(stack.given(call, length, &like, &mut held)?);
         }
         Ok(made)
     }
@@ -479,13 +480,14 @@ impl Passes for Scan<'_> {
             ..
         } = self.walk;
         let mut made = carried.slots;
+        let mut held = call.room.holding();
         for (index, (stack, (axis, back))) in stacks.into_iter().zip(self.ways).enumerate() {
             if !stack.wanted {
                 made.push(Slot::from(Value::Nothing));
                 continue;
             }
             let like = |call: &Call| declared(call, body, states.len() + index);
-            let array = stack.joined(call, length, &like)?;
+            let array = stack.joined(call, length, &like, &mut held)?;
             let axis = call.axis(axis, array.shape().len())?;
             made.push(Slot::from(Value::from(placed(call, array, axis, back)?)));
         }
@@ -501,7 +503,10 @@ struct Batches<'g> {
     arrays: Vec<Array>,
     backs: Vec<bool>,
     longest: usize,
-    lengths: std::vec::IntoIter<usize>,
+    /// How many passes each part makes, if it is not as many as there can be, and what the list
+    /// takes.
+    lengths: Option<Vec<usize>>,
+    _listed: Holding<'g>,
     /// The part of the batch that is walked now, after `walked` others.
     walk: Option<Walk<'g>>,
     walked: usize,
@@ -530,25 +535,28 @@ impl<'g> Batches<'g> {
             let what = format!("a state of {:?} in a batch of {batch}", array.shape());
             return Err(call.invalid(what));
         }
-        // Tensors of no elements can have any number of parts.
-        call.elements(&[batch])?;
+        let mut listed = call.room.holding();
         let lengths = match call.optional(0)? {
-            None => vec![longest; batch],
+            None => None,
             Some(array) => {
+                let wrong =
+                    || call.invalid(format!("sequence_lens are not {batch} of up to {longest}"));
+                if array.shape() != [batch] {
+                    return Err(wrong());
+                }
+                listed.take((batch * size_of::<usize>()) as u64, "sequence_lens")?;
                 let given = call.ints(0)?.unwrap_or_default();
                 let fit = |n: &i64| usize::try_from(*n).ok().filter(|n| *n <= longest);
                 let given = given.iter().map(fit).collect::<Option<Vec<_>>>();
-                let given = given.filter(|_| array.shape() == [batch]);
-                given.ok_or_else(|| {
-                    call.invalid(format!("sequence_lens are not {batch} of up to {longest}"))
-                })?
+                Some(given.ok_or_else(wrong)?)
             }
         };
         Ok(Batches {
             body,
             backs,
             longest,
-            lengths: lengths.into_iter(),
+            lengths,
+            _listed: listed,
             walk: None,
             walked: 0,
             held: call.room.holding(),
@@ -562,7 +570,6 @@ impl<'g> Batches<'g> {
     /// Begins with the next part of the batch.
     fn begin(&mut self, call: &Call, length: usize) -> Result<Walk<'g>> {
         const PART: &str = "a part of a batch";
-        self.held.clear();
         let mut carried = Carried::new(self.held.room, Vec::new());
         for array in &self.initial {
             let state = Slot::from(Value::from(element(call, array, 0, self.walked)?));
@@ -594,9 +601,12 @@ impl<'g> Batches<'g> {
                 continue;
             }
             let like = |call: &Call| declared(call, self.body, states + index);
-            let array = stack.joined(call, self.longest, &like)?;
+            let mut held = call.room.holding();
+            let array = stack.joined(call, self.longest, &like, &mut held)?;
             self.others[index].add(call, name, &array.into())?;
         }
+        // The tensors of the part went with its walk.
+        self.held.clear();
         Ok(())
     }
 }
@@ -611,9 +621,10 @@ impl Passes for Batches<'_> {
                 }
                 self.end(call, walk)?;
             }
-            let Some(length) = self.lengths.next() else {
+            if self.walked == self.arrays[0].shape()[0] {
                 return Ok(None);
-            };
+            }
+            let length = (self.lengths.as_ref()).map_or(self.longest, |all| all[self.walked]);
             if length == 0 {
                 // It takes its time too, and there can be very many.
                 call.room.pass()?;
@@ -634,9 +645,10 @@ impl Passes for Batches<'_> {
     fn done(self: Box<Self>, call: &Call) -> Result<Vec<Slot>> {
         let batch = self.arrays[0].shape()[0];
         let mut made = Vec::new();
+        let mut held = call.room.holding();
         for (stack, state) in self.finals.into_iter().zip(&self.initial) {
             let like = |_: &Call| Ok((state.element_type(), state.shape()[1..].to_vec()));
-            made.push(stack.given(call, batch, &like)?);
+            made.push(stack.given(call, batch, &like, &mut held)?);
         }
         for (index, stack) in self.others.into_iter().enumerate() {
             let like = |call: &Call| {
@@ -644,7 +656,7 @@ impl Passes for Batches<'_> {
                 shape.insert(0, self.longest);
                 Ok((kind, shape))
             };
-            made.push(stack.given(call, batch, &like)?);
+            made.push(stack.given(call, batch, &like, &mut held)?);
         }
         Ok(made)
     }
@@ -862,8 +874,16 @@ impl<'g> Stack<'g> {
         Ok(())
     }
 
-    /// All of them in one tensor, up to `length` of them with zeros. `like` is for none.
-    fn joined(mut self, call: &Call, length: usize, like: Like) -> Result<Array> {
+    /// All of them in one tensor, up to `length` of them with zeros. `like` is for none. The tensor
+    /// counts in `made`, which has to live as long as nothing else counts it.
+    fn joined(
+        mut self,
+        call: &Call,
+        length: usize,
+        like: Like,
+        made: &mut Holding,
+    ) -> Result<Array> {
+        const JOINED: &str = "what the passes give";
         // The tensor takes their place.
         self.held.clear();
         let (kind, inner) = match self.like.take() {
@@ -875,21 +895,24 @@ impl<'g> Stack<'g> {
         let total = call.elements(&shape)?;
         if kind == ElementType::String {
             call.bytes_fit((total as u64).saturating_mul(24), &shape)?;
+            let letters = self.strings.iter().map(|s| s.len() as u64).sum::<u64>();
+            made.take(24 * total as u64 + letters, JOINED)?;
             self.strings.resize(total, String::new());
             self.strings.shrink_to_fit();
             return Array::from_strings(&shape, self.strings);
         }
         let size = element_size(kind)
             .ok_or_else(|| call.unsupported(format!("a tensor of {kind} without elements")))?;
+        made.take((total * size) as u64, JOINED)?;
         self.bytes.resize(total * size, 0);
         self.bytes.shrink_to_fit();
         Array::from_bytes(kind, &shape, self.bytes)
     }
 
     /// [`joined`](Self::joined) as an output of the node.
-    fn given(self, call: &Call, length: usize, like: Like) -> Result<Slot> {
+    fn given(self, call: &Call, length: usize, like: Like, made: &mut Holding) -> Result<Slot> {
         Ok(Slot::from(match self.wanted {
-            true => self.joined(call, length, like)?.into(),
+            true => self.joined(call, length, like, made)?.into(),
             false => Value::Nothing,
         }))
     }
@@ -987,16 +1010,22 @@ fn truth(call: &Call, array: &Array) -> Result<bool> {
 /// What the file says of an output of a body that never ran. A dimension that it leaves open is 0.
 fn declared(call: &Call, body: &Graph, index: usize) -> Result<(ElementType, Vec<usize>)> {
     let (kind, shape) = &body.declared[index];
-    if *kind == ElementType::Other(0) {
+    let unknown = |what: &str| {
         let name = super::rewrite::told(&format!("{:?}", body.outputs[index]));
-        return Err(call.unsupported(format!(
-            "no pass, and the file does not give the type of {name} of its body"
-        )));
+        call.unsupported(format!(
+            "no pass, and the file does not give the {what} of {name} of its body"
+        ))
+    };
+    if *kind == ElementType::Other(0) {
+        return Err(unknown("type"));
     }
+    let Some(shape) = shape else {
+        return Err(unknown("shape"));
+    };
     let size = |d: &Dim| match d {
         Dim::Fixed(size) => *size,
         Dim::Free(_) => 0,
     };
-    let shape = shape.iter().flatten().map(size).collect();
+    let shape = shape.iter().map(size).collect();
     Ok((*kind, shape))
 }
