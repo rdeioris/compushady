@@ -246,16 +246,17 @@ impl ModelBuilder {
         self
     }
 
-    /// A node of the domain `own` that calls one of several functions of a name.
+    /// A node that calls one of several functions of a name.
     pub fn call(
         &mut self,
+        domain: &str,
         function: &str,
         overload: &str,
         inputs: &[&str],
         outputs: &[&str],
     ) -> &mut Self {
         let name = format!("{function}_{}", outputs.first().unwrap_or(&""));
-        let mut node = node_of(&name, "own", function, inputs, outputs, &[]);
+        let mut node = node_of(&name, domain, function, inputs, outputs, &[]);
         bytes_field(&mut node, 8, overload.as_bytes());
         bytes_field(&mut self.graph, 1, &node);
         self

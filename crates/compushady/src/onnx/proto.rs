@@ -657,15 +657,20 @@ pub(crate) struct ModelProto<'a> {
 }
 
 impl ModelProto<'_> {
-    /// The operator of a node, with its domain before it unless that is the default one, and the
-    /// version of its operator set (0 when the file does not give it).
+    /// The operator of a node, with its domain before it unless that is the default one and its
+    /// overload after it if it has one, and the version of its operator set (0 when the file does
+    /// not give it).
     pub(crate) fn operator(&self, node: &NodeProto) -> (String, i64) {
+        let overload = match node.overload {
+            "" => String::new(),
+            overload => format!(":{overload}"),
+        };
         if is_default(node.domain) {
-            return (node.op_type.to_string(), self.opset);
+            return (format!("{}{overload}", node.op_type), self.opset);
         }
         let version = self.domains.get(node.domain);
         (
-            format!("{}.{}", node.domain, node.op_type),
+            format!("{}.{}{overload}", node.domain, node.op_type),
             version.copied().unwrap_or(0),
         )
     }

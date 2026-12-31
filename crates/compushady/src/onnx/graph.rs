@@ -1189,8 +1189,12 @@ pub(crate) fn lower_at(model: &ModelProto, at: &Cell<Option<usize>>) -> Result<G
     if let Some(node) = all.find(|node| functions.contains(&node.calls())) {
         return Err(unsupported_call(node));
     }
-    let lacking =
-        |node: &NodeProto| !SUPPORTED.contains(&node.op_type) || !proto::is_default(node.domain);
+    // Only functions have overloads.
+    let lacking = |node: &NodeProto| {
+        !SUPPORTED.contains(&node.op_type)
+            || !proto::is_default(node.domain)
+            || !node.overload.is_empty()
+    };
     for node in nodes.iter().chain(inner().flat_map(|g| &g.nodes)) {
         if lacking(node) {
             let nodes = unsupported.entry(model.operator(node)).or_default();

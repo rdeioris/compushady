@@ -1192,6 +1192,17 @@ fn a_session_refuses_functions() {
         }
         clean(&device);
     }
+    // Only functions have overloads: this is not the operator.
+    let mut b = ModelBuilder::new(17);
+    b.input("x", &[1, 2]).output("y", &[1, 2]);
+    b.call("", "Relu", "b", &["x"], &["y"]);
+    let model = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let error = Session::new(&device, &model, Options::default()).err();
+        let what = error.expect("no function has the overload").to_string();
+        let wanted = "not supported: Relu:b (opset 17; nodes Relu_y)";
+        assert!(what.contains(wanted), "{what}");
+    }
     // One that no node calls changes nothing.
     let unused = calls("Other", "");
     run(&unused, Options::default, &[-1.0, 2.0], "y", |y, _| {

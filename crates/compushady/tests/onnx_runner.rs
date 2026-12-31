@@ -2298,15 +2298,23 @@ fn functions_of_one_name() {
     add(&mut b, "own", "Exp");
     b.overload("second");
     add(&mut b, "other", "Abs");
-    b.call("F", "", &["x"], &["a"]);
-    b.call("F", "second", &["x"], &["b"]);
+    b.call("own", "F", "", &["x"], &["a"]);
+    b.call("own", "F", "second", &["x"], &["b"]);
     b.node_in("other", "F", &["x"], &["c"], &[]);
     assert_eq!(floats_of(&b, &[0.0]), [[0.0], [1.0], [0.0]]);
     assert_eq!(floats_of(&b, &[-2.0])[2], [2.0]);
 
-    b.call("F", "third", &["x"], &["d"]);
+    b.call("own", "F", "third", &["x"], &["d"]);
     let what = error_of(&b);
     assert!(what.contains("not supported: own.F:third"), "{what}");
+    // Nor is it the operator of that name.
+    let mut b = calling(&["y"]);
+    b.call("", "Relu", "b", &["x"], &["y"]);
+    let what = error_of(&b);
+    assert!(
+        what.contains("not supported: Relu:b (opset 17; nodes Relu_y)"),
+        "{what}"
+    );
     for domains in [["own", "own"], ["", "ai.onnx"]] {
         let mut b = calling(&["y"]);
         b.node("Neg", &["x"], &["y"], &[]);
@@ -2371,6 +2379,7 @@ fn refused_soon(b: &ModelBuilder) -> String {
     let start = std::time::Instant::now();
     let error = Runner::new(&model, RunnerOptions::default()).err();
     let took = start.elapsed();
+    println!("{took:?}");
     let what = error.expect("an error").to_string();
     assert!(took < soon(), "{took:?}: {what}");
     what
@@ -2539,40 +2548,143 @@ fn a_call_of_many_attributes() {
     let model = Model::load(&b.build()).unwrap();
     let start = std::time::Instant::now();
     Runner::new(&model, RunnerOptions::default()).unwrap();
+    println!("{:?}", start.elapsed());
     assert!(start.elapsed() < soon(), "{:?}", start.elapsed());
+}
+
+/// Functions with an If in each, of which one branch calls the next. That branch of the last one
+/// has the nodes of `innermost`, which make `t` of `v`.
+fn nested(levels: usize, innermost: &dyn Fn(&mut ModelBuilder)) -> ModelBuilder {
+    let mut b = calling(&["y"]);
+    b.input_of("yes", BOOL, None);
+    for at in 0..levels {
+        let mut then = ModelBuilder::new(17);
+        if at + 1 == levels {
+            innermost(&mut then);
+        } else {
+            let next = format!("F{}", at + 1);
+            then.node_in("own", &next, &["yes", "v"], &["t"], &[]);
+        }
+        then.output("t", &[-1]);
+        let mut other = ModelBuilder::new(17);
+        other.node("Neg", &["v"], &["e"], &[]).output("e", &[-1]);
+        let graphs = [
+            Attr::Graph("then_branch", &then),
+            Attr::Graph("else_branch", &other),
+        ];
+        let nodes = body(|b| {
+            b.node("If", &["yes"], &["w"], &graphs);
+        });
+        let name = format!("F{at}");
+        b.function("own", &name, &["yes", "v"], &["w"], &[], &nodes);
+    }
+    b.node_in("own", "F0", &["yes", "x"], &["y"], &[]);
+    b
+}
+
+/// What is in the innermost graph is not gone through again for each one around it.
+#[test]
+fn many_nodes_in_the_deepest_function() {
+    let read = |what: &str, b: ModelBuilder| {
+        let model = Model::load(&b.build()).unwrap();
+        let start = std::time::Instant::now();
+        let error = Runner::new(&model, RunnerOptions::default()).err();
+        let took = start.elapsed();
+        println!("{what}: {took:?}");
+        assert!(took < soon(), "{what}: {took:?}");
+        error.map(|e| e.to_string())
+    };
+    let nodes = nested(62, &|b| {
+        for at in 0..100_000 {
+            b.node("Neg", &["v"], &[&format!("n{at}")], &[]);
+        }
+        b.node("Neg", &["v"], &["t"], &[]);
+    });
+    assert_eq!(read("nodes", nodes), None);
+    let mut inputs = nested(62, &|b| {
+        for at in 0..100 {
+            b.node_in("own", "Wide", &["v"], &[&format!("n{at}")], &[]);
+        }
+        b.node("Neg", &["v"], &["t"], &[]);
+    });
+    let wide = body(|b| {
+        b.node("Sum", &["v"; 20_000], &["w"], &[]);
+    });
+    inputs.function("own", "Wide", &["v"], &["w"], &[], &wide);
+    assert_eq!(read("inputs", inputs), None);
+    // Names that nothing writes are looked for in all the graphs around: that is counted.
+    let names: Vec<String> = (0..20).map(|at| format!("{at}").repeat(20_000)).collect();
+    let mut lost = nested(62, &|b| {
+        b.node_in("own", "Many", &["v"], &["t"], &[]);
+    });
+    let many = body(|b| {
+        for call in 0..100 {
+            b.node_in("own", "Lost", &["v"], &[&format!("w{call}")], &[]);
+        }
+    });
+    lost.function("own", "Many", &["v"], &["w0"], &[], &many);
+    let reads = body(|b| {
+        for (at, name) in names.iter().enumerate() {
+            b.node("Neg", &[name], &[&format!("n{at}")], &[]);
+        }
+    });
+    lost.function("own", "Lost", &["v"], &["n0"], &[], &reads);
+    let what = read("long names", lost).expect("an error");
+    assert!(what.contains("too many bytes"), "{what}");
+    let lost = nested(62, &|b| {
+        for at in 0..40_000 {
+            b.node("Neg", &[&format!("l{at}")], &[&format!("n{at}")], &[]);
+        }
+        b.node("Neg", &["v"], &["t"], &[]);
+    });
+    let what = read("names", lost).expect("an error");
+    assert!(what.contains("too many bytes"), "{what}");
+}
+
+/// A value lives until the last branch that reads it, whatever the branch itself writes.
+#[test]
+fn values_that_a_branch_reads_of_the_graph_around_it() {
+    let mut writes_it_too = ModelBuilder::new(17);
+    writes_it_too.node("Neg", &["a"], &["n"], &[]);
+    writes_it_too.node("Exp", &["n"], &["a"], &[]);
+    writes_it_too.output("a", &[-1]);
+    let mut only_gives_it = ModelBuilder::new(17);
+    only_gives_it.output("c", &[-1]);
+    let graphs = [
+        Attr::Graph("then_branch", &writes_it_too),
+        Attr::Graph("else_branch", &only_gives_it),
+    ];
+    let mut b = calling(&["y"]);
+    b.input_of("yes", BOOL, None);
+    b.node("Neg", &["x"], &["a"], &[]);
+    b.node("Abs", &["x"], &["c"], &[]);
+    b.node("If", &["yes"], &["y"], &graphs);
+    let run = |runner: &Runner, yes: bool| {
+        let given = [("x", list(&[0.0f32, 2.0])), ("yes", array(&[], &[yes]))];
+        let made = runner.run(&given).unwrap();
+        made[0].1.array().unwrap().to_vec::<f32>().unwrap()
+    };
+    let cpu = with(&b, RunnerOptions::default());
+    // Of exp(x) the first number is exact.
+    assert_eq!(run(&cpu, true)[0], 1.0);
+    assert!((run(&cpu, true)[1] - 2.0f32.exp()).abs() < 1e-5);
+    assert_eq!(run(&cpu, false), [0.0, 2.0]);
+    for device in devices() {
+        let runner = on(&b, &device);
+        for _ in 0..2 {
+            assert!((run(&runner, true)[1] - 2.0f32.exp()).abs() < 1e-4);
+            assert_eq!(run(&runner, false), [0.0, 2.0]);
+        }
+    }
 }
 
 /// A browser gives a thread this much of a stack.
 #[test]
 fn the_deepest_functions_need_little_stack() {
-    // In each an If, of which one branch calls the next.
     let nested = |levels: usize| {
-        let mut b = calling(&["y"]);
-        b.input_of("yes", BOOL, None);
-        for at in 0..levels {
-            let mut then = ModelBuilder::new(17);
-            match at + 1 == levels {
-                true => then.node("Exp", &["v"], &["t"], &[]),
-                false => {
-                    let next = format!("F{}", at + 1);
-                    then.node_in("own", &next, &["yes", "v"], &["t"], &[])
-                }
-            };
-            then.output("t", &[-1]);
-            let mut other = ModelBuilder::new(17);
-            other.node("Neg", &["v"], &["e"], &[]).output("e", &[-1]);
-            let graphs = [
-                Attr::Graph("then_branch", &then),
-                Attr::Graph("else_branch", &other),
-            ];
-            let nodes = body(|b| {
-                b.node("If", &["yes"], &["w"], &graphs);
-            });
-            let name = format!("F{at}");
-            b.function("own", &name, &["yes", "v"], &["w"], &[], &nodes);
-        }
-        b.node_in("own", "F0", &["yes", "x"], &["y"], &[]);
-        b
+        nested(levels, &|b| {
+            b.node("Exp", &["v"], &["t"], &[]);
+        })
     };
     let what = error_of(&nested(65));
     assert!(what.contains("64 deep"), "{what}");
@@ -2623,7 +2735,7 @@ fn damaged_functions() {
     });
     b.function("own", "Outer", &["yes", "v"], &["w", "n"], &[], &outer);
     b.overload("one");
-    b.call("Outer", "one", &["yes", "x"], &["y", "z"]);
+    b.call("own", "Outer", "one", &["yes", "x"], &["y", "z"]);
     let whole = b.build();
     let given = [("x", list(&[1.0f32, 2.0])), ("yes", array(&[], &[1i64]))];
     let run = |bytes: &[u8]| {

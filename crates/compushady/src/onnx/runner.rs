@@ -125,6 +125,8 @@ pub(crate) struct Graph {
     /// The names in `inputs`.
     input_names: HashSet<String>,
     outputs: Vec<String>,
+    /// The values of the graphs around this one that it reads, or a branch inside of it, each once.
+    outside: Vec<String>,
     /// For each node, the values of this graph that nothing reads after it.
     done: Vec<Vec<String>>,
 }
@@ -190,14 +192,11 @@ impl Scope<'_> {
     }
 }
 
-/// The names a node reads, also inside of its branches.
-fn reads(node: &Node) -> Vec<&str> {
-    let mut names: Vec<&str> = node.inputs.iter().map(String::as_str).collect();
-    for graph in node.attributes.iter().filter_map(|a| a.graph.as_ref()) {
-        names.extend(graph.nodes.iter().flat_map(reads));
-        names.extend(graph.outputs.iter().map(String::as_str));
-    }
-    names
+/// The names of this graph and of those around it that a node reads, also inside of its branches.
+fn reads(node: &Node) -> impl Iterator<Item = &str> {
+    let graphs = node.attributes.iter().filter_map(|a| a.graph.as_ref());
+    let inside = graphs.flat_map(|graph| &graph.outside);
+    node.inputs.iter().chain(inside).map(String::as_str)
 }
 
 /// The error with the node it is of before it, unless one is named already: that of a branch is
@@ -645,6 +644,7 @@ impl Graph {
             Nodes { part_of, ..*around }.add(node, &mut graph.nodes)?;
         }
         graph.find_last_reads()?;
+        graph.outside = graph.reads_outside(around)?;
         Ok(graph)
     }
 
@@ -697,8 +697,30 @@ impl Graph {
             input_names: inputs.iter().cloned().collect(),
             inputs,
             outputs,
+            outside: Vec::new(),
             done: Vec::new(),
         })
+    }
+
+    /// The names for `outside`. Not looked for again in every graph around this one, which can be
+    /// as many as functions nest.
+    fn reads_outside(&self, around: &Nodes) -> Result<Vec<String>> {
+        // Those that are found here, and those that were outside when they were read: what is
+        // written after that is another value.
+        let mut known: HashSet<&str> = self.constants.keys().map(String::as_str).collect();
+        let mut outside = Vec::new();
+        for node in &self.nodes {
+            outside.extend(reads(node).filter(|name| !name.is_empty() && known.insert(name)));
+            known.extend(node.outputs.iter().map(String::as_str));
+        }
+        let outputs = self.outputs.iter().map(String::as_str);
+        outside.extend(outputs.filter(|name| known.insert(name)));
+        // Each graph around this one looks them up and copies them again, unless it writes them
+        // itself. That takes as long as a copy of about so many bytes.
+        let letters: usize = outside.iter().map(|name| name.len()).sum();
+        let bytes = (outside.len().saturating_mul(1024)).saturating_add(letters.saturating_mul(8));
+        around.spend(0, bytes)?;
+        Ok(outside.into_iter().map(str::to_string).collect())
     }
 
     /// Sets `last` and `done`. An error if a value is written twice.
@@ -718,9 +740,7 @@ impl Graph {
         let mut later: HashSet<&str> = self.outputs.iter().map(String::as_str).collect();
         let mut done: Vec<Vec<String>> = Vec::new();
         for node in self.nodes.iter().rev() {
-            let names = reads(node)
-                .into_iter()
-                .chain(node.outputs.iter().map(String::as_str));
+            let names = reads(node).chain(node.outputs.iter().map(String::as_str));
             // Not those of a graph around this one: it frees them itself.
             let last = names.filter(|name| written.contains(name) && later.insert(name));
             done.push(last.map(str::to_string).collect());
@@ -982,12 +1002,9 @@ impl Runner {
                     || cpu::kernel(node.op_type).is_some();
                 // Only functions have overloads.
                 if !known || ours || !default || !node.overload.is_empty() {
-                    let (mut op, mut version) = parsed.operator(node);
+                    let (op, mut version) = parsed.operator(node);
                     if default {
                         version = opset;
-                    }
-                    if !node.overload.is_empty() {
-                        op = format!("{op}:{}", node.overload);
                     }
                     missing.entry((op, version)).or_default().push(&node.name);
                 }
