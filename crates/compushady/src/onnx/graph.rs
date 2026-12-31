@@ -1147,6 +1147,13 @@ fn constant_nodes(
     Ok(())
 }
 
+fn unsupported_call(node: &NodeProto) -> Error {
+    Error::Unsupported(format!(
+        "ONNX node {:?} ({}): it calls a function of the model, which needs a `Runner`",
+        node.name, node.op_type
+    ))
+}
+
 /// The error that lists, for each operator we do not have and its version, the nodes of it.
 pub(super) fn not_supported(missing: &BTreeMap<(String, i64), Vec<&str>>) -> Error {
     let list: Vec<String> = missing
@@ -1176,6 +1183,12 @@ pub(crate) fn lower_at(model: &ModelProto, at: &Cell<Option<usize>>) -> Result<G
     let mut unsupported: BTreeMap<(String, i64), Vec<&str>> = BTreeMap::new();
     let nodes = &model.graph.nodes;
     let inner = || nodes.iter().flat_map(branches);
+    // Before the operators are looked up: a function can have the name of one.
+    let functions: HashSet<_> = model.functions.iter().map(|f| f.id()).collect();
+    let mut all = nodes.iter().chain(inner().flat_map(|g| &g.nodes));
+    if let Some(node) = all.find(|node| functions.contains(&node.calls())) {
+        return Err(unsupported_call(node));
+    }
     let lacking =
         |node: &NodeProto| !SUPPORTED.contains(&node.op_type) || !proto::is_default(node.domain);
     for node in nodes.iter().chain(inner().flat_map(|g| &g.nodes)) {

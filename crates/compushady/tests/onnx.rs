@@ -1151,6 +1151,54 @@ fn an_if_runs_the_branch_it_takes() {
     }
 }
 
+/// The operator of this name would be run in its place.
+#[test]
+fn a_session_refuses_functions() {
+    let mut body = ModelBuilder::new(17);
+    body.node("Sub", &["a", "a"], &["b"], &[]);
+    let calls = |name: &str, domain: &str| {
+        let mut b = ModelBuilder::new(17);
+        b.function("", name, &["a"], &["b"], &[], &body);
+        b.input("x", &[1, 2]).output("y", &[1, 2]);
+        b.node_in(domain, "Relu", &["x"], &["y"], &[]);
+        b
+    };
+    let mut branch = ModelBuilder::new(17);
+    branch.node("Relu", &["x"], &["t"], &[]);
+    branch.output("t", &[1, 2]);
+    let mut inside = ModelBuilder::new(17);
+    inside.function("ai.onnx", "Relu", &["a"], &["b"], &[], &body);
+    inside.bools("yes", &[], &[true]);
+    inside.input("x", &[1, 2]).output("y", &[1, 2]);
+    let graphs = [
+        Attr::Graph("then_branch", &branch),
+        Attr::Graph("else_branch", &branch),
+    ];
+    inside.node("If", &["yes"], &["y"], &graphs);
+    let refused = [
+        (calls("Relu", ""), "\"Relu_y\""),
+        (calls("Relu", "ai.onnx"), "\"Relu_y\""),
+        (inside, "\"Relu_t\""),
+    ];
+    for device in devices() {
+        for (b, node) in &refused {
+            let model = Model::load(&b.build()).unwrap();
+            let error = Session::new(&device, &model, Options::default()).err();
+            let error = error.expect("the model has its own Relu");
+            assert!(matches!(error, Error::Unsupported(_)), "{error}");
+            let what = error.to_string();
+            assert!(what.contains(node) && what.contains("(Relu)"), "{what}");
+            assert!(what.contains("function of the model"), "{what}");
+        }
+        clean(&device);
+    }
+    // One that no node calls changes nothing.
+    let unused = calls("Other", "");
+    run(&unused, Options::default, &[-1.0, 2.0], "y", |y, _| {
+        assert_eq!(y, [0.0, 2.0]);
+    });
+}
+
 #[test]
 fn pads_of_every_mode() {
     let x = ramp(2 * 3 * 4, 0.1);
