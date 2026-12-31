@@ -562,3 +562,894 @@ fn rotary_embedding(b: &mut Body) -> Result<()> {
     b.give(0, &y);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onnx::cpu::tests::{
+        counting, empty, line, made, refused, run, run_in, texts, value, wrong, wrong_for,
+    };
+    use crate::onnx::testing::{Attr, ModelBuilder};
+    use crate::onnx::value::Value;
+    use crate::onnx::{ElementType, Model, Runner, RunnerOptions};
+
+    const FLOAT16: i64 = 10;
+    const DOUBLE: i64 = 11;
+    const BFLOAT16: i64 = 16;
+
+    /// Not in order, and no line of them like another.
+    fn mixed(shape: &[usize]) -> Vec<f32> {
+        let count: usize = shape.iter().product();
+        let number = |i: usize| ((i * i * 7 + i * 3) % 23) as f32 / 4.0 - 2.0;
+        (0..count).map(number).collect()
+    }
+
+    fn cast(from: &Value, to: i64) -> Value {
+        let to = [Attr::Int("to", to)];
+        run(13, "Cast", std::slice::from_ref(from), &to)
+            .unwrap()
+            .into()
+    }
+
+    fn floats(value: &Value) -> Vec<f32> {
+        let wide = cast(value, 1);
+        wide.array().unwrap().to_vec().unwrap()
+    }
+
+    fn close(made: &[f32], wanted: &[f64], within: f64, what: &str) {
+        assert_eq!(made.len(), wanted.len(), "{what}");
+        let near = |(a, b): (&f32, &f64)| (f64::from(*a) - b).abs() <= within;
+        assert!(
+            made.iter().zip(wanted).all(near),
+            "{what}: {made:?}, not {wanted:?}"
+        );
+    }
+
+    /// The mean of a line, one by the root of its variance and epsilon, and the line without them.
+    fn standard(line: &[f32], epsilon: f64) -> (f64, f64, Vec<f64>) {
+        let count = line.len() as f64;
+        let mean = line.iter().map(|v| f64::from(*v)).sum::<f64>() / count;
+        let rest: Vec<f64> = line.iter().map(|v| f64::from(*v) - mean).collect();
+        let variance = rest.iter().map(|v| v * v).sum::<f64>() / count;
+        let inverse = 1.0 / (variance + epsilon).sqrt();
+        (mean, inverse, rest.iter().map(|v| v * inverse).collect())
+    }
+
+    #[test]
+    fn a_layer_normalization_from_every_axis() {
+        let shape = [2, 3, 4];
+        let x = mixed(&shape);
+        let inputs = [
+            value(&shape, &x),
+            line(&[1.0f32, 2.0, 3.0, 4.0]),
+            value(&[3, 1], &[0.5f32, -1.0, 0.0]),
+        ];
+        for axis in -3i64..3 {
+            let what = format!("axis {axis}");
+            let first = axis.rem_euclid(3) as usize;
+            let attributes = [Attr::Int("axis", axis), Attr::Float("epsilon", 0.1)];
+            let out = run_in(1 << 20, 17, "LayerNormalization", &inputs, &attributes, 3).unwrap();
+            let shapes: Vec<_> = out.iter().map(|v| v.array().unwrap().shape()).collect();
+            let mut kept = shape;
+            kept[first..].fill(1);
+            assert_eq!(shapes, [&shape[..], &kept, &kept], "{what}");
+            let length = shape[first..].iter().product();
+            let lines: Vec<_> = x
+                .chunks(length)
+                .map(|l| standard(l, f64::from(0.1f32)))
+                .collect();
+            let normal = lines.iter().flat_map(|l| &l.2).enumerate();
+            let y: Vec<f64> = normal
+                .map(|(i, v)| v * (i % 4 + 1) as f64 + [0.5, -1.0, 0.0][i / 4 % 3])
+                .collect();
+            close(&floats(&out[0]), &y, 1e-5, &what);
+            let means: Vec<f64> = lines.iter().map(|l| l.0).collect();
+            close(&floats(&out[1]), &means, 1e-5, &what);
+            let inverses: Vec<f64> = lines.iter().map(|l| l.1).collect();
+            close(&floats(&out[2]), &inverses, 1e-5, &what);
+        }
+    }
+
+    /// One past the last is an axis of the Flatten inside, and of no normalisation.
+    #[test]
+    fn an_axis_the_input_does_not_have() {
+        let one = || line(&[1.0f32]);
+        for op in ["LayerNormalization", "RMSNormalization"] {
+            let wrong = |reason: &str, x: Value, axis: i64| {
+                wrong_for(reason, 23, op, &[x, one()], &[Attr::Int("axis", axis)]);
+            };
+            wrong("index 3 of 3", counting(&[2, 3, 4]), 3);
+            wrong("axis -4 of 3", counting(&[2, 3, 4]), -4);
+            wrong("axis -1 of 0", value(&[], &[1.0f32]), -1);
+            wrong("index 0 of 0", value(&[], &[1.0f32]), 0);
+        }
+    }
+
+    #[test]
+    fn a_scale_makes_no_output_larger() {
+        for op in ["LayerNormalization", "RMSNormalization"] {
+            let inputs = |x: &[usize], scale: &[usize]| [counting(x), counting(scale)];
+            for (x, scale) in [
+                (&[1, 3][..], &[2, 3][..]),
+                (&[2, 1], &[3]),
+                (&[1, 1], &[4]),
+                (&[2, 3], &[5, 1, 1]),
+                (&[1, 0], &[4, 1]),
+                (&[2, 3], &[1, 2, 3]),
+            ] {
+                wrong_for(
+                    "a scale or bias makes the output",
+                    23,
+                    op,
+                    &inputs(x, scale),
+                    &[],
+                );
+            }
+            for scale in [&[][..], &[1], &[3], &[2, 1], &[1, 3], &[2, 3]] {
+                assert!(run(23, op, &inputs(&[2, 3], scale), &[]).is_ok());
+            }
+        }
+        let bias = [counting(&[1, 3]), counting(&[3]), counting(&[2, 3])];
+        wrong_for(
+            "a scale or bias makes the output",
+            17,
+            "LayerNormalization",
+            &bias,
+            &[],
+        );
+    }
+
+    #[test]
+    fn the_first_stage_is_in_its_own_type() {
+        // The nearest f32 of all four is the same.
+        let x = value(&[1, 4], &[1e9f64, 1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0]);
+        let one = line(&[1.0f64]);
+        let inputs = [x, one];
+        let stage = |op: &str, stash: Option<i64>, outputs: usize| {
+            let stash = stash.map(|to| Attr::Int("stash_type", to));
+            let attributes: Vec<Attr> = stash.into_iter().collect();
+            run_in(1 << 20, 23, op, &inputs, &attributes, outputs).unwrap()
+        };
+        let kind = |v: &Value| v.array().unwrap().element_type();
+        for stash in [None, Some(1)] {
+            let out = stage("LayerNormalization", stash, 3);
+            assert_eq!(
+                [0, 1, 2].map(|i| kind(&out[i])),
+                [
+                    ElementType::Float64,
+                    ElementType::Float32,
+                    ElementType::Float32
+                ]
+            );
+            assert_eq!(floats(&out[0]), [0.0; 4]);
+        }
+        let out = stage("LayerNormalization", Some(DOUBLE), 3);
+        assert_eq!(kind(&out[1]), ElementType::Float64);
+        let wanted = standard(&[0.0, 1.0, 2.0, 3.0], f64::from(1e-5f32)).2;
+        close(&floats(&out[0]), &wanted, 1e-6, "in 64 bits");
+        let out = stage("LayerNormalization", Some(BFLOAT16), 2);
+        assert_eq!(kind(&out[1]), ElementType::BFloat16);
+
+        for op in ["LayerNormalization", "RMSNormalization"] {
+            for to in [0, 7, 9, 17, -1, 1 << 40] {
+                let attributes = [Attr::Int("stash_type", to)];
+                wrong_for("stash_type", 23, op, &inputs, &attributes);
+            }
+        }
+        let group = [counting(&[1, 2, 3]), counting(&[2]), counting(&[2])];
+        let attributes = [Attr::Int("num_groups", 1), Attr::Int("stash_type", 7)];
+        wrong_for("stash_type", 21, "GroupNormalization", &group, &attributes);
+    }
+
+    #[test]
+    fn normalisations_of_16_bits() {
+        let shape = [2, 4, 3];
+        let x = mixed(&shape);
+        let groups = [Attr::Int("num_groups", 2)];
+        for (opset, op, length, scale, attributes) in [
+            (17, "LayerNormalization", 3, &[1][..], &[][..]),
+            (18, "GroupNormalization", 6, &[2], &groups),
+            (21, "GroupNormalization", 6, &[4], &groups),
+            (22, "InstanceNormalization", 3, &[4], &[]),
+        ] {
+            for kind in [FLOAT16, BFLOAT16] {
+                let count: usize = scale.iter().product();
+                let inputs = [
+                    value(&shape, &x),
+                    value(scale, &vec![1.0f32; count]),
+                    value(scale, &vec![0.0f32; count]),
+                ];
+                let inputs = inputs.map(|v| cast(&v, kind));
+                let y = run(opset, op, &inputs, attributes).unwrap();
+                assert_eq!(y.element_type(), ElementType::from_onnx(kind as i32));
+                let wanted: Vec<f64> = x.chunks(length).flat_map(|l| standard(l, 1e-5).2).collect();
+                close(
+                    &floats(&y.into()),
+                    &wanted,
+                    if kind == FLOAT16 { 4e-3 } else { 4e-2 },
+                    op,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalisations_of_nothing() {
+        let scale = || line(&[1.0f32]);
+        for shape in [&[0][..], &[0, 4], &[3, 0], &[3, 0, 4], &[2, 3, 0], &[0, 0]] {
+            let rank = shape.len();
+            for axis in 0..rank {
+                let attributes = [Attr::Int("axis", axis as i64)];
+                let inputs = [empty(shape), scale(), scale()];
+                let out = run_in(1 << 20, 17, "LayerNormalization", &inputs, &attributes, 3);
+                let out = out.unwrap_or_else(|e| panic!("{shape:?} from {axis}: {e}"));
+                let mut kept = shape.to_vec();
+                kept[axis..].fill(1);
+                let shapes: Vec<_> = out.iter().map(|v| v.array().unwrap().shape()).collect();
+                assert_eq!(shapes, [shape, &kept, &kept]);
+                let inputs = [empty(shape), scale()];
+                let y = run(23, "RMSNormalization", &inputs, &attributes).unwrap();
+                assert_eq!(y.shape(), shape);
+            }
+        }
+        for shape in [[0, 4, 3, 5], [2, 4, 0, 5], [2, 4, 3, 0]] {
+            for (opset, op, count) in [
+                (7, "InstanceNormalization", 4),
+                (22, "InstanceNormalization", 4),
+                (18, "GroupNormalization", 2),
+                (21, "GroupNormalization", 4),
+            ] {
+                let inputs = [empty(&shape), counting(&[count]), counting(&[count])];
+                let groups = [Attr::Int("num_groups", 2)];
+                let attributes = match op {
+                    "GroupNormalization" => &groups[..],
+                    _ => &[],
+                };
+                let y = run(opset, op, &inputs, attributes);
+                let y = y.unwrap_or_else(|e| panic!("{op} {opset} of {shape:?}: {e}"));
+                assert_eq!(y.shape(), shape);
+            }
+        }
+    }
+
+    #[test]
+    fn they_take_floats_alone() {
+        let ints = |shape: &[usize]| cast(&counting(shape), 7);
+        let groups = [Attr::Int("num_groups", 1)];
+        let x = || ints(&[1, 2, 3, 4]);
+        for (opset, op, inputs, attributes) in [
+            (17, "LayerNormalization", vec![x(), ints(&[4])], &[][..]),
+            (23, "RMSNormalization", vec![x(), counting(&[4])], &[]),
+            (
+                22,
+                "InstanceNormalization",
+                vec![x(), ints(&[2]), ints(&[2])],
+                &[],
+            ),
+            (
+                18,
+                "GroupNormalization",
+                vec![x(), ints(&[1]), ints(&[1])],
+                &groups,
+            ),
+            (
+                21,
+                "GroupNormalization",
+                vec![x(), ints(&[2]), ints(&[2])],
+                &groups,
+            ),
+            (13, "MeanVarianceNormalization", vec![x()], &[]),
+            (
+                23,
+                "RotaryEmbedding",
+                vec![x(), ints(&[1, 3, 2]), ints(&[1, 3, 2])],
+                &[],
+            ),
+        ] {
+            wrong_for("an input of int64", opset, op, &inputs, attributes);
+        }
+        // The output is of the scale's type.
+        let inputs = [counting(&[2, 4]), ints(&[4])];
+        wrong_for("an input of int64", 23, "RMSNormalization", &inputs, &[]);
+        let inputs = [texts(&[2]), line(&[1.0f32])];
+        wrong_for("an input of string", 17, "LayerNormalization", &inputs, &[]);
+        // Of one type.
+        let inputs = [cast(&counting(&[2, 4]), DOUBLE), line(&[1.0f32])];
+        wrong_for("double", 17, "LayerNormalization", &inputs, &[]);
+    }
+
+    #[test]
+    fn a_root_mean_square_has_the_type_of_the_scale() {
+        let shape = [2, 3, 2];
+        let x = mixed(&shape);
+        for (from, to, kind) in [
+            (1, DOUBLE, ElementType::Float64),
+            (DOUBLE, 1, ElementType::Float32),
+            (FLOAT16, 1, ElementType::Float32),
+            (1, FLOAT16, ElementType::Float16),
+        ] {
+            for axis in -3i64..3 {
+                let inputs = [
+                    cast(&value(&shape, &x), from),
+                    cast(&line(&[1.0f32, -2.0]), to),
+                ];
+                let attributes = [Attr::Int("axis", axis), Attr::Float("epsilon", 0.5)];
+                let y = run(23, "RMSNormalization", &inputs, &attributes).unwrap();
+                assert_eq!((y.element_type(), y.shape()), (kind, &shape[..]));
+                let length = shape[axis.rem_euclid(3) as usize..].iter().product();
+                let of_line = |line: &[f32]| {
+                    let squares = line.iter().map(|v| f64::from(v * v)).sum::<f64>();
+                    let root = (squares / length as f64 + 0.5).sqrt();
+                    let made = line.iter().map(move |v| f64::from(*v) / root);
+                    made.collect::<Vec<_>>()
+                };
+                let normal = x.chunks(length).flat_map(of_line).enumerate();
+                let wanted: Vec<f64> = normal.map(|(i, v)| v * [1.0, -2.0][i % 2]).collect();
+                close(&floats(&y.into()), &wanted, 3e-3, &format!("axis {axis}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_has_a_scale_and_later_a_channel() {
+        let shape = [2, 4, 3];
+        let x = mixed(&shape);
+        let of = |opset: i64, scale: &[f32], bias: &[f32]| {
+            let inputs = [value(&shape, &x), line(scale), line(bias)];
+            let groups = [Attr::Int("num_groups", 2)];
+            run(opset, "GroupNormalization", &inputs, &groups)
+        };
+        let normal: Vec<f64> = x.chunks(6).flat_map(|l| standard(l, 1e-5).2).collect();
+        let normal = normal.iter().enumerate();
+        let y = of(18, &[2.0, 3.0], &[10.0, 20.0]).unwrap();
+        let wanted = normal.clone().map(|(i, v)| {
+            let group = i / 6 % 2;
+            v * [2.0, 3.0][group] + [10.0, 20.0][group]
+        });
+        close(&floats(&y.into()), &wanted.collect::<Vec<_>>(), 1e-5, "18");
+        let y = of(21, &[1.0, 2.0, 3.0, 4.0], &[10.0, 20.0, 30.0, 40.0]).unwrap();
+        let wanted = normal.map(|(i, v)| {
+            let channel = (i / 3 % 4 + 1) as f64;
+            v * channel + 10.0 * channel
+        });
+        close(&floats(&y.into()), &wanted.collect::<Vec<_>>(), 1e-5, "21");
+
+        // One for all would broadcast, and three are of nothing.
+        for (opset, right, others) in [(18, 2, [1, 3, 4]), (21, 4, [1, 2, 3])] {
+            let ones = |count: usize| vec![1.0f32; count];
+            for count in others {
+                let scale = of(opset, &ones(count), &ones(right)).unwrap_err();
+                assert!(scale.to_string().contains("the scale"), "{scale}");
+                let bias = of(opset, &ones(right), &ones(count)).unwrap_err();
+                assert!(bias.to_string().contains("the bias"), "{bias}");
+            }
+        }
+    }
+
+    #[test]
+    fn groups_divide_the_channels() {
+        let wrong = |reason: &str, x: &[usize], groups: i64| {
+            let scale = || value(&[x[1]], &vec![1.0f32; x[1]]);
+            let inputs = [counting(x), scale(), scale()];
+            let groups = [Attr::Int("num_groups", groups)];
+            wrong_for(reason, 21, "GroupNormalization", &inputs, &groups);
+        };
+        // The elements could be divided.
+        wrong("channels that 2 groups do not divide", &[1, 3, 4], 2);
+        wrong("channels that 6 groups do not divide", &[2, 3, 4], 6);
+        wrong("num_groups 0", &[1, 3, 4], 0);
+        wrong("num_groups -1", &[1, 3, 4], -1);
+        let inputs = [counting(&[1, 3, 4]), counting(&[3]), counting(&[3])];
+        wrong_for("no num_groups", 21, "GroupNormalization", &inputs, &[]);
+        // No channels at all.
+        let inputs = [counting(&[6]), counting(&[1]), counting(&[1])];
+        let groups = [Attr::Int("num_groups", 1)];
+        wrong_for("axis 2 of 1", 21, "GroupNormalization", &inputs, &groups);
+        // Of channels alone.
+        let inputs = [
+            value(&[1, 4], &[1.0f32, 3.0, 5.0, 9.0]),
+            line(&[1.0f32; 4]),
+            line(&[0.0f32; 4]),
+        ];
+        let groups = [Attr::Int("num_groups", 2)];
+        let y = run(21, "GroupNormalization", &inputs, &groups).unwrap();
+        close(
+            &y.to_vec::<f32>().unwrap(),
+            &[-1.0, 1.0, -1.0, 1.0],
+            1e-4,
+            "",
+        );
+    }
+
+    #[test]
+    fn an_instance_has_a_line_for_each_channel() {
+        for opset in [7, 13, 14, 18, 22] {
+            for shape in [&[2, 3, 4][..], &[2, 3, 2, 2], &[1, 3, 2, 1, 4]] {
+                let x = mixed(shape);
+                let length = shape[2..].iter().product();
+                let inputs = [
+                    value(shape, &x),
+                    line(&[1.0f32, 2.0, 3.0]),
+                    line(&[10.0f32, 20.0, 30.0]),
+                ];
+                let epsilon = [Attr::Float("epsilon", 0.25)];
+                let y = run(opset, "InstanceNormalization", &inputs, &epsilon).unwrap();
+                assert_eq!(y.shape(), shape);
+                let lines = x.chunks(length).enumerate();
+                let wanted = lines.flat_map(|(i, l)| {
+                    let channel = (i % 3 + 1) as f64;
+                    let normal = standard(l, 0.25).2.into_iter();
+                    normal.map(move |v| v * channel + 10.0 * channel)
+                });
+                let wanted: Vec<f64> = wanted.collect();
+                close(&floats(&y.into()), &wanted, 1e-5, &format!("{opset}"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_instance_that_is_none() {
+        let wrong = |reason: &str, x: &[usize], scale: &[usize], bias: &[usize]| {
+            let inputs = [counting(x), counting(scale), counting(bias)];
+            wrong_for(reason, 22, "InstanceNormalization", &inputs, &[]);
+        };
+        wrong("index 2 of 2", &[2, 3], &[3], &[3]);
+        wrong("axis 2 of 1", &[3], &[3], &[3]);
+        // Each of these broadcasts.
+        for shape in [&[1][..], &[], &[3, 1], &[1, 3], &[6]] {
+            wrong("the scale", &[2, 3, 3], shape, &[3]);
+            wrong("the bias", &[2, 3, 3], &[3], shape);
+        }
+        wrong("the scale", &[2, 1, 3], &[3], &[1]);
+    }
+
+    #[test]
+    fn a_mean_and_a_variance_over_axes() {
+        let shape = [2, 3, 2, 2];
+        let x = mixed(&shape);
+        let of = |opset: i64, attributes: &[Attr]| {
+            run(
+                opset,
+                "MeanVarianceNormalization",
+                &[value(&shape, &x)],
+                attributes,
+            )
+        };
+        // Epsilon is added to the deviation, not to the variance.
+        let wanted = |same: &dyn Fn(usize) -> usize, epsilon: f64| -> Vec<f64> {
+            let group = |at: usize| -> Vec<f32> {
+                let of_it = (0..x.len()).filter(|i| same(*i) == same(at));
+                of_it.map(|i| x[i]).collect()
+            };
+            let one = |at: usize| {
+                let (mean, inverse, _) = standard(&group(at), 0.0);
+                (f64::from(x[at]) - mean) / (1.0 / inverse + epsilon)
+            };
+            (0..x.len()).map(one).collect()
+        };
+        let channel = |i: usize| i / 4 % 3;
+        for opset in [9, 13, 18, 29] {
+            let y = of(opset, &[]).unwrap();
+            assert_eq!(y.shape(), shape);
+            close(&floats(&y.into()), &wanted(&channel, 0.0), 1e-5, "default");
+            let y = of(opset, &[Attr::Ints("axes", &[1, -1])]).unwrap();
+            let other = |i: usize| i / 12 * 2 + i / 2 % 2;
+            close(&floats(&y.into()), &wanted(&other, 0.0), 1e-5, "two");
+        }
+        let y = of(29, &[Attr::Float("epsilon", 0.5)]).unwrap();
+        close(&floats(&y.into()), &wanted(&channel, 0.5), 1e-5, "epsilon");
+        // A list that is there and is empty: only its type is in the file.
+        let none = Attr::Ints("axes", &[]);
+        for opset in [13, 29] {
+            let y = of(opset, &[Attr::Typed(7, &none)]).unwrap();
+            close(&floats(&y.into()), &wanted(&|_| 0, 0.0), 1e-5, "all");
+        }
+        let inputs = [counting(&[2, 3, 4])];
+        let op = "MeanVarianceNormalization";
+        wrong_for("axis 3 of 3", 13, op, &inputs, &[]);
+        let epsilon = [Attr::Float("epsilon", 0.5)];
+        wrong_for("no attribute epsilon", 13, op, &inputs, &epsilon);
+    }
+
+    /// 1e-9 is 0 in 16 bits: numbers that are all the same would be a NaN.
+    #[test]
+    fn a_variance_of_16_bits_is_computed_in_32() {
+        for kind in [FLOAT16, BFLOAT16] {
+            let x = cast(&value(&[1, 1, 2, 2], &[3.0f32; 4]), kind);
+            for opset in [13, 29] {
+                let y = run(
+                    opset,
+                    "MeanVarianceNormalization",
+                    std::slice::from_ref(&x),
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(y.element_type(), ElementType::from_onnx(kind as i32));
+                assert_eq!(floats(&y.into()), [0.0; 4]);
+            }
+        }
+        // And what it is computed in otherwise.
+        let x = value(&[1, 1, 1, 2], &[1e9f64, 1e9 + 1.0]);
+        let (_, y) = made::<f64>(13, "MeanVarianceNormalization", &[x], &[]);
+        assert!((y[1] - 1.0).abs() < 1e-6 && (y[0] + 1.0).abs() < 1e-6);
+    }
+
+    const BATCH: usize = 2;
+    const HEADS: usize = 3;
+    const LENGTH: usize = 4;
+
+    /// ONNX's algorithm on `[batch, heads, length, width]`, with an angle for each batch, place
+    /// and pair.
+    fn turned(
+        x: &[f32],
+        width: usize,
+        rotary: usize,
+        interleaved: bool,
+        [cos, sin]: [&dyn Fn(usize, usize, usize) -> f64; 2],
+    ) -> Vec<f64> {
+        let mut y: Vec<f64> = x.iter().map(|v| f64::from(*v)).collect();
+        let half = rotary / 2;
+        for (at, line) in y.chunks_mut(width).enumerate() {
+            let (batch, place) = (at / (HEADS * LENGTH), at % LENGTH);
+            for pair in 0..half {
+                let (i, j) = match interleaved {
+                    true => (2 * pair, 2 * pair + 1),
+                    false => (pair, pair + half),
+                };
+                let (c, s) = (cos(batch, place, pair), sin(batch, place, pair));
+                let (a, b) = (line[i], line[j]);
+                (line[i], line[j]) = (c * a - s * b, s * a + c * b);
+            }
+        }
+        y
+    }
+
+    /// `[batch, heads, length, width]` as `[batch, length, heads * width]`, or back.
+    fn packed<T: Copy>(x: &[T], width: usize) -> Vec<T> {
+        let mut out = Vec::new();
+        for batch in 0..BATCH {
+            for place in 0..LENGTH {
+                for head in 0..HEADS {
+                    let at = ((batch * HEADS + head) * LENGTH + place) * width;
+                    out.extend_from_slice(&x[at..at + width]);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn an_embedding_that_is_turned() {
+        const WIDTH: usize = 8;
+        let flat = [BATCH, HEADS, LENGTH, WIDTH];
+        let x = mixed(&flat);
+        let ids = [5i64, 0, 1, 3, 2, 2, 4, 0];
+        for rotary in [0, 4, 6, 8] {
+            let used = if rotary == 0 { WIDTH } else { rotary };
+            let half = used / 2;
+            for (by_position, interleaved) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let lines = if by_position { 6 } else { BATCH * LENGTH };
+                let cos: Vec<f32> = (0..lines * half).map(|i| 0.5 - i as f32 / 32.0).collect();
+                let sin: Vec<f32> = (0..lines * half).map(|i| i as f32 / 16.0 - 1.0).collect();
+                let at = |batch: usize, place: usize, pair: usize| {
+                    let line = batch * LENGTH + place;
+                    let line = if by_position {
+                        ids[line] as usize
+                    } else {
+                        line
+                    };
+                    line * half + pair
+                };
+                let angles: [&dyn Fn(usize, usize, usize) -> f64; 2] =
+                    [&|b, l, p| f64::from(cos[at(b, l, p)]), &|b, l, p| {
+                        f64::from(sin[at(b, l, p)])
+                    }];
+                let wanted = turned(&x, WIDTH, used, interleaved, angles);
+                let cache = |angles: &[f32]| match by_position {
+                    true => value(&[6, half], angles),
+                    false => value(&[BATCH, LENGTH, half], angles),
+                };
+                let mut inputs = vec![value(&flat, &x), cache(&cos), cache(&sin)];
+                if by_position {
+                    inputs.push(value(&[BATCH, LENGTH], &ids));
+                }
+                let what = format!("{rotary} {by_position} {interleaved}");
+                let mut attributes = vec![
+                    Attr::Int("interleaved", interleaved.into()),
+                    Attr::Int("rotary_embedding_dim", rotary as i64),
+                    // As exporters say that there is none.
+                    Attr::Int("num_heads", 0),
+                ];
+                let (shape, y) = made::<f32>(23, "RotaryEmbedding", &inputs, &attributes);
+                assert_eq!(shape, flat, "{what}");
+                close(&y, &wanted, 1e-5, &what);
+
+                attributes[2] = Attr::Int("num_heads", HEADS as i64);
+                let whole = [BATCH, LENGTH, HEADS * WIDTH];
+                inputs[0] = value(&whole, &packed(&x, WIDTH));
+                let (shape, y) = made::<f32>(23, "RotaryEmbedding", &inputs, &attributes);
+                assert_eq!(shape, whole, "{what}");
+                close(&y, &packed(&wanted, WIDTH), 1e-5, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn an_embedding_that_does_not_fit() {
+        let wrong = |reason: &str, inputs: &[&[usize]], attributes: &[Attr]| {
+            let inputs: Vec<Value> = inputs.iter().map(|shape| counting(shape)).collect();
+            wrong_for(reason, 23, "RotaryEmbedding", &inputs, attributes);
+        };
+        let x = &[2, 3, 4, 8][..];
+        let right = &[2, 4, 4][..];
+        // Of another width, one that broadcasts among them, another length and another batch.
+        for other in [
+            &[2, 4, 1][..],
+            &[2, 4, 2],
+            &[2, 4, 8],
+            &[2, 1, 4],
+            &[1, 4, 4],
+            &[4, 2, 4],
+            &[4, 4],
+            &[1, 2, 4, 4],
+            &[2, 3, 4],
+        ] {
+            wrong("the cosines", &[x, other, right], &[]);
+            wrong("the sines", &[x, right, other], &[]);
+        }
+        let part = |size: i64| [Attr::Int("rotary_embedding_dim", size)];
+        wrong("the cosines", &[x, right, right], &part(4));
+        wrong("rotary_embedding_dim 3", &[x, right, right], &part(3));
+        wrong("rotary_embedding_dim -2", &[x, right, right], &part(-2));
+        // As much as it says is not there.
+        for cache in [&[2, 4, 4][..], &[2, 4, 8]] {
+            wrong("rotary_embedding_dim", &[x, cache, cache], &part(16));
+        }
+        for size in [1, 2] {
+            for interleaved in [0, 1] {
+                let cache = &[2, 4, size][..];
+                let odd = [Attr::Int("interleaved", interleaved)];
+                wrong("an odd width", &[&[2, 3, 4, 3], cache, cache], &odd);
+            }
+        }
+        wrong(
+            "an odd width",
+            &[&[2, 3, 4, 5], &[2, 4, 2], &[2, 4, 2]],
+            &part(4),
+        );
+        // Three dimensions need the number of heads, which divides the last.
+        let packed = &[2, 4, 24][..];
+        let heads = |count: i64| [Attr::Int("num_heads", count)];
+        wrong("the number of dimensions", &[packed, right, right], &[]);
+        wrong(
+            "the number of dimensions",
+            &[packed, right, right],
+            &heads(0),
+        );
+        wrong("num_heads -1", &[packed, right, right], &heads(-1));
+        wrong(
+            "a width that 5 heads do not divide",
+            &[packed, right, right],
+            &heads(5),
+        );
+        wrong(
+            "the number of dimensions",
+            &[&[4, 24], right, right],
+            &heads(3),
+        );
+        // ONNX allows this one.
+        let inputs = [counting(x), counting(right), counting(right)];
+        let what = refused(23, "RotaryEmbedding", &inputs, &heads(3));
+        assert!(what.contains("num_heads"), "{what}");
+    }
+
+    #[test]
+    fn positions_of_an_embedding() {
+        let wrong = |reason: &str, cache: &[usize], ids: Value| {
+            let inputs = [counting(&[2, 1, 3, 4]), counting(cache), counting(cache)];
+            let inputs = [&inputs[..], &[ids]].concat();
+            wrong_for(reason, 23, "RotaryEmbedding", &inputs, &[]);
+        };
+        let ids = |shape: &[usize]| value(shape, &vec![1i64; shape.iter().product()]);
+        wrong(
+            "index 5 of 5",
+            &[5, 2],
+            value(&[2, 3], &[0i64, 1, 2, 3, 4, 5]),
+        );
+        // For another batch or length, and in the wrong order.
+        for shape in [&[1, 3][..], &[2, 1], &[3, 2], &[3], &[2, 3, 1]] {
+            wrong("the cosines", &[5, 2], ids(shape));
+        }
+        wrong("the cosines", &[5, 1], ids(&[2, 3]));
+        wrong("the number of dimensions", &[2, 5, 2], ids(&[2, 3]));
+    }
+
+    #[test]
+    fn an_embedding_of_nothing() {
+        for (x, attributes) in [
+            (&[0, 3, 4, 8][..], &[][..]),
+            (&[2, 3, 0, 8], &[]),
+            (&[0, 4, 24], &[Attr::Int("num_heads", 3)]),
+            (&[2, 0, 24], &[Attr::Int("num_heads", 3)]),
+        ] {
+            let length = if x.len() == 4 { x[2] } else { x[1] };
+            let cache = || empty(&[x[0], length, 4]);
+            for interleaved in [0, 1] {
+                let mut all = vec![Attr::Int("interleaved", interleaved)];
+                all.extend(attributes.iter().map(|_| Attr::Int("num_heads", 3)));
+                let y = run(23, "RotaryEmbedding", &[empty(x), cache(), cache()], &all);
+                let y = y.unwrap_or_else(|e| panic!("{x:?}: {e}"));
+                assert_eq!(y.shape(), x);
+            }
+        }
+    }
+
+    #[test]
+    fn an_embedding_of_16_bits() {
+        let x = mixed(&[1, 1, 2, 4]);
+        for kind in [FLOAT16, BFLOAT16] {
+            let ones = cast(&value(&[1, 2, 2], &[0.0f32; 4]), kind);
+            let sines = cast(&value(&[1, 2, 2], &[1.0f32; 4]), kind);
+            let inputs = [cast(&value(&[1, 1, 2, 4], &x), kind), ones, sines];
+            let y = run(23, "RotaryEmbedding", &inputs, &[]).unwrap();
+            assert_eq!(y.element_type(), ElementType::from_onnx(kind as i32));
+            let wanted: Vec<f32> = (x.chunks(4))
+                .flat_map(|l| [-l[2], -l[3], l[0], l[1]])
+                .collect();
+            assert_eq!(floats(&y.into()), wanted);
+        }
+    }
+
+    fn built(b: &ModelBuilder) -> Result<Runner> {
+        Runner::new(&Model::load(&b.build())?, RunnerOptions::default())
+    }
+
+    fn message<T>(result: Result<T>) -> String {
+        match result {
+            Err(Error::Value(what)) => what,
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("no error"),
+        }
+    }
+
+    /// With the operator of the file, also where one of its parts has found it.
+    #[test]
+    fn an_error_in_a_part_names_the_node() {
+        let name = "ONNX node \"LayerNormalization_o0\" (LayerNormalization): ";
+        let starts = |what: String| {
+            assert!(what.starts_with(name), "{what}");
+            assert_eq!(what.matches("ONNX node").count(), 1, "{what}");
+        };
+        let op = "LayerNormalization";
+        let x = || counting(&[2, 3]);
+        let axis = |axis: i64| [Attr::Int("axis", axis)];
+        // When the nodes are made, in a kernel of ONNX's, and in one of our own.
+        starts(wrong(17, op, &[x()], &[]));
+        starts(wrong(17, op, &[x(), x()], &axis(-3)));
+        starts(wrong(17, op, &[counting(&[1, 3]), x()], &[]));
+        // Without room for a kernel, and for a value.
+        for (memory, reason) in [
+            (3000, "a value inside of it"),
+            (10_000, "this run may take"),
+        ] {
+            let x = counting(&[1000]);
+            let error = run_in(memory, 17, op, &[x, line(&[1.0f32])], &[], 1).unwrap_err();
+            let Error::Unsupported(what) = error else {
+                panic!("{error}")
+            };
+            assert!(what.contains(reason), "{what}");
+            assert!(!what.contains('\u{1}') && !what.contains("u{1}"), "{what}");
+            starts(what);
+        }
+    }
+
+    #[test]
+    fn no_file_has_the_names_of_the_parts() {
+        let ours = |of: usize| {
+            let node = Node {
+                name: "n".into(),
+                op: "LayerNormalization".into(),
+                opset: 17,
+                inputs: vec!["x".into(), "one".into()],
+                outputs: vec!["y".into()],
+                attributes: Vec::new(),
+                part_of: of,
+            };
+            rewritten(node).unwrap()[0].outputs[0].clone()
+        };
+        let model = |edit: &dyn Fn(&mut ModelBuilder)| {
+            let mut b = ModelBuilder::new(17);
+            b.input("x", &[-1]).output("y", &[-1]);
+            b.floats("one", &[1], &[1.0]);
+            b.node("LayerNormalization", &["x", "one"], &["y"], &[]);
+            edit(&mut b);
+            b
+        };
+        assert!(built(&model(&|_| {})).is_ok());
+        let first = ours(0);
+        let first = first.as_str();
+        let branch = |read: &str, op: &str, name: &str| {
+            let mut branch = ModelBuilder::new(17);
+            branch.output("inside", &[-1]);
+            branch.node("LayerNormalization", &["x", "one"], &["n"], &[]);
+            branch.node("Identity", &[read], &[name], &[]);
+            branch.node(op, &["n"], &["inside"], &[]);
+            branch
+        };
+        let with_if = |b: &mut ModelBuilder, branch: &ModelBuilder| {
+            let graphs = [
+                Attr::Graph("then_branch", branch),
+                Attr::Graph("else_branch", branch),
+            ];
+            b.bools("yes", &[], &[true]);
+            b.node("If", &["yes"], &["z"], &graphs);
+        };
+        let edits: [&dyn Fn(&mut ModelBuilder); 8] = [
+            &|b| {
+                b.input(first, &[-1]);
+            },
+            &|b| {
+                b.output(first, &[-1]);
+            },
+            &|b| {
+                b.floats(first, &[1], &[1.0]);
+            },
+            // Read without being written, and written.
+            &|b| {
+                b.node("Identity", &[first], &["z"], &[]);
+            },
+            &|b| {
+                b.node("Identity", &["x"], &[first], &[]);
+            },
+            &|b| {
+                b.node("Identity", &["x"], &[&ours(77)], &[]);
+            },
+            &|b| with_if(b, &branch(first, "Relu", "other")),
+            &|b| with_if(b, &branch("x", "Relu", first)),
+        ];
+        for (at, edit) in edits.iter().enumerate() {
+            let what = message(built(&model(edit)));
+            assert!(what.contains("has the name"), "{at}: {what}");
+        }
+    }
+
+    #[test]
+    fn our_operators_are_not_of_a_file() {
+        for op in [FLOATS, SAME, "compushady.Other"] {
+            let error = run(17, op, &[line(&[1.0f32])], &[]).unwrap_err();
+            let what = error.to_string();
+            assert!(matches!(error, Error::Unsupported(_)), "{what}");
+            assert!(what.contains("ONNX operators not supported"), "{what}");
+        }
+    }
+
+    #[test]
+    fn an_output_that_nothing_gives() {
+        let x = || counting(&[2, 3]);
+        for (op, inputs, given) in [
+            ("LayerNormalization", vec![x(), line(&[1.0f32])], 3),
+            ("RMSNormalization", vec![x(), line(&[1.0f32])], 1),
+        ] {
+            assert!(run_in(1 << 20, 23, op, &inputs, &[], given).is_ok());
+            let what = message(run_in(1 << 20, 23, op, &inputs, &[], given + 1));
+            assert!(
+                what.contains(&format!("{} outputs", given + 1)) && what.contains(op),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn outputs_that_are_left_out() {
+        let mut b = ModelBuilder::new(17);
+        b.input("x", &[-1, -1]).output("inverse", &[-1, -1]);
+        b.floats("one", &[1], &[1.0]);
+        let names = ["", "", "inverse"];
+        b.node("LayerNormalization", &["x", "one"], &names, &[]);
+        let x = value(&[1, 2], &[0.0f32, 4.0]);
+        let y = built(&b).unwrap().run(&[("x", x)]).unwrap();
+        close(&floats(&y[0].1), &[0.5], 1e-5, "one by 2");
+    }
+}

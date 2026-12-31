@@ -720,6 +720,33 @@ fn known_floats_are_the_same_to_the_last_bit() {
     check_known(&sum, "GGG");
 }
 
+#[test]
+fn a_known_root_is_the_same_to_the_last_bit() {
+    let numbers = [
+        0.0f32,
+        -0.0,
+        1e-45,
+        1e-38,
+        0.1,
+        2.0,
+        3.0,
+        1e-5,
+        f32::MAX,
+        f32::INFINITY,
+    ];
+    let root = |b: &mut ModelBuilder| {
+        b.floats("a", &[10], &numbers);
+        b.node("Sqrt", &["a"], &["out"], &[]);
+    };
+    check_known(&root, "GG");
+    // Of a value cast to its own type, a NaN with its bits.
+    let same = |b: &mut ModelBuilder| {
+        b.floats("a", &[2], &[f32::from_bits(0x7fc0_1234), -0.0]);
+        b.node("CastLike", &["a", "x"], &["out"], &[]);
+    };
+    check_known(&same, "GG");
+}
+
 /// The condition of a Where is given to its kernel as floats, under the same name.
 #[test]
 fn a_known_condition_stays_boolean() {
@@ -1051,6 +1078,271 @@ fn batches_of_several_sizes() {
             assert_eq!(places(&runner), "GGGGGG", "{:?}", runner.report());
             assert_eq!(runner.compiled(), compiled);
         }
+    }
+}
+
+#[test]
+fn a_cast_like_floats_alone_is_of_the_gpu() {
+    // x is on the GPU for the Exp too.
+    let of = |from: i64, like: i64| {
+        let mut b = ModelBuilder::new(19);
+        b.input_of("x", from, None).input_of("like", like, None);
+        b.input("z", &[-1])
+            .output("e", &[-1])
+            .output_of("y", 0, None);
+        b.node("Exp", &["z"], &["e"], &[]);
+        b.node("CastLike", &["x", "like"], &["y"], &[]);
+        b
+    };
+    let two = |kind: i64| match kind {
+        FLOAT => list(&[1.0f32, 2.5]),
+        INT32 => list(&[1i32, 2]),
+        INT64 => list(&[1i64, 2]),
+        BOOL => list(&[true, false]),
+        _ => list(&[1.0f64, 2.5]),
+    };
+    let kinds = [FLOAT, INT32, INT64, BOOL, DOUBLE];
+    for (from, like) in kinds.iter().flat_map(|a| kinds.map(|b| (*a, b))) {
+        let given = [("x", two(from)), ("like", two(like)), ("z", two(FLOAT))];
+        let wanted = if (from, like) == (FLOAT, FLOAT) {
+            "GG"
+        } else {
+            "GC"
+        };
+        expect(&of(from, like), &given, wanted);
+    }
+    // No bit changes, also of a NaN and of a number that shaders flush to 0.
+    let bits = [
+        0x7fc0_1234u32,
+        0xffc0_0001,
+        0x8000_0000,
+        1,
+        0x8000_0001,
+        0x7f80_0000,
+    ];
+    let x = list(&bits.map(f32::from_bits));
+    let given = [("x", x.clone()), ("like", two(FLOAT)), ("z", two(FLOAT))];
+    for device in devices() {
+        let runner = on(&of(FLOAT, FLOAT), &device);
+        for _ in 0..2 {
+            assert_eq!(runner.run(&given).unwrap()[1].1, x);
+        }
+        assert_eq!(places(&runner), "GG");
+    }
+}
+
+type Case = (&'static str, ModelBuilder, Vec<(&'static str, Value)>);
+
+/// Operators that become others: their models, and inputs that have a right shape.
+fn rewritten() -> Vec<Case> {
+    let mut all = Vec::new();
+    let mut add = |what, opset, op: &str, shapes: &[&[usize]], attributes: &[Attr]| {
+        let mut b = ModelBuilder::new(opset);
+        let names = &["x", "a", "b"][..shapes.len()];
+        let mut given = Vec::new();
+        for (at, (name, shape)) in names.iter().zip(shapes).enumerate() {
+            b.input_of(name, FLOAT, None);
+            let count = shape.iter().product::<usize>();
+            let number = |i: usize| ((i * i * 7 + i * 3 + at) % 23) as f32 / 4.0 - 2.0;
+            let numbers: Vec<f32> = (0..count).map(number).collect();
+            given.push((*name, array(shape, &numbers)));
+        }
+        b.output_of("y", 0, None);
+        b.node(op, names, &["y"], attributes);
+        all.push((what, b, given));
+    };
+    let image = &[2, 4, 3, 5][..];
+    for axis in -4..4 {
+        let axis = [Attr::Int("axis", axis)];
+        add(
+            "layer",
+            17,
+            "LayerNormalization",
+            &[image, &[5], &[3, 1]],
+            &axis,
+        );
+        add("root", 23, "RMSNormalization", &[image, &[5]], &axis);
+    }
+    for opset in [13, 14, 18, 22] {
+        add(
+            "instance",
+            opset,
+            "InstanceNormalization",
+            &[image, &[4], &[4]],
+            &[],
+        );
+        add("mean", opset, "MeanVarianceNormalization", &[image], &[]);
+    }
+    let groups = [Attr::Int("num_groups", 2)];
+    add(
+        "groups",
+        18,
+        "GroupNormalization",
+        &[image, &[2], &[2]],
+        &groups,
+    );
+    add(
+        "groups",
+        21,
+        "GroupNormalization",
+        &[image, &[4], &[4]],
+        &groups,
+    );
+    for interleaved in [0, 1] {
+        for part in [0, 4] {
+            let mut attributes = vec![
+                Attr::Int("interleaved", interleaved),
+                Attr::Int("rotary_embedding_dim", part),
+            ];
+            let half = if part == 0 { 4 } else { 2 };
+            let cache = &[2, 3, half][..];
+            let shapes = [&[2, 5, 3, 8][..], cache, cache];
+            add("rotary", 23, "RotaryEmbedding", &shapes, &attributes);
+            attributes.push(Attr::Int("num_heads", 5));
+            let shapes = [&[2, 3, 40][..], cache, cache];
+            add("rotary", 23, "RotaryEmbedding", &shapes, &attributes);
+        }
+    }
+    all
+}
+
+#[test]
+fn big_operators_on_the_gpu() {
+    for (_, b, given) in rewritten() {
+        expect(&b, &given, "G");
+    }
+}
+
+/// On the GPU a wrong shape would broadcast as it would on the CPU.
+#[test]
+fn wrong_shapes_are_errors_with_a_device() {
+    let mut count = 0;
+    for (what, b, given) in rewritten() {
+        let cpu = with(&b, RunnerOptions::default());
+        for at in 0..given.len() {
+            let right = given[at].1.array().unwrap().shape().to_vec();
+            for axis in 0..right.len() {
+                for size in [1, 2, 3, 6] {
+                    let mut shape = right.clone();
+                    shape[axis] = size;
+                    let numbers = vec![0.5f32; shape.iter().product()];
+                    let mut given = given.clone();
+                    given[at].1 = array(&shape, &numbers);
+                    let Err(error) = cpu.run(&given) else {
+                        continue;
+                    };
+                    count += 1;
+                    for device in devices() {
+                        let made = on(&b, &device).run(&given);
+                        let made = made
+                            .map(|_| format!("{shape:?} runs"))
+                            .unwrap_or_else(|e| e.to_string());
+                        assert_eq!(made, error.to_string(), "{what}, input {at}");
+                    }
+                }
+            }
+        }
+    }
+    println!("{count} wrong shapes");
+    assert!(count > 100);
+}
+
+#[test]
+fn a_report_has_the_nodes_of_the_file() {
+    let layer = |b: &mut ModelBuilder, x: &str, y: &str| {
+        b.node("LayerNormalization", &[x, "one"], &[y], &[]);
+    };
+    let branch = |name: &str| {
+        let mut inside = ModelBuilder::new(17);
+        inside.output(name, &[-1, -1]);
+        let first = format!("first_{name}");
+        layer(&mut inside, "a", &first);
+        inside.node("Tanh", &[&first], &[name], &[]);
+        inside
+    };
+    let (then, other) = (branch("t"), branch("e"));
+    let graphs = [
+        Attr::Graph("then_branch", &then),
+        Attr::Graph("else_branch", &other),
+    ];
+    let mut b = ModelBuilder::new(17);
+    b.input("x", &[-1, -1]).input_of("yes", BOOL, None);
+    b.output("y", &[-1, -1]).floats("one", &[1], &[1.0]);
+    b.node("Relu", &["x"], &["r"], &[]);
+    layer(&mut b, "r", "a");
+    b.node("If", &["yes"], &["c"], &graphs);
+    layer(&mut b, "c", "y");
+    let names = [
+        "Relu_r",
+        "LayerNormalization_a",
+        "If_c",
+        "LayerNormalization_y",
+        "LayerNormalization_first_t",
+        "Tanh_t",
+        "LayerNormalization_first_e",
+        "Tanh_e",
+    ];
+    let x = array(&[2, 3], &[1.0f32, 5.0, -2.0, 0.5, 3.0, 2.0]);
+    let given = |yes: bool| [("x", x.clone()), ("yes", array(&[], &[yes]))];
+    expect(&b, &given(true), "GGCGGG--");
+    expect(&b, &given(false), "GGCG--GG");
+    let cpu = with(&b, RunnerOptions::default());
+    cpu.run(&given(true)).unwrap();
+    assert_eq!(places(&cpu), "CCCCCC--");
+    for (node, name) in cpu.report().iter().zip(names) {
+        assert_eq!(node.name, name);
+        assert_eq!(node.operator, name.split_once('_').unwrap().0);
+        let ran = node.place == Place::Cpu;
+        assert_eq!(node.why, if ran { "no device was given" } else { "" });
+    }
+}
+
+/// Its first parts and its last ones are floats for the GPU, those between them are not.
+#[test]
+fn a_node_with_a_part_on_the_cpu_is_there() {
+    let mut b = ModelBuilder::new(23);
+    b.input("x", &[-1, -1]).input_of("scale", DOUBLE, None);
+    b.output_of("z", FLOAT, None);
+    b.node("RMSNormalization", &["x", "scale"], &["y"], &[]);
+    b.node("Cast", &["y"], &["f"], &to(FLOAT));
+    b.node("Relu", &["f"], &["z"], &[]);
+    let x = array(&[2, 2], &[1.0f32, 5.0, -2.0, 0.5]);
+    let given = [("x", x), ("scale", list(&[1.0f64, 2.0]))];
+    expect(&b, &given, "CCG");
+    for device in devices() {
+        let runner = on(&b, &device);
+        runner.run(&given).unwrap();
+        assert!(runner.compiled() > 1, "nothing of it is on the GPU");
+        let report = runner.report();
+        // Our own operator is not named.
+        let types = "this operator, or these element types";
+        assert_eq!(report[0].why, types, "{report:?}");
+        assert_eq!(report[1].why, types, "{report:?}");
+    }
+    // One of ONNX's is.
+    let mut b = ModelBuilder::new(17);
+    b.input_of("x", DOUBLE, None).output_of("y", 0, None);
+    b.floats("one", &[1], &[1.0]);
+    b.raw("two", &[1], DOUBLE, &2.0f64.to_le_bytes());
+    b.node("LayerNormalization", &["x", "two"], &["y"], &[]);
+    let given = [("x", array(&[1, 2], &[1.0f64, 2.0]))];
+    for device in devices() {
+        let runner = on(&b, &device);
+        runner.run(&given).unwrap();
+        assert_eq!(places(&runner), "C");
+        let why = &runner.report()[0].why;
+        assert!(why.starts_with("its Shape: "), "{why}");
+    }
+}
+
+#[test]
+fn normalisations_of_no_elements_with_a_device() {
+    let mut b = ModelBuilder::new(17);
+    b.input("x", &[-1, -1]).output("y", &[-1, -1]);
+    b.floats("one", &[1], &[1.0]);
+    b.node("LayerNormalization", &["x", "one"], &["y"], &[]);
+    for shape in [[0, 3], [3, 0]] {
+        expect(&b, &[("x", array::<f32>(&shape, &[]))], "C");
     }
 }
 

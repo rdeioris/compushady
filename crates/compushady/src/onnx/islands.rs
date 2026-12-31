@@ -893,6 +893,49 @@ mod tests {
         });
     }
 
+    /// The nodes of a function of the model can be of another one than those around them.
+    #[test]
+    fn an_island_is_of_one_operator_set() {
+        let (device, _) = fake(None);
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[-1]).output("d", &[-1]);
+        for pair in ["x", "a", "b", "c", "d"].windows(2) {
+            b.node("Relu", &[pair[0]], &[pair[1]], &[]);
+        }
+        let mut graph = graph(&b);
+        (graph.nodes[2].opset, graph.nodes[3].opset) = (18, 18);
+        let islands = Islands::new(device, 0);
+        with_scope(&graph, &[2], |scope| {
+            let mut stretch = Stretch::new(0);
+            stretch.grow(&graph, scope, 4);
+            assert_eq!(stretch.end, 2);
+            assert!(stretch.why.contains("operator set"), "{}", stretch.why);
+            let gpu = islands.start(true);
+            let first = gpu.island(&graph, 0, scope, &free(1 << 20)).unwrap();
+            assert_eq!((first.end, first.made.is_some()), (2, true));
+        });
+        // From the value that the first one gives.
+        let mut scope = graph.scope(vec![floats(&[2])], None);
+        scope.set("b", floats(&[2]));
+        let gpu = islands.start(true);
+        let next = gpu.island(&graph, 2, &scope, &free(1 << 20)).unwrap();
+        assert_eq!((next.end, next.made.is_some()), (4, true));
+    }
+
+    /// A damaged file has such nodes.
+    #[test]
+    fn nodes_without_inputs_are_no_island() {
+        let (device, _) = fake(None);
+        for op in ["CastLike", "Sqrt", "Where", "Cast", "Concat"] {
+            let mut b = ModelBuilder::new(18);
+            b.input("x", &[-1]).output("y", &[-1]).output("z", &[-1]);
+            b.node("Relu", &["x"], &["z"], &[]);
+            b.node(op, &[], &["y"], &[Attr::Int("to", 1)]);
+            let error = runner(&b, &device).run(&ones(2)).unwrap_err();
+            assert!(error.to_string().contains(op), "{error}");
+        }
+    }
+
     #[test]
     fn islands_for_two_wait_after_a_run_of_many() {
         let (device, _) = fake(None);

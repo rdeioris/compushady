@@ -176,6 +176,11 @@ impl Scope<'_> {
         here.or_else(|| self.outer?.get(name))
     }
 
+    #[cfg(test)]
+    pub(crate) fn set(&mut self, name: &'static str, slot: Slot) {
+        self.values.insert(name, slot);
+    }
+
     pub(crate) fn only_on_gpu(&self, name: &str) -> bool {
         self.get(name).is_some_and(Slot::only_on_gpu)
     }
