@@ -265,6 +265,7 @@ mod image;
 mod islands;
 mod kernels;
 mod passes;
+mod plan;
 mod proto;
 mod runner;
 mod session;
@@ -278,6 +279,7 @@ pub use image::{
     ChannelOrder, Fit, Placement, TensorToTexture, TensorToTextureDesc, TextureToTensor,
     TextureToTensorDesc, YuvMatrix,
 };
+pub use plan::{Plan, PlanBuffer, PlanDispatch, PlanShader, PlanTensor};
 pub use runner::{NodeReport, Place, Runner, RunnerOptions};
 pub use session::{Options, Session, Tensor};
 pub use value::{Array, Scalar, Value};

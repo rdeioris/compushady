@@ -23,6 +23,10 @@ impl Options {
         self.shapes.push((input.to_string(), shape.into()));
         self
     }
+
+    pub(super) fn shapes(&self) -> &[(String, Vec<usize>)] {
+        &self.shapes
+    }
 }
 
 /// An input or an output: 32-bit floats, or signed 32-bit integers where the model has int32 or
@@ -77,7 +81,11 @@ pub struct Session {
 
 /// The size of a buffer of floats of these dimensions, if a device that binds at most `limit`
 /// bytes can take it. Computed in u64 and checked: usize is 32 bits on wasm32.
-fn buffer_bytes(dimensions: &[usize], limit: u64, what: impl FnOnce() -> String) -> Result<u64> {
+pub(super) fn buffer_bytes(
+    dimensions: &[usize],
+    limit: u64,
+    what: impl FnOnce() -> String,
+) -> Result<u64> {
     let bytes = dimensions
         .iter()
         .try_fold(4u64, |bytes, size| bytes.checked_mul(*size as u64));
@@ -91,8 +99,21 @@ fn buffer_bytes(dimensions: &[usize], limit: u64, what: impl FnOnce() -> String)
     }
 }
 
-fn float_bytes(data: &[f32]) -> Vec<u8> {
+pub(super) fn float_bytes(data: &[f32]) -> Vec<u8> {
     data.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// What a buffer of `data` holds.
+pub(super) fn words(data: &graph::Data) -> Vec<u8> {
+    match data {
+        graph::Data::F32(data) => float_bytes(data),
+        // The shape pass checked that they fit.
+        graph::Data::I64(data) => data
+            .iter()
+            .flat_map(|v| (*v as i32).to_le_bytes())
+            .collect(),
+        _ => unreachable!("the shape pass lets kernels read no others"),
+    }
 }
 
 /// Uploads weights into a buffer of `size` bytes.
@@ -154,18 +175,7 @@ impl Session {
                 format!("ONNX tensor {:?}", graph.values[root].name)
             })?;
             let buffer = match &graph.values[root].data {
-                Some(data) => {
-                    let bytes = match data {
-                        graph::Data::F32(data) => float_bytes(data),
-                        // The shape pass checked that they fit.
-                        graph::Data::I64(data) => data
-                            .iter()
-                            .flat_map(|v| (*v as i32).to_le_bytes())
-                            .collect(),
-                        _ => unreachable!("the shape pass lets kernels read no others"),
-                    };
-                    constant(device, &bytes, size, 4)?
-                }
+                Some(data) => constant(device, &words(data), size, 4)?,
                 None => device.create_buffer(BufferDesc {
                     size,
                     stride: 4,

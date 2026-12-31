@@ -262,6 +262,10 @@ name = "onnx"
 required-features = ["onnx"]
 
 [[test]]
+name = "onnx_plan"
+required-features = ["onnx"]
+
+[[test]]
 name = "onnx_models"
 required-features = ["onnx"]
 
