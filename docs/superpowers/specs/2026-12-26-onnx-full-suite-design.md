@@ -85,7 +85,7 @@ function is shorter and faster than a graph.
   bits is off by a rounding, and numbers that are all the same became up to 1 on the GPU instead of
   0. What that costs is below, under "Speed".
 - They take each mean in two steps, over the last dimension and then over the one before it. Not a
-  LayerNormalization or RMSNormalization of the last axis alone, and not a MeanVarianceNormalization:
+  LayerNormalization or RMSNormalization whose axis is -1, and not a MeanVarianceNormalization:
   its epsilon is so small that the second rounding shows in numbers that are all the same. One thread
   of the GPU walks at most 1048576 values, and a channel of 1080x1920 has more. It is faster too, as
   more threads share the work.
