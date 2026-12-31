@@ -4,6 +4,7 @@
 //! One file for each family. An operator is a function from a [`Call`] to its outputs. Floats of
 //! every size are computed as f64 and integers as i128, then rounded or wrapped to their type.
 
+mod attention;
 mod data;
 mod einsum;
 mod elementwise;
@@ -522,6 +523,7 @@ pub(crate) fn kernel(op: &str) -> Option<Kernel> {
         "GroupedMatMul" => recurrent::grouped_mat_mul,
         super::rewrite::FLOATS => elementwise::only_floats,
         super::rewrite::SAME => data::same,
+        super::rewrite::ATTENTION_BIAS => attention::bias,
         _ => return None,
     })
 }

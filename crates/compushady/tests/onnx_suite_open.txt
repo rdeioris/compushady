@@ -173,11 +173,17 @@ ONNX operator set 1
  test_not_3d
  test_not_4d
 ": value
+ test_attention_3d_causal_bf16
  test_attention_3d_causal_bf16_expanded
+ test_attention_4d_attn_mask_causal_bf16
  test_attention_4d_attn_mask_causal_bf16_expanded
+ test_attention_4d_causal_bf16
  test_attention_4d_causal_bf16_expanded
+ test_attention_4d_causal_fp16
  test_attention_4d_causal_fp16_expanded
+ test_attention_4d_causal_padded_kv_bf16
  test_attention_4d_causal_padded_kv_bf16_expanded
+ test_attention_4d_padded_kv_bf16
  test_attention_4d_padded_kv_bf16_expanded
 is 0.0 instead of
  test_logsoftmax_small_log_probability_float16_axis_-1_expanded
