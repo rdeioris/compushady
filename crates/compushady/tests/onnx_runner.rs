@@ -3269,47 +3269,6 @@ fn on_a_small_stack(run: impl FnOnce() + Send + 'static) {
     small.spawn(run).unwrap().join().unwrap();
 }
 
-/// An If over `yes` whose branches are an If each, and so on: `count` in one another, with an
-/// Identity in the last.
-fn nested_ifs(count: usize) -> ModelBuilder {
-    let mut inner = ModelBuilder::new(21);
-    inner.output("y0", &[-1]);
-    inner.node("Identity", &["x"], &["y0"], &[]);
-    for depth in 1..=count {
-        let name = format!("y{depth}");
-        let mut outer = ModelBuilder::new(21);
-        if depth == count {
-            outer.input("x", &[-1]).bools("yes", &[], &[true]);
-        }
-        outer.output(&name, &[-1]);
-        let mut other = ModelBuilder::new(21);
-        other.output("other", &[-1]);
-        other.node("Identity", &["x"], &["other"], &[]);
-        let graphs = [
-            Attr::Graph("then_branch", &inner),
-            Attr::Graph("else_branch", &other),
-        ];
-        outer.node("If", &["yes"], &[&name], &graphs);
-        inner = outer;
-    }
-    inner
-}
-
-#[test]
-fn ifs_in_one_another() {
-    on_a_small_stack(|| {
-        let model = Model::load(&nested_ifs(64).build()).unwrap();
-        let runner = Runner::new(&model, RunnerOptions::default()).unwrap();
-        let made = runner.run(&[("x", list(&[1.0f32]))]).unwrap();
-        assert_eq!(made[0].1.array().unwrap().to_vec::<f32>().unwrap(), [1.0]);
-    });
-    let what = error_of(&nested_ifs(65));
-    assert!(what.contains("more than 64 deep"), "{what}");
-    // The innermost If, and only that one.
-    assert!(what.contains("ONNX node \"If_y1\" (If): "), "{what}");
-    assert_eq!(what.matches("ONNX node").count(), 1, "{what}");
-}
-
 /// A model of `count` graphs in one another, each the attribute of a node `op`; `in_function`:
 /// those are in the body of a function. Written from its end, as the lengths come first.
 fn very_deep(op: &str, count: usize, in_function: bool) -> Vec<u8> {

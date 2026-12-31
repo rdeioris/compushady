@@ -9,6 +9,7 @@ mod debug_common;
 
 const FLOAT: i64 = 1;
 const INT64: i64 = 7;
+const STRING: i64 = 8;
 const BOOL: i64 = 9;
 
 fn array<T: Scalar>(shape: &[usize], elements: &[T]) -> Value {
@@ -221,8 +222,15 @@ fn graphs_in_one_another() {
         small.spawn(run).unwrap().join().unwrap();
     }
     for b in [nested(65), nested_loops(65, "Loop")] {
-        let error = with(&b, cpu()).map(|_| ()).unwrap_err();
-        assert!(error.to_string().contains("more than 64 deep"), "{error}");
+        let error = with(&b, cpu()).map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("more than 64 deep"), "{error}");
+        // The innermost node, and only that one.
+        let innermost = [
+            "ONNX node \"If_y1\" (If): ",
+            "ONNX node \"Loop_t64\" (Loop): ",
+        ];
+        assert!(innermost.iter().any(|n| error.contains(n)), "{error}");
+        assert_eq!(error.matches("ONNX node").count(), 1, "{error}");
     }
 }
 
@@ -503,4 +511,826 @@ fn the_scan_of_operator_set_8_has_lengths() {
         (vec![0.0, 100.0], (vec![2, 3, 1], vec![0.0; 6]))
     );
     assert!(run(0, &[4, 0]).is_err() && run(0, &[-1, 0]).is_err() && run(0, &[1]).is_err());
+}
+
+/// The error of a wrong model or input.
+fn wrong(result: Result<Vec<(String, Value)>, Error>) -> String {
+    match result {
+        Err(Error::Value(what)) => what,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn integers(value: &Value) -> (Vec<usize>, Vec<i64>) {
+    let array = value.array().unwrap();
+    (array.shape().to_vec(), array.to_vec().unwrap())
+}
+
+fn strings(value: &Value) -> (Vec<usize>, Vec<String>) {
+    let array = value.array().unwrap();
+    (array.shape().to_vec(), array.strings().unwrap().to_vec())
+}
+
+#[test]
+fn what_the_body_of_a_loop_gives() {
+    // The condition and the state are inputs of the body, and so is the number of the pass.
+    let mut inner = ModelBuilder::new(21);
+    inner.input("i", &[]).input("on", &[]).input("s", &[]);
+    for name in ["on", "s", "i", "own", "far", "made"] {
+        inner.output(name, &[]);
+    }
+    inner.floats("own", &[1], &[7.0]);
+    let run = |outputs: &[&str], n: Value, go: Value| {
+        let mut b = ModelBuilder::new(21);
+        b.input_of("n", INT64, None)
+            .input_of("go", BOOL, None)
+            .input("x", &[]);
+        b.floats("far", &[], &[8.0]);
+        b.node("Neg", &["x"], &["made"], &[]);
+        for name in outputs.iter().filter(|name| !name.is_empty()) {
+            b.output_of(name, 0, None);
+        }
+        let body = [Attr::Graph("body", &inner)];
+        b.node("Loop", &["n", "go", "x"], outputs, &body);
+        let x = [("n", n), ("go", go), ("x", array(&[], &[1.0f32]))];
+        with(&b, cpu()).unwrap().run(&x).unwrap()
+    };
+    let (three, yes) = (|| array(&[1], &[3i64]), || array(&[1], &[true]));
+    let all = ["last", "numbers", "owns", "fars", "mades"];
+    // One value in a tensor of one dimension is a trip count and a condition too.
+    for (n, go) in [(three(), yes()), (array(&[], &[3i64]), array(&[], &[true]))] {
+        let made = run(&all, n, go);
+        assert_eq!(floats(&made[0].1), (vec![], vec![1.0]));
+        assert_eq!(integers(&made[1].1), (vec![3], vec![0, 1, 2]));
+        assert_eq!(floats(&made[2].1), (vec![3, 1], vec![7.0; 3]));
+        assert_eq!(floats(&made[3].1), (vec![3], vec![8.0; 3]));
+        assert_eq!(floats(&made[4].1), (vec![3], vec![-1.0; 3]));
+    }
+    // One in the middle and the last ones are left out.
+    let made = run(&["last", "", "owns"], three(), yes());
+    assert_eq!(made.len(), 2);
+    assert_eq!(floats(&made[1].1), (vec![3, 1], vec![7.0; 3]));
+    let made = run(&["", "numbers"], three(), yes());
+    assert_eq!(integers(&made[0].1).1, [0, 1, 2]);
+}
+
+#[test]
+fn a_loop_carries_sequences_and_strings() {
+    let mut each = ModelBuilder::new(21);
+    each.input("e", &[-1]).output("more", &[-1]);
+    each.node("Add", &["e", "e"], &["more"], &[]);
+    let mut inner = body();
+    inner.input_of("s", 0, None).input_of("w", STRING, None);
+    inner
+        .output_of("next", 0, None)
+        .output_of("word", STRING, None)
+        .output_of("same", STRING, None);
+    inner.node(
+        "SequenceMap",
+        &["s"],
+        &["next"],
+        &[Attr::Graph("body", &each)],
+    );
+    inner.node("Gather", &["words", "i"], &["found"], &[]);
+    inner.node("Unsqueeze", &["found", "zero"], &["word"], &[]);
+    inner.node("Concat", &["w", "word"], &["same"], &[Attr::Int("axis", 0)]);
+    let mut b = ModelBuilder::new(21);
+    b.input_of("n", INT64, None)
+        .input_of("s", 0, None)
+        .input_of("w", STRING, None)
+        .input_of("words", STRING, None);
+    b.ints("zero", &[1], &[0]);
+    b.output_of("all", 0, None)
+        .output_of("last", STRING, None)
+        .output_of("pairs", STRING, None);
+    b.node(
+        "Loop",
+        &["n", "", "s", "w"],
+        &["all", "last", "pairs"],
+        &[Attr::Graph("body", &inner)],
+    );
+    let text = |words: &[&str]| -> Value {
+        let words = words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        Array::from_strings(&[words.len()], words).unwrap().into()
+    };
+    let run = |n: i64| {
+        let x = [
+            ("n", array(&[], &[n])),
+            ("s", sequence(&[&[1.0], &[2.0, 3.0]])),
+            ("w", text(&["start"])),
+            ("words", text(&["a", "", "long"])),
+        ];
+        with(&b, cpu()).unwrap().run(&x).unwrap()
+    };
+    let made = run(3);
+    assert_eq!(made[0].1, sequence(&[&[8.0], &[16.0, 24.0]]));
+    assert_eq!(strings(&made[1].1), (vec![1], vec!["long".to_string()]));
+    let pairs = ["start", "a", "a", "", "", "long"].map(str::to_string);
+    assert_eq!(strings(&made[2].1), (vec![3, 2], pairs.to_vec()));
+    let made = run(0);
+    assert_eq!(made[0].1, sequence(&[&[1.0], &[2.0, 3.0]]));
+    assert_eq!(strings(&made[1].1), (vec![1], vec!["start".to_string()]));
+    assert_eq!(strings(&made[2].1), (vec![0], vec![]));
+}
+
+#[test]
+fn no_pass_and_no_type_in_the_file() {
+    let mut inner = body();
+    inner
+        .input("s", &[])
+        .output("s", &[])
+        .output_of("odd", 0, None);
+    inner.node("Neg", &["s"], &["odd"], &[]);
+    let run = |n: i64, outputs: &[&str]| {
+        let mut b = ModelBuilder::new(21);
+        b.input("x", &[]).ints("n", &[], &[n]).output("last", &[]);
+        for name in &outputs[1..] {
+            b.output(name, &[-1]);
+        }
+        b.node(
+            "Loop",
+            &["n", "", "x"],
+            outputs,
+            &[Attr::Graph("body", &inner)],
+        );
+        with(&b, cpu())?.run(&[("x", array(&[], &[2.0f32]))])
+    };
+    let what = refused(run(0, &["last", "all"]));
+    assert!(
+        what.contains("\"odd\"") && what.contains("Loop_last"),
+        "{what}"
+    );
+    assert_eq!(floats(&run(2, &["last", "all"]).unwrap()[1].1).1, [-2.0; 2]);
+    // Nobody asks for it.
+    assert_eq!(floats(&run(0, &["last"]).unwrap()[0].1).1, [2.0]);
+}
+
+/// A Scan whose body gives back the elements of its one tensor.
+fn copied(attributes: &[Attr], x: Value) -> Result<Vec<(String, Value)>, Error> {
+    let mut inner = ModelBuilder::new(21);
+    inner.input_of("e", FLOAT, None).output("same", &[-1, 5]);
+    inner.node("Identity", &["e"], &["same"], &[]);
+    let mut b = ModelBuilder::new(21);
+    b.input_of("x", FLOAT, None).output_of("y", FLOAT, None);
+    let mut all = vec![Attr::Graph("body", &inner), Attr::Int("num_scan_inputs", 1)];
+    all.extend(attributes.iter().map(|a| match a {
+        Attr::Ints(name, values) => Attr::Ints(name, values),
+        _ => unreachable!(),
+    }));
+    b.node("Scan", &["x"], &["y"], &all);
+    with(&b, cpu())?.run(&[("x", x)])
+}
+
+#[test]
+fn a_scan_of_three_dimensions_and_no_state() {
+    let shape = [2usize, 3, 4];
+    let x: Vec<f32> = (0..24).map(|v| v as f32).collect();
+    for (from, back, to, to_back) in
+        (0..6 * 2 * 6 * 2).map(|n| (n / 24 - 3, n / 12 % 2, n / 2 % 6 - 3, n % 2))
+    {
+        let made = copied(
+            &[
+                Attr::Ints("scan_input_axes", &[from]),
+                Attr::Ints("scan_input_directions", &[back]),
+                Attr::Ints("scan_output_axes", &[to]),
+                Attr::Ints("scan_output_directions", &[to_back]),
+            ],
+            array(&shape, &x),
+        );
+        let (made_shape, made) = floats(&made.unwrap()[0].1);
+        let (axis, to) = (from.rem_euclid(3) as usize, to.rem_euclid(3) as usize);
+        let mut others = shape.to_vec();
+        let length = others.remove(axis);
+        let mut wanted = others.clone();
+        wanted.insert(to, length);
+        assert_eq!(made_shape, wanted);
+        for (at, value) in made.iter().enumerate() {
+            // Where it is in the output, then the pass that made it, then where that read it.
+            let mut place = [
+                at / (wanted[1] * wanted[2]),
+                at / wanted[2] % wanted[1],
+                at % wanted[2],
+            ]
+            .to_vec();
+            let mut along = place.remove(to);
+            if to_back == 1 {
+                along = length - 1 - along;
+            }
+            if back == 1 {
+                along = length - 1 - along;
+            }
+            place.insert(axis, along);
+            let source = place[0] * 12 + place[1] * 4 + place[2];
+            assert_eq!(*value, source as f32, "{from} {back} {to} {to_back}: {at}");
+        }
+    }
+    for axis in [-4, 3] {
+        for name in ["scan_input_axes", "scan_output_axes"] {
+            let what = wrong(copied(&[Attr::Ints(name, &[axis])], array(&shape, &x)));
+            assert!(what.contains("of 3 dimensions"), "{what}");
+        }
+    }
+    // Nothing to walk: the shape is that of the file.
+    let nothing = [
+        Attr::Ints("scan_input_axes", &[1]),
+        Attr::Ints("scan_output_axes", &[-1]),
+        Attr::Ints("scan_output_directions", &[1]),
+    ];
+    let made = copied(&nothing, array::<f32>(&[2, 0, 4], &[])).unwrap();
+    assert_eq!(floats(&made[0].1), (vec![0, 5, 0], vec![]));
+}
+
+#[test]
+fn a_scan_of_two_tensors() {
+    let mut inner = ModelBuilder::new(21);
+    inner.input("a", &[-1]).input("b", &[]).output("y", &[-1]);
+    inner.node("Mul", &["a", "b"], &["y"], &[]);
+    let mut b = ModelBuilder::new(21);
+    b.input("a", &[-1, -1])
+        .input("b", &[-1])
+        .output("y", &[-1, -1]);
+    let attributes = [
+        Attr::Graph("body", &inner),
+        Attr::Int("num_scan_inputs", 2),
+        Attr::Ints("scan_input_axes", &[1, 0]),
+        Attr::Ints("scan_input_directions", &[0, 1]),
+    ];
+    b.node("Scan", &["a", "b"], &["y"], &attributes);
+    let run = |b_of: &[f32]| {
+        let a = array(&[2, 3], &[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        with(&b, cpu())?.run(&[("a", a), ("b", array(&[b_of.len()], b_of))])
+    };
+    let made = run(&[1.0, 10.0, 100.0]).unwrap();
+    let wanted = vec![100.0, 400.0, 20.0, 50.0, 3.0, 6.0];
+    assert_eq!(floats(&made[0].1), (vec![3, 2], wanted));
+    for other in [&[1.0, 10.0][..], &[1.0; 4], &[]] {
+        let what = wrong(run(other));
+        assert!(what.contains("elements"), "{what}");
+    }
+}
+
+#[test]
+fn bodies_and_inputs_that_do_not_fit() {
+    /// A node of `op` in operator set `opset`, whose body has so many inputs and outputs.
+    fn run(opset: i64, op: &str, takes: usize, gives: usize, inputs: &[&str]) -> String {
+        let mut inner = ModelBuilder::new(opset);
+        for at in 0..takes {
+            inner.input_of(&format!("i{at}"), 0, None);
+        }
+        for at in 0..gives {
+            let name = format!("o{at}");
+            inner.output_of(&name, 0, None);
+            inner.node("Identity", &["x"], &[&name], &[]);
+        }
+        let mut b = ModelBuilder::new(opset);
+        b.input("x", &[2, 2])
+            .input_of("s", 0, None)
+            .output_of("y", 0, None);
+        let mut attributes = vec![Attr::Graph("body", &inner)];
+        if op == "Scan" {
+            attributes.push(Attr::Int("num_scan_inputs", 1));
+        }
+        b.node(op, inputs, &["y"], &attributes);
+        let x = [
+            ("x", array(&[2, 2], &[0.0f32; 4])),
+            ("s", sequence(&[&[1.0]])),
+        ];
+        wrong(with(&b, cpu()).unwrap().run(&x))
+    }
+    for (opset, op, takes, gives, inputs, expected) in [
+        (
+            21,
+            "Loop",
+            2,
+            2,
+            &["", "", "x"][..],
+            "a body of 2 inputs, needs 3",
+        ),
+        (
+            21,
+            "Loop",
+            4,
+            2,
+            &["", "", "x"],
+            "a body of 4 inputs, needs 3",
+        ),
+        (
+            21,
+            "Loop",
+            3,
+            1,
+            &["", "", "x"],
+            "a body of 1 outputs, needs 2",
+        ),
+        (21, "Loop", 2, 0, &[], "a body of 0 outputs, needs 1"),
+        (21, "Loop", 3, 2, &["", "", ""], "input 2 is missing"),
+        (21, "Scan", 1, 1, &["x", "x"], "a body of 1 inputs, needs 2"),
+        (21, "Scan", 3, 1, &["x", "x"], "a body of 3 inputs, needs 2"),
+        (
+            21,
+            "Scan",
+            2,
+            0,
+            &["x", "x"],
+            "a body of 0 outputs, needs 1",
+        ),
+        (21, "Scan", 1, 0, &["x"], "1 outputs, and its body gives 0"),
+        (21, "Scan", 2, 1, &["", "x"], "input 0 is missing"),
+        (21, "Scan", 2, 1, &["x", ""], "input 1 is missing"),
+        (21, "Scan", 0, 1, &[], "num_scan_inputs 1 of 0"),
+        (
+            8,
+            "Scan",
+            1,
+            1,
+            &["", "x", "x"],
+            "a body of 1 inputs, needs 2",
+        ),
+        (
+            8,
+            "Scan",
+            2,
+            0,
+            &["", "x", "x"],
+            "a body of 0 outputs, needs 1",
+        ),
+        (8, "Scan", 2, 1, &["", "", "x"], "input 1 is missing"),
+        (8, "Scan", 1, 1, &["x"], "num_scan_inputs 1 of 0"),
+        (
+            21,
+            "SequenceMap",
+            2,
+            1,
+            &["s"],
+            "a body of 2 inputs, needs 1",
+        ),
+        (
+            21,
+            "SequenceMap",
+            1,
+            0,
+            &["s"],
+            "a body of 0 outputs, needs 1",
+        ),
+        (21, "SequenceMap", 2, 1, &["s", ""], "input 1 is missing"),
+        (21, "SequenceMap", 0, 1, &[], "no sequence"),
+    ] {
+        let what = run(opset, op, takes, gives, inputs);
+        assert!(what.contains(expected), "{op} {inputs:?}: {what}");
+        assert!(what.contains(&format!("({op})")), "{what}");
+    }
+}
+
+/// A Scan of operator set 8 over one tensor `x` with a state `s`, of open sizes in the file.
+fn scan_8(
+    options: RunnerOptions,
+    lengths: Option<&[i64]>,
+    s: Value,
+    x: Value,
+    typed: bool,
+) -> Result<Vec<(String, Value)>, Error> {
+    let mut inner = ModelBuilder::new(8);
+    inner
+        .input("s", &[-1])
+        .input("e", &[-1])
+        .output("next", &[-1]);
+    inner.output_of(
+        "same",
+        if typed { FLOAT } else { 0 },
+        typed.then_some(&[-1]),
+    );
+    inner.node("Add", &["s", "e"], &["next"], &[]);
+    inner.node("Identity", &["next"], &["same"], &[]);
+    let mut b = ModelBuilder::new(8);
+    b.input_of("s", FLOAT, None).input_of("x", FLOAT, None);
+    b.output_of("last", FLOAT, None)
+        .output_of("all", FLOAT, None);
+    if let Some(lengths) = lengths {
+        b.ints("n", &[lengths.len() as i64], lengths);
+    }
+    let attributes = [Attr::Graph("body", &inner), Attr::Int("num_scan_inputs", 1)];
+    let first = lengths.map_or("", |_| "n");
+    b.node("Scan", &[first, "s", "x"], &["last", "all"], &attributes);
+    with(&b, options)?.run(&[("s", s), ("x", x)])
+}
+
+#[test]
+fn batches_of_the_scan_of_operator_set_8() {
+    let s = || array(&[2, 1], &[0.0f32, 100.0]);
+    let x = || array(&[2, 2, 1], &[1.0f32, 2.0, 3.0, 4.0]);
+    let run = |lengths: Option<&[i64]>, typed: bool| {
+        let made = scan_8(cpu(), lengths, s(), x(), typed).unwrap();
+        (floats(&made[0].1).1, floats(&made[1].1))
+    };
+    let whole = (
+        vec![3.0, 107.0],
+        (vec![2, 2, 1], vec![1.0, 3.0, 103.0, 107.0]),
+    );
+    assert_eq!(run(None, true), whole);
+    // A part of no passes is as large as the others, wherever it is and whatever the file says.
+    for typed in [true, false] {
+        let made = run(Some(&[2, 0]), typed);
+        assert_eq!(
+            made,
+            (vec![3.0, 100.0], (vec![2, 2, 1], vec![1.0, 3.0, 0.0, 0.0]))
+        );
+        let made = run(Some(&[0, 1]), typed);
+        assert_eq!(
+            made,
+            (
+                vec![0.0, 103.0],
+                (vec![2, 2, 1], vec![0.0, 0.0, 103.0, 0.0])
+            )
+        );
+    }
+    // No passes at all: the size is open in the file.
+    assert_eq!(run(Some(&[0, 0]), true).1, (vec![2, 2, 0], vec![]));
+    let what = refused(scan_8(cpu(), Some(&[0, 0]), s(), x(), false));
+    assert!(what.contains("\"same\""), "{what}");
+    // No batch.
+    for lengths in [None, Some(&[][..])] {
+        let nothing = |shape: &[usize]| array::<f32>(shape, &[]);
+        let made = scan_8(cpu(), lengths, nothing(&[0, 1]), nothing(&[0, 2, 1]), true).unwrap();
+        assert_eq!(floats(&made[0].1), (vec![0, 1], vec![]));
+        assert_eq!(floats(&made[1].1), (vec![0, 2, 0], vec![]));
+    }
+    // Very many parts without a pass, in tensors of no elements: each counts as one.
+    for (batch, options, expected) in [
+        (1 << 40, cpu(), "memory"),
+        (1 << 20, cpu().passes(1000), "passes"),
+    ] {
+        let nothing = |shape: &[usize]| array::<f32>(shape, &[]);
+        let (s, x) = (nothing(&[batch, 0]), nothing(&[batch, 0, 1]));
+        let what = refused(scan_8(options, None, s, x, true));
+        assert!(what.contains(expected), "{what}");
+    }
+    // A state of another batch.
+    let what = wrong(scan_8(cpu(), None, array(&[1, 1], &[0.0f32]), x(), true));
+    assert!(what.contains("in a batch of 2"), "{what}");
+}
+
+#[test]
+fn a_scan_has_the_attributes_of_its_operator_set() {
+    let error = |opset: i64, name: &str| {
+        let mut inner = ModelBuilder::new(opset);
+        inner.input("e", &[]).output("e", &[]);
+        let mut b = ModelBuilder::new(opset);
+        b.input("x", &[1, 1]).output("y", &[1, 1]);
+        let attributes = [
+            Attr::Graph("body", &inner),
+            Attr::Int("num_scan_inputs", 1),
+            Attr::Ints(name, &[0]),
+        ];
+        b.node("Scan", &["x"], &["y"], &attributes);
+        with(&b, cpu()).map(|_| ())
+    };
+    for name in [
+        "scan_input_axes",
+        "scan_input_directions",
+        "scan_output_axes",
+        "scan_output_directions",
+    ] {
+        let Err(Error::Value(what)) = error(8, name) else {
+            panic!("{name}")
+        };
+        assert!(what.contains(name), "{what}");
+        error(9, name).unwrap();
+    }
+    for opset in [9, 21] {
+        assert!(matches!(error(opset, "directions"), Err(Error::Value(_))));
+    }
+    error(8, "directions").unwrap();
+}
+
+#[test]
+fn a_sequence_map_of_several_outputs() {
+    let mut inner = ModelBuilder::new(21);
+    inner.input_of("a", FLOAT, None);
+    for name in ["n", "c", "u"] {
+        inner.output_of(name, FLOAT, None);
+    }
+    inner.node("Neg", &["a"], &["n"], &[]);
+    inner.node("Shape", &["a"], &["c"], &[]);
+    inner.node("Exp", &["a"], &["u"], &[]);
+    let run = |outputs: &[&str], s: Value| {
+        let mut b = ModelBuilder::new(21);
+        b.input_of("s", 0, None);
+        for name in outputs.iter().filter(|name| !name.is_empty()) {
+            b.output_of(name, 0, None);
+        }
+        b.node(
+            "SequenceMap",
+            &["s"],
+            outputs,
+            &[Attr::Graph("body", &inner)],
+        );
+        with(&b, cpu())?.run(&[("s", s)])
+    };
+    let s = || sequence(&[&[1.0, 2.0], &[3.0]]);
+    let made = run(&["n", "c"], s()).unwrap();
+    assert_eq!(made[0].1, sequence(&[&[-1.0, -2.0], &[-3.0]]));
+    let sizes = [array(&[1], &[2i64]), array(&[1], &[1i64])];
+    assert_eq!(made[1].1, Value::Sequence(sizes.to_vec()));
+    assert_eq!(
+        run(&["", "c"], s()).unwrap()[0].1,
+        Value::Sequence(sizes.to_vec())
+    );
+    for (_, value) in run(&["n", "c", "u"], sequence(&[])).unwrap() {
+        assert_eq!(value, Value::Sequence(vec![]));
+    }
+}
+
+#[test]
+fn sequences_of_sequences_are_not_of_onnx() {
+    let run = |gives: &str, s: Value, t: Value| {
+        let mut inner = ModelBuilder::new(21);
+        inner.input_of("a", 0, None).input_of("b", 0, None);
+        inner.output_of("y", 0, None);
+        inner.node("Identity", &[gives], &["y"], &[]);
+        let mut b = ModelBuilder::new(21);
+        b.input_of("s", 0, None).input_of("t", 0, None);
+        b.output_of("all", 0, None);
+        let body = [Attr::Graph("body", &inner)];
+        b.node("SequenceMap", &["s", "t"], &["all"], &body);
+        with(&b, cpu())?.run(&[("s", s), ("t", t)])
+    };
+    let flat = || sequence(&[&[1.0]]);
+    let deep = || Value::Sequence(vec![flat()]);
+    run("a", flat(), flat()).unwrap();
+    for (gives, s, t) in [
+        ("b", deep(), flat()),
+        ("a", flat(), deep()),
+        ("a", flat(), Value::Nothing),
+        // `s` is the whole sequence here.
+        ("s", flat(), flat()),
+    ] {
+        let what = wrong(run(gives, s, t));
+        assert!(what.contains("no tensor"), "{what}");
+        assert!(what.contains("(SequenceMap)"), "{what}");
+    }
+}
+
+#[test]
+fn every_pass_counts() {
+    let x = [("x", array(&[1], &[1.0f32]))];
+    let exactly = |b: &ModelBuilder, passes: u64| {
+        with(b, cpu().passes(passes)).unwrap().run(&x).unwrap();
+        if passes > 0 {
+            let what = refused(with(b, cpu().passes(passes - 1)).unwrap().run(&x));
+            assert!(what.contains("passes"), "{what}");
+        }
+    };
+    // Loops of one pass in one another.
+    for op in ["Loop", "Scan"] {
+        exactly(&nested_loops(3, op), 3);
+    }
+    exactly(&nested(3), 0);
+    /// Adds a Loop of `passes` over `from`, with these nodes in it.
+    fn looped(b: &mut ModelBuilder, passes: i64, to: &str, inner: &mut ModelBuilder) {
+        inner.input("s", &[-1]).output("next", &[-1]);
+        let n = format!("n_{to}");
+        b.constant(&n, &[], INT64, &passes.to_le_bytes());
+        b.node("Loop", &[&n, "", "x"], &[to], &[Attr::Graph("body", inner)]);
+    }
+    let relu = |from: &str| {
+        let mut b = body();
+        b.node("Relu", &[from], &["next"], &[]);
+        b
+    };
+    // 3, and 4 in each of them.
+    let mut middle = ModelBuilder::new(21);
+    middle.input("j", &[]).input("go", &[]).output("go", &[]);
+    looped(&mut middle, 4, "z", &mut relu("s"));
+    middle.node("Relu", &["z"], &["next"], &[]);
+    let mut b = ModelBuilder::new(21);
+    b.input("x", &[-1]).output("y", &[-1]);
+    looped(&mut b, 3, "y", &mut middle);
+    exactly(&b, 15);
+    // A function that is called twice, beside a loop and an elementwise body of a Scan.
+    let mut function = ModelBuilder::new(21);
+    looped(&mut function, 5, "z", &mut relu("s"));
+    let mut b = ModelBuilder::new(21);
+    b.input("x", &[-1]).output("y", &[-1]);
+    b.function("own", "Five", &["x"], &["z"], &[], &function);
+    b.node_in("own", "Five", &["x"], &["a"], &[]);
+    b.node_in("own", "Five", &["a"], &["b"], &[]);
+    looped(&mut b, 2, "c", &mut relu("s"));
+    b.node("Add", &["b", "c"], &["y"], &[]);
+    exactly(&b, 12);
+    // No pass is needed for a loop that makes none.
+    let mut b = ModelBuilder::new(21);
+    b.input("x", &[-1]).output("y", &[-1]);
+    looped(&mut b, 0, "y", &mut relu("s"));
+    exactly(&b, 0);
+}
+
+/// The least memory that a model runs in.
+fn least(b: &ModelBuilder, inputs: &[(&str, Value)]) -> u64 {
+    let (mut fails, mut runs) = (0, 1 << 24);
+    while runs - fails > 1 {
+        let bytes = (fails + runs) / 2;
+        match with(b, cpu().memory(bytes)).unwrap().run(inputs) {
+            Ok(_) => runs = bytes,
+            Err(_) => fails = bytes,
+        }
+    }
+    runs
+}
+
+#[test]
+fn only_what_is_stacked_takes_more_memory() {
+    let looped = |n: i64, outputs: &[&str]| {
+        let mut inner = body();
+        inner
+            .input("s", &[-1])
+            .output("next", &[-1])
+            .output("next", &[-1]);
+        inner.node("Relu", &["s"], &["next"], &[]);
+        let mut b = ModelBuilder::new(21);
+        b.input("x", &[-1]).ints("n", &[], &[n]);
+        for name in outputs {
+            b.output_of(name, FLOAT, None);
+        }
+        b.node(
+            "Loop",
+            &["n", "", "x"],
+            outputs,
+            &[Attr::Graph("body", &inner)],
+        );
+        least(&b, &[("x", array(&[100], &[1.0f32; 100]))])
+    };
+    assert_eq!(looped(2, &["last"]), looped(1000, &["last"]));
+    // 400 bytes in each pass.
+    let (few, many) = (looped(2, &["last", "all"]), looped(1000, &["last", "all"]));
+    assert!(few < 10_000 && many > 400_000, "{few} {many}");
+    let scanned = |length: usize| {
+        let mut inner = ModelBuilder::new(21);
+        inner
+            .input("s", &[-1])
+            .input("e", &[-1])
+            .output("next", &[-1]);
+        inner.node("Add", &["s", "e"], &["next"], &[]);
+        let mut b = ModelBuilder::new(21);
+        b.input("s", &[-1])
+            .input("x", &[-1, -1])
+            .output("last", &[-1]);
+        let attributes = [Attr::Graph("body", &inner), Attr::Int("num_scan_inputs", 1)];
+        b.node("Scan", &["s", "x"], &["last"], &attributes);
+        let x = [
+            ("s", array(&[100], &[1.0f32; 100])),
+            ("x", array(&[length, 100], &vec![1.0f32; length * 100])),
+        ];
+        least(&b, &x)
+    };
+    assert_eq!(scanned(2), scanned(1000));
+}
+
+#[test]
+fn a_loop_that_stacks_without_end() {
+    for kind in [FLOAT, BOOL, STRING] {
+        let mut inner = body();
+        inner.input("s", &[-1]).output("s", &[-1]);
+        inner.output_of("s", kind, None);
+        let mut b = ModelBuilder::new(21);
+        b.input_of("x", kind, None).ints("n", &[], &[1 << 40]);
+        b.output_of("last", kind, None).output_of("all", kind, None);
+        let body = [Attr::Graph("body", &inner)];
+        b.node("Loop", &["n", "", "x"], &["last", "all"], &body);
+        let x = match kind {
+            FLOAT => array(&[8], &[1.0f32; 8]),
+            BOOL => array(&[8], &[true; 8]),
+            _ => Array::from_strings(&[1], vec!["word".into()])
+                .unwrap()
+                .into(),
+        };
+        let start = Instant::now();
+        let what = refused(with(&b, cpu().memory(1 << 16)).unwrap().run(&[("x", x)]));
+        assert!(what.contains("memory"), "{what}");
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    }
+}
+
+#[test]
+fn elements_of_no_values_and_huge_sizes() {
+    let huge = [1usize << 31, 1 << 31, 0];
+    let of = |length: usize| [&[length][..], &huge].concat();
+    let x = |length| array::<f32>(&of(length), &[]);
+    for back in [0, 1] {
+        let made = copied(&[Attr::Ints("scan_output_directions", &[back])], x(5)).unwrap();
+        assert_eq!(floats(&made[0].1).0, of(5));
+    }
+    let made = copied(&[Attr::Ints("scan_output_axes", &[-1])], x(5)).unwrap();
+    assert_eq!(floats(&made[0].1).0, [1 << 31, 1 << 31, 0, 5]);
+    let x = array::<f32>(&[5, 1, 1 << 31, 1 << 31, 0], &[]);
+    let s = array::<f32>(&[5, 1 << 31, 1 << 31, 0], &[]);
+    let made = scan_8(cpu(), None, s, x, true).unwrap();
+    assert_eq!(floats(&made[1].1).0, [5, 1, 1 << 31, 1 << 31, 0]);
+}
+
+#[test]
+fn long_names_of_sizes_in_a_function_are_counted() {
+    let mut inner = body();
+    inner.output_of_size("on", BOOL, &"N".repeat(1 << 20));
+    let mut function = ModelBuilder::new(21);
+    function.constant("n", &[], INT64, &0i64.to_le_bytes());
+    function.node("Loop", &["n", ""], &["y"], &[Attr::Graph("body", &inner)]);
+    let calling = |calls: usize| {
+        let mut b = ModelBuilder::new(21);
+        b.function("own", "F", &[], &["y"], &[], &function);
+        for call in 0..calls {
+            b.node_in("own", "F", &[], &[&format!("y{call}")], &[]);
+        }
+        with(&b.output("y0", &[0]), cpu()).map(|_| ())
+    };
+    calling(2).unwrap();
+    let Err(Error::Unsupported(what)) = calling(200) else {
+        panic!("it is built")
+    };
+    assert!(what.contains("too many bytes"), "{what}");
+}
+
+#[test]
+fn a_model_lists_the_operators_of_all_its_graphs() {
+    let mut last = ModelBuilder::new(21);
+    last.input("a", &[]).output("b", &[]);
+    last.node("Exp", &["a"], &["b"], &[]);
+    let mut scanned = ModelBuilder::new(21);
+    scanned.input_of("e", 0, None).output_of("m", 0, None);
+    scanned.node("SequenceMap", &["e"], &["m"], &[Attr::Graph("body", &last)]);
+    scanned.node_in("own", "Odd", &["m"], &["o"], &[]);
+    let mut branch = ModelBuilder::new(21);
+    branch.output_of("z", 0, None);
+    let attributes = [
+        Attr::Graph("body", &scanned),
+        Attr::Int("num_scan_inputs", 1),
+    ];
+    branch.node("Scan", &["x"], &["z"], &attributes);
+    let mut inner = body();
+    inner.output_of("v", 0, None);
+    let branches = [
+        Attr::Graph("then_branch", &branch),
+        Attr::Graph("else_branch", &branch),
+    ];
+    inner.node("If", &["on"], &["v"], &branches);
+    let mut b = ModelBuilder::new(21);
+    b.input("x", &[1]).output_of("y", 0, None);
+    b.node("Loop", &["", ""], &["y"], &[Attr::Graph("body", &inner)]);
+    b.node("Exp", &["x"], &["w"], &[]);
+    let model = Model::load(&b.build()).unwrap();
+    let listed = model.operators().iter().map(|o| (o.name.as_str(), o.count));
+    let wanted = [
+        ("Exp", 3),
+        ("Identity", 1),
+        ("If", 1),
+        ("Loop", 1),
+        ("Scan", 2),
+        ("SequenceMap", 2),
+        ("own.Odd", 2),
+    ];
+    assert_eq!(listed.collect::<Vec<_>>(), wanted);
+}
+
+/// As `damaged_functions` of `onnx_runner`, whose models have no loops.
+#[test]
+fn damaged_loops() {
+    let x = || array(&[1], &[1.0f32]);
+    let block = |b: &mut ModelBuilder| {
+        b.node("Identity", &["on"], &["still"], &[]);
+        b.node("Add", &["s", "s"], &["next"], &[]);
+        b.ints("two", &[2], &[2, 3])
+            .node("Expand", &["s", "two"], &["block"], &[]);
+    };
+    let scalars = vec![
+        ("n", array(&[], &[2i64])),
+        ("go", array(&[], &[true])),
+        ("x", array(&[], &[1.0f32])),
+    ];
+    let start = Instant::now();
+    for (b, given) in [
+        (nested_loops(3, "Loop"), vec![("x", x())]),
+        (nested_loops(3, "Scan"), vec![("x", x())]),
+        (counting([true, false], block, &["block"]), scalars),
+    ] {
+        let whole = b.build();
+        let run = |bytes: &[u8]| {
+            let options = cpu().passes(1000).memory(1 << 24);
+            Runner::new(&Model::load(bytes)?, options)?.run(&given)
+        };
+        run(&whole).unwrap();
+        let (mut seed, mut ran) = (0x9E37_79B9_7F4A_7C15u64, 0);
+        for _ in 0..2000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let mut bytes = whole.clone();
+            let at = seed as usize % bytes.len();
+            bytes[at] = [0, 127, 255, bytes[at] ^ 1, (seed >> 40) as u8][(seed >> 60) as usize % 5];
+            let made = std::panic::catch_unwind(|| run(&bytes).is_ok());
+            ran +=
+                usize::from(made.unwrap_or_else(|_| panic!("byte {at} as {} panics", bytes[at])));
+        }
+        println!("{ran} of 2000 ran");
+        assert!((100..1900).contains(&ran), "{ran} ran");
+    }
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 }

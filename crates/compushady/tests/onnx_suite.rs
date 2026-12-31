@@ -302,7 +302,7 @@ fn damaged_files() {
     let (mut seed, mut built, mut ran) = (0x9E37_79B9_7F4A_7C15u64, 0, 0);
     for name in manifest.lines().skip(1) {
         let whole = std::fs::read(directory.join(format!("{name}.onnx"))).unwrap();
-        let options = || RunnerOptions::default().memory(1 << 24);
+        let options = || RunnerOptions::default().memory(1 << 24).passes(1000);
         let runs = Model::load(&whole).and_then(|model| Runner::new(&model, options()));
         if runs.is_err() || whole.len() > 20000 {
             continue;
@@ -391,7 +391,7 @@ fn damaged_on_the_gpu() {
             // Its own numbers, whatever the other threads do.
             let mut seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(2 * place as u64 + 1);
             let whole = std::fs::read(directory.join(format!("{name}.onnx"))).unwrap();
-            let cpu = || RunnerOptions::default().memory(1 << 24);
+            let cpu = || RunnerOptions::default().memory(1 << 24).passes(1000);
             let runs = Model::load(&whole).and_then(|model| Runner::new(&model, cpu()));
             if runs.is_err() || whole.len() > 20000 {
                 return (ran, on_gpu, wrong);
