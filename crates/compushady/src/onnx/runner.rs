@@ -2045,6 +2045,38 @@ mod tests {
     }
 
     #[test]
+    fn many_empty_tensors_of_a_sequence_take_room() {
+        let mut inner = ModelBuilder::new(21);
+        inner.input("a", &[-1]);
+        let names: Vec<String> = (0..100).map(|i| format!("y{i}")).collect();
+        for name in &names {
+            inner
+                .node("Identity", &["a"], &[name], &[])
+                .output(name, &[-1]);
+        }
+        let mut b = ModelBuilder::new(21);
+        b.input_of("s", 0, None);
+        for name in &names {
+            b.output_of(name, 0, None);
+        }
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        b.node(
+            "SequenceMap",
+            &["s"],
+            &names,
+            &[Attr::Graph("body", &inner)],
+        );
+        let model = Model::load(&b.build()).unwrap();
+        let runner = Runner::new(&model, RunnerOptions::default()).unwrap();
+        let given = || vec![Slot::from(Value::Sequence(vec![floats(&[]); 1000]))];
+        // 100 sequences of 1000 values, each of its own size and that of a shape of one dimension.
+        let whole = 100 * 1000 * (size_of::<Value>() + size_of::<usize>()) as u64;
+        assert_eq!(left_of(&runner, given(), 0), (false, 0));
+        assert_eq!(left_of(&runner, given(), whole - 1), (false, whole - 1));
+        assert_eq!(left_of(&runner, given(), whole), (true, whole));
+    }
+
+    #[test]
     fn the_room_comes_back_from_a_sequence_map() {
         let mut inner = ModelBuilder::new(21);
         inner

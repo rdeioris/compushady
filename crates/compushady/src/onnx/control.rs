@@ -157,15 +157,20 @@ fn looked_at<'a>(
     let range = match node.op.as_str() {
         "Loop" => 0..2,
         "Scan" if node.opset >= 9 => {
-            let walked = node.attributes.iter().find(|a| a.name == "num_scan_inputs");
-            let walked = walked.map_or(0, |a| a.int);
-            let walked = usize::try_from(walked).unwrap_or(0);
-            slots.len().saturating_sub(walked)..slots.len()
+            // Without a number that fits the node fails before it looks at any.
+            slots.len() - walked(node, slots.len()).unwrap_or(0)..slots.len()
         }
         _ => 0..slots.len(),
     };
     let look = move |(at, slot): (usize, &Option<&'a Slot>)| slot.filter(|_| range.contains(&at));
     slots.iter().enumerate().map(look)
+}
+
+/// How many of its `given` inputs a Scan walks along, which are the last ones. None if it cannot.
+fn walked(node: &Node, given: usize) -> Option<usize> {
+    let number = node.attributes.iter().find(|a| a.name == "num_scan_inputs");
+    let count = usize::try_from(number?.int).ok();
+    count.filter(|n| (1..=given).contains(n))
 }
 
 /// The graph that the node runs, and its passes. An If has none: it runs its branch once.
@@ -416,12 +421,11 @@ impl<'g> Walk<'g> {
 
 /// The number of tensors to walk, which are the last inputs, and of the states before them.
 fn walked_inputs(call: &Call, first: usize) -> Result<(usize, usize)> {
-    let walked = call.int("num_scan_inputs", 0)?;
     let given = call.inputs.len().saturating_sub(first);
-    let count = usize::try_from(walked).ok();
-    let count = count
-        .filter(|n| (1..=given).contains(n))
-        .ok_or_else(|| call.invalid(format!("num_scan_inputs {walked} of {given} inputs")))?;
+    // This looks at the type of the attribute too.
+    let number = call.int("num_scan_inputs", 0)?;
+    let count = walked(call.node, given)
+        .ok_or_else(|| call.invalid(format!("num_scan_inputs {number} of {given} inputs")))?;
     Ok((given - count, count))
 }
 
@@ -760,7 +764,7 @@ impl Passes for Mapped<'_> {
             if slot.value().array().is_none() {
                 return Err(call.invalid(format!("{name:?} of its body is no tensor")));
             }
-            self.held.take(slot.bytes(), name)?;
+            self.held.take(slot.value().bytes_in_sequence(), name)?;
             self.made[index].push(slot.value().clone());
         }
         Ok(())

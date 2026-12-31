@@ -38,9 +38,15 @@ impl Value {
                 Data::Bytes(bytes) => bytes.len() as u64,
                 Data::Strings(strings) => strings.iter().map(|s| s.len() as u64 + 24).sum(),
             },
-            Value::Sequence(values) => values.iter().map(Value::bytes).sum(),
+            Value::Sequence(values) => values.iter().map(Value::bytes_in_sequence).sum(),
             Value::Nothing => 0,
         }
+    }
+
+    /// The memory it takes in a sequence, which can have very many values without elements.
+    pub(crate) fn bytes_in_sequence(&self) -> u64 {
+        let shape = self.array().map_or(0, |array| size_of_val(array.shape()));
+        (size_of::<Value>() + shape) as u64 + self.bytes()
     }
 }
 
