@@ -50,6 +50,12 @@ pub struct RayTracerDesc<'a> {
     pub hit_groups: &'a [HitGroup<'a>],
     /// `[shader("callable")]` entry points (the index of `CallShader`).
     pub callable: &'a [&'a str],
+    /// Callable shaders of other libraries, `(library, entry point)`: `CallShader`'s indices after
+    /// `callable`'s. Each library is a shader module of its own, so many of them (one per
+    /// material) compile apart, and at the same time, and none grows with the others. The same
+    /// library and entry point given again takes an index, not another copy. They read the
+    /// pipeline's resources at the same registers and take its push constants. Vulkan only.
+    pub callable_libraries: &'a [(&'a dyn ShaderSource, &'a str)],
     /// Largest ray payload or callable parameter, in bytes.
     pub max_payload_size: u32,
     /// Largest hit attributes, in bytes (8: triangle barycentrics).
@@ -86,6 +92,7 @@ impl Default for RayTracerDesc<'_> {
             miss: &[],
             hit_groups: &[],
             callable: &[],
+            callable_libraries: &[],
             max_payload_size: 16,
             max_attribute_size: 8,
             max_recursion: 1,
@@ -137,6 +144,9 @@ impl Device {
                 return Err(Error::Value("an empty hit group".into()));
             }
         }
+        if !desc.callable_libraries.is_empty() && self.backend() != crate::BackendKind::Vulkan {
+            return Err(Error::Unsupported(format!("callable shaders of other libraries on {:?}", self.backend())));
+        }
         crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.srv, desc.bindless, desc.dynamic_cbv.len())?;
         if desc.bindless > 0 && !self.capabilities().bindless {
             return Err(Error::Unsupported(format!("bindless ray tracing pipelines on {}", self.info().name)));
@@ -156,14 +166,27 @@ impl Device {
         }
         // A library's reflection is every export's. By slot only where it is the pipeline's own
         // SPIR-V (Vulkan): on Metal it would compile the library once more.
-        lists.check_reads(self, &[library as &dyn ShaderSource], desc.bindless > 0 || desc.heap.is_some(), self.shader_binary_type() == crate::ShaderBinaryType::Spirv)?;
+        let mut stages = vec![library as &dyn ShaderSource];
+        stages.extend(desc.callable_libraries.iter().map(|(l, _)| *l));
+        lists.check_reads(self, &stages, desc.bindless > 0 || desc.heap.is_some(), self.shader_binary_type() == crate::ShaderBinaryType::Spirv)?;
         crate::check_dynamic_cbv(self, desc.dynamic_cbv, &lists.cbv, &[library as &dyn ShaderSource], desc.bindless > 0)?;
         let (cbv, srv, uav, samplers) = lists.backend_lists();
+        // (A library given several times is made once: the backend tells repeats by their blob.)
+        let mut callable_libraries: Vec<(Arc<crate::ShaderBlob>, &str)> = Vec::with_capacity(desc.callable_libraries.len());
+        for (i, (l, name)) in desc.callable_libraries.iter().enumerate() {
+            let same = desc.callable_libraries[..i].iter().position(|(o, _)| std::ptr::addr_eq(*o, *l));
+            let blob = match same {
+                Some(o) => callable_libraries[o].0.clone(),
+                None => self.pipeline_blob(*l)?,
+            };
+            callable_libraries.push((blob, name));
+        }
         let desc_impl = backend::RayTracerDescImpl {
             raygen: desc.raygen,
             miss: desc.miss,
             hit_groups: desc.hit_groups,
             callable: desc.callable,
+            callable_libraries: &callable_libraries,
             max_payload_size: desc.max_payload_size,
             max_attribute_size: desc.max_attribute_size,
             max_recursion: desc.max_recursion,

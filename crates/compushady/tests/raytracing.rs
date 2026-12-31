@@ -241,6 +241,45 @@ fn callable_shaders() {
     }
 }
 
+// Callable shaders of other libraries, after the library's own: one library gives two, one is in
+// the table twice, one reads the pipeline's buffer and its push constants.
+#[test]
+fn callable_shaders_of_other_libraries() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    let scale = shaders::hlsl("struct Params { float value; }; [shader(\"callable\")] void a(inout Params p) { p.value *= 10; } [shader(\"callable\")] void b(inout Params p) { p.value += 100; }", "", "lib_6_3");
+    let bound = shaders::hlsl(
+        "struct Params { float value; }; struct Push { float add; }; [[vk::push_constant]] ConstantBuffer<Push> push : register(b0, space1); StructuredBuffer<float> table : register(t0);\n\
+         [shader(\"callable\")] void c(inout Params p) { p.value = table[1] + push.add; }",
+        "",
+        "lib_6_3",
+    );
+    for backend in BackendKind::for_tests() {
+        let Ok(device) = Device::best(backend) else { continue };
+        if !device.capabilities().raytracing_pipeline {
+            continue;
+        }
+        let out = device.create_buffer(BufferDesc { size: 28, stride: 4, ..Default::default() }).unwrap();
+        let table = debug_common::gpu_buffer(&device, &floats(&[5.0, 7.0]), 4);
+        let make = |others: &[(&dyn shaders::ShaderSource, &str)]| {
+            device.create_raytracer(
+                &shaders::hlsl(CALLABLE_LIBRARY, "", "lib_6_3"),
+                RayTracerDesc { raygen: "raygen", callable: &["negate", "times_ten"], callable_libraries: others, srv: &[&table], uav: &[&out], push_size: 4, ..Default::default() },
+            )
+        };
+        let others: [(&dyn shaders::ShaderSource, &str); 5] = [(&scale, "b"), (&bound, "c"), (&scale, "a"), (&scale, "b"), (&bound, "c")];
+        if backend != BackendKind::Vulkan {
+            assert!(matches!(make(&others), Err(Error::Unsupported(_))), "{}", backend.name());
+            continue;
+        }
+        assert!(matches!(make(&[(&scale, "missing")]), Err(Error::Value(_))));
+        make(&others).unwrap().dispatch_rays(7, 1, 1, &0.5f32.to_le_bytes()).unwrap();
+        let r: Vec<f32> = read_bytes(&device, &out).chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(r, vec![0.0, 10.0, 102.0, 7.5, 40.0, 105.0, 7.5]);
+    }
+}
+
 // Procedural hit group: the intersection shader reports the box (t = 4, hit kind 7) with the object
 // space x as attribute, the any hit shader ignores hits with x > 0.5, the closest hit reads
 // RayTCurrent(), HitKind() and the attribute.

@@ -917,6 +917,7 @@ void raygen()
             miss: &["miss"],
             hit_groups,
             callable: &["scale"],
+            callable_libraries: &[],
             max_payload_size: 4,
             max_attribute_size: 4,
             max_recursion: 1,

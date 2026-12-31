@@ -1552,6 +1552,8 @@ pub struct RayTracerDescImpl<'a> {
     pub miss: &'a [&'a str],
     pub hit_groups: &'a [crate::HitGroup<'a>],
     pub callable: &'a [&'a str],
+    /// After `callable`: entry points of other libraries (Vulkan only, checked by the core).
+    pub callable_libraries: &'a [(Arc<ShaderBlob>, &'a str)],
     pub max_payload_size: u32,
     pub max_attribute_size: u32,
     pub max_recursion: u32,

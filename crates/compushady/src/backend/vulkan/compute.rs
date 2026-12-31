@@ -937,7 +937,8 @@ impl VulkanCompute {
         })
     }
 
-    /// A ray tracing pipeline from a SPIR-V library (every entry point in one module).
+    /// A ray tracing pipeline from a SPIR-V library (every entry point in one module, but for
+    /// the callable shaders of `desc.callable_libraries`, each in its own).
     pub fn new_raytracing(logical: Arc<Logical>, library: &ShaderBlob, desc: &RayTracerDescImpl<'_>) -> Result<Self> {
         let pipeline_cache = logical.pipeline_cache;
         let rt = logical.rt_pipeline.clone().unwrap();
@@ -954,8 +955,26 @@ impl VulkanCompute {
         }
         // The raygen entry point names the module's first stage; the closure adds the others.
         let raygen = ShaderBlob { entry_point: Some(desc.raygen.to_string()), ..library.clone() };
+        // The other libraries' callables, each once, and the index of each table entry's.
+        let mut others: Vec<(&Arc<ShaderBlob>, &str)> = Vec::new();
+        let mut other_of = Vec::with_capacity(desc.callable_libraries.len());
+        for (blob, name) in desc.callable_libraries {
+            other_of.push(match others.iter().position(|(b, n)| Arc::ptr_eq(b, blob) && n == name) {
+                Some(i) => i,
+                None => {
+                    let words: Vec<u32> = blob.code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    if !spirv_entry_points(&words).iter().any(|e| e == name) {
+                        return Err(Error::Value(format!("callable shader '{name}' not found in its library")));
+                    }
+                    others.push((blob, name));
+                    others.len() - 1
+                }
+            });
+        }
+        let blobs: Vec<ShaderBlob> = others.iter().map(|(b, n)| ShaderBlob { entry_point: Some(n.to_string()), ..ShaderBlob::clone(b) }).collect();
+        let shaders: Vec<_> = std::iter::once((&raygen, vk::ShaderStageFlags::RAYGEN_KHR)).chain(blobs.iter().map(|b| (b, vk::ShaderStageFlags::CALLABLE_KHR))).collect();
         let mut group_count = 0u32;
-        let mut compute = Self::build(logical.clone(), &[(&raygen, vk::ShaderStageFlags::RAYGEN_KHR)], &desc.bindings, None, |_, layout, stage_infos| {
+        let mut compute = Self::build(logical.clone(), &shaders, &desc.bindings, None, |_, layout, stage_infos| {
             let module = stage_infos[0].module;
             let mut names: Vec<CString> = Vec::new();
             let mut stages: Vec<(vk::ShaderStageFlags, usize)> = Vec::new();
@@ -997,8 +1016,10 @@ impl VulkanCompute {
             for c in desc.callable {
                 groups.push(general(add(&mut names, vk::ShaderStageFlags::CALLABLE_KHR, c)?));
             }
+            let own = stages.len() as u32;
+            groups.extend((0..others.len() as u32).map(|i| general(own + i)));
             let stage_infos: Vec<_> =
-                stages.iter().map(|(s, n)| vk::PipelineShaderStageCreateInfo::default().stage(*s).module(module).name(&names[*n])).collect();
+                stages.iter().map(|(s, n)| vk::PipelineShaderStageCreateInfo::default().stage(*s).module(module).name(&names[*n])).chain(stage_infos[1..].iter().copied()).collect();
             group_count = groups.len() as u32;
             // Traversal honours the opacity micromaps of the BLASes it meets.
             let flags = if logical.micromap.is_some() { vk::PipelineCreateFlags::RAY_TRACING_OPACITY_MICROMAP_EXT } else { vk::PipelineCreateFlags::empty() };
@@ -1031,15 +1052,19 @@ impl VulkanCompute {
         let hit_offset = miss_offset + miss_size.next_multiple_of(base);
         let hit_size = stride * desc.hit_groups.len() as u64;
         let callable_offset = hit_offset + hit_size.next_multiple_of(base);
-        let callable_size = stride * desc.callable.len() as u64;
+        let callable_size = stride * (desc.callable.len() + other_of.len()) as u64;
         let buffer = super::raytracing::RawBuffer::new(&logical, callable_offset + callable_size, vk::BufferUsageFlags::SHADER_BINDING_TABLE_KHR, true)?;
         let mut offsets = vec![0u64];
         offsets.extend((0..desc.miss.len() as u64).map(|i| miss_offset + stride * i));
         offsets.extend((0..desc.hit_groups.len() as u64).map(|i| hit_offset + stride * i));
         offsets.extend((0..desc.callable.len() as u64).map(|i| callable_offset + stride * i));
-        for (g, offset) in offsets.iter().enumerate() {
+        // (The groups' order; the other libraries' callables may be in the table several times.)
+        let own = offsets.len();
+        let mut records: Vec<(usize, u64)> = offsets.into_iter().enumerate().collect();
+        records.extend(other_of.iter().enumerate().map(|(i, o)| (own + o, callable_offset + stride * (desc.callable.len() + i) as u64)));
+        for (g, offset) in records {
             let h = &handles[g * handle_size as usize..][..handle_size as usize];
-            unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), buffer.mapped.add(*offset as usize), h.len()) };
+            unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), buffer.mapped.add(offset as usize), h.len()) };
         }
         let region = |offset: u64, stride: u64, size: u64| {
             if size == 0 {
