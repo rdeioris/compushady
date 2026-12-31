@@ -22,15 +22,16 @@ pub(super) fn linear_attention(call: &Call) -> Result<Vec<Value>> {
         found.ok_or_else(|| call.invalid(format!("{name} {count}")))
     };
     let (query_heads, key_heads) = (heads("q_num_heads")?, heads("kv_num_heads")?);
-    let states = match call.int("v_num_heads", 0)? {
-        0 => key_heads,
-        _ => heads("v_num_heads")?,
+    let own_states = call.int("v_num_heads", 0)? != 0;
+    let states = match own_states {
+        true => heads("v_num_heads")?,
+        false => key_heads,
     };
     // Those of the output: many queries read one state, or many states one query.
     let out_heads = query_heads.max(states);
-    let fits = match states == key_heads {
-        true => query_heads.is_multiple_of(key_heads),
-        false => query_heads == key_heads && states.is_multiple_of(key_heads),
+    let fits = match own_states {
+        true => query_heads == key_heads && states.is_multiple_of(key_heads),
+        false => query_heads.is_multiple_of(key_heads),
     };
     if !fits {
         return Err(call.invalid(format!(
@@ -501,15 +502,17 @@ mod tests {
         assert_eq!(many, [vec![1, 1, 4], vec![1, 2, 1, 1]]);
         let more = shape(&[x(2), x(2), x(4)], &heads(2, 2, 4));
         assert_eq!(more, [vec![1, 1, 4], vec![1, 4, 1, 1]]);
-        for (q, kv, v) in [
-            (0, 1, 0),
-            (1, 0, 0),
-            (-1, 1, 0),
-            (1, 1, -1),
-            (3, 2, 0),
-            (4, 2, 4),
-        ] {
-            wrong(29, op, &[x(12), x(12), x(12)], &heads(q, kv, v));
+        for (q, kv, v) in [(0, 1, 0), (1, 0, 0), (-1, 1, 0), (1, 1, -1)] {
+            let error = wrong(29, op, &[x(1), x(1), x(1)], &heads(q, kv, v));
+            assert!(error.contains("_num_heads"), "{error}");
+        }
+        // One number for each head, so that nothing else is wrong. Values with heads of their own
+        // need as many queries as keys, also where they are as many as the keys.
+        for (q, kv, v) in [(3, 2, 0), (4, 2, 4), (4, 2, 2), (2, 2, 3)] {
+            let states = if v == 0 { kv } else { v };
+            let given = [q, kv, states].map(|n| x(n as usize));
+            let error = wrong(29, op, &given, &heads(q, kv, v));
+            assert!(error.contains("heads of queries"), "{error}");
         }
         wrong(29, op, &[x(1), x(1), x(1)], &[]);
         wrong(29, op, &[x(3), x(3), x(3)], &heads(2, 2, 0));
