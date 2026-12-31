@@ -123,7 +123,9 @@
 //!   HammingWindow, BlackmanWindow;
 //! - other big ones: LpNormalization, LRN, AffineGrid, GeGLU, SwiGLU, GroupedMatMul,
 //!   LinearAttention, CausalConvWithState;
-//! - Det, Size.
+//! - Det, Size;
+//! - loops: Loop, Scan and SequenceMap. The nodes of their bodies can go to the GPU, as those of the
+//!   branches of an If.
 //!
 //! It also runs the functions that a model defines, in their own operator sets. One with the name of
 //! an operator takes its place, as ONNX says.
@@ -149,7 +151,8 @@
 //!
 //! The report has one line for each node of the file. A big operator is on the GPU when all that it
 //! is made of is, and a call of a function when all nodes of the function are. If not, the line has the
-//! reason of the first part that stayed on the CPU and had something to compute. An Attention with a
+//! reason of the first part that stayed on the CPU and had something to compute. A node in the body
+//! of a loop is on the GPU if it was there in every pass. An Attention with a
 //! mask, `is_causal`, a window or `nonpad_kv_seqlen` is always `Cpu`: "its masks are made on the CPU",
 //! unless a part before them stayed there for a reason of its own, such as too little work. Only the
 //! masks need to be there: what is after them can go to the GPU, and what is before them too, as
@@ -160,8 +163,14 @@
 //! - An image model whose nodes all go to the GPU takes milliseconds a run, and seconds on the CPU.
 //! - The first run of a set of shapes compiles, which takes from a tenth of a second to about
 //!   two seconds for such a model. Values computed in the run that give shapes, axes or bounds are
-//!   part of the set: others compile again. The last 4 sets are kept. Nodes that meet a new set in
+//!   part of the set: others compile again. The last 4 sets are kept, each with up to three compiled
+//!   copies, or as many as one run had in use at once if that is more. Nodes that meet a new set in
 //!   8 runs in a row are not compiled for others any more, and run on the CPU.
+//! - The nodes in the body of a Loop or Scan are compiled once for all passes if their shapes stay
+//!   the same, and each pass counts as a run. So a Slice whose bounds come from the number of the
+//!   pass meets a new set in every pass. What is only carried from pass to pass stays on the GPU; a
+//!   condition that the body computes, and what is stacked, is read back in every pass, but not what
+//!   the node leaves out. The elements that a Scan walks along come from the CPU in every pass.
 //! - A `past_key` and `past_value` that grow by a token make every run such a set, and not only for
 //!   the Attention: the nodes around it are compiled together with its parts. After 8 of these runs
 //!   whole transformer blocks run on the CPU. A cache of one size does not change the shapes, with
@@ -211,8 +220,10 @@
 //!   16777216, and a dilated kernel reaches over at most 1073741824 elements.
 //! - Resize with `antialias` and nearest is unsupported.
 //! - The mask of an Attention is of booleans or floats: one of integers is unsupported.
-//! - An If inside of an If is unsupported, unless it is in a function that a branch of the outer one
-//!   calls. So are sparse tensors and weights in external data files.
+//! - Graphs inside of one another are at most 64 deep. Sparse tensors and weights in external data
+//!   files are unsupported.
+//! - A Loop or Scan that makes no pass needs the type of what it stacks in the file, and how many
+//!   dimensions that has: the size of one that the file leaves open is 0.
 //! - A function with a graph among its attributes is unsupported. Functions call one another at most
 //!   64 deep. All calls of a model together become at most 262144 nodes, with the parts of the big
 //!   operators, and 1048576 names of inputs and outputs, and copy at most 1 GiB of attributes,
@@ -224,8 +235,12 @@
 //! error too. The working copies of a node, of up to 16 bytes an element (of strings, their length
 //! and 24 bytes), are each checked against what is left of it, but come on top of it. With a device
 //! so do the buffers of a run, which can take about as much again, and the weights and what stays
-//! compiled on the GPU are not limited by it. Nothing bounds the time of a run: a small file can
-//! ask for hours of it.
+//! compiled on the GPU are not limited by it.
+//!
+//! The loops of a run make at most [`RunnerOptions::passes`] passes together. Nothing else bounds the
+//! time of a run unless [`RunnerOptions::time`] is given: a small file can ask for hours of it. Either
+//! error names the node. A run can end later than its time: what the device computes or compiles is
+//! waited for, and so is an operator whose work is in proportion to its data.
 //!
 //! # Limits
 //!

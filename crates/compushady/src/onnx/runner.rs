@@ -1211,7 +1211,7 @@ impl Runner {
     }
 
     /// Where each node ran in the last run that succeeded, in the file's order; those of the
-    /// branches of an If come after the nodes around it.
+    /// branches of an If and of the body of a loop come after the nodes around it.
     pub fn report(&self) -> Vec<NodeReport> {
         self.report.lock().unwrap().clone()
     }
