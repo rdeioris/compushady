@@ -279,7 +279,7 @@ pub use image::{
     ChannelOrder, Fit, Placement, TensorToTexture, TensorToTextureDesc, TextureToTensor,
     TextureToTensorDesc, YuvMatrix,
 };
-pub use plan::{Plan, PlanBuffer, PlanDispatch, PlanShader, PlanTensor};
+pub use plan::{Plan, PlanBuffer, PlanDispatch, PlanShader, PlanTensor, TexturePass};
 pub use runner::{NodeReport, Place, Runner, RunnerOptions};
 pub use session::{Options, Session, Tensor};
 pub use value::{Array, Scalar, Value};

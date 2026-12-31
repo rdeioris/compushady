@@ -2,7 +2,10 @@
 mod debug_common;
 
 use compushady::onnx::testing::{Attr, ModelBuilder};
-use compushady::onnx::{ElementType, Model, Options, Plan, PlanTensor, Session};
+use compushady::onnx::{
+    ChannelOrder, ElementType, Fit, Model, Options, Plan, PlanTensor, Session, TensorToTexture,
+    TensorToTextureDesc, TexturePass, TextureToTensor, TextureToTensorDesc,
+};
 use compushady::*;
 use debug_common::*;
 
@@ -192,4 +195,102 @@ fn free_shapes_and_unknown_operators_are_errors() {
         matches!(&error, Error::Unsupported(m) if m.contains("Frobnicate")),
         "{error}"
     );
+}
+
+/// The passes between textures and tensors do what those of a device do.
+#[test]
+fn texture_passes() {
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[1, 3, 12, 20]).output("y", &[1, 3, 12, 20]);
+    b.node("Sigmoid", &["x"], &["y"], &[]);
+    let model = Model::load(&b.build()).unwrap();
+    let plan = Plan::new(&model, Options::default()).unwrap();
+    let before = TextureToTensorDesc {
+        fit: Fit::Letterbox {
+            pad: 0.25,
+            centered: true,
+        },
+        order: ChannelOrder::Bgr,
+        mean: [0.1, 0.2, 0.3],
+        std: [0.5, 1.0, 2.0],
+        ..Default::default()
+    };
+    let after = TensorToTextureDesc {
+        scale: [0.5; 4],
+        offset: [0.1, 0.2, 0.3, 0.0],
+        ..Default::default()
+    };
+    let (w, h) = (7, 9);
+    let pixels: Vec<u8> = (0..w * h * 4).map(|i| (i * 37 % 251) as u8).collect();
+    let format = Format::R8G8B8A8_UNORM;
+    let (into, placement) = TexturePass::to_tensor([w, h], &plan.inputs[0], &before).unwrap();
+    let (out, size) = TexturePass::to_texture(&plan.outputs[0], format, &after).unwrap();
+    assert_eq!(size, [20, 12]);
+    for shader in [&into.shader, &out.shader] {
+        shader.spirv().unwrap();
+    }
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        let picture = device
+            .create_texture(TextureDesc::d2(w, h, format))
+            .unwrap();
+        let layout = picture.plane_layout(0, Plane::All).unwrap();
+        let staging = device
+            .create_buffer(BufferDesc {
+                size: layout.size,
+                heap_type: HeapType::Upload,
+                ..Default::default()
+            })
+            .unwrap();
+        staging
+            .upload2d(&pixels, layout.row_pitch, w, h, 4)
+            .unwrap();
+        staging.copy_to(&picture, &CopyRegion::default()).unwrap();
+        let (input, output) = (session.input("x").unwrap(), session.output("y").unwrap());
+        let theirs = TextureToTensor::new(&picture, input, before).unwrap();
+        assert_eq!(theirs.placement(), placement);
+        let run = |shader: &str, groups: [u32; 3], srv: &Resource, uav: &Resource| {
+            let shader = shaders::wgsl(shader, "main");
+            let desc = ComputeDesc {
+                srv: &[srv],
+                uav: &[uav],
+                ..Default::default()
+            };
+            let compute = device.create_compute(&shader, desc).unwrap();
+            compute
+                .dispatch(groups[0], groups[1], groups[2], &[])
+                .unwrap();
+        };
+        let mut list = device.create_command_list().unwrap();
+        theirs.record(&mut list).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let expected = words_of(&device, input.buffer());
+        upload(&device, input.buffer(), &vec![0; expected.len() * 4]);
+        run(into.shader.wgsl(), into.groups, &picture, input.buffer());
+        assert_eq!(words_of(&device, input.buffer()), expected);
+
+        session.run().unwrap();
+        let textures = [0; 2].map(|_| {
+            let desc = TextureDesc::d2(20, 12, format);
+            device.create_texture(desc).unwrap()
+        });
+        let theirs = TensorToTexture::new(output, &textures[0], after).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        theirs.record(&mut list).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        run(out.shader.wgsl(), out.groups, output.buffer(), &textures[1]);
+        let [a, b] = textures.map(|texture| {
+            let desc = BufferDesc {
+                size: texture.size(),
+                heap_type: HeapType::Readback,
+                ..Default::default()
+            };
+            let readback = device.create_buffer(desc).unwrap();
+            texture.copy_to(&readback, &CopyRegion::default()).unwrap();
+            readback.readback(0, 0).unwrap()
+        });
+        assert!(a.iter().any(|v| *v != 0));
+        assert_eq!(a, b);
+        clean(&device);
+    }
 }

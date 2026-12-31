@@ -4,12 +4,15 @@ use std::collections::HashMap;
 
 use super::kernels::{self, Operand};
 use super::session::{buffer_bytes, float_bytes, words};
-use super::{ElementType, Model, Options, graph, passes, proto};
+use super::{
+    ElementType, Model, Options, Placement, TensorToTextureDesc, TextureToTensorDesc, graph, image,
+    passes, proto,
+};
 use crate::shaders::{WgslOptions, naga_compile};
-use crate::{Error, Result};
+use crate::{Error, Format, Result};
 
 /// The most groups of a dispatch along one dimension: what every desktop API takes.
-const MOST_GROUPS: u32 = 65535;
+pub(super) const MOST_GROUPS: u32 = 65535;
 
 /// What a [`Session`](super::Session) would run, as data: shaders, buffers and dispatches for the
 /// GPU code of an engine that has its own (Godot's `RenderingDevice`, say). No device is needed
@@ -47,8 +50,9 @@ pub struct Plan {
     pub outputs: Vec<PlanTensor>,
 }
 
-/// A compute shader of a [`Plan`]. Its resources are storage buffers in set 0: at bindings `0..`
-/// those it reads, then the one it writes. It has no push constants.
+/// A compute shader of a [`Plan`]. Its resources are in set 0: at bindings `0..` the storage
+/// buffers it reads, then the one it writes (a texture is one of these in a [`TexturePass`]). It
+/// has no push constants.
 pub struct PlanShader {
     source: String,
 }
@@ -215,5 +219,45 @@ impl Plan {
             inputs,
             outputs,
         })
+    }
+}
+
+/// One dispatch between a texture and a tensor of a [`Plan`], for the engine that runs the plan:
+/// what [`TextureToTensor`](super::TextureToTensor) and [`TensorToTexture`](super::TensorToTexture)
+/// do on a device of this library.
+#[non_exhaustive]
+pub struct TexturePass {
+    pub shader: PlanShader,
+    pub groups: [u32; 3],
+}
+
+impl TexturePass {
+    /// Writes a texture of width and height `picture` into an input: the sampled 2D texture (no
+    /// sampler) is at binding 0, the input's buffer at binding 1. The values are taken as the
+    /// shader reads them, red, green and blue: give a view that does not make sRGB linear. The
+    /// YUV options of `desc` are not used. Also gives where the picture is in the input.
+    pub fn to_tensor(
+        picture: [u32; 2],
+        tensor: &PlanTensor,
+        desc: &TextureToTensorDesc,
+    ) -> Result<(TexturePass, Placement)> {
+        let (source, groups, placement) =
+            image::plan_to_tensor(picture, tensor.element_type, &tensor.shape, desc)?;
+        let shader = PlanShader { source };
+        Ok((TexturePass { shader, groups }, placement))
+    }
+
+    /// Writes an output into a texture of its size, a storage image of `format`: the output's
+    /// buffer is at binding 0, the texture at binding 1. The formats are those of
+    /// [`TensorToTexture`](super::TensorToTexture). Also gives the texture's width and height.
+    pub fn to_texture(
+        tensor: &PlanTensor,
+        format: Format,
+        desc: &TensorToTextureDesc,
+    ) -> Result<(TexturePass, [u32; 2])> {
+        let (source, groups, size) =
+            image::plan_to_texture(tensor.element_type, &tensor.shape, format, desc)?;
+        let shader = PlanShader { source };
+        Ok((TexturePass { shader, groups }, size))
     }
 }

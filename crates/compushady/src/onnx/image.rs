@@ -89,7 +89,10 @@ pub struct Placement {
 }
 
 impl Placement {
-    fn new(fit: Fit, [sw, sh]: [u32; 2], [dw, dh]: [u32; 2]) -> Placement {
+    /// Where a picture of width and height `from` goes in an input of width and height `to`.
+    /// All of them are at least 1.
+    pub fn new(fit: Fit, from: [u32; 2], to: [u32; 2]) -> Placement {
+        let ([sw, sh], [dw, dh]) = (from, to);
         let Fit::Letterbox { centered, .. } = fit else {
             return Placement {
                 x: 0,
@@ -118,20 +121,18 @@ fn unsupported(what: String) -> Error {
 }
 
 /// Channels, height and width of an image tensor.
-fn image_shape(tensor: &Tensor) -> Result<[u32; 3]> {
-    if tensor.element_type() != ElementType::Float32 {
+fn image_size(element_type: ElementType, shape: &[usize]) -> Result<[u32; 3]> {
+    if element_type != ElementType::Float32 {
         return Err(Error::Value(format!(
-            "an image tensor is of floats, this one is of {}",
-            tensor.element_type()
+            "an image tensor is of floats, this one is of {element_type}"
         )));
     }
     let wrong = || {
         Error::Value(format!(
-            "an image tensor is [1, C, H, W] or [C, H, W], this one is {:?}",
-            tensor.shape()
+            "an image tensor is [1, C, H, W] or [C, H, W], this one is {shape:?}"
         ))
     };
-    let (c, h, w) = match *tensor.shape() {
+    let (c, h, w) = match *shape {
         [1, c, h, w] | [c, h, w] => (c, h, w),
         _ => return Err(wrong()),
     };
@@ -407,6 +408,80 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     )
 }
 
+/// Width and height of an input that a picture of width and height `picture` goes into.
+fn input_size(
+    element_type: ElementType,
+    shape: &[usize],
+    picture: [u32; 2],
+    desc: &TextureToTensorDesc,
+) -> Result<[u32; 2]> {
+    let [3, height, width] = image_size(element_type, shape)? else {
+        return Err(unsupported(format!(
+            "a texture into a tensor of {shape:?}: 3 channels only"
+        )));
+    };
+    finite("mean", &desc.mean)?;
+    finite("std", &desc.std)?;
+    if desc.std.contains(&0.0) {
+        return Err(Error::Value(format!(
+            "std {:?}: a value divided by 0",
+            desc.std
+        )));
+    }
+    if let Fit::Letterbox { pad, .. } = desc.fit {
+        finite("pad", &[pad])?;
+    }
+    // The shader counts texels times twice the pixels in 32 bits.
+    if [(picture[0], width), (picture[1], height)]
+        .iter()
+        .any(|(s, d)| u64::from(*s) * u64::from(*d) * 2 > u64::from(u32::MAX))
+    {
+        return Err(unsupported(format!(
+            "a {}x{} texture into a tensor of {width}x{height}",
+            picture[0], picture[1]
+        )));
+    }
+    Ok([width, height])
+}
+
+/// The WGSL and the groups of a [`TextureToTensor`] without a device, for a [`Plan`](super::Plan):
+/// of a texture that is not planar, whose values are taken as they are read.
+pub(super) fn plan_to_tensor(
+    picture: [u32; 2],
+    element_type: ElementType,
+    shape: &[usize],
+    desc: &TextureToTensorDesc,
+) -> Result<(String, [u32; 3], Placement)> {
+    if picture.contains(&0) {
+        return Err(Error::Value("a texture of no pixels".into()));
+    }
+    let [width, height] = input_size(element_type, shape, picture, desc)?;
+    let placement = Placement::new(desc.fit, picture, [width, height]);
+    let format = Format::R8G8B8A8_UNORM;
+    let source = to_tensor(format, picture, [width, height], placement, desc);
+    Ok((source, plan_groups(width, height)?, placement))
+}
+
+/// As [`plan_to_tensor`], of a [`TensorToTexture`]; with the width and height of the texture.
+pub(super) fn plan_to_texture(
+    element_type: ElementType,
+    shape: &[usize],
+    format: Format,
+    desc: &TensorToTextureDesc,
+) -> Result<(String, [u32; 3], [u32; 2])> {
+    let (wgsl, [channels, height, width]) = output_size(element_type, shape, format, desc)?;
+    let source = to_texture(wgsl, channels, [width, height], desc);
+    Ok((source, plan_groups(width, height)?, [width, height]))
+}
+
+fn plan_groups(width: u32, height: u32) -> Result<[u32; 3]> {
+    let [x, y] = [width, height].map(|size| size.div_ceil(GROUP));
+    if x.max(y) > super::plan::MOST_GROUPS {
+        return Err(unsupported(format!("an image tensor of {width}x{height}")));
+    }
+    Ok([x, y, 1])
+}
+
 /// Writes a texture into a model's input: resized, normalised, one plane a channel.
 ///
 /// The input is `[1, 3, H, W]` or `[3, H, W]`. The texture is a 2D one of any format a shader
@@ -443,42 +518,11 @@ impl TextureToTensor {
                 name(format)
             )));
         }
-        let [3, height, width] = image_shape(tensor)? else {
-            return Err(unsupported(format!(
-                "a texture into a tensor of {:?}: 3 channels only",
-                tensor.shape()
-            )));
-        };
-        finite("mean", &desc.mean)?;
-        finite("std", &desc.std)?;
-        if desc.std.contains(&0.0) {
-            return Err(Error::Value(format!(
-                "std {:?}: a value divided by 0",
-                desc.std
-            )));
-        }
-        if let Fit::Letterbox { pad, .. } = desc.fit {
-            finite("pad", &[pad])?;
-        }
-        // The shader counts texels times twice the pixels in 32 bits.
-        if [(picture.width, width), (picture.height, height)]
-            .iter()
-            .any(|(s, d)| u64::from(*s) * u64::from(*d) * 2 > u64::from(u32::MAX))
-        {
-            return Err(unsupported(format!(
-                "a {}x{} texture into a tensor of {width}x{height}",
-                picture.width, picture.height
-            )));
-        }
+        let size = [picture.width, picture.height];
+        let [width, height] = input_size(tensor.element_type(), tensor.shape(), size, &desc)?;
         let groups = groups(tensor, width, height)?;
-        let placement = Placement::new(desc.fit, [picture.width, picture.height], [width, height]);
-        let source = to_tensor(
-            format,
-            [picture.width, picture.height],
-            [width, height],
-            placement,
-            &desc,
-        );
+        let placement = Placement::new(desc.fit, size, [width, height]);
+        let source = to_tensor(format, size, [width, height], placement, &desc);
         let planes = planes(texture, format)?;
         let compute = compute(
             source,
@@ -566,6 +610,36 @@ fn storage_format(format: Format) -> Option<(&'static str, u32)> {
     })
 }
 
+/// WGSL's name of `format`, and the channels, height and width of an output that goes into it.
+fn output_size(
+    element_type: ElementType,
+    shape: &[usize],
+    format: Format,
+    desc: &TensorToTextureDesc,
+) -> Result<(&'static str, [u32; 3])> {
+    let Some((wgsl, takes)) = storage_format(format) else {
+        return Err(unsupported(format!(
+            "a tensor into a {} texture",
+            name(format)
+        )));
+    };
+    let [channels, height, width] = image_size(element_type, shape)?;
+    if ![1, 3, 4].contains(&channels) {
+        return Err(unsupported(format!(
+            "a tensor of {shape:?} into a texture: 1, 3 or 4 channels only"
+        )));
+    }
+    if channels > takes {
+        return Err(Error::Value(format!(
+            "a tensor of {channels} channels into a {} texture",
+            name(format)
+        )));
+    }
+    finite("scale", &desc.scale)?;
+    finite("offset", &desc.offset)?;
+    Ok((wgsl, [channels, height, width]))
+}
+
 /// The shader of a [`TensorToTexture`]: one thread per pixel.
 fn to_texture(format: &str, channels: u32, [w, h]: [u32; 2], desc: &TensorToTextureDesc) -> String {
     let value = |channel: usize| {
@@ -633,28 +707,11 @@ impl TensorToTexture {
     pub fn new(tensor: &Tensor, texture: &Texture, desc: TensorToTextureDesc) -> Result<Self> {
         let picture = picture(texture, tensor.buffer().device())?;
         let format = picture.format;
-        let Some((wgsl, takes)) = storage_format(format) else {
-            return Err(unsupported(format!(
-                "a tensor into a {} texture",
-                name(format)
-            )));
-        };
+        let (wgsl, [channels, height, width]) =
+            output_size(tensor.element_type(), tensor.shape(), format, &desc)?;
         if !tensor.buffer().device().format_caps(format).storage {
             return Err(unsupported(format!(
                 "writing {} textures on this device",
-                name(format)
-            )));
-        }
-        let [channels, height, width] = image_shape(tensor)?;
-        if ![1, 3, 4].contains(&channels) {
-            return Err(unsupported(format!(
-                "a tensor of {:?} into a texture: 1, 3 or 4 channels only",
-                tensor.shape()
-            )));
-        }
-        if channels > takes {
-            return Err(Error::Value(format!(
-                "a tensor of {channels} channels into a {} texture",
                 name(format)
             )));
         }
@@ -664,8 +721,6 @@ impl TensorToTexture {
                 picture.width, picture.height
             )));
         }
-        finite("scale", &desc.scale)?;
-        finite("offset", &desc.offset)?;
         let groups = groups(tensor, width, height)?;
         let source = to_texture(wgsl, channels, [width, height], &desc);
         let compute = compute(source, tensor, &[tensor.buffer()], &[texture])?;
