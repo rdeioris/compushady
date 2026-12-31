@@ -154,6 +154,12 @@ fn shapes_that_always_change_stay_on_the_cpu() {
         assert_eq!(places(&runner), "C");
         assert!(runner.report()[0].why.contains("shapes change"));
         assert_eq!(runner.compiled(), 8);
+        // The last four that were compiled are still used, and give no more tries to others.
+        for (length, wanted) in [(8, "G"), (5, "G"), (4, "C"), (7, "G"), (11, "C"), (6, "G")] {
+            check(&runner, &b, &[("x", list(&vec![2.0f32; length]))]);
+            assert_eq!(places(&runner), wanted, "{length}");
+        }
+        assert_eq!(runner.compiled(), 8);
     }
 }
 

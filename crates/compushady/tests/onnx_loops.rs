@@ -97,6 +97,191 @@ fn matrices(size: usize) -> [(&'static str, Value); 2] {
     ]
 }
 
+fn assert_close(made: &[(String, Value)], expected: &[(String, Value)]) {
+    assert_eq!(made.len(), expected.len());
+    for ((name, a), (_, e)) in made.iter().zip(expected) {
+        let ((shape, a), (wanted, e)) = (floats(a), floats(e));
+        assert_eq!(shape, wanted, "{name}");
+        let close = |(a, e): (&f32, &f32)| (a - e).abs() <= 1e-4 * e.abs().max(1.0);
+        assert!(a.iter().zip(&e).all(close), "{name}: {a:?}, not {e:?}");
+    }
+}
+
+/// A loop of `n` passes in each of `n` passes. The inner one reads what is outside of both, what
+/// the pass around it has made, and its own state.
+fn loop_in_a_loop(size: i64) -> ModelBuilder {
+    let square = [size, size];
+    let mut inner = body();
+    inner.input("t", &square).output("t_next", &square);
+    inner.node("MatMul", &["t", "m"], &["tm"], &[]);
+    inner.node("Add", &["tm", "half"], &["t_next"], &[]);
+    let mut middle = body();
+    middle.input("s", &square).output("s_next", &square);
+    middle.node("Mul", &["s", "m"], &["half"], &[]);
+    middle.node(
+        "Loop",
+        &["n", "", "s"],
+        &["t_last"],
+        &[Attr::Graph("body", &inner)],
+    );
+    middle.node("Tanh", &["t_last"], &["s_next"], &[]);
+    let mut b = ModelBuilder::new(21);
+    b.input("x", &square).input("m", &square);
+    b.input_of("n", INT64, None).output("last", &square);
+    b.node(
+        "Loop",
+        &["n", "", "x"],
+        &["last"],
+        &[Attr::Graph("body", &middle)],
+    );
+    b
+}
+
+#[test]
+fn a_loop_in_a_loop_compiles_both_bodies_once() {
+    let b = loop_in_a_loop(8);
+    let run = |runner: &Runner, passes: i64| {
+        let [x, m] = matrices(8);
+        runner.run(&[x, m, ("n", array(&[], &[passes]))]).unwrap()
+    };
+    for device in debug_common::devices() {
+        let runner = with(&b, on(&device)).unwrap();
+        let mut counts = Vec::new();
+        for passes in [4, 20, 20, 20] {
+            assert_close(
+                &run(&runner, passes),
+                &run(&with(&b, cpu()).unwrap(), passes),
+            );
+            counts.push(runner.compiled());
+        }
+        println!("{counts:?}");
+        assert_eq!(counts, [counts[0]; 4]);
+        if device.capabilities().compute {
+            for node in runner.report() {
+                let wanted = match node.operator.as_str() {
+                    "Loop" | "Identity" => Place::Cpu,
+                    _ => Place::Gpu,
+                };
+                assert_eq!(node.place, wanted, "{node:?}");
+            }
+        }
+        debug_common::clean(&device);
+    }
+}
+
+/// The inner loop needs four islands of its body at once: one has `m` for the whole run, one has `c`
+/// for a pass of the outer loop, one has the state and one makes the next.
+#[test]
+fn an_inner_loop_that_needs_more_islands_keeps_them() {
+    let mut inner = body();
+    inner.input("t", &[8]).output("t_next", &[8]);
+    inner.node("Mul", &["t", "m"], &["tm"], &[]);
+    inner.node("Add", &["tm", "c"], &["t_next"], &[]);
+    let mut middle = body();
+    middle.input("s", &[8]).output("s_next", &[8]);
+    // This runs on the CPU.
+    middle.node("Neg", &["s"], &["c"], &[]);
+    middle.node(
+        "Loop",
+        &["n", "", "s"],
+        &["s_next"],
+        &[Attr::Graph("body", &inner)],
+    );
+    let mut b = ModelBuilder::new(21);
+    b.input("x", &[8]).input("m", &[8]);
+    b.ints("n", &[], &[20]).output("last", &[8]);
+    b.node(
+        "Loop",
+        &["n", "", "x"],
+        &["last"],
+        &[Attr::Graph("body", &middle)],
+    );
+    let inputs = [
+        ("x", array(&[8], &[0.1f32; 8])),
+        ("m", array(&[8], &[0.5f32; 8])),
+    ];
+    let expected = with(&b, cpu()).unwrap().run(&inputs).unwrap();
+    for device in debug_common::devices() {
+        let runner = with(&b, on(&device)).unwrap();
+        let mut counts = Vec::new();
+        for _ in 0..4 {
+            assert_close(&runner.run(&inputs).unwrap(), &expected);
+            counts.push(runner.compiled());
+        }
+        println!("{counts:?}");
+        assert_eq!(counts, [counts[0]; 4]);
+        debug_common::clean(&device);
+    }
+}
+
+#[test]
+fn threads_share_a_loop() {
+    let b = loop_in_a_loop(8);
+    let reference = with(&b, cpu()).unwrap();
+    for device in debug_common::devices() {
+        let runner = with(&b, on(&device)).unwrap();
+        std::thread::scope(|scope| {
+            for thread in 0..3 {
+                let (runner, reference) = (&runner, &reference);
+                scope.spawn(move || {
+                    for run in 0..6 {
+                        // No two are alike: the island of another one would give other numbers.
+                        let x: Vec<f32> = (0..64).map(|i| (i + thread * 7 + run) as f32).collect();
+                        let m: Vec<f32> = x.iter().map(|x| x / 1000.0).collect();
+                        let inputs = [
+                            ("x", array(&[8, 8], &x)),
+                            ("m", array(&[8, 8], &m)),
+                            ("n", array(&[], &[5i64])),
+                        ];
+                        let made = runner.run(&inputs).unwrap();
+                        assert_close(&made, &reference.run(&inputs).unwrap());
+                    }
+                });
+            }
+        });
+        debug_common::clean(&device);
+    }
+}
+
+#[test]
+fn a_run_that_is_dropped_in_a_loop() {
+    let b = loop_in_a_loop(8);
+    let [x, m] = matrices(8);
+    let good = [x, m, ("n", array(&[], &[4i64]))];
+    let other = [
+        ("x", array(&[8, 8], &[9.0f32; 64])),
+        ("m", array(&[8, 8], &[0.5f32; 64])),
+        ("n", array(&[], &[4i64])),
+    ];
+    let expected = with(&b, cpu()).unwrap().run(&good).unwrap();
+    for device in debug_common::devices() {
+        let runner = with(&b, on(&device)).unwrap();
+        runner.run(&good).unwrap();
+        let compiled = runner.compiled();
+        let mut ended = false;
+        for polls in 1..200 {
+            {
+                let mut run = std::pin::pin!(runner.run_async(&other));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                for _ in 0..polls {
+                    if run.as_mut().poll(&mut context).is_ready() {
+                        ended = true;
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+            assert_close(&runner.run(&good).unwrap(), &expected);
+            if ended {
+                break;
+            }
+        }
+        println!("compiled {compiled}, then {}", runner.compiled());
+        assert_eq!(runner.compiled(), compiled);
+        debug_common::clean(&device);
+    }
+}
+
 #[test]
 fn a_loop_compiles_its_body_once() {
     let b = recurrence(40, 16);
@@ -106,16 +291,7 @@ fn a_loop_compiles_its_body_once() {
         let runner = with(&b, on(&device)).unwrap();
         let mut counts = Vec::new();
         for _ in 0..4 {
-            let made = runner.run(&inputs).unwrap();
-            for ((_, a), (_, e)) in made.iter().zip(&expected) {
-                let ((shape, a), (wanted, e)) = (floats(a), floats(e));
-                assert_eq!(shape, wanted);
-                assert!(
-                    a.iter()
-                        .zip(&e)
-                        .all(|(a, e)| (a - e).abs() <= 1e-4 * e.abs().max(1.0))
-                );
-            }
+            assert_close(&runner.run(&inputs).unwrap(), &expected);
             counts.push(runner.compiled());
         }
         println!("{counts:?} {:?}", runner.report());
@@ -146,25 +322,41 @@ fn a_loop_whose_shapes_change_stops_compiling() {
     inner.node("Concat", &["g", "one"], &["next"], &[Attr::Int("axis", 0)]);
     let mut b = ModelBuilder::new(21);
     b.input("x", &[-1]).output("last", &[-1]);
-    b.ints("n", &[], &[50]).floats("one", &[1], &[1.0]);
+    b.input_of("n", INT64, None).floats("one", &[1], &[1.0]);
     b.node(
         "Loop",
         &["n", "", "x"],
         &["last"],
         &[Attr::Graph("body", &inner)],
     );
-    let inputs = [("x", array(&[2], &[1.0f32, 2.0]))];
-    let expected = with(&b, cpu()).unwrap().run(&inputs).unwrap();
+    let of = |length: usize, passes: i64| {
+        [
+            ("x", array(&[length], &vec![1.0f32; length])),
+            ("n", array(&[], &[passes])),
+        ]
+    };
     for device in debug_common::devices() {
         let runner = with(&b, on(&device)).unwrap();
-        for _ in 0..3 {
+        // The lengths 2 to 9 are compiled, and 6 to 9 are kept: 4 passes from 6 on need no others.
+        for (length, passes, place) in [
+            (2, 50, Place::Cpu),
+            (2, 50, Place::Cpu),
+            (2, 50, Place::Cpu),
+            (6, 4, Place::Gpu),
+            (6, 5, Place::Cpu),
+            (6, 4, Place::Gpu),
+        ] {
+            let inputs = of(length, passes);
             let made = runner.run(&inputs).unwrap();
-            let ((shape, a), (_, e)) = (floats(&made[0].1), floats(&expected[0].1));
-            assert_eq!(shape, [52]);
-            assert!(a.iter().zip(&e).all(|(a, e)| (a - e).abs() < 1e-5));
+            assert_close(&made, &with(&b, cpu()).unwrap().run(&inputs).unwrap());
+            if device.capabilities().compute {
+                let report = runner.report();
+                let exp = report.iter().find(|n| n.operator == "Exp").unwrap();
+                assert_eq!(exp.place, place, "{length} {passes}");
+                assert_eq!(exp.why.contains("shapes change"), place == Place::Cpu);
+                assert_eq!(runner.compiled(), 8);
+            }
         }
-        println!("compiled {}", runner.compiled());
-        assert!(runner.compiled() <= 8);
         debug_common::clean(&device);
     }
 }
@@ -422,7 +614,8 @@ fn the_passes_of_a_loop_take_the_memory_of_one() {
         let report = runner.report();
         println!("{report:?}");
         if device.capabilities().compute {
-            assert!(report.iter().any(|n| n.place == Place::Gpu));
+            let relu = report.iter().find(|n| n.operator == "Relu").unwrap();
+            assert_eq!(relu.place, Place::Gpu, "{relu:?}");
             assert!(report.iter().all(|n| !n.why.contains("memory")));
         }
         debug_common::clean(&device);
