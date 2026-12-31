@@ -21,7 +21,7 @@ const MOST_KEPT: usize = 4;
 const MOST_MISSES: u32 = 8;
 /// The compiled islands of one set of shapes that wait for a run: more were for as many threads. A
 /// loop uses three: what one has made is read by the next one, and a value from outside stays where
-/// the first pass has put it.
+/// the first pass has put it. One in another loop can use more, and as many are then kept.
 const MOST_IDLE: usize = 3;
 const NO_ROOM: &str = "more memory than the run may take";
 pub(super) const NOTHING: &str = "nothing to compute on the GPU";
@@ -183,8 +183,9 @@ enum What {
         takes: Takes,
         /// Worth it also when all that it reads is on the CPU.
         works: bool,
-        /// Those no run uses now.
+        /// Those no run uses now, and how many are kept: a run has used so many at once.
         idle: Vec<Compiled>,
+        most: usize,
     },
 }
 
@@ -307,6 +308,13 @@ struct Built {
     compiled: Option<Compiled>,
 }
 
+/// What an entry of a place has, if it is still there.
+fn entry(places: &mut HashMap<usize, Place>, place: usize, id: u64) -> Option<&mut What> {
+    let entries = &mut places.get_mut(&place)?.entries;
+    let entry = entries.iter_mut().find(|entry| entry.id == id);
+    entry.map(|entry| &mut entry.what)
+}
+
 impl Islands {
     pub fn new(device: Device, least_work: u64) -> Islands {
         Islands {
@@ -347,18 +355,33 @@ impl Islands {
         }
     }
 
-    /// Keeps an island that nothing uses now for the next one who asks, or drops it.
-    fn give_back(&self, place: usize, id: u64, compiled: Compiled) {
+    /// Keeps an island for the next one who asks, or drops it. Not if a value still holds it, or if
+    /// it is of an entry that is no more.
+    fn give_back(&self, loan: Loan, reading: bool) {
+        let Ok(Lent {
+            compiled: Some(mut compiled),
+        }) = Arc::try_unwrap(loan.lent)
+        else {
+            return;
+        };
+        // A buffer that a browser still maps, for a run that was dropped, is lost.
+        if reading {
+            compiled.readbacks.iter_mut().for_each(|b| *b = None);
+        }
+        // It keeps the buffers of the islands before it.
+        compiled.fence.take_if(|fence| fence.is_done());
         let mut places = self.places();
-        let entries = places.get_mut(&place).map(|here| &mut here.entries);
-        let entry = entries.and_then(|entries| entries.iter_mut().find(|e| e.id == id));
-        if let Some(Entry {
-            what: What::Gpu { idle, .. },
-            ..
-        }) = entry
-            && idle.len() < MOST_IDLE
+        if let Some(What::Gpu { idle, most, .. }) = entry(&mut places, loan.place, loan.id)
+            && idle.len() < *most
         {
             idle.push(compiled);
+        }
+    }
+
+    /// Keeps as many islands of an entry as a run has in use now.
+    fn keep_idle(&self, place: usize, id: u64, count: usize) {
+        if let Some(What::Gpu { most, .. }) = entry(&mut self.places(), place, id) {
+            *most = count.max(*most);
         }
     }
 
@@ -445,7 +468,9 @@ impl Gpu<'_> {
         }
         let free = room.left.get().saturating_sub(self.held.get());
         let place = graph.first + start;
-        let found = match self.look_up(place, start, scope, free) {
+        let kept = self.look_up(place, start, scope, free);
+        let new = !matches!(kept, Kept::Ready(_));
+        let found = match kept {
             Kept::Ready(found) => Ok(*found),
             Kept::Cpu(stay) => Err(stay),
             Kept::Changing => {
@@ -510,6 +535,11 @@ impl Gpu<'_> {
                 bytes: built.takes.buffers,
                 lent: lent.clone(),
             });
+            if new {
+                let lent = self.lent.borrow();
+                let count = lent.iter().filter(|loan| loan.id == id).count();
+                self.islands.keep_idle(place, id, count);
+            }
         }
         Ok(Island {
             end,
@@ -527,42 +557,33 @@ impl Gpu<'_> {
     /// `before` of them and whose values nothing holds any more.
     pub async fn next_pass(&self, before: usize) -> Result<()> {
         self.run.set(self.islands.next_run());
-        let since = self.lent.borrow_mut().split_off(before);
-        for loan in since {
-            let Loan {
-                place,
-                id,
-                bytes,
-                lent,
-            } = loan;
-            let mut lent = match Arc::try_unwrap(lent) {
-                Ok(lent) => lent,
-                Err(lent) => {
-                    let loan = Loan {
-                        place,
-                        id,
-                        bytes,
-                        lent,
-                    };
-                    self.lent.borrow_mut().push(loan);
-                    continue;
+        let mut at = before;
+        loop {
+            let fence = {
+                let lent = self.lent.borrow();
+                let used = |loan: &Loan| Arc::strong_count(&loan.lent) > 1;
+                while lent.get(at).is_some_and(used) {
+                    at += 1;
                 }
-            };
-            self.held.set(self.held.get().saturating_sub(bytes));
-            let Some(mut compiled) = lent.compiled.take() else {
-                continue;
+                let Some(loan) = lent.get(at) else {
+                    return Ok(());
+                };
+                let compiled = loan.lent.compiled.as_ref();
+                compiled.and_then(|compiled| compiled.fence.clone())
             };
             // The next pass writes into the buffers that this work reads. To wait for it also keeps
-            // a loop from being ahead of the GPU by more than a pass or two.
-            if let Some(fence) = compiled.fence.take() {
+            // a loop from being ahead of the GPU by more than a pass or two. The island is lent
+            // until then: a run that fails here, or is dropped, gives it back with the others.
+            if let Some(fence) = fence {
                 match self.block {
                     true => Device::finish(fence)?,
                     false => fence.await?,
                 }
             }
-            self.islands.give_back(place, id, compiled);
+            let loan = self.lent.borrow_mut().remove(at);
+            self.held.set(self.held.get().saturating_sub(loan.bytes));
+            self.islands.give_back(loan, false);
         }
-        Ok(())
     }
 
     fn grow<'g>(&self, stretch: &mut Stretch<'g>, graph: &'g Graph, scope: &Scope, end: usize) {
@@ -755,6 +776,7 @@ impl Gpu<'_> {
                     takes: built.takes,
                     works: stretch.works(),
                     idle: vec![],
+                    most: MOST_IDLE,
                 },
             },
         });
@@ -765,6 +787,11 @@ impl Gpu<'_> {
     /// buffers its outputs are read through: the CPU can still take over then.
     fn run(&self, mut compiled: Compiled, scope: &Scope) -> Result<Arc<Lent>> {
         let device = &self.islands.device;
+        // Of a run that failed or was dropped, or whose values nobody read: the others were waited
+        // for. It may still read what is written here.
+        if let Some(fence) = compiled.fence.take() {
+            Device::finish(fence)?;
+        }
         let mut list = device.create_command_list()?;
         let mut written = Vec::new();
         let Compiled {
@@ -902,17 +929,7 @@ impl Drop for Gpu<'_> {
     /// Gives the islands back for the next run. By now no value of the run is on the GPU.
     fn drop(&mut self) {
         for loan in self.lent.get_mut().drain(..) {
-            let Ok(mut lent) = Arc::try_unwrap(loan.lent) else {
-                continue;
-            };
-            let Some(mut compiled) = lent.compiled.take() else {
-                continue;
-            };
-            // A buffer that a browser still maps, for a run that was dropped, is lost.
-            if self.reading.get() {
-                compiled.readbacks.iter_mut().for_each(|b| *b = None);
-            }
-            self.islands.give_back(loan.place, loan.id, compiled);
+            self.islands.give_back(loan, self.reading.get());
         }
     }
 }
@@ -1017,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn islands_for_two_wait_after_a_run_of_many() {
+    fn few_islands_wait_after_many_runs_at_once() {
         let (device, _) = fake(None);
         let graph = graph(&relu());
         let islands = Islands::new(device, 0);
@@ -1350,5 +1367,210 @@ mod tests {
         }
         drop(runs);
         assert!(made(&islands.start(true), 100));
+    }
+
+    /// A model of a Loop of `n` passes from `x` on, whose body starts as every body does.
+    fn looped(outputs: &[&str], nodes: impl FnOnce(&mut ModelBuilder)) -> ModelBuilder {
+        let mut inner = ModelBuilder::new(21);
+        inner.input("i", &[]).input("on", &[]).input("s", &[-1]);
+        inner.output("on", &[]).output("next", &[-1]);
+        nodes(&mut inner);
+        let mut b = ModelBuilder::new(21);
+        b.input("x", &[-1]).input_of("n", 7, None);
+        for name in outputs.iter().filter(|name| !name.is_empty()) {
+            b.output_of(name, 1, None);
+        }
+        let body = [Attr::Graph("body", &inner)];
+        b.node("Loop", &["n", "", "x"], outputs, &body);
+        b
+    }
+
+    fn passes(n: i64) -> [(&'static str, Value); 2] {
+        let [x] = ones(2);
+        [x, ("n", Array::new(&[], &[n]).unwrap().into())]
+    }
+
+    /// How many islands of all places wait for a run.
+    fn idle(runner: &Runner) -> usize {
+        let places = runner.islands().unwrap().places();
+        let entries = places.values().flat_map(|place| &place.entries);
+        let idle = entries.map(|entry| match &entry.what {
+            What::Gpu { idle, .. } => idle.len(),
+            What::Cpu(_) => 0,
+        });
+        idle.sum()
+    }
+
+    /// The last pass of `n` + 1 fails, on the CPU and without a look at what is on the GPU.
+    fn failing() -> ModelBuilder {
+        looped(&["last"], |inner| {
+            inner.node("Exp", &["s"], &["next"], &[]);
+            inner.ints("three", &[1], &[3]);
+            inner.node("Sub", &["three", "i"], &["left"], &[]);
+            let zero = Attr::Tensor("value", &[1], 11, &[0; 8]);
+            inner.node("ConstantOfShape", &["left"], &["zeros"], &[zero]);
+        })
+    }
+
+    #[test]
+    fn a_run_that_fails_gives_its_islands_back() {
+        let (device, _) = fake(None);
+        let runner = runner(&failing(), &device);
+        runner.run(&passes(4)).unwrap();
+        let (compiled, waiting) = (runner.compiled(), idle(&runner));
+        assert_eq!((compiled, waiting), (3, 3));
+        for _ in 0..3 {
+            let error = runner.run(&passes(100)).unwrap_err();
+            assert!(error.to_string().contains("ConstantOfShape"), "{error}");
+            assert_eq!((runner.compiled(), idle(&runner)), (compiled, waiting));
+        }
+        runner.run(&passes(4)).unwrap();
+        assert_eq!(runner.compiled(), compiled);
+    }
+
+    #[test]
+    fn nothing_is_written_while_work_reads_it() {
+        let (device, log) = fake(None);
+        // The run fails after its island was submitted, and nobody waits for that.
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[-1]).input_of("n", 7, None);
+        b.output("y", &[-1]).output_of("z", 11, None);
+        b.node("Relu", &["x"], &["y"], &[]);
+        let zero = Attr::Tensor("value", &[1], 11, &[0; 8]);
+        b.node("ConstantOfShape", &["n"], &["z"], &[zero]);
+        let runner = runner(&b, &device);
+        log.lock().unwrap().pending = true;
+        let [x] = ones(2);
+        let wrong = [x, ("n", Array::new(&[1], &[-1i64]).unwrap().into())];
+        for run in 1..=4 {
+            runner.run(&wrong).unwrap_err();
+            // One submission a run: that of the run before was waited for, this one was not.
+            let (submitted, completed) = {
+                let log = log.lock().unwrap();
+                (log.values[0], log.completed[0])
+            };
+            assert_eq!((submitted, completed), (run, run - 1));
+            assert_eq!((runner.compiled(), idle(&runner)), (1, 1));
+        }
+    }
+
+    #[test]
+    fn a_run_that_is_dropped_between_two_passes_loses_nothing() {
+        let (device, log) = fake(None);
+        let b = looped(&["last"], |inner| {
+            inner.node("Exp", &["s"], &["next"], &[]);
+        });
+        let runner = runner(&b, &device);
+        runner.run(&passes(5)).unwrap();
+        assert_eq!((runner.compiled(), idle(&runner)), (3, 3));
+        log.lock().unwrap().pending = true;
+        for _ in 0..3 {
+            let before = log.lock().unwrap().submitted.len();
+            {
+                let x = passes(5);
+                let run = std::pin::pin!(runner.run_async(&x));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(run.poll(&mut context).is_pending());
+            }
+            // The island of the first pass has x, that of the second goes back.
+            let made = log.lock().unwrap().submitted.len() - before;
+            assert!((1..5).contains(&made), "{made}");
+            assert_eq!(idle(&runner), 3);
+            runner.run(&passes(5)).unwrap();
+            assert_eq!((runner.compiled(), idle(&runner)), (3, 3));
+        }
+    }
+
+    /// The copies of a run: `x` to the GPU, a state to the next pass, and what the CPU reads.
+    #[test]
+    fn what_a_node_leaves_out_stays_on_the_gpu() {
+        let copies = |b: &ModelBuilder, inputs: &[(&str, Value)]| {
+            let (device, log) = fake(None);
+            let runner = runner(b, &device);
+            runner.run(inputs).unwrap();
+            assert!(runner.compiled() > 0);
+            let copies = log.lock().unwrap().copies.len();
+            copies
+        };
+        let two = |inner: &mut ModelBuilder| {
+            inner.node("Exp", &["s"], &["next"], &[]);
+            inner.node("Sigmoid", &["s"], &["more"], &[]);
+            inner.output("more", &[-1]);
+        };
+        for (outputs, wanted) in [
+            (&["last", "all"][..], 5 + 1 + 5),
+            (&["last"], 5 + 1),
+            (&["last", ""], 5 + 1),
+            (&["", "all"], 5 + 5),
+        ] {
+            let found = copies(&looped(outputs, two), &passes(5));
+            assert_eq!(found, wanted, "Loop {outputs:?}");
+        }
+
+        // A batch of 2, and 3 elements: 6 passes. An element goes to the GPU in each.
+        let scan = |opset: i64, outputs: &[&str]| {
+            let mut inner = ModelBuilder::new(opset);
+            inner.input("s", &[-1]).input("e", &[-1]);
+            inner.output("next", &[-1]).output("more", &[-1]);
+            inner.node("Mul", &["s", "e"], &["next"], &[]);
+            inner.node("Sigmoid", &["next"], &["more"], &[]);
+            let mut b = ModelBuilder::new(opset);
+            b.input_of("s", 1, None).input_of("x", 1, None);
+            for name in outputs.iter().filter(|name| !name.is_empty()) {
+                b.output_of(name, 1, None);
+            }
+            let attributes = [Attr::Graph("body", &inner), Attr::Int("num_scan_inputs", 1)];
+            let inputs = if opset < 9 {
+                &["", "s", "x"][..]
+            } else {
+                &["s", "x"]
+            };
+            b.node("Scan", inputs, outputs, &attributes);
+            b
+        };
+        let zeros = |shape: &[usize]| -> Value {
+            let zeros = vec![0.0f32; shape.iter().product()];
+            Array::new(shape, &zeros).unwrap().into()
+        };
+        let whole = [("s", zeros(&[4])), ("x", zeros(&[6, 4]))];
+        for (outputs, wanted) in [
+            (&["last", "all"][..], 12 + 1 + 6),
+            (&["last"], 12 + 1),
+            (&["", "all"], 12 + 6),
+        ] {
+            let found = copies(&scan(9, outputs), &whole);
+            assert_eq!(found, wanted, "Scan {outputs:?}");
+        }
+        // The last state of each part goes to the CPU, not those before it.
+        let batch = [("s", zeros(&[2, 4])), ("x", zeros(&[2, 3, 4]))];
+        for (outputs, wanted) in [
+            (&["last", "all"][..], 12 + 2 + 6),
+            (&["last"], 12 + 2),
+            (&["", "all"], 12 + 6),
+        ] {
+            let found = copies(&scan(8, outputs), &batch);
+            assert_eq!(found, wanted, "Scan of set 8 {outputs:?}");
+        }
+
+        let mut inner = ModelBuilder::new(21);
+        inner.input("e", &[-1]);
+        inner.output("one", &[-1]).output("two", &[-1]);
+        inner.node("Exp", &["e"], &["one"], &[]);
+        inner.node("Sigmoid", &["e"], &["two"], &[]);
+        let sequence = [("q", Value::Sequence(vec![zeros(&[4]); 3]))];
+        for (outputs, wanted) in [
+            (&["y", "z"][..], 3 + 6),
+            (&["y"], 3 + 3),
+            (&["", "z"], 3 + 3),
+        ] {
+            let mut b = ModelBuilder::new(21);
+            b.input_of("q", 0, None);
+            for name in outputs.iter().filter(|name| !name.is_empty()) {
+                b.output_of(name, 0, None);
+            }
+            let body = [Attr::Graph("body", &inner)];
+            b.node("SequenceMap", &["q"], outputs, &body);
+            assert_eq!(copies(&b, &sequence), wanted, "SequenceMap {outputs:?}");
+        }
     }
 }
