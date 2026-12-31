@@ -149,6 +149,17 @@ impl<'a> TensorProto<'a> {
 }
 
 impl TensorProto<'_> {
+    /// About the bytes of its [`array`](Self::array), and never fewer.
+    pub(crate) fn stored(&self) -> usize {
+        let strings: usize = self
+            .strings
+            .iter()
+            .map(|s| size_of::<String>() + s.len())
+            .sum();
+        let words = self.int32s.len() + self.int64s.len() + self.uint64s.len() + self.doubles.len();
+        self.raw.len() + self.floats.len() * 4 + words * 8 + strings
+    }
+
     /// The number of elements; a negative or overflowing dimension is an error, not a wrapped size.
     fn count(&self) -> Result<usize> {
         let mut count = 1usize;
@@ -436,6 +447,21 @@ pub(crate) struct NodeProto<'a> {
     pub attributes: Vec<AttributeProto<'a>>,
 }
 
+/// The domain, the name and the overload of a function.
+pub(crate) type FunctionId<'a> = (&'a str, &'a str, &'a str);
+
+fn function_id<'a>(domain: &'a str, name: &'a str, overload: &'a str) -> FunctionId<'a> {
+    let domain = if is_default(domain) { "" } else { domain };
+    (domain, name, overload)
+}
+
+impl<'a> NodeProto<'a> {
+    /// The function that it calls, if the model has that one.
+    pub(crate) fn calls(&self) -> FunctionId<'a> {
+        function_id(self.domain, self.op_type, self.overload)
+    }
+}
+
 fn parse_node(data: &[u8], inner: bool) -> Result<NodeProto<'_>> {
     let mut n = NodeProto::default();
     let mut reader = Reader::new(data);
@@ -573,6 +599,12 @@ pub(crate) struct FunctionProto<'a> {
     pub nodes: Vec<NodeProto<'a>>,
     /// The version of the default operator set, if it gives one.
     pub opset: Option<i64>,
+}
+
+impl<'a> FunctionProto<'a> {
+    pub(crate) fn id(&self) -> FunctionId<'a> {
+        function_id(self.domain, self.name, self.overload)
+    }
 }
 
 fn parse_function(data: &[u8]) -> Result<FunctionProto<'_>> {

@@ -41,6 +41,8 @@ pub(crate) struct Node {
     pub attributes: Vec<Attribute>,
     /// The place in its graph of the node of the file that this one is, or is a part of.
     pub part_of: usize,
+    /// The operator that the file has for it: of this node, or of the one it is a part of.
+    pub file_op: String,
 }
 
 pub(crate) struct Attribute {
@@ -583,6 +585,7 @@ pub(crate) mod tests {
             outputs: Vec::new(),
             attributes: Vec::new(),
             part_of: 0,
+            file_op: "Op".into(),
         };
         let room = Room {
             left: Cell::new(1000),

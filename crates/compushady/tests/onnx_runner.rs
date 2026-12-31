@@ -1914,55 +1914,741 @@ fn a_function_in_place_of_an_operator_and_within_an_if() {
     }
 }
 
-#[test]
-fn functions_that_do_not_end() {
-    let mut b = ModelBuilder::new(17);
-    let mut body = ModelBuilder::new(17);
-    body.node_in("own", "F", &["x"], &["y"], &[]);
-    b.domain_version("own", 1);
-    b.function("own", "F", &["x"], &["y"], &[], &body);
-    b.input("x", &[2]).output("y", &[2]);
-    b.node_in("own", "F", &["x"], &["y"], &[]);
-    assert!(error_of(&b).contains("64 deep"), "{}", error_of(&b));
+/// The floats that a model gives for `x`.
+fn floats_of(b: &ModelBuilder, x: &[f32]) -> Vec<Vec<f32>> {
+    let runner = with(b, RunnerOptions::default());
+    let made = runner.run(&[("x", list(x))]).unwrap();
+    let floats = made.iter().map(|(_, v)| v.array().unwrap().to_vec());
+    floats.collect::<Result<_, _>>().unwrap()
+}
 
-    // Each calls the next twice: 2^40 nodes.
+/// A model of operator set 17 of `x` and these outputs.
+fn calling(outputs: &[&str]) -> ModelBuilder {
     let mut b = ModelBuilder::new(17);
-    b.domain_version("own", 1);
-    for at in 0..40 {
-        let mut body = ModelBuilder::new(17);
-        let next = format!("F{}", at + 1);
-        body.node_in("own", &next, &["x"], &["t"], &[]);
-        body.node_in("own", &next, &["t"], &["y"], &[]);
-        b.function("own", &format!("F{at}"), &["x"], &["y"], &[], &body);
+    b.domain_version("own", 1).input("x", &[-1]);
+    for name in outputs {
+        b.output(name, &[-1]);
     }
+    b
+}
+
+/// The nodes of a function.
+fn body(nodes: impl FnOnce(&mut ModelBuilder)) -> ModelBuilder {
     let mut body = ModelBuilder::new(17);
-    body.node("Neg", &["x"], &["y"], &[]);
-    b.function("own", "F40", &["x"], &["y"], &[], &body);
-    b.input("x", &[2]).output("y", &[2]);
-    b.node_in("own", "F0", &["x"], &["y"], &[]);
-    assert!(error_of(&b).contains("too many nodes"), "{}", error_of(&b));
+    nodes(&mut body);
+    body
+}
+
+#[test]
+fn inputs_and_outputs_of_a_function() {
+    let clip = body(|b| {
+        b.node("Clip", &["v", "low", "high"], &["cut"], &[]);
+    });
+    let mut b = calling(&["x2", "a", "b", "c", "d"]);
+    b.floats("low", &[], &[0.0]).floats("high", &[], &[2.0]);
+    // An output that is an input, and one that is given twice.
+    let (inputs, outputs) = (["v", "low", "high"], ["v", "cut", "cut"]);
+    b.function("own", "Cut", &inputs, &outputs, &[], &clip);
+    b.node_in("own", "Cut", &["x", "low", "high"], &["x2", "a", "b"], &[]);
+    // Left out: one between others, the last ones, and the first outputs.
+    b.node_in("own", "Cut", &["x", "", "high"], &["", "c"], &[]);
+    b.node_in("own", "Cut", &["x"], &["", "", "d"], &[]);
+    let (whole, cut) = (vec![-1.0, 1.0, 3.0], vec![0.0, 1.0, 2.0]);
+    let wanted = [whole.clone(), cut.clone(), cut, vec![-1.0, 1.0, 2.0], whole];
+    assert_eq!(floats_of(&b, &[-1.0, 1.0, 3.0]), wanted);
+
+    let call = |inputs: &[&str], outputs: &[&str]| {
+        let mut b = calling(&["y"]);
+        b.function("own", "Cut", &["v", "low", "high"], &["cut"], &[], &clip);
+        b.node_in("own", "Cut", inputs, outputs, &[]);
+        error_of(&b)
+    };
+    let what = call(&["x", "", "", "x"], &["y"]);
+    let wanted = "\"Cut_y\" (Cut): 4 inputs and 1 outputs of a function of 3 and 1";
+    assert!(what.contains(wanted), "{what}");
+    let what = call(&["x"], &["y", "z"]);
+    assert!(what.contains("1 inputs and 2 outputs"), "{what}");
+}
+
+#[test]
+fn attributes_of_a_call() {
+    let slope = |default: &[Attr], given: &[Attr]| {
+        let leaky = body(|b| {
+            let alpha = [Attr::Of("alpha", "slope", FLOAT)];
+            b.node("LeakyRelu", &["v"], &["w"], &alpha);
+        });
+        // Its call has the attribute under a third name, if it has it.
+        let around = body(|b| {
+            let slope = [Attr::Of("slope", "by", FLOAT)];
+            b.node_in("own", "Leaky", &["v"], &["w"], &slope);
+        });
+        let mut b = calling(&["y"]);
+        b.function("own", "Leaky", &["v"], &["w"], default, &leaky);
+        b.function("own", "Around", &["v"], &["w"], &[], &around);
+        b.node_in("own", "Around", &["x"], &["y"], given);
+        floats_of(&b, &[-1.0])[0][0]
+    };
+    let default = [Attr::Typed(1, &Attr::Float("slope", 0.5))];
+    let given = [Attr::Typed(1, &Attr::Float("by", 0.25))];
+    assert_eq!(slope(&default, &given), -0.25);
+    assert_eq!(slope(&default, &[]), -0.5);
+    // The operator's own default.
+    assert_eq!(slope(&[], &[]), -0.01);
+
+    // Of every type, and in a branch.
+    let mut branch = ModelBuilder::new(17);
+    branch.node("Constant", &[], &["t"], &[Attr::Of("value", "tensor", 4)]);
+    branch.node(
+        "Constant",
+        &[],
+        &["i"],
+        &[Attr::Of("value_ints", "ints", 7)],
+    );
+    branch.node("Cast", &["i"], &["f"], &[Attr::Of("to", "int", 2)]);
+    branch.node(
+        "Constant",
+        &[],
+        &["l"],
+        &[Attr::Of("value_floats", "floats", 6)],
+    );
+    branch.node("Sum", &["t", "f", "l"], &["made"], &[]);
+    branch.output("made", &[-1]);
+    let inside = body(|b| {
+        b.raw("no", &[], BOOL, &[0]);
+        b.node(
+            "Constant",
+            &[],
+            &["yes"],
+            &[Attr::Tensor("value", &[], BOOL, &[1])],
+        );
+        let graphs = [
+            Attr::Graph("then_branch", &branch),
+            Attr::Graph("else_branch", &branch),
+        ];
+        b.node("If", &["yes"], &["w"], &graphs);
+    });
+    let mut b = calling(&["y"]);
+    b.function("own", "F", &[], &["w"], &[], &inside);
+    let raw: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let given = [
+        Attr::Tensor("tensor", &[2], FLOAT, &raw),
+        Attr::Ints("ints", &[10, 20]),
+        Attr::Int("int", FLOAT),
+        Attr::Floats("floats", &[100.0, 200.0]),
+    ];
+    b.node_in("own", "F", &[], &["y"], &given);
+    assert_eq!(floats_of(&b, &[0.0]), [[111.0, 222.0]]);
+}
+
+#[test]
+fn attributes_that_do_not_fit() {
+    let of = [Attr::Of("alpha", "slope", FLOAT)];
+    let leaky = body(|b| {
+        b.node("LeakyRelu", &["v"], &["w"], &of);
+    });
+    let call = |given: &[Attr]| {
+        let mut b = calling(&["y"]);
+        b.function("own", "Leaky", &["v"], &["w"], &[], &leaky);
+        b.node_in("own", "Leaky", &["x"], &["y"], given);
+        b
+    };
+    let what = error_of(&call(&[Attr::Graph("slope", &leaky)]));
+    assert!(
+        what.contains("\"LeakyRelu_w\"") && what.contains("a graph"),
+        "{what}"
+    );
+    // Of another type than its operator takes.
+    let b = call(&[Attr::Typed(2, &Attr::Int("slope", 1))]);
+    let made = with(&b, RunnerOptions::default()).run(&[("x", list(&[1.0f32]))]);
+    let what = made.unwrap_err().to_string();
+    assert!(what.contains("\"LeakyRelu_w\" (LeakyRelu)"), "{what}");
+    assert!(what.contains("alpha is of type 2"), "{what}");
+    let mut b = calling(&["y"]);
+    b.function(
+        "own",
+        "Leaky",
+        &["v"],
+        &["w"],
+        &[Attr::Of("slope", "by", FLOAT)],
+        &leaky,
+    );
+    b.node_in("own", "Leaky", &["x"], &["y"], &[]);
+    let what = error_of(&b);
+    assert!(what.contains("the default of \"slope\""), "{what}");
+    // There is no call here.
+    let mut b = calling(&["y"]);
+    b.node("LeakyRelu", &["x"], &["y"], &of);
+    let what = error_of(&b);
+    assert!(what.contains("the node is in no function"), "{what}");
+}
+
+/// What is wrong in a function is said of the node of its body, with the names in the file.
+#[test]
+fn errors_in_a_function() {
+    let run = |inputs: &[&str], nodes: &dyn Fn(&mut ModelBuilder)| {
+        let mut b = calling(&["y"]);
+        b.floats("outside", &[3], &[1.0; 3]);
+        b.function("own", "F", inputs, &["w"], &[], &body(nodes));
+        b.node_in("own", "F", &["x"], &["y"], &[]);
+        let model = Model::load(&b.build()).unwrap();
+        let made = Runner::new(&model, RunnerOptions::default().memory(1000))
+            .and_then(|runner| runner.run(&[("x", list(&[1.0f32, 2.0]))]));
+        let what = made.unwrap_err().to_string();
+        assert!(
+            !what.contains("u{1}") || what.contains("has the name"),
+            "{what}"
+        );
+        what
+    };
+    let says = |what: String, wanted: &[&str]| {
+        assert!(
+            wanted.iter().all(|w| what.contains(w)),
+            "{what}, not {wanted:?}"
+        );
+    };
+    // The values of the graph are not those of the function.
+    let what = run(&["v"], &|b| {
+        b.node("Add", &["v", "outside"], &["w"], &[]);
+    });
+    says(what, &["\"Add_w\" reads \"outside\", which nothing wrote"]);
+    let what = run(&["v"], &|b| {
+        b.node("Neg", &["v"], &["other"], &[]);
+    });
+    says(what, &["\"F_y\" reads \"w\", which nothing wrote"]);
+    let what = run(&["v"], &|b| {
+        b.node("Neg", &["v"], &["w"], &[]);
+        b.node("Abs", &["v"], &["w"], &[]);
+    });
+    says(what, &["writes \"w\" twice"]);
+    // It would be the value of the caller.
+    let what = run(&["v", "left_out"], &|b| {
+        b.node("Neg", &["v"], &["left_out"], &[]);
+        b.node("Abs", &["v"], &["w"], &[]);
+    });
+    says(
+        what,
+        &["\"Neg_left_out\"", "writes \"left_out\", which is an input"],
+    );
+    let mut branch = ModelBuilder::new(17);
+    branch.floats("v", &[1], &[1.0]).output("v", &[1]);
+    let graphs = [
+        Attr::Graph("then_branch", &branch),
+        Attr::Graph("else_branch", &branch),
+    ];
+    let what = run(&["v"], &|b| {
+        b.node("If", &["v"], &["w"], &graphs);
+    });
+    says(what, &["\"If_w\"", "writes \"v\", which is an input"]);
+    let what = run(&["v", "v"], &|b| {
+        b.node("Neg", &["v"], &["w"], &[]);
+    });
+    says(what, &["function \"F\" has two inputs of one name"]);
+    // In a part of a node, and for want of room.
+    let what = run(&["v"], &|b| {
+        b.node("RMSNormalization", &["v", "v", "v"], &["w"], &[]);
+    });
+    says(
+        what,
+        &["\"RMSNormalization_w\" (RMSNormalization): 3 inputs"],
+    );
+    let what = run(&["v"], &|b| {
+        b.node("Constant", &[], &["i"], &[Attr::Ints("value_ints", &[3])]);
+        b.node("LayerNormalization", &["v", "i"], &["w"], &[]);
+    });
+    says(what, &["\"LayerNormalization_w\" (LayerNormalization): "]);
+    let what = run(&["v"], &|b| {
+        b.node("Constant", &[], &["i"], &[Attr::Ints("value_ints", &[500])]);
+        b.node("Expand", &["i", "i"], &["w"], &[]);
+    });
+    says(what, &["\"Expand_w\" (Expand): "]);
+    // Names that only we give.
+    for name in ["\u{1}0", "\u{1}0.w"] {
+        let what = run(&["v"], &|b| {
+            b.node("Neg", &["v"], &[name], &[]);
+        });
+        says(what, &["has the name"]);
+        let what = run(&[name], &|b| {
+            b.node("Neg", &["v"], &["w"], &[]);
+        });
+        says(what, &["has the name"]);
+    }
+}
+
+/// An If over `yes`, 1 or 0, that adds a value of the function or a function's to it.
+fn choosing_function(b: &mut ModelBuilder) {
+    let mut then = ModelBuilder::new(17);
+    then.floats("ten", &[1], &[10.0]);
+    then.node("Add", &["twice", "ten"], &["t"], &[]);
+    then.output("t", &[-1]);
+    let mut other = ModelBuilder::new(17);
+    other.node_in("own", "Scaled", &["v"], &["e"], &[]);
+    other.output("e", &[-1]);
+    let graphs = [
+        Attr::Graph("then_branch", &then),
+        Attr::Graph("else_branch", &other),
+    ];
+    let choose = body(|b| {
+        b.node("Add", &["v", "v"], &["twice"], &[]);
+        b.node("Cast", &["yes"], &["condition"], &to(BOOL));
+        b.node("If", &["condition"], &["t"], &graphs);
+    });
+    b.function("own", "Choose", &["yes", "v"], &["t"], &[], &choose);
+}
+
+#[test]
+fn an_if_and_a_function_in_one_another() {
+    let mut b = calling(&["y", "z"]);
+    b.input_of("yes", INT64, None);
+    scaled_function(&mut b);
+    choosing_function(&mut b);
+    // A branch that calls the function with the If: an If in an If, but not in the file.
+    let mut branch = ModelBuilder::new(17);
+    branch.floats("minus", &[], &[-1.0]);
+    branch.node("Mul", &["x", "minus"], &["n"], &[]);
+    branch.node_in("own", "Choose", &["yes", "n"], &["inside"], &[]);
+    branch.output("inside", &[-1]);
+    let graphs = [
+        Attr::Graph("then_branch", &branch),
+        Attr::Graph("else_branch", &branch),
+    ];
+    b.node_in("own", "Choose", &["yes", "x"], &["y"], &[]);
+    b.node("Cast", &["yes"], &["condition"], &to(BOOL));
+    b.node("If", &["condition"], &["z"], &graphs);
+    let run = |runner: &Runner, yes: i64| {
+        let given = [("x", list(&[1.0f32])), ("yes", array(&[], &[yes]))];
+        let made = runner.run(&given).unwrap();
+        let number = |at: usize| made[at].1.array().unwrap().to_vec::<f32>().unwrap()[0];
+        [number(0), number(1)]
+    };
+    // 2x + 10 or 3x + 1, of 1 and of -1.
+    let cpu = with(&b, RunnerOptions::default());
+    for _ in 0..2 {
+        assert_eq!(run(&cpu, 1), [12.0, 8.0]);
+        assert_eq!(run(&cpu, 0), [4.0, -2.0]);
+    }
+    // The nodes of a function are the call's, also those in its branches.
+    let names = [
+        "Choose_y",
+        "Cast_condition",
+        "If_z",
+        "Mul_n",
+        "Choose_inside",
+        "Mul_n",
+        "Choose_inside",
+    ];
+    let named: Vec<String> = cpu.report().into_iter().map(|n| n.name).collect();
+    assert_eq!(named, names);
+    assert_eq!(places(&cpu), "CCC--CC");
+    for device in devices() {
+        let runner = on(&b, &device);
+        for _ in 0..2 {
+            assert_eq!(run(&runner, 1), [12.0, 8.0]);
+            assert_eq!(run(&runner, 0), [4.0, -2.0]);
+        }
+        assert_eq!(places(&runner), "CCC--GC", "{:?}", runner.report());
+        for node in runner.report() {
+            assert!(
+                !node.why.contains('\u{1}') && !node.why.contains("u{1}"),
+                "{node:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_function_has_its_own_operator_set() {
+    // The axes are an attribute up to 12, and an input after that.
+    let of = |opset: i64, called: bool| {
+        let mut old = ModelBuilder::new(opset);
+        old.node("ReduceSum", &["v"], &["w"], &[Attr::Ints("axes", &[0])]);
+        let mut b = calling(&["y"]);
+        b.function("own", "Total", &["v"], &["w"], &[], &old);
+        let op = if called { "Total" } else { "Neg" };
+        b.node_in(if called { "own" } else { "" }, op, &["x"], &["y"], &[]);
+        b
+    };
+    assert_eq!(floats_of(&of(11, true), &[1.0, 2.0]), [[3.0]]);
+    // Without one it has that of the model.
+    let what = error_of(&of(17, true));
+    assert!(
+        what.contains("\"ReduceSum_w\"") && what.contains("axes"),
+        "{what}"
+    );
+    let without = error_of(&of(0, true));
+    assert_eq!(without, what);
+    for opset in [6, 30] {
+        let what = error_of(&of(opset, true));
+        let wanted = format!("\"Total_y\" (Total): ONNX operator set {opset}");
+        assert!(what.contains(&wanted), "{what}");
+        assert_eq!(floats_of(&of(opset, false), &[1.0]), [[-1.0]]);
+    }
+}
+
+#[test]
+fn functions_of_one_name() {
+    let add = |b: &mut ModelBuilder, domain: &str, op: &str| {
+        let nodes = body(|b| {
+            b.node(op, &["v"], &["w"], &[]);
+        });
+        b.function(domain, "F", &["v"], &["w"], &[], &nodes);
+    };
+    let mut b = calling(&["a", "b", "c"]);
+    b.domain_version("other", 1);
+    add(&mut b, "own", "Neg");
+    add(&mut b, "own", "Exp");
+    b.overload("second");
+    add(&mut b, "other", "Abs");
+    b.call("F", "", &["x"], &["a"]);
+    b.call("F", "second", &["x"], &["b"]);
+    b.node_in("other", "F", &["x"], &["c"], &[]);
+    assert_eq!(floats_of(&b, &[0.0]), [[0.0], [1.0], [0.0]]);
+    assert_eq!(floats_of(&b, &[-2.0])[2], [2.0]);
+
+    b.call("F", "third", &["x"], &["d"]);
+    let what = error_of(&b);
+    assert!(what.contains("not supported: own.F:third"), "{what}");
+    for domains in [["own", "own"], ["", "ai.onnx"]] {
+        let mut b = calling(&["y"]);
+        b.node("Neg", &["x"], &["y"], &[]);
+        domains.iter().for_each(|domain| add(&mut b, domain, "Neg"));
+        let what = error_of(&b);
+        assert!(what.contains("two functions \"F\""), "{what}");
+    }
 }
 
 #[test]
 fn what_a_function_lacks_is_named() {
-    let mut b = ModelBuilder::new(17);
-    let mut body = ModelBuilder::new(17);
-    body.node("compushady.AttentionBias", &["x"], &["t"], &[]);
-    body.node("Nothing", &["t"], &["y"], &[]);
-    b.domain_version("own", 1);
-    b.function("own", "F", &["x"], &["y"], &[], &body);
-    b.input("x", &[2]).output("y", &[2]);
-    b.node_in("own", "F", &["x"], &["y"], &[]);
-    let error = error_of(&b);
+    let mut b = calling(&["y"]);
+    let mut branch = ModelBuilder::new(17);
+    branch.node("compushady.AttentionBias", &["v"], &["e"], &[]);
+    branch.output("e", &[-1]);
+    let graphs = [
+        Attr::Graph("then_branch", &branch),
+        Attr::Graph("else_branch", &branch),
+    ];
+    let mut lacking = ModelBuilder::new(18);
+    lacking.node("Nothing", &["v"], &["t"], &[]);
+    lacking.node("If", &["t"], &["w"], &graphs);
+    b.function("own", "Inner", &["v"], &["w"], &[], &lacking);
+    let outer = body(|b| {
+        b.node_in("own", "Inner", &["v"], &["w"], &[]);
+        b.node_in("own", "Inner", &["w"], &["again"], &[]);
+    });
+    b.function("own", "Outer", &["v"], &["w"], &[], &outer);
+    b.node("Neg", &["x"], &["y"], &[]);
+    // Nothing calls them yet.
+    assert_eq!(floats_of(&b, &[1.0]), [[-1.0]]);
+    b.node_in("own", "Outer", &["x"], &["z"], &[]);
+    let what = error_of(&b);
+    let bias = "compushady.AttentionBias (opset 18; nodes ";
     assert!(
-        error.contains("Nothing") && error.contains("AttentionBias"),
-        "{error}"
+        what.contains("ONNX operators not supported") && what.contains(bias),
+        "{what}"
     );
+    assert!(
+        what.contains("Nothing (opset 18; nodes Nothing_t)"),
+        "{what}"
+    );
+
+    // A function does not make one of ours a name for files.
+    let mut b = calling(&["y"]);
+    let nodes = body(|b| {
+        b.node("Neg", &["v"], &["w"], &[]);
+    });
+    b.function("", "compushady.Same", &["v"], &["w"], &[], &nodes);
+    b.node("compushady.Same", &["x"], &["y"], &[]);
+    assert!(error_of(&b).contains("not supported: compushady.Same"));
 }
 
-/// A block of a transformer: what is around the big operators is of the same island.
+/// A second, and more of code that is not optimised.
+fn soon() -> std::time::Duration {
+    std::time::Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 1 })
+}
+
+/// The error of a model that asks for more than it may, which comes soon.
+fn refused_soon(b: &ModelBuilder) -> String {
+    let model = Model::load(&b.build()).unwrap();
+    let start = std::time::Instant::now();
+    let error = Runner::new(&model, RunnerOptions::default()).err();
+    let took = start.elapsed();
+    let what = error.expect("an error").to_string();
+    assert!(took < soon(), "{took:?}: {what}");
+    what
+}
+
+/// Functions `F0` to `F<levels - 1>`, each with `calls` calls of the next one, and a node that
+/// calls `F0`. `last` makes the last one, of no inputs and one output.
+fn calls_of_calls(
+    levels: usize,
+    calls: usize,
+    last: impl FnOnce(&mut ModelBuilder),
+) -> ModelBuilder {
+    let mut b = calling(&["y"]);
+    for at in 0..levels {
+        let next = format!("F{}", at + 1);
+        let nodes = body(|b| {
+            for call in 0..calls {
+                b.node_in("own", &next, &[], &[&format!("w{call}")], &[]);
+            }
+        });
+        b.function("own", &format!("F{at}"), &[], &["w0"], &[], &nodes);
+    }
+    last(&mut b);
+    b.node_in("own", "F0", &[], &["y"], &[]);
+    b
+}
+
 #[test]
-fn a_transformer_block_is_one_island() {
+fn functions_that_do_not_end() {
+    let mut b = calling(&["y"]);
+    let again = body(|b| {
+        b.node_in("own", "F", &["v"], &["w"], &[]);
+    });
+    b.function("own", "F", &["v"], &["w"], &[], &again);
+    b.node_in("own", "F", &["x"], &["y"], &[]);
+    let what = refused_soon(&b);
+    assert!(what.contains("64 deep"), "{what}");
+
+    let one = body(|b| {
+        b.node("Constant", &[], &["w"], &[Attr::Float("value_float", 1.0)]);
+    });
+    let b = calls_of_calls(40, 2, |b| {
+        b.function("own", "F40", &[], &["w"], &[], &one);
+    });
+    let what = refused_soon(&b);
+    assert!(what.contains("too many nodes"), "{what}");
+    // What a node is made of counts, and what is in a branch.
+    let parts = body(|b| {
+        b.node(
+            "Constant",
+            &[],
+            &["v"],
+            &[Attr::Floats("value_floats", &[1.0])],
+        );
+        b.node("LayerNormalization", &["v", "v"], &["w"], &[]);
+    });
+    let b = calls_of_calls(1, 100_000, |b| {
+        b.function("own", "F1", &[], &["w"], &[], &parts);
+    });
+    let what = refused_soon(&b);
+    assert!(what.contains("too many nodes"), "{what}");
+}
+
+#[test]
+fn functions_that_copy_too_much() {
+    let too_much = |what: &str, b: ModelBuilder| {
+        let error = refused_soon(&b);
+        assert!(error.contains("too many bytes"), "{what}: {error}");
+    };
+    let raw = vec![0u8; 1 << 20];
+    let large = |name| Attr::Tensor(name, &[1 << 18], FLOAT, &raw);
+    // A million calls of a function with a tensor, in a node and in a branch.
+    let constant = body(|b| {
+        b.node("Constant", &[], &["w"], &[large("value")]);
+    });
+    let million = |last: &dyn Fn(&mut ModelBuilder)| calls_of_calls(2, 1000, last);
+    too_much(
+        "a tensor",
+        million(&|b| {
+            b.function("own", "F2", &[], &["w"], &[], &constant);
+        }),
+    );
+    let mut branch = ModelBuilder::new(17);
+    branch.raw("t", &[1 << 18], FLOAT, &raw).output("t", &[-1]);
+    let graphs = [Attr::Graph("then_branch", &branch)];
+    let initializer = body(|b| {
+        b.node("If", &["c"], &["w"], &graphs);
+    });
+    too_much(
+        "an initializer",
+        million(&|b| {
+            b.function("own", "F2", &["c"], &["w"], &[], &initializer);
+        }),
+    );
+    let floats = vec![0.0f32; 1 << 18];
+    let floats = body(|b| {
+        b.node(
+            "Constant",
+            &[],
+            &["w"],
+            &[Attr::Floats("value_floats", &floats)],
+        );
+    });
+    too_much(
+        "a list",
+        million(&|b| {
+            b.function("own", "F2", &[], &["w"], &[], &floats);
+        }),
+    );
+    // The default of an attribute, with the calls in the graph itself.
+    let short = body(|b| {
+        b.node("Constant", &[], &["w"], &[Attr::Of("value", "t", 4)]);
+    });
+    let mut b = calling(&["y0"]);
+    b.function("own", "F", &[], &["w"], &[large("t")], &short);
+    for at in 0..2000 {
+        b.node_in("own", "F", &[], &[&format!("y{at}")], &[]);
+    }
+    too_much("a default", b);
+    // An attribute of one call, which many nodes have.
+    let ints = vec![1i64; 1 << 17];
+    let many = body(|b| {
+        for at in 0..2000 {
+            let of = [Attr::Of("value_ints", "ints", 7)];
+            b.node("Constant", &[], &[&format!("w{at}")], &of);
+        }
+    });
+    let mut b = calling(&["y"]);
+    b.function("own", "F", &[], &["w0"], &[], &many);
+    b.node_in("own", "F", &[], &["y"], &[Attr::Ints("ints", &ints)]);
+    too_much("an attribute", b);
+    // A long name of the caller.
+    let long = "x".repeat(1 << 20);
+    let reads = body(|b| {
+        for at in 0..2000 {
+            b.node("Neg", &["v"], &[&format!("w{at}")], &[]);
+        }
+    });
+    let mut b = calling(&["y"]);
+    b.function("own", "F", &["v"], &["w0"], &[], &reads);
+    b.node("Neg", &["x"], &[&long], &[]);
+    b.node_in("own", "F", &[&long], &["y"], &[]);
+    too_much("a name", b);
+    // Inputs that every call leaves out cost it nothing.
+    let names: Vec<String> = (0..20_000).map(|at| format!("v{at}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let nothing = ModelBuilder::new(17);
+    let what = refused_soon(&million(&|b| {
+        b.function("own", "F2", &names, &["w"], &[], &nothing);
+    }));
+    assert!(what.contains("too many nodes"), "{what}");
+}
+
+/// Each is looked up once, and not in a list of all the others.
+#[test]
+fn a_call_of_many_attributes() {
+    let names: Vec<String> = (0..30_000).map(|at| format!("a{at}")).collect();
+    let given: Vec<Attr> = names.iter().map(|name| Attr::Int(name, 1)).collect();
+    let of: Vec<Attr> = names.iter().map(|name| Attr::Of(name, name, 2)).collect();
+    let nodes = body(|b| {
+        b.node("Neg", &["v"], &["w"], &of);
+    });
+    let mut b = calling(&["y"]);
+    b.function("own", "F", &["v"], &["w"], &given, &nodes);
+    b.node_in("own", "F", &["x"], &["y"], &given);
+    let model = Model::load(&b.build()).unwrap();
+    let start = std::time::Instant::now();
+    Runner::new(&model, RunnerOptions::default()).unwrap();
+    assert!(start.elapsed() < soon(), "{:?}", start.elapsed());
+}
+
+/// A browser gives a thread this much of a stack.
+#[test]
+fn the_deepest_functions_need_little_stack() {
+    // In each an If, of which one branch calls the next.
+    let nested = |levels: usize| {
+        let mut b = calling(&["y"]);
+        b.input_of("yes", BOOL, None);
+        for at in 0..levels {
+            let mut then = ModelBuilder::new(17);
+            match at + 1 == levels {
+                true => then.node("Exp", &["v"], &["t"], &[]),
+                false => {
+                    let next = format!("F{}", at + 1);
+                    then.node_in("own", &next, &["yes", "v"], &["t"], &[])
+                }
+            };
+            then.output("t", &[-1]);
+            let mut other = ModelBuilder::new(17);
+            other.node("Neg", &["v"], &["e"], &[]).output("e", &[-1]);
+            let graphs = [
+                Attr::Graph("then_branch", &then),
+                Attr::Graph("else_branch", &other),
+            ];
+            let nodes = body(|b| {
+                b.node("If", &["yes"], &["w"], &graphs);
+            });
+            let name = format!("F{at}");
+            b.function("own", &name, &["yes", "v"], &["w"], &[], &nodes);
+        }
+        b.node_in("own", "F0", &["yes", "x"], &["y"], &[]);
+        b
+    };
+    let what = error_of(&nested(65));
+    assert!(what.contains("64 deep"), "{what}");
+    let b = nested(64);
+    let model = Model::load(&b.build()).unwrap();
+    let run = |device: Option<&Device>| {
+        let options = RunnerOptions::default().gpu_work(0);
+        let options = match device {
+            Some(device) => options.device(device),
+            None => options,
+        };
+        let runner = Runner::new(&model, options).unwrap();
+        for yes in [true, false] {
+            let given = [("x", list(&[0.0f32])), ("yes", array(&[], &[yes]))];
+            let made = runner.run(&given).unwrap();
+            let y = made[0].1.array().unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(y, [if yes { 1.0 } else { 0.0 }]);
+        }
+    };
+    let on_a_small_stack = |device: Option<&Device>| {
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(1 << 20);
+            let ran = thread.spawn_scoped(scope, || run(device)).unwrap();
+            ran.join().unwrap();
+        });
+    };
+    on_a_small_stack(None);
+    devices().for_each(|device| on_a_small_stack(Some(&*device)));
+}
+
+/// As `damaged_files` of `onnx_suite`, whose models have no functions.
+#[test]
+fn damaged_functions() {
+    let mut b = calling(&["y", "z"]);
+    b.input_of("yes", INT64, None);
+    scaled_function(&mut b);
+    choosing_function(&mut b);
+    let outer = body(|b| {
+        b.node_in(
+            "own",
+            "Scaled",
+            &["v"],
+            &["s"],
+            &[Attr::Of("by", "by", FLOAT)],
+        );
+        b.node_in("own", "Choose", &["yes", "s"], &["w"], &[]);
+        b.node("LayerNormalization", &["w", "v"], &["n"], &[]);
+    });
+    b.function("own", "Outer", &["yes", "v"], &["w", "n"], &[], &outer);
+    b.overload("one");
+    b.call("Outer", "one", &["yes", "x"], &["y", "z"]);
+    let whole = b.build();
+    let given = [("x", list(&[1.0f32, 2.0])), ("yes", array(&[], &[1i64]))];
+    let run = |bytes: &[u8]| {
+        let options = RunnerOptions::default().memory(1 << 24);
+        let runner = Model::load(bytes).and_then(|model| Runner::new(&model, options));
+        runner.and_then(|runner| runner.run(&given))
+    };
+    run(&whole).unwrap();
+    let (mut seed, mut ran) = (0x9E37_79B9_7F4A_7C15u64, 0);
+    for _ in 0..2000 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let mut bytes = whole.clone();
+        let at = seed as usize % bytes.len();
+        bytes[at] = [0, 127, 255, bytes[at] ^ 1, (seed >> 40) as u8][(seed >> 60) as usize % 5];
+        let made = std::panic::catch_unwind(|| run(&bytes).is_ok());
+        ran += usize::from(made.unwrap_or_else(|_| panic!("byte {at} as {} panics", bytes[at])));
+    }
+    assert!((200..1900).contains(&ran), "{ran} ran");
+}
+
+/// A block of a transformer: only the masks of its Attention cut it.
+#[test]
+fn a_transformer_block_is_two_islands() {
     let mut b = ModelBuilder::new(23);
     b.input("x", &[2, 4, 8]).output("y", &[2, 4, 8]);
     b.floats("scale", &[8], &[1.0; 8])
@@ -1996,6 +2682,11 @@ fn a_transformer_block_is_one_island() {
                 .zip(wanted.to_vec::<f32>().unwrap());
             pairs.for_each(|(a, e)| assert!((a - e).abs() < 1e-4, "{a} {e}"));
         }
-        println!("{} {:?}", runner.compiled(), runner.report());
+        assert_eq!(runner.compiled(), 2);
+        let report = runner.report().into_iter();
+        let cpu: Vec<_> = report.filter(|n| n.place == Place::Cpu).collect();
+        assert_eq!(cpu.len(), 1);
+        assert_eq!(cpu[0].operator, "Attention");
+        assert_eq!(cpu[0].why, "its masks are made on the CPU");
     }
 }

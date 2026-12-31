@@ -30,6 +30,27 @@ pub(crate) fn own_name(names: &Cell<usize>) -> String {
     format!("{INSIDE}{number}")
 }
 
+/// A message with the names of the file in the place of ours. Names are quoted in all of them.
+pub(crate) fn told(what: &str) -> String {
+    let ours = format!("{INSIDE:?}");
+    let ours = ours.trim_end_matches('"');
+    let mut told = String::new();
+    let mut rest = what;
+    while let Some(at) = rest.find(ours) {
+        told += &rest[..at];
+        rest = rest[at + ours.len()..].trim_start_matches(|c: char| c.is_ascii_digit());
+        // The name of a value in a function is after the number of the call.
+        if let Some(name) = rest.strip_prefix('.') {
+            told.push('"');
+            rest = name;
+        } else {
+            told += "a value inside of it";
+            rest = rest.strip_prefix('"').unwrap_or(rest);
+        }
+    }
+    told + rest
+}
+
 type Rewrite = fn(&mut Body) -> Result<()>;
 
 fn rewrite(op: &str) -> Option<Rewrite> {
@@ -51,7 +72,7 @@ pub(crate) fn knows(op: &str) -> bool {
 }
 
 /// The nodes that do what a node does, or the node itself.
-/// `names` counts the values that this file names.
+/// `names` counts the names given in this model.
 pub(crate) fn rewritten(node: Node, names: &Cell<usize>) -> Result<Vec<Node>> {
     let Some(rewrite) = rewrite(&node.op) else {
         return Ok(vec![node]);
@@ -178,6 +199,7 @@ impl Body<'_> {
             outputs: names.clone(),
             attributes,
             part_of: self.node.part_of,
+            file_op: self.node.file_op.clone(),
         });
         names
     }
@@ -1584,6 +1606,7 @@ pub(crate) mod tests {
                 outputs: vec!["y".into()],
                 attributes: Vec::new(),
                 part_of: 0,
+                file_op: "LayerNormalization".into(),
             };
             rewritten(node, &Cell::new(of)).unwrap()[0].outputs[0].clone()
         };
@@ -1641,6 +1664,16 @@ pub(crate) mod tests {
             let what = message(built(&model(edit)));
             assert!(what.contains("has the name"), "{at}: {what}");
         }
+    }
+
+    #[test]
+    fn a_message_has_the_names_of_the_file() {
+        let names = Cell::new(41);
+        let (part, call) = (own_name(&names), own_name(&names) + ".y");
+        let what = format!("{:?} and {part:?}, {call:?} of {call:?}", "x");
+        let wanted = "\"x\" and a value inside of it, \"y\" of \"y\"";
+        assert_eq!(told(&what), wanted);
+        assert_eq!(told(wanted), wanted);
     }
 
     #[test]

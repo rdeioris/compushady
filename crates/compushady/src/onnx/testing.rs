@@ -142,6 +142,34 @@ fn tensor(name: &str, dims: &[i64], data_type: i64, raw: &[u8]) -> Vec<u8> {
     t
 }
 
+fn node_of(
+    name: &str,
+    domain: &str,
+    op: &str,
+    inputs: &[&str],
+    outputs: &[&str],
+    attrs: &[Attr],
+) -> Vec<u8> {
+    let mut node = Vec::new();
+    for input in inputs {
+        bytes_field(&mut node, 1, input.as_bytes());
+    }
+    for output in outputs {
+        bytes_field(&mut node, 2, output.as_bytes());
+    }
+    if !name.is_empty() {
+        bytes_field(&mut node, 3, name.as_bytes());
+    }
+    bytes_field(&mut node, 4, op.as_bytes());
+    if !domain.is_empty() {
+        bytes_field(&mut node, 7, domain.as_bytes());
+    }
+    for attr in attrs {
+        bytes_field(&mut node, 5, &attribute(attr));
+    }
+    node
+}
+
 pub struct ModelBuilder {
     opset: i64,
     /// OperatorSetIdProto messages of the other domains.
@@ -170,7 +198,7 @@ impl ModelBuilder {
         self
     }
 
-    /// A function of the model: the nodes and the operator set of `body`.
+    /// A function of the model: the nodes and the operator set of `body`, 0 for none.
     pub fn function(
         &mut self,
         domain: &str,
@@ -198,14 +226,38 @@ impl ModelBuilder {
             }
             rest = &rest[length..];
         }
-        let mut opset = Vec::new();
-        int_field(&mut opset, 2, body.opset);
-        bytes_field(&mut f, 9, &opset);
+        if body.opset != 0 {
+            let mut opset = Vec::new();
+            int_field(&mut opset, 2, body.opset);
+            bytes_field(&mut f, 9, &opset);
+        }
         bytes_field(&mut f, 10, domain.as_bytes());
         for default in defaults {
             bytes_field(&mut f, 11, &attribute(default));
         }
         self.functions.push(f);
+        self
+    }
+
+    /// Makes the last function one of several of its name.
+    pub fn overload(&mut self, overload: &str) -> &mut Self {
+        let last = self.functions.last_mut().expect("a function");
+        bytes_field(last, 13, overload.as_bytes());
+        self
+    }
+
+    /// A node of the domain `own` that calls one of several functions of a name.
+    pub fn call(
+        &mut self,
+        function: &str,
+        overload: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+    ) -> &mut Self {
+        let name = format!("{function}_{}", outputs.first().unwrap_or(&""));
+        let mut node = node_of(&name, "own", function, inputs, outputs, &[]);
+        bytes_field(&mut node, 8, overload.as_bytes());
+        bytes_field(&mut self.graph, 1, &node);
         self
     }
 
@@ -318,23 +370,7 @@ impl ModelBuilder {
         outputs: &[&str],
         attrs: &[Attr],
     ) -> &mut Self {
-        let mut node = Vec::new();
-        for input in inputs {
-            bytes_field(&mut node, 1, input.as_bytes());
-        }
-        for output in outputs {
-            bytes_field(&mut node, 2, output.as_bytes());
-        }
-        if !name.is_empty() {
-            bytes_field(&mut node, 3, name.as_bytes());
-        }
-        bytes_field(&mut node, 4, op.as_bytes());
-        if !domain.is_empty() {
-            bytes_field(&mut node, 7, domain.as_bytes());
-        }
-        for attr in attrs {
-            bytes_field(&mut node, 5, &attribute(attr));
-        }
+        let node = node_of(name, domain, op, inputs, outputs, attrs);
         bytes_field(&mut self.graph, 1, &node);
         self
     }
