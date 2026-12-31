@@ -717,7 +717,7 @@ pub(crate) struct Logical {
     /// VK_EXT_conservative_rasterization.
     pub conservative_raster: bool,
     /// Render passes without render pass objects (VK_KHR_dynamic_rendering; off with
-    /// `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1`).
+    /// `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1`, and where `render_pass_objects_are_faster`).
     pub dynamic_rendering: Option<ash::khr::dynamic_rendering::Device>,
     /// 16-bit shader types (`enable_16bit_types`): shaderInt16, shaderFloat16,
     /// storageBuffer16BitAccess and uniformAndStorageBuffer16BitAccess, all enabled.
@@ -1184,6 +1184,20 @@ chosen!(
     conservative_raster,
     external_memory_host,
 );
+
+/// Whether `physical` (Vulkan 1.2, with dynamic rendering) draws faster through render pass
+/// objects: Mesa's V3DV, the Raspberry Pi's. It takes a render area whose size is not a multiple
+/// of its tiles (1080 lines are not) as a whole one only where a framebuffer object says how
+/// large the target is. Under dynamic rendering it clears by a draw, loads what the clear
+/// replaces and resolves in a pass of its own: 37 ms of GPU a frame against 10 on a Raspberry
+/// Pi 5 (Mesa 26.2). `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=0` keeps dynamic rendering there,
+/// to measure a newer Mesa.
+unsafe fn render_pass_objects_are_faster(i: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+    unsafe { i.get_physical_device_properties2(physical, &mut p2) };
+    driver.driver_id == vk::DriverId::MESA_V3DV && !std::env::var("COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING").is_ok_and(|v| v == "0")
+}
 
 /// What VK_KHR_fragment_shading_rate (present on `physical`) offers: `None` without
 /// pipelineFragmentShadingRate. Rates are those of single-sampled targets. Images need
@@ -2114,9 +2128,10 @@ impl VulkanDevice {
             };
             let draw_indirect_count = chosen.draw_indirect_count.then(|| ash::khr::draw_indirect_count::Device::new(i, &device));
             let mesh = mesh_limits.map(|l| (ash::ext::mesh_shader::Device::new(i, &device), l));
-            let dynamic_rendering = chosen.dynamic_rendering.then(|| ash::khr::dynamic_rendering::Device::new(i, &device));
+            let dynamic = chosen.dynamic_rendering && !render_pass_objects_are_faster(i, self.physical);
+            let dynamic_rendering = dynamic.then(|| ash::khr::dynamic_rendering::Device::new(i, &device));
             // The creator's choice decides (an adopter enabled nothing itself).
-            let shading_rate = chosen.shading_rate.then(|| shading_rate_support(&self.instance, self.physical, chosen.dynamic_rendering)).flatten().map(|mut l| {
+            let shading_rate = chosen.shading_rate.then(|| shading_rate_support(&self.instance, self.physical, dynamic)).flatten().map(|mut l| {
                 l.image &= chosen.shading_rate_image;
                 if !l.image {
                     l.image_tile_size = 0;

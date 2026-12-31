@@ -2895,7 +2895,7 @@ The `webgl2` backend (browsers without WebGPU, or on request) only rasterizes:
 | `COMPUSHADY_DXC_DOWNLOAD` | (Rust, building) `0` skips the `dxc-download` feature's download |
 | `COMPUSHADY_NATIVE_LIB` | native library to load instead of the bundled one (also used by `setup.py` to skip cargo) |
 | `COMPUSHADY_DXC_DIR` | (building) folder with the DXC libraries to bundle in the wheel |
-| `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING` | `1` makes Vulkan record render passes with `VkRenderPass` and framebuffers even where dynamic rendering exists |
+| `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING` | `1` makes Vulkan record render passes with `VkRenderPass` and framebuffers even where dynamic rendering exists. The Raspberry Pi's driver (Mesa V3DV) gets them by default, as it is several times slower with dynamic rendering; `0` keeps dynamic rendering there |
 | `COMPUSHADY_VIDEO` | `1` opens the video queues of Vulkan devices (see [Video encoding and decoding](#video-encoding-and-decoding)) |
 | `COMPUSHADY_SYNC_VALIDATION` | `1` turns on D3D12 GPU-based validation on debug devices (slow). Vulkan debug devices run the layer's synchronization validation (missing barriers, reported as `SYNC-HAZARD-*`) whenever the layer offers `VK_EXT_validation_features`; `0` turns it off |
 | `COMPUSHADY_BREADCRUMBS` | `1` records breadcrumbs for device-lost reports on every device (see [Profiling and debugging](#profiling-and-debugging)) |

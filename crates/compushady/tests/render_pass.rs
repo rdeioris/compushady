@@ -966,9 +966,13 @@ fn vulkan_render_path_follows_the_environment() {
         if device.backend() != BackendKind::Vulkan {
             continue;
         }
-        let forced = std::env::var("COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING").as_deref() == Ok("1");
-        if forced {
+        let asked = std::env::var("COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING");
+        // The Raspberry Pi's driver clears, loads and resolves the slow way under dynamic
+        // rendering: render pass objects there, unless asked otherwise.
+        let v3dv = device.info().name.starts_with("V3D");
+        if asked.as_deref() == Ok("1") || (v3dv && asked.as_deref() != Ok("0")) {
             assert_eq!(device.debug_render_path(), "render-pass");
+            assert!(!device.resolves_depth_in_pass() && !device.resolves_integer_in_pass());
         } else {
             assert!(["dynamic-rendering", "render-pass"].contains(&device.debug_render_path()));
         }
