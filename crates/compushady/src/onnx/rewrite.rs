@@ -16,9 +16,10 @@ pub(crate) const FLOATS: &str = "compushady.Floats";
 /// Gives its first input, a list of integers that must be the second one: `what` says of what.
 /// Most wrong shapes would broadcast, or have as many elements as the right one.
 pub(crate) const SAME: &str = "compushady.Same";
+/// Gives what the masks of an Attention add to its scores: `cpu::attention` says of what, and how.
+pub(crate) const ATTENTION_BIAS: &str = "compushady.AttentionBias";
 /// The start of the names of the values between the nodes: no file may have one.
 pub(crate) const INSIDE: &str = "\u{1}";
-pub(crate) const ATTENTION_BIAS: &str = "compushady.AttentionBias";
 
 type Rewrite = fn(&mut Body) -> Result<()>;
 
@@ -569,10 +570,27 @@ fn rotary_embedding(b: &mut Body) -> Result<()> {
     Ok(())
 }
 
+/// `[batch, heads, length, width]` of an input that is packed if there is a number of heads.
+fn by_heads(b: &mut Body, value: &str, heads: Option<i64>) -> String {
+    match heads {
+        Some(heads) => {
+            let value = unpacked(b, value, heads);
+            b.with("Transpose", &[&value], vec![ints("perm", &[0, 2, 1, 3])])
+        }
+        None => of_rank(b, value, 4),
+    }
+}
+
+/// An error if two tensors differ in dimensions `start` to `end`.
+fn alike(b: &mut Body, what: &str, [given, wanted]: [&str; 2], start: i64, end: Option<i64>) {
+    let (given, wanted) = (b.sizes(given, start, end), b.sizes(wanted, start, end));
+    b.same(what, &given, &wanted);
+}
+
 fn attention(b: &mut Body) -> Result<()> {
     let (q, k, v) = (b.input(0)?, b.input(1)?, b.input(2)?);
-    let (mask, past, lengths) = (b.optional(3), (b.optional(4), b.optional(5)), b.optional(6));
-    let past = match past {
+    let (mask, lengths) = (b.optional(3), b.optional(6));
+    let past = match (b.optional(4), b.optional(5)) {
         (Some(key), Some(value)) => Some((key, value)),
         (None, None) => None,
         _ => return Err(b.invalid("one of past_key and past_value without the other")),
@@ -580,80 +598,87 @@ fn attention(b: &mut Body) -> Result<()> {
     if past.is_some() && lengths.is_some() {
         return Err(b.invalid("nonpad_kv_seqlen with a past"));
     }
+    let not_multiple = "heads of queries that are no multiple of those of the keys";
     let heads = match (b.positive("q_num_heads")?, b.positive("kv_num_heads")?) {
         (Some(q), Some(kv)) if q % kv == 0 => Some((q, kv)),
+        (Some(q), Some(kv)) => return Err(b.invalid(format!("{not_multiple}: {q} and {kv}"))),
         (None, None) => None,
-        other => return Err(b.invalid(format!("heads of queries and of keys: {other:?}"))),
+        _ => return Err(b.invalid("one of q_num_heads and kv_num_heads without the other")),
     };
-    let causal = b.int("is_causal")?.unwrap_or(0) != 0;
-    let windows = [b.int("left_window_size")?, b.int("right_window_size")?];
-    let windows = windows.map(|size| size.unwrap_or(-1));
+    let causal = b.int("is_causal")?.unwrap_or(0);
+    let left = b.int("left_window_size")?.unwrap_or(-1);
+    let right = b.int("right_window_size")?.unwrap_or(-1);
     let mode = b.int("qk_matmul_output_mode")?.unwrap_or(0);
-    if !(0..=3).contains(&mode) || windows.iter().any(|size| *size < -1) {
-        return Err(b.invalid(format!("qk_matmul_output_mode {mode}, windows {windows:?}")));
+    let precision = b.int("softmax_precision")?;
+    for (name, value, fits) in [
+        ("is_causal", causal, (0..=1).contains(&causal)),
+        ("left_window_size", left, left >= -1),
+        ("right_window_size", right, right >= -1),
+        ("qk_matmul_output_mode", mode, (0..=3).contains(&mode)),
+    ] {
+        if !fits {
+            return Err(b.invalid(format!("{name} {value}")));
+        }
+    }
+    if let Some(to) = precision.filter(|to| ![1, 10, 11, 16].contains(to)) {
+        return Err(b.invalid(format!("softmax_precision {to}")));
     }
 
-    let split = |b: &mut Body, value: &str, heads: Option<i64>| match heads {
-        Some(heads) => {
-            let value = unpacked(b, value, heads);
-            b.with("Transpose", &[&value], vec![ints("perm", &[0, 2, 1, 3])])
-        }
-        None => of_rank(b, value, 4),
-    };
-    let query = split(b, &q, heads.map(|h| h.0));
-    let mut key = split(b, &k, heads.map(|h| h.1));
-    let mut value = split(b, &v, heads.map(|h| h.1));
+    let floats = b.op(FLOATS, &[&q]);
+    let query = by_heads(b, &floats, heads.map(|h| h.0));
+    let mut key = by_heads(b, &k, heads.map(|h| h.1));
+    let floats = b.op(FLOATS, &[&v]);
+    let mut value = by_heads(b, &floats, heads.map(|h| h.1));
+    // Most of these would broadcast, or be right again with the past before them.
+    alike(b, "the batches of the keys", [&key, &query], 0, Some(1));
+    alike(b, "the width of the keys", [&key, &query], 3, None);
+    let sizes = "batches, heads and length of the values";
+    alike(b, sizes, [&value, &key], 0, Some(3));
     if let Some((past_key, past_value)) = &past {
+        let sizes = "batches, heads and length of the past values";
+        alike(b, sizes, [past_value, past_key], 0, Some(3));
         key = b.with("Concat", &[past_key, &key], vec![int("axis", 2)]);
         value = b.with("Concat", &[past_value, &value], vec![int("axis", 2)]);
     }
     b.give(1, &key);
     b.give(2, &value);
 
-    // The bias first: it is of the CPU, and what follows can be one island.
-    let query_shape = b.op("Shape", &[&query]);
-    let key_shape = b.op("Shape", &[&key]);
-    let bounded = windows != [-1; 2];
-    let bias = (mask.is_some() || causal || bounded || lengths.is_some()).then(|| {
-        let past_shape = past.as_ref().map(|(key, _)| b.op("Shape", &[key]));
-        let name = |name: &Option<String>| name.clone().unwrap_or_default();
-        let inputs = [
-            &query_shape,
-            &key_shape,
-            &name(&mask),
-            &name(&past_shape),
-            &name(&lengths),
-        ];
-        let attributes = vec![
-            int("is_causal", causal.into()),
-            int("left_window_size", windows[0]),
-            int("right_window_size", windows[1]),
-        ];
-        b.node(ATTENTION_BIAS, &inputs.map(String::as_str), attributes, 3)
-    });
-
     // Queries that share a key: [batch, key heads, sharing, length, width], times keys of
     // [batch, key heads, 1, length, width].
     let shared = heads.is_none_or(|(q, kv)| q != kv);
-    let together = |b: &mut Body, value: &str| match shared {
-        true => b.unsqueezed(value, 2),
-        false => value.to_string(),
-    };
     let leading = shared.then(|| {
         let batch = b.sizes(&query, 0, Some(1));
         let heads = b.sizes(&query, 1, Some(2));
         let key_heads = b.sizes(&key, 1, Some(2));
         let sharing = b.op("Div", &[&heads, &key_heads]);
+        let whole = b.op("Mul", &[&sharing, &key_heads]);
+        b.same(not_multiple, &heads, &whole);
         b.joined(&[&batch, &key_heads, &sharing])
     });
+    let together = |b: &mut Body, value: &str| match shared {
+        true => b.unsqueezed(value, 2),
+        false => value.to_string(),
+    };
     let apart = |b: &mut Body, value: &str| match &leading {
         Some(leading) => {
             let rest = b.sizes(value, 2, None);
             let sizes = b.joined(&[leading, &rest]);
-            b.op("Reshape", &[value, &sizes])
+            b.shaped(value, &sizes)
         }
         None => value.to_string(),
     };
+    // A product of the two, with the heads of the queries again.
+    let by_query = |b: &mut Body, product: &str| match shared {
+        true => {
+            let leading = b.sizes(&query, 0, Some(3));
+            let last = b.sizes(product, -1, None);
+            let sizes = b.joined(&[&leading, &last]);
+            b.shaped(product, &sizes)
+        }
+        false => product.to_string(),
+    };
+
+    // In 32 bits first, whatever the queries are: so ONNX has it.
     let scale = match b.float("scale")? {
         Some(scale) => b.number(scale.sqrt()),
         None => {
@@ -666,18 +691,38 @@ fn attention(b: &mut Body) -> Result<()> {
         }
     };
     let scale = b.op("CastLike", &[&scale, &q]);
+
+    // The bias before the rest: it is of the CPU, and what follows can be one island.
+    let bounded = left != -1 || right != -1;
+    let whole_sum = mode == 2 && b.wants(3);
+    let bias = (mask.is_some() || causal == 1 || bounded || lengths.is_some()).then(|| {
+        let query_shape = b.op("Shape", &[&query]);
+        let key_shape = b.op("Shape", &[&key]);
+        let past_shape = past.as_ref().map(|(key, _)| b.op("Shape", &[key]));
+        let inputs = [
+            &query_shape,
+            &key_shape,
+            mask.as_deref().unwrap_or_default(),
+            past_shape.as_deref().unwrap_or_default(),
+            lengths.as_deref().unwrap_or_default(),
+            &scale,
+        ];
+        let attributes = vec![
+            int("is_causal", causal),
+            int("left_window_size", left),
+            int("right_window_size", right),
+        ];
+        let outputs = if whole_sum { 3 } else { 2 };
+        b.node(ATTENTION_BIAS, &inputs, attributes, outputs)
+    });
+
     let queries = apart(b, &query);
     let queries = b.op("Mul", &[&queries, &scale]);
     let keys = b.with("Transpose", &[&key], vec![ints("perm", &[0, 1, 3, 2])]);
     let keys = b.op("Mul", &[&keys, &scale]);
     let keys = together(b, &keys);
-    let mut scores = b.op("MatMul", &[&queries, &keys]);
-    if shared {
-        let leading = b.sizes(&query, 0, Some(3));
-        let length = b.sizes(&key, 2, Some(3));
-        let sizes = b.joined(&[&leading, &length]);
-        scores = b.op("Reshape", &[&scores, &sizes]);
-    }
+    let scores = b.op("MatMul", &[&queries, &keys]);
+    let mut scores = by_query(b, &scores);
     if mode == 0 {
         b.give(3, &scores);
     }
@@ -691,18 +736,16 @@ fn attention(b: &mut Body) -> Result<()> {
     if mode == 1 {
         b.give(3, &scores);
     }
-    if let Some(bias) = &bias {
-        if mode == 2 && b.wants(3) {
-            let exact = b.op("CastLike", &[&bias[2], &scores]);
-            let whole = b.op("Add", &[&scores, &exact]);
-            b.give(3, &whole);
-        }
-        let bias = b.op("CastLike", &[&bias[0], &scores]);
-        scores = b.op("Add", &[&scores, &bias]);
-    } else if mode == 2 {
-        b.give(3, &scores);
+    if mode == 2 {
+        let whole = match &bias {
+            Some(bias) if whole_sum => b.op("Add", &[&scores, &bias[2]]),
+            _ => scores.clone(),
+        };
+        b.give(3, &whole);
     }
-    let precision = b.int("softmax_precision")?;
+    if let Some(bias) = &bias {
+        scores = b.op("Add", &[&scores, &bias[0]]);
+    }
     if let Some(to) = precision {
         scores = b.with("Cast", &[&scores], vec![int("to", to)]);
     }
@@ -714,22 +757,17 @@ fn attention(b: &mut Body) -> Result<()> {
     if let Some(bias) = &bias
         && (mask.is_some() || bounded || lengths.is_some())
     {
-        let seen = b.op("CastLike", &[&bias[1], &parts]);
-        parts = b.op("Mul", &[&parts, &seen]);
+        let zero = b.number_like(0.0, &parts);
+        parts = b.op("Where", &[&bias[1], &parts, &zero]);
     }
     if mode == 3 {
         b.give(3, &parts);
     }
     let parts = apart(b, &parts);
-    let values = together(b, &value);
-    let parts = b.op("CastLike", &[&parts, &v]);
-    let mut y = b.op("MatMul", &[&parts, &values]);
-    if shared {
-        let leading = b.sizes(&query, 0, Some(3));
-        let width = b.sizes(&value, 3, None);
-        let sizes = b.joined(&[&leading, &width]);
-        y = b.op("Reshape", &[&y, &sizes]);
-    }
+    let values = b.op("CastLike", &[&value, &q]);
+    let values = together(b, &values);
+    let y = b.op("MatMul", &[&parts, &values]);
+    let mut y = by_query(b, &y);
     if let Some((heads, _)) = heads {
         y = b.with("Transpose", &[&y], vec![ints("perm", &[0, 2, 1, 3])]);
         let leading = b.sizes(&q, 0, Some(2));
@@ -737,15 +775,14 @@ fn attention(b: &mut Body) -> Result<()> {
         let count = b.list(&[heads]);
         let width = b.op("Mul", &[&width, &count]);
         let sizes = b.joined(&[&leading, &width]);
-        y = b.op("Reshape", &[&y, &sizes]);
+        y = b.shaped(&y, &sizes);
     }
-    let y = b.op("CastLike", &[&y, &q]);
     b.give(0, &y);
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::onnx::cpu::tests::{
         counting, empty, line, made, refused, run, run_in, texts, value, wrong, wrong_for,
@@ -754,25 +791,25 @@ mod tests {
     use crate::onnx::value::Value;
     use crate::onnx::{ElementType, Model, Runner, RunnerOptions};
 
-    const FLOAT16: i64 = 10;
-    const DOUBLE: i64 = 11;
-    const BFLOAT16: i64 = 16;
+    pub(crate) const FLOAT16: i64 = 10;
+    pub(crate) const DOUBLE: i64 = 11;
+    pub(crate) const BFLOAT16: i64 = 16;
 
     /// Not in order, and no line of them like another.
-    fn mixed(shape: &[usize]) -> Vec<f32> {
+    pub(crate) fn mixed(shape: &[usize]) -> Vec<f32> {
         let count: usize = shape.iter().product();
         let number = |i: usize| ((i * i * 7 + i * 3) % 23) as f32 / 4.0 - 2.0;
         (0..count).map(number).collect()
     }
 
-    fn cast(from: &Value, to: i64) -> Value {
+    pub(crate) fn cast(from: &Value, to: i64) -> Value {
         let to = [Attr::Int("to", to)];
         run(13, "Cast", std::slice::from_ref(from), &to)
             .unwrap()
             .into()
     }
 
-    fn floats(value: &Value) -> Vec<f32> {
+    pub(crate) fn floats(value: &Value) -> Vec<f32> {
         let wide = cast(value, 1);
         wide.array().unwrap().to_vec().unwrap()
     }
@@ -1598,7 +1635,7 @@ mod tests {
 
     #[test]
     fn our_operators_are_not_of_a_file() {
-        for op in [FLOATS, SAME, "compushady.Other"] {
+        for op in [FLOATS, SAME, ATTENTION_BIAS, "compushady.Other"] {
             let error = run(17, op, &[line(&[1.0f32])], &[]).unwrap_err();
             let what = error.to_string();
             assert!(matches!(error, Error::Unsupported(_)), "{what}");
