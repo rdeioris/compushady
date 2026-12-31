@@ -122,7 +122,7 @@ pub(crate) struct Graph {
     /// The last node that reads each value; not of those that live to the end.
     pub last: HashMap<String, usize>,
     constants: HashMap<String, Slot>,
-    inputs: Vec<String>,
+    pub inputs: Vec<String>,
     /// The names in `inputs`.
     input_names: HashSet<String>,
     pub outputs: Vec<String>,
@@ -999,14 +999,20 @@ impl<'a> Going<'a> {
             let found = self.scope.get(name).cloned();
             found.ok_or_else(|| Error::Value(format!("ONNX output {name:?} is written by nothing")))
         };
-        let outputs = self.graph.outputs.iter().map(output).collect();
-        // What the graph still holds goes with it. The one around it counts its outputs again.
+        self.graph.outputs.iter().map(output).collect()
+    }
+}
+
+/// What the graph still holds goes with it, also when a node fails. The one around it counts its
+/// outputs again.
+impl Drop for Going<'_> {
+    fn drop(&mut self) {
         for (name, value) in &self.scope.values {
+            // The inputs were not counted.
             if !self.graph.input_names.contains(*name) {
                 self.room.give(value.bytes());
             }
         }
-        outputs
     }
 }
 
@@ -1789,6 +1795,76 @@ mod tests {
                 assert_eq!(room.left.get(), 1 << 20);
                 let on_gpu = report.borrow().iter().any(|n| n.place == Place::Gpu);
                 assert_eq!(on_gpu, device.is_some());
+            }
+        }
+    }
+
+    /// Whether a run on this much memory succeeds, and how much is left after it.
+    fn left_of(runner: &Runner, inputs: Vec<Slot>, bytes: u64) -> (bool, u64) {
+        let room = Room::new(bytes);
+        let report = RefCell::new(runner.report());
+        let gpu = runner.islands.as_ref().map(|islands| islands.start(true));
+        let run = runner.graph.run(inputs, None, &room, gpu.as_ref(), &report);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let std::task::Poll::Ready(made) = std::pin::pin!(run).poll(&mut context) else {
+            panic!("a run that blocks never waits")
+        };
+        (made.is_ok(), room.left.get())
+    }
+
+    #[test]
+    fn the_room_of_inner_graphs_comes_back() {
+        // Each graph holds a value of its own while the one inside of it runs.
+        let graph = |held: &str, to: &str, inside: Option<[&ModelBuilder; 2]>| {
+            let mut b = ModelBuilder::new(13);
+            b.output(to, &[-1]);
+            b.node("Exp", &["x"], &[held], &[]);
+            let made = format!("made_{to}");
+            match inside {
+                Some([then, other]) => {
+                    let graphs = [
+                        Attr::Graph("then_branch", then),
+                        Attr::Graph("else_branch", other),
+                    ];
+                    b.node("If", &["yes"], &[&made], &graphs);
+                }
+                None => {
+                    b.node("Tanh", &["x"], &[&made], &[]);
+                }
+            }
+            b.node("Add", &[held, &made], &[to], &[]);
+            b
+        };
+        let good = graph("h3", "l3", None);
+        // This one fails while all the others hold something: 100 and 3 do not broadcast.
+        let mut bad = ModelBuilder::new(13);
+        bad.output("m3", &[-1]).floats("three", &[3], &[0.0; 3]);
+        bad.node("Exp", &["x"], &["h"], &[]);
+        bad.node("Add", &["h", "three"], &["sum"], &[]);
+        bad.node("Add", &["h", "sum"], &["m3"], &[]);
+        let second = graph("h2", "l2", Some([&good, &bad]));
+        let mut b = graph("h1", "l1", Some([&second, &second]));
+        b.input("x", &[-1]).input_of("yes", 9, Some(&[]));
+        let model = Model::load(&b.build()).unwrap();
+        let (device, _) = crate::fake::fake(None);
+        for device in [None, Some(&device)] {
+            let options = RunnerOptions::default().gpu_work(0);
+            let options = match device {
+                Some(device) => options.device(device),
+                None => options,
+            };
+            let runner = Runner::new(&model, options).unwrap();
+            let given = |yes: bool| {
+                let yes = Value::from(Array::new(&[], &[yes]).unwrap());
+                vec![Slot::from(floats(&[1.0; 100])), Slot::from(yes)]
+            };
+            for _ in 0..3 {
+                assert_eq!(left_of(&runner, given(true), 1 << 20), (true, 1 << 20));
+                assert_eq!(left_of(&runner, given(false), 1 << 20), (false, 1 << 20));
+            }
+            // Too little, first in the model and then further and further in: a value has 400 bytes.
+            for bytes in [399, 799, 1199, 1599] {
+                assert_eq!(left_of(&runner, given(true), bytes), (false, bytes));
             }
         }
     }

@@ -72,6 +72,10 @@ fn branch<'g>(call: &Call<'g>) -> Result<&'g Graph> {
         false => "else_branch",
     };
     let taken = graph(call, name)?;
+    // Nothing fills them, and a value further out may have the name of one.
+    if !taken.inputs.is_empty() {
+        return Err(call.invalid(format!("{name} has inputs")));
+    }
     let wanted = call.node.outputs.len();
     match taken.outputs.len() == wanted {
         true => Ok(taken),

@@ -3262,3 +3262,306 @@ fn a_transformer_block_is_two_islands() {
         assert_eq!(cpu[0].why, "its masks are made on the CPU");
     }
 }
+
+/// Runs it with a stack as small as a browser gives a thread.
+fn on_a_small_stack(run: impl FnOnce() + Send + 'static) {
+    let small = std::thread::Builder::new().stack_size(1 << 20);
+    small.spawn(run).unwrap().join().unwrap();
+}
+
+/// An If over `yes` whose branches are an If each, and so on: `count` in one another, with an
+/// Identity in the last.
+fn nested_ifs(count: usize) -> ModelBuilder {
+    let mut inner = ModelBuilder::new(21);
+    inner.output("y0", &[-1]);
+    inner.node("Identity", &["x"], &["y0"], &[]);
+    for depth in 1..=count {
+        let name = format!("y{depth}");
+        let mut outer = ModelBuilder::new(21);
+        if depth == count {
+            outer.input("x", &[-1]).bools("yes", &[], &[true]);
+        }
+        outer.output(&name, &[-1]);
+        let mut other = ModelBuilder::new(21);
+        other.output("other", &[-1]);
+        other.node("Identity", &["x"], &["other"], &[]);
+        let graphs = [
+            Attr::Graph("then_branch", &inner),
+            Attr::Graph("else_branch", &other),
+        ];
+        outer.node("If", &["yes"], &[&name], &graphs);
+        inner = outer;
+    }
+    inner
+}
+
+#[test]
+fn ifs_in_one_another() {
+    on_a_small_stack(|| {
+        let model = Model::load(&nested_ifs(64).build()).unwrap();
+        let runner = Runner::new(&model, RunnerOptions::default()).unwrap();
+        let made = runner.run(&[("x", list(&[1.0f32]))]).unwrap();
+        assert_eq!(made[0].1.array().unwrap().to_vec::<f32>().unwrap(), [1.0]);
+    });
+    let what = error_of(&nested_ifs(65));
+    assert!(what.contains("more than 64 deep"), "{what}");
+}
+
+/// A model of `count` graphs in one another, each the attribute of a node `op`; `in_function`:
+/// those are in the body of a function. Written from its end, as the lengths come first.
+fn very_deep(op: &str, count: usize, in_function: bool) -> Vec<u8> {
+    fn varint(back: &mut Vec<u8>, mut value: usize) {
+        let mut bytes = Vec::new();
+        while value >= 0x80 {
+            bytes.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        bytes.push(value as u8);
+        back.extend(bytes.iter().rev());
+    }
+    /// Makes what was written after the first `from` bytes a field.
+    fn field(back: &mut Vec<u8>, number: usize, from: usize) {
+        varint(back, back.len() - from);
+        varint(back, number << 3 | 2);
+    }
+    let mut back = Vec::new();
+    for depth in (0..count).rev() {
+        field(&mut back, 6, 0); // AttributeProto.g
+        field(&mut back, 5, 0); // NodeProto.attribute
+        let end = back.len();
+        back.extend(op.bytes().rev());
+        field(&mut back, 4, end); // NodeProto.op_type
+        // GraphProto.node or FunctionProto.node
+        field(&mut back, if in_function && depth == 0 { 7 } else { 1 }, 0);
+    }
+    field(&mut back, if in_function { 25 } else { 7 }, 0);
+    back.reverse();
+    // The operator set, and an empty graph beside the function.
+    back.extend([0x42, 2, 0x10, 21]);
+    if in_function {
+        back.extend([0x3a, 0]);
+    }
+    back
+}
+
+#[test]
+fn a_file_of_very_many_graphs_in_one_another() {
+    for op in ["If", "NoSuch"] {
+        for in_function in [false, true] {
+            on_a_small_stack(move || {
+                Model::load(&very_deep(op, 64, in_function)).unwrap();
+                for count in [65, 100_000] {
+                    let error = Model::load(&very_deep(op, count, in_function)).err();
+                    let error = error.expect("too many graphs");
+                    assert!(matches!(error, Error::Unsupported(_)), "{error}");
+                    let what = error.to_string();
+                    assert!(what.contains("more than 64 deep"), "{what}");
+                }
+            });
+        }
+    }
+}
+
+/// As many graphs as the functions make of them, not as the file has.
+#[test]
+fn functions_with_an_if_each() {
+    let of = |levels: usize| {
+        nested(levels, &|b| {
+            b.node("Exp", &["v"], &["t"], &[]);
+        })
+    };
+    // 64 run: `the_deepest_functions_need_little_stack`. One more graph, but no more functions.
+    let mut b = of(64);
+    let mut branch = ModelBuilder::new(17);
+    branch.node_in("own", "F0", &["yes", "x"], &["w"], &[]);
+    branch.output("w", &[-1]);
+    let graphs = [
+        Attr::Graph("then_branch", &branch),
+        Attr::Graph("else_branch", &branch),
+    ];
+    b.node("If", &["yes"], &["z"], &graphs).output("z", &[-1]);
+    let what = error_of(&b);
+    assert!(what.contains("graphs inside of one another"), "{what}");
+    assert!(what.contains("more than 64 deep"), "{what}");
+    let what = error_of(&of(65));
+    assert!(what.contains("more than 64 deep"), "{what}");
+}
+
+/// Adds an If over `condition`, with a graph that gives `to` for each way.
+fn choose(
+    b: &mut ModelBuilder,
+    condition: &str,
+    to: &str,
+    then: &ModelBuilder,
+    other: &ModelBuilder,
+) {
+    let graphs = [
+        Attr::Graph("then_branch", then),
+        Attr::Graph("else_branch", other),
+    ];
+    b.node("If", &[condition], &[to], &graphs);
+}
+
+fn graph_of(output: &str, nodes: impl FnOnce(&mut ModelBuilder)) -> ModelBuilder {
+    let mut b = body(nodes);
+    b.output(output, &[-1]);
+    b
+}
+
+/// Three graphs in one another over `p`, `q` and `r`. The last reads a value of each around it.
+fn three_levels() -> ModelBuilder {
+    let third = graph_of("l3", |b| {
+        b.node("Sum", &["a", "b", "c", "hidden"], &["l3"], &[]);
+    });
+    let no_third = graph_of("m3", |b| {
+        b.node("Neg", &["a"], &["m3"], &[]);
+    });
+    let second = graph_of("l2", |b| {
+        b.node("Mul", &["b", "x"], &["c"], &[]);
+        // Of its own, and the one around it is still that after the If.
+        b.node("Abs", &["b"], &["hidden"], &[]);
+        choose(b, "r", "l2", &third, &no_third);
+    });
+    let no_second = graph_of("m2", |b| {
+        b.node("Neg", &["hidden"], &["m2"], &[]);
+    });
+    let first = graph_of("l1", |b| {
+        b.node("Add", &["x", "x"], &["b"], &[]);
+        choose(b, "q", "i1", &second, &no_second);
+        b.node("Add", &["i1", "hidden"], &["l1"], &[]);
+    });
+    let no_first = graph_of("m1", |b| {
+        b.node("Neg", &["x"], &["m1"], &[]);
+    });
+    let mut b = calling(&["y"]);
+    for name in ["p", "q", "r"] {
+        b.input_of(name, BOOL, None);
+    }
+    // Only the third graph reads it.
+    b.node("Mul", &["x", "x"], &["a"], &[]);
+    b.node("Sub", &["x", "a"], &["hidden"], &[]);
+    choose(&mut b, "p", "y", &first, &no_first);
+    b
+}
+
+#[test]
+fn a_graph_reads_those_of_all_the_graphs_around_it() {
+    let b = three_levels();
+    let run = |runner: &Runner, [p, q, r]: [bool; 3]| {
+        let flag = |yes: bool| array(&[], &[yes]);
+        let given = [
+            ("x", list(&[3.0f32])),
+            ("p", flag(p)),
+            ("q", flag(q)),
+            ("r", flag(r)),
+        ];
+        let made = runner.run(&given).unwrap();
+        made[0].1.array().unwrap().to_vec::<f32>().unwrap()[0]
+    };
+    // x 3, a 9, hidden -6 outside; b 6; c 18, hidden 6 inside.
+    let cases = [
+        ([true, true, true], 9.0 + 6.0 + 18.0 + 6.0 - 6.0),
+        ([true, true, false], -9.0 - 6.0),
+        ([true, false, true], 6.0 - 6.0),
+        ([false, true, true], -3.0),
+    ];
+    let cpu = with(&b, RunnerOptions::default());
+    for (flags, wanted) in cases {
+        assert_eq!(run(&cpu, flags), wanted, "{flags:?}");
+    }
+    for device in devices() {
+        let runner = on(&b, &device);
+        for _ in 0..2 {
+            for (flags, wanted) in cases {
+                assert_eq!(run(&runner, flags), wanted, "{flags:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_report_has_the_nodes_of_the_inner_graphs() {
+    let runner = with(&three_levels(), RunnerOptions::default());
+    let named: Vec<String> = runner.report().into_iter().map(|n| n.name).collect();
+    // Those of a graph, then those of the graphs of its nodes.
+    let names = [
+        "Mul_a",
+        "Sub_hidden",
+        "If_y", // the model
+        "Add_b",
+        "If_i1",
+        "Add_l1", // the first
+        "Mul_c",
+        "Abs_hidden",
+        "If_l2", // the second
+        "Sum_l3",
+        "Neg_m3",
+        "Neg_m2",
+        "Neg_m1",
+    ];
+    assert_eq!(named, names);
+    assert_eq!(places(&runner), "-------------");
+    let cases = [
+        ([true, true, true], "CCCCCCCCCC---"),
+        ([true, true, false], "CCCCCCCCC-C--"),
+        ([true, false, true], "CCCCCC-----C-"),
+        ([false, true, true], "CCC---------C"),
+    ];
+    for (flags, wanted) in cases {
+        let [p, q, r] = flags.map(|yes| array(&[], &[yes]));
+        let given = [("x", list(&[3.0f32])), ("p", p), ("q", q), ("r", r)];
+        runner.run(&given).unwrap();
+        assert_eq!(places(&runner), wanted, "{flags:?}");
+    }
+}
+
+#[test]
+fn a_missing_operator_of_the_innermost_graph() {
+    let of = |op: &str| {
+        let inner = graph_of("l2", |b| {
+            b.node(op, &["x"], &["l2"], &[]);
+        });
+        let same = graph_of("m2", |b| {
+            b.node("Neg", &["x"], &["m2"], &[]);
+        });
+        let middle = graph_of("l1", |b| choose(b, "yes", "l1", &same, &inner));
+        let mut b = calling(&["y"]);
+        b.bools("yes", &[], &[true]);
+        choose(&mut b, "yes", "y", &middle, &same);
+        b
+    };
+    with(&of("Neg"), RunnerOptions::default());
+    let what = error_of(&of("NoSuch"));
+    assert!(what.contains("ONNX operators not supported"), "{what}");
+    assert!(
+        what.contains("NoSuch (opset 17; nodes NoSuch_l2)"),
+        "{what}"
+    );
+}
+
+/// ONNX gives the graphs of an If no inputs. Nothing fills one: a value of its name of a graph
+/// further out must not be taken for it.
+#[test]
+fn a_branch_takes_no_inputs() {
+    let mut inner = graph_of("w", |b| {
+        b.node("Identity", &["v"], &["w"], &[]);
+    });
+    inner.input("v", &[-1]);
+    let middle = graph_of("u", |b| {
+        b.node("Abs", &["x"], &["v"], &[]);
+        choose(b, "yes", "u", &inner, &inner);
+    });
+    let mut b = calling(&["y", "v"]);
+    b.bools("yes", &[], &[true]);
+    b.node("Neg", &["x"], &["v"], &[]);
+    choose(&mut b, "yes", "y", &middle, &middle);
+    let runner = with(&b, RunnerOptions::default());
+    let made = runner.run(&[("x", list(&[2.0f32]))]);
+    let error = made.expect_err("an input that nothing gives");
+    assert!(matches!(error, Error::Value(_)), "{error}");
+    let what = error.to_string();
+    assert!(
+        what.contains("\"If_u\" (If)") && what.contains("inputs"),
+        "{what}"
+    );
+}

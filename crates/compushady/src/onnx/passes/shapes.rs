@@ -3290,6 +3290,19 @@ mod tests {
             b.node("If", &["no"], &["z"], &[]);
         };
         unsupported_error(conditional("yes", nested), "an If inside else_branch");
+        // Also one with graphs of its own, which a Runner runs, in the branch that is not taken.
+        let whole = |b: &mut ModelBuilder| {
+            let mut inner = ModelBuilder::new(13);
+            inner.output("deep", &[1, 4]);
+            inner.node("Relu", &["x"], &["deep"], &[]);
+            let graphs = [
+                Attr::Graph("then_branch", &inner),
+                Attr::Graph("else_branch", &inner),
+            ];
+            b.node("If", &["no"], &["z"], &graphs);
+        };
+        let refused = "ONNX node \"If_v\": an If inside else_branch";
+        unsupported_error(conditional("yes", whole), refused);
         let unknown = |b: &mut ModelBuilder| {
             b.node("Cosh", &["x"], &["z"], &[]);
         };
