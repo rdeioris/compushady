@@ -16,6 +16,7 @@ use super::{Dim, ElementType, Model, ValueInfo, graph, rewrite};
 use crate::{Device, Error, Result};
 
 const GPU_WORK: u64 = 1 << 18;
+const PASSES: u64 = 1 << 24;
 
 /// Where a node ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +24,8 @@ const GPU_WORK: u64 = 1 << 18;
 pub enum Place {
     Cpu,
     Gpu,
-    /// It is in the branch of an If that was not taken, or no run has succeeded yet.
+    /// It is in the branch of an If that was not taken or in the body of a loop that made no pass,
+    /// or no run has succeeded yet.
     Nowhere,
 }
 
@@ -44,6 +46,7 @@ pub struct RunnerOptions {
     memory: u64,
     device: Option<Device>,
     gpu_work: u64,
+    passes: u64,
 }
 
 impl Default for RunnerOptions {
@@ -57,6 +60,7 @@ impl Default for RunnerOptions {
             memory,
             device: None,
             gpu_work: GPU_WORK,
+            passes: PASSES,
         }
     }
 }
@@ -107,6 +111,14 @@ impl RunnerOptions {
         self.gpu_work = operations;
         self
     }
+
+    /// The most passes that all Loop, Scan and SequenceMap of one run make together: a model that
+    /// asks for more, as one that never ends does, is an [`Error::Unsupported`]. 16777216 unless
+    /// given.
+    pub fn passes(mut self, most: u64) -> Self {
+        self.passes = most;
+        self
+    }
 }
 
 /// The nodes of a model, or of a graph that a node of one runs.
@@ -126,6 +138,8 @@ pub(crate) struct Graph {
     /// The names in `inputs`.
     input_names: HashSet<String>,
     pub outputs: Vec<String>,
+    /// What the file says of the outputs.
+    pub declared: Vec<(ElementType, Option<Vec<Dim>>)>,
     /// Of a branch: the values of the graphs around it that it reads, or a branch inside of it,
     /// each once.
     outside: Vec<String>,
@@ -720,8 +734,13 @@ impl Graph {
         let reported = from.nodes.iter().filter(|_| !in_call);
         let reported = reported.map(|n| (n.name.to_string(), n.op_type.to_string()));
         let mut outputs = Vec::new();
+        let mut declared = Vec::new();
         for output in &from.outputs {
             around.spend(0, 1, name_bytes(&[output.name]))?;
+            let info = super::info(output);
+            let dims = info.shape.as_ref().map_or(0, Vec::len);
+            around.spend(0, 0, dims * size_of::<Dim>())?;
+            declared.push((info.element_type, info.shape));
             outputs.push(around.renamed(output.name)?);
         }
         Ok(Graph {
@@ -735,6 +754,7 @@ impl Graph {
             input_names: inputs.iter().cloned().collect(),
             inputs,
             outputs,
+            declared,
             outside: Vec::new(),
             done: Vec::new(),
         })
@@ -1213,7 +1233,8 @@ impl Runner {
             check(info, value)?;
             values.push(Slot::from(value.clone()));
         }
-        let room = Room::new(self.options.memory);
+        let options = &self.options;
+        let room = Room::limited(options.memory, options.passes);
         let mut report = Vec::new();
         self.graph.report(&mut report);
         let report = RefCell::new(report);

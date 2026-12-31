@@ -256,8 +256,12 @@ impl<'g> Stretch<'g> {
 
     /// Adds a node, or says why not and leaves all as it was.
     fn add(&mut self, node: &'g Node, scope: &Scope) -> std::result::Result<(), &'static str> {
-        if node.op == "If" {
-            return Err("an If");
+        match node.op.as_str() {
+            "If" => return Err("an If"),
+            "Loop" => return Err("a Loop"),
+            "Scan" => return Err("a Scan"),
+            "SequenceMap" => return Err("a SequenceMap"),
+            _ => {}
         }
         if node.op == rewrite::ATTENTION_BIAS {
             return Err("its masks are made on the CPU");

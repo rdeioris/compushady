@@ -278,6 +278,10 @@ name = "onnx_runner"
 required-features = ["onnx"]
 
 [[test]]
+name = "onnx_loops"
+required-features = ["onnx"]
+
+[[test]]
 name = "onnx_suite"
 required-features = ["onnx"]
 

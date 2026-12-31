@@ -583,6 +583,7 @@ pub(super) fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "BatchNormalization" => 5,
         "Constant" => 0,
         "Concat" | "Max" | "Min" | "Sum" | "Mean" | "Einsum" => usize::MAX,
+        "Loop" | "Scan" | "SequenceMap" => usize::MAX,
         _ => 1,
     };
     if node.inputs.len() > most {
@@ -617,6 +618,13 @@ pub(super) fn check_form(node: &NodeProto, opset: i64) -> Result<()> {
         "TopK" if opset < 11 => &["k", "largest", "sorted"],
         "TopK" => &["k"],
         "Scatter" => &["reduction"],
+        "Scan" if opset < 9 => &[
+            "scan_input_axes",
+            "scan_input_directions",
+            "scan_output_axes",
+            "scan_output_directions",
+        ],
+        "Scan" => &["directions"],
         "GroupNormalization" if opset < 21 => &["stash_type"],
         "MeanVarianceNormalization" if opset < 29 => &["epsilon"],
         "Attention" if opset < 25 => &["left_window_size", "right_window_size"],

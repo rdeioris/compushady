@@ -58,16 +58,36 @@ pub(crate) struct Attribute {
     pub graph: Option<super::runner::Graph>,
 }
 
-/// What is left of the memory a run may take.
+/// What is left of the memory a run may take, and of the passes of its loops.
 pub(crate) struct Room {
     pub left: Cell<u64>,
+    passes: Cell<u64>,
 }
 
 impl Room {
+    /// With no limit but that of the memory.
     pub fn new(bytes: u64) -> Room {
         Room {
             left: Cell::new(bytes),
+            passes: Cell::new(u64::MAX),
         }
+    }
+
+    /// With at most so many passes of loops.
+    pub fn limited(bytes: u64, passes: u64) -> Room {
+        Room {
+            passes: Cell::new(passes),
+            ..Room::new(bytes)
+        }
+    }
+
+    /// Counts one pass of a loop.
+    pub fn pass(&self) -> Result<()> {
+        let left = self.passes.get().checked_sub(1).ok_or_else(|| {
+            Error::Unsupported("the loops of the run make more passes than they may".into())
+        })?;
+        self.passes.set(left);
+        Ok(())
     }
 
     /// Takes the bytes of a value from what is left.
