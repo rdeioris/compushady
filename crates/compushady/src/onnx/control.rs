@@ -110,7 +110,10 @@ impl<'a> Running<'a> {
             return Ok(());
         };
         if let Some(gpu) = self.around.gpu {
-            let read = made.iter().enumerate().filter(|(at, _)| passes.reads(*at));
+            let read = made
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| passes.reads(&self.call, *at));
             gpu.fetch(read.map(|(_, slot)| slot)).await?;
         }
         passes.take(&self.call, made)?;
@@ -134,8 +137,8 @@ trait Passes {
     /// The inputs of the next pass, or none after the last one.
     fn next(&mut self, call: &Call) -> Result<Option<Vec<Slot>>>;
 
-    /// Whether it has to look at this output of the body.
-    fn reads(&self, output: usize) -> bool;
+    /// Whether it has to look at this output of the body, now that a pass has made it.
+    fn reads(&self, call: &Call, output: usize) -> bool;
 
     /// Takes what the pass has made.
     fn take(&mut self, call: &Call, made: Vec<Slot>) -> Result<()>;
@@ -291,8 +294,11 @@ impl Passes for Loop<'_> {
         Ok(Some(inputs))
     }
 
-    fn reads(&self, output: usize) -> bool {
-        output > self.carried.slots.len() || output == 0 && self.asks
+    fn reads(&self, _: &Call, output: usize) -> bool {
+        match output.checked_sub(1 + self.carried.slots.len()) {
+            Some(index) => self.stacks[index].wanted,
+            None => output == 0 && self.asks,
+        }
     }
 
     fn take(&mut self, call: &Call, made: Vec<Slot>) -> Result<()> {
@@ -383,6 +389,12 @@ impl<'g> Walk<'g> {
         Ok(Some(inputs))
     }
 
+    /// Whether it puts this output of the body on a stack.
+    fn stacks_output(&self, output: usize) -> bool {
+        let index = output.checked_sub(self.like.len());
+        index.is_some_and(|index| self.stacks[index].wanted)
+    }
+
     fn take(&mut self, call: &Call, made: Vec<Slot>) -> Result<()> {
         self.held.clear();
         let mut made = made.into_iter();
@@ -468,8 +480,8 @@ impl Passes for Scan<'_> {
         self.walk.next(call)
     }
 
-    fn reads(&self, output: usize) -> bool {
-        output >= self.walk.like.len()
+    fn reads(&self, _: &Call, output: usize) -> bool {
+        self.walk.stacks_output(output)
     }
 
     fn take(&mut self, call: &Call, made: Vec<Slot>) -> Result<()> {
@@ -552,9 +564,13 @@ impl<'g> Batches<'g> {
                 }
                 listed.take((batch * size_of::<usize>()) as u64, "sequence_lens")?;
                 let given = call.ints(0)?.unwrap_or_default();
-                let fit = |n: &i64| usize::try_from(*n).ok().filter(|n| *n <= longest);
-                let given = given.iter().map(fit).collect::<Option<Vec<_>>>();
-                Some(given.ok_or_else(wrong)?)
+                // Collected into an Option it would grow, to more than what is held for it.
+                let mut lengths = Vec::with_capacity(batch);
+                for length in given {
+                    let length = usize::try_from(length).ok().filter(|n| *n <= longest);
+                    lengths.push(length.ok_or_else(wrong)?);
+                }
+                Some(lengths)
             }
         };
         Ok(Batches {
@@ -639,8 +655,11 @@ impl Passes for Batches<'_> {
         }
     }
 
-    fn reads(&self, _: usize) -> bool {
-        true
+    fn reads(&self, _: &Call, output: usize) -> bool {
+        let walk = self.walk.as_ref().expect("a pass is of a walk");
+        // The last states of the part are put beside those of the others.
+        let last = walk.at == walk.length;
+        walk.stacks_output(output) || last && self.finals.get(output).is_some_and(|s| s.wanted)
     }
 
     fn take(&mut self, call: &Call, made: Vec<Slot>) -> Result<()> {
@@ -726,8 +745,8 @@ impl Passes for Mapped<'_> {
         Ok(Some(inputs))
     }
 
-    fn reads(&self, _: usize) -> bool {
-        true
+    fn reads(&self, call: &Call, output: usize) -> bool {
+        wants(call.node, output)
     }
 
     fn take(&mut self, call: &Call, made: Vec<Slot>) -> Result<()> {
