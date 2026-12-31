@@ -113,6 +113,10 @@ pub(crate) enum Unary {
     LeakyRelu {
         alpha: f32,
     },
+    /// `alpha * (exp(v) - 1)` below 0
+    Elu {
+        alpha: f32,
+    },
     Tanh,
     Sqrt,
     Square,
@@ -439,6 +443,7 @@ pub(super) const SUPPORTED: &[&str] = &[
     "HardSigmoid",
     "HardSwish",
     "LeakyRelu",
+    "Elu",
     "Tanh",
     "Sqrt",
     "Exp",
@@ -1567,6 +1572,10 @@ fn lower_nodes(
             "LeakyRelu" => {
                 let alpha = finite("alpha", 0.01)?;
                 (Op::Unary(vec![Unary::LeakyRelu { alpha }]), first()?)
+            }
+            "Elu" => {
+                let alpha = finite("alpha", 1.0)?;
+                (Op::Unary(vec![Unary::Elu { alpha }]), first()?)
             }
             "Tanh" => (Op::Unary(vec![Unary::Tanh]), first()?),
             "Sqrt" => (Op::Unary(vec![Unary::Sqrt]), first()?),
@@ -3055,6 +3064,7 @@ mod tests {
                 },
             ),
             ("LeakyRelu", Unary::LeakyRelu { alpha: 0.01 }),
+            ("Elu", Unary::Elu { alpha: 1.0 }),
             ("Tanh", Unary::Tanh),
             ("Sqrt", Unary::Sqrt),
             ("Exp", Unary::Exp),
@@ -3069,6 +3079,7 @@ mod tests {
             ("HardSigmoid", "alpha"),
             ("HardSigmoid", "beta"),
             ("LeakyRelu", "alpha"),
+            ("Elu", "alpha"),
         ] {
             for value in [f32::NAN, f32::INFINITY] {
                 let Err(Error::Value(message)) = unary(op, &[Attr::Float(name, value)]) else {
@@ -3588,6 +3599,7 @@ mod tests {
             (13, "HardSigmoid", 1),
             (14, "HardSwish", 1),
             (13, "LeakyRelu", 1),
+            (13, "Elu", 1),
             (13, "Tanh", 1),
             (13, "Sqrt", 1),
             (13, "Exp", 1),

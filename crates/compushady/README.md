@@ -2430,8 +2430,8 @@ Supported: opsets 7 to 29, static shapes, 32-bit floats and integers, and these 
 ConvTranspose, MaxPool, AveragePool, GlobalAveragePool, Gemm, MatMul, Einsum (of one or two inputs,
 summing at most 8 dimensions that cannot be joined), Softmax, ReduceMean, ReduceMax, ReduceL2, Add,
 Sub, Mul, Div, Mod, Pow, Max, Min, Where, Cast, Relu, Clip, Sigmoid, HardSigmoid, HardSwish,
-LeakyRelu, Tanh, Sqrt, Exp, Log, Erf, Reciprocal, Softplus, Resize (nearest, linear), Pad (constant,
-edge, reflect), Concat, Split, Slice, Gather, Transpose, Expand, Reshape, Flatten, Squeeze,
+LeakyRelu, Elu, Tanh, Sqrt, Exp, Log, Erf, Reciprocal, Softplus, Resize (nearest, linear), Pad
+(constant, edge, reflect), Concat, Split, Slice, Gather, Transpose, Expand, Reshape, Flatten, Squeeze,
 Unsqueeze, BatchNormalization after a Conv or ConvTranspose, Dropout and Identity. Constant,
 ConstantOfShape, EyeLike, Shape, Equal, Range and the condition of an If are computed when the
 session is built: an Equal of a tensor the model computes, or such a condition of a Where or an If,

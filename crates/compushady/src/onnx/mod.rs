@@ -21,8 +21,8 @@
 //!
 //! - convolution and pooling: Conv, ConvTranspose, MaxPool, AveragePool, GlobalAveragePool;
 //! - elementwise, with broadcasting: Add, Sub, Mul, Div, Mod, Pow, Max, Min, Where, Cast, Relu,
-//!   Clip, Sigmoid, HardSigmoid, HardSwish, LeakyRelu, Tanh, Sqrt, Exp, Log, Erf, Reciprocal,
-//!   Softplus;
+//!   Clip, Sigmoid, HardSigmoid, HardSwish, LeakyRelu, Elu, Tanh, Sqrt, Exp, Log, Erf,
+//!   Reciprocal, Softplus;
 //! - matrices and reductions: Gemm, MatMul, Einsum, Softmax, ReduceMean, ReduceMax, ReduceL2;
 //! - resampling: Resize, nearest and linear;
 //! - moving data: Concat, Split, Slice, Gather, Pad, Transpose, Expand, Reshape, Flatten, Squeeze,
@@ -108,7 +108,7 @@
 //!   IsNaN;
 //! - bits: BitShift, BitwiseAnd, BitwiseOr, BitwiseXor, BitwiseNot, BitCast;
 //! - elementwise: Abs, Neg, Sign, Ceil, Floor, Round, Expm1, Log1p, Sin, Cos, Tan, Asin, Acos, Atan,
-//!   Sinh, Cosh, Asinh, Acosh, Atanh, Elu, Selu, Celu, Gelu, Mish, Swish, Softsign, ThresholdedRelu,
+//!   Sinh, Cosh, Asinh, Acosh, Atanh, Selu, Celu, Gelu, Mish, Swish, Softsign, ThresholdedRelu,
 //!   Shrink, PRelu, Sum, Mean, CastLike;
 //! - along axes: ReduceSum, ReduceProd, ReduceMin, ReduceL1, ReduceLogSum, ReduceLogSumExp,
 //!   ReduceSumSquare, ArgMax, ArgMin, CumSum, CumProd, LogCumSumExp, LogSoftmax, Hardmax;

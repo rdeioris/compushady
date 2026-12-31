@@ -167,6 +167,20 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
             Unary::LeakyRelu { alpha } => {
                 set(format!("select({v}, {v} * {}, {v} < {})", l(alpha), l(0.0)))
             }
+            // exp(v) - 1 cancels near 0: there, the first terms of its series.
+            Unary::Elu { alpha } => {
+                let series = [6.0, 5.0, 4.0, 3.0, 2.0].iter().fold(l(1.0), |sum, n| {
+                    format!("({} + e * {} * {sum})", l(1.0), l(1.0 / n))
+                });
+                out += &format!(
+                    "    {{ let e = min({v}, {}); {v} = select({v}, {} * select(exp(e) - {}, e * {series}, e > {}), {v} < {}); }}\n",
+                    l(0.0),
+                    l(alpha),
+                    l(1.0),
+                    l(-0.25),
+                    l(0.0)
+                );
+            }
             // Not WGSL's tanh: WARP's passes 1 (1.92 at 20) and Safari's is 1% off at 1e-6. The form
             // with exp cancels near 0: there, the first terms of the series.
             Unary::Tanh => {
@@ -1177,6 +1191,7 @@ pub(crate) mod tests {
                 beta: 0.5,
             },
             Unary::LeakyRelu { alpha: 0.01 },
+            Unary::Elu { alpha: 1.5 },
             Unary::Tanh,
             Unary::Sqrt,
             Unary::Square,

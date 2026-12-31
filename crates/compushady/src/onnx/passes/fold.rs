@@ -88,6 +88,13 @@ fn step(v: f32, step: &Unary) -> f32 {
                 v
             }
         }
+        Unary::Elu { alpha } => {
+            if v < 0.0 {
+                alpha * v.exp_m1()
+            } else {
+                v
+            }
+        }
         Unary::Tanh => v.tanh(),
         Unary::Sqrt => v.sqrt(),
         Unary::Square => v * v,

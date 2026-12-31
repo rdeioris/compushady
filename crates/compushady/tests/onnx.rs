@@ -860,12 +860,13 @@ fn attention_hides_what_a_mask_says() {
 #[test]
 fn activations_far_from_zero() {
     let x = [-1000.0, -20.0, -5.0, -0.4, 0.0, 0.6, 5.0, 90.0, 1000.0];
-    let ops: [(&str, Unary); 5] = [
+    let ops: [(&str, Unary); 6] = [
         ("Sigmoid", |v| 1.0 / (1.0 + (-v).exp())),
         ("Tanh", f32::tanh),
         ("HardSigmoid", |v| (0.2 * v + 0.5).clamp(0.0, 1.0)),
         ("HardSwish", |v| v * (v / 6.0 + 0.5).clamp(0.0, 1.0)),
         ("LeakyRelu", |v| if v < 0.0 { 0.01 * v } else { v }),
+        ("Elu", |v| if v < 0.0 { v.exp_m1() } else { v }),
     ];
     for (op, f) in ops {
         let mut b = ModelBuilder::new(14);
@@ -897,6 +898,28 @@ fn tanh_keeps_its_digits_near_zero() {
             );
         }
     });
+}
+
+#[test]
+fn elu_keeps_its_digits_near_zero() {
+    // Around -0.25 the kernel goes from one form to the other.
+    let x = [
+        -3.0, -0.5, -0.26, -0.25, -0.24, -0.1, -1e-3, -4.5e-5, -1e-6, 0.0, 1e-6, 0.2, 7.0,
+    ];
+    for alpha in [1.0, 0.3] {
+        let mut b = ModelBuilder::new(17);
+        b.input("x", &[13]).output("y", &[13]);
+        b.node("Elu", &["x"], &["y"], &[Attr::Float("alpha", alpha)]);
+        run(&b, Options::default, &x, "y", |actual, _| {
+            for (x, y) in x.iter().zip(actual) {
+                let expected = if *x < 0.0 { alpha * x.exp_m1() } else { *x };
+                assert!(
+                    (y - expected).abs() <= 2e-6 * expected.abs(),
+                    "elu({x}) is {y} instead of {expected}"
+                );
+            }
+        });
+    }
 }
 
 #[test]

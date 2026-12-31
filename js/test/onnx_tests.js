@@ -730,7 +730,7 @@ function difference([name, type, shape, bytes], expected, relative, absolute, fi
 // of them pass raises these.
 const PASSED = 1400;
 /** How many of them with every node on the GPU. */
-const ON_THE_GPU = 222;
+const ON_THE_GPU = 225;
 // A shader's log(0) is a large negative number on some drivers. ONNX expects -Infinity here, and the
 // module says that infinities depend on the GPU: with a device, a number below -80 will do.
 const LOG_OF_0 = 'test_reduce_log_sum_empty_set_expanded';
