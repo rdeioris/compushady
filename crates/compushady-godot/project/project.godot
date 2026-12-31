@@ -3,7 +3,9 @@ config_version=5
 [application]
 config/name="compushady ONNX"
 config/features=PackedStringArray("4.4", "Forward Plus")
-run/main_scene="res://trial/trial.tscn"
+run/main_scene="res://examples/yolo/yolo.tscn"
 
 [display]
+window/size/viewport_width=600
+window/size/viewport_height=450
 window/vsync/vsync_mode=0

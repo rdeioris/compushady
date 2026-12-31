@@ -2592,6 +2592,9 @@ x, y = before.texture_point(320, 200)   # a point of the input in the pixels of 
   [npm package](https://github.com/rdeioris/compushady/blob/main/js/README.md#onnx-models).
 * From C: `compushady_onnx_*` in
   [onnx.rs](https://github.com/rdeioris/compushady/blob/main/crates/compushady-capi/src/onnx.rs).
+* From Godot 4: `OnnxSession` in the
+  [extension](https://github.com/rdeioris/compushady/blob/main/crates/compushady-godot/README.md), on
+  the GPU device that Godot draws with; from source for now.
 
 ## Rust
 

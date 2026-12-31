@@ -12,9 +12,12 @@ name = "compushady_godot"
 crate-type = ["cdylib"]
 
 [dependencies]
-godot = { version = "0.5.5", features = ["api-4-4"] }
+godot = { version = "0.5.6", features = ["api-4-4", "register-docs", "experimental-threads"] }
 # No backend of its own: Godot's RenderingDevice runs the shaders.
 compushady = { path = "../compushady", default-features = false, features = ["onnx"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.dev.package."*"]
 opt-level = 2
