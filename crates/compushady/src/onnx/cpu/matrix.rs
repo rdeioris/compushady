@@ -167,6 +167,87 @@ pub(super) fn mat_mul(call: &Call) -> Result<Vec<Value>> {
 }
 
 /// Softmax, LogSoftmax and Hardmax.
+/// LogSoftmax of the lines of a block, whose elements are `after` apart.
+pub(super) fn log_softmax(block: &mut [f64], after: usize) {
+    for lane in 0..after {
+        let places = || (lane..block.len()).step_by(after);
+        let most = places().map(|i| block[i]).fold(f64::NEG_INFINITY, f64::max);
+        // The largest itself left out: a sum of 1 and what is far less than it is 1.
+        let largest = places().find(|i| block[*i] == most);
+        let rest = places().filter(|i| Some(*i) != largest);
+        let rest: f64 = rest.map(|i| (block[i] - most).exp()).sum();
+        // With an infinite largest the sum of Softmax is NaN, and so is the line.
+        let sum = if most.is_finite() {
+            rest.ln_1p()
+        } else {
+            f64::NAN
+        };
+        for i in (lane..block.len()).step_by(after) {
+            block[i] = block[i] - most - sum;
+        }
+    }
+}
+
+/// LpNormalization: each line along an axis divided by its norm, one of zeros left as it is.
+pub(super) fn lp_normalization(call: &Call) -> Result<Vec<Value>> {
+    let array = call.array(0)?;
+    let shape = array.shape();
+    let axis = call.axis(call.int("axis", -1)?, shape.len())?;
+    let squares = match call.int("p", 2)? {
+        1 => false,
+        2 => true,
+        other => return Err(call.invalid(format!("p {other}, not 1 or 2"))),
+    };
+    let lines = super::reduce::lines(call, shape, axis)?;
+    let mut values = call.floats(0)?;
+    for first in lines.firsts {
+        let places = || (0..lines.length).map(|i| first + i * lines.step);
+        // By the largest first: its square may be too large, or too small, for an f64.
+        let most = places().map(|i| values[i].abs()).fold(0.0, f64::max);
+        let norm = match squares {
+            true if most > 0.0 && most.is_finite() => {
+                let sum: f64 = places().map(|i| (values[i] / most).powi(2)).sum();
+                sum.sqrt() * most
+            }
+            true => places().map(|i| values[i] * values[i]).sum::<f64>().sqrt(),
+            false => places().map(|i| values[i].abs()).sum(),
+        };
+        for i in (0..lines.length).map(|i| first + i * lines.step) {
+            values[i] = if norm == 0.0 { 0.0 } else { values[i] / norm };
+        }
+    }
+    call.result(array, shape.to_vec(), values)
+}
+
+/// LRN: each element divided by a power of the sum of squares in the channels around its own.
+pub(super) fn local_response(call: &Call) -> Result<Vec<Value>> {
+    let array = call.array(0)?;
+    let shape = array.shape();
+    if shape.len() < 2 {
+        return Err(call.invalid(format!("an input of {shape:?}")));
+    }
+    let given = call.int("size", 0)?;
+    let size = usize::try_from(given).ok().filter(|size| *size > 0);
+    let size = size.ok_or_else(|| call.invalid(format!("size {given}")))?;
+    let (alpha, beta) = (call.float("alpha", 1e-4)?, call.float("beta", 0.75)?);
+    let bias = call.float("bias", 1.0)?;
+    let lines = super::reduce::lines(call, shape, 1)?;
+    let count = call.elements(shape)?;
+    let values = call.floats(0)?;
+    let mut out = vec![0.0; count];
+    let (before, after) = ((size - 1) / 2, size - 1 - (size - 1) / 2);
+    for first in lines.firsts {
+        for channel in 0..lines.length {
+            let end = channel.saturating_add(after).min(lines.length - 1);
+            let near = channel.saturating_sub(before)..=end;
+            let sum: f64 = near.map(|c| values[first + c * lines.step].powi(2)).sum();
+            let at = first + channel * lines.step;
+            out[at] = values[at] / (bias + alpha / size as f64 * sum).powf(beta);
+        }
+    }
+    call.result(array, shape.to_vec(), out)
+}
+
 pub(super) fn softmax(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     call.numeric(&[array])?;
@@ -189,6 +270,10 @@ pub(super) fn softmax(call: &Call) -> Result<Vec<Value>> {
             shape[axis]
         };
         for block in values.chunks_mut(size * after) {
+            if op == "LogSoftmax" {
+                log_softmax(block, after);
+                continue;
+            }
             for lane in 0..after {
                 let places = || (lane..size * after).step_by(after);
                 if op == "Hardmax" {
@@ -203,20 +288,6 @@ pub(super) fn softmax(call: &Call) -> Result<Vec<Value>> {
                     continue;
                 }
                 let most = places().map(|i| block[i]).fold(f64::NEG_INFINITY, f64::max);
-                if op == "LogSoftmax" {
-                    // The largest itself left out: a sum of 1 and what is far less than it is 1.
-                    let largest = places().find(|i| block[*i] == most);
-                    let rest = places().filter(|i| Some(*i) != largest);
-                    let rest: f64 = rest.map(|i| (block[i] - most).exp()).sum();
-                    // With an infinite largest the sum of Softmax is NaN, and so is the line.
-                    let sum = if most.is_finite() {
-                        rest.ln_1p()
-                    } else {
-                        f64::NAN
-                    };
-                    places().for_each(|i| block[i] = block[i] - most - sum);
-                    continue;
-                }
                 let total: f64 = places().map(|i| (block[i] - most).exp()).sum();
                 places().for_each(|i| block[i] = (block[i] - most).exp() / total);
             }

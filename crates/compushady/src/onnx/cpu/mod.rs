@@ -9,9 +9,11 @@ mod einsum;
 mod elementwise;
 mod index;
 mod logic;
+mod loss;
 mod matrix;
 mod order;
 mod rearrange;
+mod recurrent;
 mod reduce;
 mod resize;
 mod scatter;
@@ -495,6 +497,15 @@ pub(crate) fn kernel(op: &str) -> Option<Kernel> {
         "CenterCropPad" => rearrange::center_crop_pad,
         "TopK" => order::top_k,
         "Unique" => order::unique,
+        "NegativeLogLikelihoodLoss" | "SoftmaxCrossEntropyLoss" => loss::loss,
+        "HannWindow" | "HammingWindow" | "BlackmanWindow" => loss::window,
+        "AffineGrid" => loss::affine_grid,
+        "LpNormalization" => matrix::lp_normalization,
+        "LRN" => matrix::local_response,
+        "GeGLU" | "SwiGLU" => elementwise::gated,
+        "LinearAttention" => recurrent::linear_attention,
+        "CausalConvWithState" => recurrent::causal_conv,
+        "GroupedMatMul" => recurrent::grouped_mat_mul,
         _ => return None,
     })
 }

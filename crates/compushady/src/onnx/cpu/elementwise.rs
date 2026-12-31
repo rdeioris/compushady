@@ -365,6 +365,48 @@ fn unary_integers(call: &Call, array: &Array, v: Vec<i128>) -> Result<Option<Vec
     }))
 }
 
+/// Whether a Gelu is the approximation.
+fn by_tanh(call: &Call) -> Result<bool> {
+    match call.text("approximate", "none")? {
+        "none" => Ok(false),
+        "tanh" => Ok(true),
+        other => Err(call.invalid(format!("approximate {other:?}"))),
+    }
+}
+
+fn gelu(x: f64, by_tanh: bool) -> f64 {
+    let inside = match by_tanh {
+        true => ((2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh(),
+        false => erf(x / std::f64::consts::SQRT_2),
+    };
+    0.5 * x * (1.0 + inside)
+}
+
+/// GeGLU and SwiGLU: the second input times an activation of the first.
+pub(super) fn gated(call: &Call) -> Result<Vec<Value>> {
+    let (gate, value) = (call.array(0)?, call.array(1)?);
+    if (gate.element_type(), gate.shape()) != (value.element_type(), value.shape()) {
+        return Err(call.invalid(format!(
+            "inputs of {} {:?} and {} {:?}",
+            gate.element_type(),
+            gate.shape(),
+            value.element_type(),
+            value.shape()
+        )));
+    }
+    call.elements(gate.shape())?;
+    let (mut gates, values) = (call.floats(0)?, call.floats(1)?);
+    let pairs = gates.iter_mut().zip(values);
+    if call.node.op == "GeGLU" {
+        let by_tanh = by_tanh(call)?;
+        pairs.for_each(|(a, b)| *a = gelu(*a, by_tanh) * b);
+    } else {
+        let alpha = call.float("alpha", 1.0)?;
+        pairs.for_each(|(a, b)| *a = *a / (1.0 + (-alpha * *a).exp()) * b);
+    }
+    call.result(gate, gate.shape().to_vec(), gates)
+}
+
 pub(super) fn unary(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     let op = call.node.op.as_str();
@@ -396,12 +438,7 @@ pub(super) fn unary(call: &Call) -> Result<Vec<Value>> {
     let gamma = own("Selu", "gamma", 1.050_701)?;
     let bias = own("Shrink", "bias", 0.0)?;
     let bound = own("Shrink", "lambd", 0.5)?;
-    let by_tanh = op == "Gelu"
-        && match call.text("approximate", "none")? {
-            "none" => false,
-            "tanh" => true,
-            other => return Err(call.invalid(format!("approximate {other:?}"))),
-        };
+    let by_tanh = op == "Gelu" && by_tanh(call)?;
     let softplus = |x: f64| x.max(0.0) + (-x.abs()).exp().ln_1p();
     let f = |x: f64| match op {
         "Relu" => {
@@ -435,11 +472,7 @@ pub(super) fn unary(call: &Call) -> Result<Vec<Value>> {
             let low = alpha * (x / alpha).exp_m1();
             x.max(0.0) + if low > 0.0 { 0.0 } else { low }
         }
-        "Gelu" if by_tanh => {
-            let inner = (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x);
-            0.5 * x * (1.0 + inner.tanh())
-        }
-        "Gelu" => 0.5 * x * (1.0 + erf(x / std::f64::consts::SQRT_2)),
+        "Gelu" => gelu(x, by_tanh),
         "Mish" => x * softplus(x).tanh(),
         "Swish" => x / (1.0 + (-alpha * x).exp()),
         "Softsign" => x / (1.0 + x.abs()),
