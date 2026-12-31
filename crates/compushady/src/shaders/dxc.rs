@@ -1355,7 +1355,8 @@ RWStructuredBuffer<uint> o : register(u0);
     }
 
     /// DXC releases every reference it takes on the include handler before `Compile` returns,
-    /// on success and on failure, so no handler is ever leaked.
+    /// on success and on failure, so no handler is ever leaked. Compiled without the shader
+    /// cache, whose hits never reach DXC.
     #[test]
     fn include_handler_is_released() {
         if !available() {
@@ -1366,9 +1367,9 @@ RWStructuredBuffer<uint> o : register(u0);
         let options = CompileOptions::default().includes(crate::shaders::IncludeMap::new([("lib/a.hlsl", lib)]));
         let outputs: &[DxcOutput] = if cfg!(windows) { &[DxcOutput::Spirv, DxcOutput::Dxil] } else { &[DxcOutput::Spirv] };
         for &output in outputs {
-            compile_recording(INCLUDING_TWICE, "main", "cs_6_0", output, &[], &options).unwrap();
-            assert!(compile_recording("#include \"missing.hlsl\"\n", "main", "cs_6_0", output, &[], &options).is_err());
-            compile_recording("[numthreads(1, 1, 1)] void main() {}", "main", "cs_6_0", output, &[], &CompileOptions::default()).unwrap();
+            compile_uncached(INCLUDING_TWICE, "main", "cs_6_0", output, &[], &options).0.unwrap();
+            assert!(compile_uncached("#include \"missing.hlsl\"\n", "main", "cs_6_0", output, &[], &options).0.is_err());
+            compile_uncached("[numthreads(1, 1, 1)] void main() {}", "main", "cs_6_0", output, &[], &CompileOptions::default()).0.unwrap();
         }
         assert_eq!(LEAKED_HANDLERS.load(Ordering::SeqCst), 0);
     }
