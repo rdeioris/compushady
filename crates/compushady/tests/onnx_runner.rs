@@ -1213,6 +1213,47 @@ fn big_operators_on_the_gpu() {
     }
 }
 
+/// A mean in 32 bits is not quite the number that all are, and what is left of them is divided by
+/// next to nothing.
+#[test]
+fn numbers_that_are_all_the_same_become_zeros() {
+    let groups = [Attr::Int("num_groups", 1)];
+    let mut wrong = Vec::new();
+    for (opset, op, scales, attributes) in [
+        (13, "MeanVarianceNormalization", 0, &[][..]),
+        (13, "InstanceNormalization", 2, &[]),
+        (17, "LayerNormalization", 1, &[Attr::Int("axis", 1)]),
+        (18, "GroupNormalization", 1, &groups),
+        (21, "GroupNormalization", 2, &groups),
+    ] {
+        let mut b = ModelBuilder::new(opset);
+        b.input("x", &[1, 2, -1, -1]).output_of("y", 0, None);
+        let mut names = vec!["x"];
+        if scales > 0 {
+            b.floats("ones", &[scales], &vec![1.0; scales as usize]);
+            b.floats("zeros", &[scales], &vec![0.0; scales as usize]);
+            names.extend(["ones", "zeros"]);
+        }
+        b.node(op, &names, &["y"], attributes);
+        for device in devices() {
+            let runner = on(&b, &device);
+            for [h, w] in [[3, 5], [32, 32], [224, 224]] {
+                for number in [0.1f32, 100.1, 1000.1] {
+                    let x = array(&[1, 2, h, w], &vec![number; 2 * h * w]);
+                    let y = runner.run(&[("x", x)]).unwrap();
+                    assert_eq!(places(&runner), "G", "{:?}", runner.report());
+                    let y = y[0].1.array().unwrap().to_vec::<f32>().unwrap();
+                    // Not `max`, which drops a NaN.
+                    if let Some(y) = y.iter().find(|y| !(y.abs() <= 1e-5)) {
+                        wrong.push(format!("{op} {opset} of {number} at {h}x{w}: {y}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// On the GPU a wrong shape would broadcast as it would on the CPU.
 #[test]
 fn wrong_shapes_are_errors_with_a_device() {

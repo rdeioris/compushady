@@ -248,7 +248,7 @@ impl Body<'_> {
         self.with("Concat", lists, vec![int("axis", 0)])
     }
 
-    /// The mean over the last dimension, which is kept with a size of 1.
+    /// The mean over these axes, which are kept with a size of 1.
     fn mean(&mut self, value: &str, axes: &[i64]) -> String {
         if self.node.opset < 18 {
             return self.with("ReduceMean", &[value], vec![ints("axes", axes)]);
@@ -269,6 +269,10 @@ impl Body<'_> {
     fn centred(&mut self, value: &str, axes: &[i64]) -> (String, String, String) {
         let mean = self.mean(value, axes);
         let rest = self.op("Sub", &[value, &mean]);
+        // Twice: a mean in 32 bits is off by a rounding. Of numbers that are all the same that is
+        // all there is left, and the division by their deviation would make it up to 1.
+        let left = self.mean(&rest, axes);
+        let rest = self.op("Sub", &[&rest, &left]);
         let squares = self.op("Mul", &[&rest, &rest]);
         let variance = self.mean(&squares, axes);
         (mean, rest, variance)
