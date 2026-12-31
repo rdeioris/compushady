@@ -571,7 +571,7 @@ pub(super) fn p_relu(call: &Call) -> Result<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::Error;
-    use crate::onnx::cpu::tests::{needs_room, run, run_in, wrong};
+    use crate::onnx::cpu::tests::{needs_room, run, run_in, wrong, wrong_for};
     use crate::onnx::testing::Attr;
     use crate::onnx::value::Scalar;
 
@@ -1236,9 +1236,11 @@ mod tests {
         near(28, "SwiGLU", &[Attr::Float("alpha", 0.0)], [1.0, -5.0]);
         let none = Array::new::<f32>(&[0], &[]).unwrap();
         for other in ["", "Tanh", "sigmoid"] {
+            let reason = format!("approximate {other:?}");
             let other = [Attr::Str("approximate", other)];
-            wrong(29, "GeGLU", &given, &other);
-            wrong(
+            wrong_for(&reason, 29, "GeGLU", &given, &other);
+            wrong_for(
+                &reason,
                 29,
                 "GeGLU",
                 &[none.clone().into(), none.clone().into()],
@@ -1248,11 +1250,33 @@ mod tests {
         for op in ["GeGLU", "SwiGLU"] {
             // One element, or one more dimension, would broadcast.
             let row = Array::new(&[1, 2], &[1.0f32, 1.0]).unwrap().into();
-            for odd in [value(&[1.0f32]), row, value(&[1.0f64, 1.0])] {
-                wrong(29, op, &[gate.clone(), odd.clone()], &[]);
-                wrong(29, op, &[odd, gate.clone()], &[]);
+            for (odd, kind) in [
+                (value(&[1.0f32]), "float [1]"),
+                (row, "float [1, 2]"),
+                (value(&[1.0f64, 1.0]), "double [2]"),
+            ] {
+                wrong_for(
+                    &format!("inputs of float [2] and {kind}"),
+                    29,
+                    op,
+                    &[gate.clone(), odd.clone()],
+                    &[],
+                );
+                wrong_for(
+                    &format!("inputs of {kind} and float [2]"),
+                    29,
+                    op,
+                    &[odd, gate.clone()],
+                    &[],
+                );
             }
-            wrong(29, op, &[value(&[1i32, 2]), value(&[1i32, 2])], &[]);
+            wrong_for(
+                "input 0 is of int32",
+                29,
+                op,
+                &[value(&[1i32, 2]), value(&[1i32, 2])],
+                &[],
+            );
             needs_room(
                 900,
                 29,

@@ -177,7 +177,7 @@ pub(super) fn affine_grid(call: &Call) -> Result<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::onnx::cpu::tests::{HUGE, empty, line, made, needs_room, refused, run, run_in};
-    use crate::onnx::cpu::tests::{strings, value, wrong};
+    use crate::onnx::cpu::tests::{strings, value, wrong, wrong_for};
     use crate::onnx::testing::Attr;
 
     const LOSSES: [&str; 2] = ["NegativeLogLikelihoodLoss", "SoftmaxCrossEntropyLoss"];
@@ -199,14 +199,26 @@ mod tests {
                 let error = wrong(13, op, &given, &[]);
                 assert!(error.contains(&format!("class {class} of 3")), "{error}");
                 // Another one is ignored.
-                wrong(13, op, &given, &[Attr::Int("ignore_index", 1)]);
+                wrong_for(
+                    &format!("class {class} of 3"),
+                    13,
+                    op,
+                    &given,
+                    &[Attr::Int("ignore_index", 1)],
+                );
                 let ignored = [
                     Attr::Int("ignore_index", class),
                     Attr::Str("reduction", "sum"),
                 ];
                 run(13, op, &given, &ignored).unwrap();
             }
-            wrong(13, op, &[empty(&[1, 0]), line(&[0i64])], &[]);
+            wrong_for(
+                "class 0 of 0",
+                13,
+                op,
+                &[empty(&[1, 0]), line(&[0i64])],
+                &[],
+            );
         }
     }
 
@@ -222,13 +234,43 @@ mod tests {
         ];
         assert_eq!(likelihood(line(&[-7i32, 0]), &ignored).1, [0.0, -4.0]);
         for op in LOSSES {
-            wrong(13, op, &[scores(), line(&[2.0f32, 0.0])], &[]);
-            wrong(13, op, &[scores(), line(&[true, false])], &[]);
-            wrong(13, op, &[scores(), line(&[2u8, 0])], &[]);
+            wrong_for(
+                "input 1 is of float",
+                13,
+                op,
+                &[scores(), line(&[2.0f32, 0.0])],
+                &[],
+            );
+            wrong_for(
+                "input 1 is of bool",
+                13,
+                op,
+                &[scores(), line(&[true, false])],
+                &[],
+            );
+            wrong_for(
+                "input 1 is of uint8",
+                13,
+                op,
+                &[scores(), line(&[2u8, 0])],
+                &[],
+            );
             // One for each place, not for each number.
-            wrong(13, op, &[scores(), line(&[0i64])], &[]);
-            wrong(13, op, &[scores(), value(&[2, 1], &[0i64, 0])], &[]);
-            wrong(13, op, &[line(&[1.0f32, 2.0]), line(&[0i64, 0])], &[]);
+            wrong_for("labels of [1] for", 13, op, &[scores(), line(&[0i64])], &[]);
+            wrong_for(
+                "labels of [2, 1] for",
+                13,
+                op,
+                &[scores(), value(&[2, 1], &[0i64, 0])],
+                &[],
+            );
+            wrong_for(
+                "scores of [2]",
+                13,
+                op,
+                &[line(&[1.0f32, 2.0]), line(&[0i64, 0])],
+                &[],
+            );
         }
     }
 
@@ -277,10 +319,26 @@ mod tests {
                 line(&[1.0f32; 4]),
                 value(&[3, 1], &[1.0f32; 3]),
             ] {
-                wrong(13, op, &[scores(), labels(), odd], &[]);
+                wrong_for(
+                    &format!(
+                        "weights of {:?} for 3 classes",
+                        odd.array().unwrap().shape()
+                    ),
+                    13,
+                    op,
+                    &[scores(), labels(), odd],
+                    &[],
+                );
             }
-            wrong(13, op, &[scores(), labels(), line(&[1.0f64; 3])], &[]);
-            wrong(
+            wrong_for(
+                "inputs of float and double",
+                13,
+                op,
+                &[scores(), labels(), line(&[1.0f64; 3])],
+                &[],
+            );
+            wrong_for(
+                "reduction \"most\"",
                 13,
                 op,
                 &[scores(), labels()],
@@ -355,9 +413,10 @@ mod tests {
             }
             // Strings, booleans, complex numbers, a float of 8 bits, and what is no type.
             for to in [8, 9, 14, 15, 17, 0, -1, 1000, (1 << 32) + 1, i64::MIN] {
+                let reason = format!("output_datatype {to}");
                 let to = [Attr::Int("output_datatype", to)];
                 let error = wrong(17, op, &[value(&[], &[4i64])], &to);
-                assert!(error.contains("output_datatype"), "{error}");
+                assert!(error.ends_with(&reason), "{error}");
             }
         }
     }
@@ -378,10 +437,22 @@ mod tests {
                 let none = made::<f32>(17, op, &[value(&[], &[0i32])], &periodic);
                 assert_eq!(none, (vec![0], vec![]));
             }
-            wrong(17, op, &[value(&[], &[4.0f32])], &[]);
-            wrong(17, op, &[strings(&["4"])], &[]);
-            wrong(17, op, &[line(&[4i64, 4])], &[]);
-            wrong(17, op, &[value(&[], &[4i64])], &[Attr::Int("periodic", 2)]);
+            wrong_for("a size of float", 17, op, &[value(&[], &[4.0f32])], &[]);
+            wrong_for("a size of string", 17, op, &[strings(&["4"])], &[]);
+            wrong_for(
+                "input 0 is [2], needs one value",
+                17,
+                op,
+                &[line(&[4i64, 4])],
+                &[],
+            );
+            wrong_for(
+                "periodic 2",
+                17,
+                op,
+                &[value(&[], &[4i64])],
+                &[Attr::Int("periodic", 2)],
+            );
         }
     }
 
@@ -411,7 +482,7 @@ mod tests {
             let own = [Attr::Float(name, 0.5)];
             let error = wrong(28, "HammingWindow", &size, &own);
             assert!(
-                error.contains("operator set 28 has no attribute"),
+                error.contains(&format!("operator set 28 has no attribute {name}")),
                 "{error}"
             );
             run(29, "HammingWindow", &size, &own).unwrap();
@@ -461,24 +532,32 @@ mod tests {
         let grid = "AffineGrid";
         let plane = || value(&[1, 2, 3], &[1.0f32; 6]);
         let space = || value(&[1, 3, 4], &[1.0f32; 12]);
-        for size in [
-            &[1i64, 1, 2, 2, 2][..],
-            &[2, 1, 2, 2],
-            &[1, 1, 2],
-            &[1; 6],
-            &[],
-            &[1, 1, -2, 2],
+        for (size, reason) in [
+            (&[1i64, 1, 2, 2, 2][..], "theta of [1, 2, 3] for"),
+            (&[2, 1, 2, 2], "theta of [1, 2, 3] for"),
+            (&[1, 1, 2], ": a size of"),
+            (&[1; 6], ": a size of"),
+            (&[], ": a size of"),
+            (&[1, 1, -2, 2], ": a size of"),
         ] {
-            wrong(20, grid, &[plane(), line(size)], &[]);
+            wrong_for(reason, 20, grid, &[plane(), line(size)], &[]);
         }
-        wrong(20, grid, &[space(), line(&[1i64, 1, 2, 2])], &[]);
-        wrong(
+        wrong_for(
+            "theta of [1, 3, 4] for",
+            20,
+            grid,
+            &[space(), line(&[1i64, 1, 2, 2])],
+            &[],
+        );
+        wrong_for(
+            "theta of [1, 6] for",
             20,
             grid,
             &[value(&[1, 6], &[1.0f32; 6]), line(&[1i64, 1, 2, 2])],
             &[],
         );
-        wrong(
+        wrong_for(
+            "input 0 is of int64",
             20,
             grid,
             &[value(&[1, 2, 3], &[1i64; 6]), line(&[1i64, 1, 2, 2])],

@@ -315,8 +315,8 @@ pub(super) fn grouped_mat_mul(call: &Call) -> Result<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::Error;
-    use crate::onnx::cpu::tests::wrong;
     use crate::onnx::cpu::tests::{HUGE, empty, line, made, needs_room, refused, run_in, value};
+    use crate::onnx::cpu::tests::{wrong, wrong_for};
     use crate::onnx::testing::{Attr, ModelBuilder};
     use crate::onnx::value::Numbers;
     use crate::onnx::{Model, Runner, RunnerOptions};
@@ -354,6 +354,14 @@ mod tests {
             .collect();
         let made = runner.run(&given)?.into_iter();
         Ok(made.map(|(_, v)| v.array().unwrap().clone()).collect())
+    }
+
+    /// The model or the inputs are to blame, for this reason.
+    fn blamed_for(reason: &str, made: Result<Vec<Array>>) {
+        match made {
+            Err(Error::Value(what)) => assert!(what.contains(reason), "{what}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     fn rule(name: &str) -> [Attr<'_>; 3] {
@@ -406,12 +414,12 @@ mod tests {
             for (d, b) in [(false, false), (false, true), (true, false), (true, true)] {
                 if (d, b) != (decay, beta) {
                     let made = attend(1 << 20, &given(d, b), &rule(name), 2);
-                    assert!(matches!(made, Err(Error::Value(_))), "{name} {d} {b}");
+                    blamed_for("decay or beta, against", made);
                 }
             }
         }
         let none = attend(1 << 20, &given(true, true), &rule("other"), 2);
-        assert!(matches!(none, Err(Error::Value(_))));
+        blamed_for("update_rule \"other\"", none);
     }
 
     #[test]
@@ -458,13 +466,19 @@ mod tests {
         let x = |kind| of(kind, &[1, 1, 1], &[1.0]);
         let double = ElementType::Float64;
         let past = of(double, &[1, 1, 1, 1], &[1.0]);
-        for odd in [
-            vec![x(double), x(double), x(double)],
-            vec![x(single), x(single), x(half)],
-            vec![x(single), x(single), x(single), past],
+        for (odd, reason) in [
+            (vec![x(double), x(double), x(double)], "an input of double"),
+            (
+                vec![x(single), x(single), x(half)],
+                "inputs of float and float16",
+            ),
+            (
+                vec![x(single), x(single), x(single), past],
+                "an input of double",
+            ),
         ] {
             let made = attend(1 << 20, &odd, &rule("linear"), 2);
-            assert!(matches!(made, Err(Error::Value(_))), "{made:?}");
+            blamed_for(reason, made);
         }
     }
 
@@ -502,9 +516,14 @@ mod tests {
         assert_eq!(many, [vec![1, 1, 4], vec![1, 2, 1, 1]]);
         let more = shape(&[x(2), x(2), x(4)], &heads(2, 2, 4));
         assert_eq!(more, [vec![1, 1, 4], vec![1, 4, 1, 1]]);
-        for (q, kv, v) in [(0, 1, 0), (1, 0, 0), (-1, 1, 0), (1, 1, -1)] {
+        for (q, kv, v, reason) in [
+            (0, 1, 0, ": q_num_heads 0"),
+            (1, 0, 0, ": kv_num_heads 0"),
+            (-1, 1, 0, ": q_num_heads -1"),
+            (1, 1, -1, ": v_num_heads -1"),
+        ] {
             let error = wrong(29, op, &[x(1), x(1), x(1)], &heads(q, kv, v));
-            assert!(error.contains("_num_heads"), "{error}");
+            assert!(error.ends_with(reason), "{error}");
         }
         // One number for each head, so that nothing else is wrong. Values with heads of their own
         // need as many queries as keys, also where they are as many as the keys.
@@ -514,9 +533,21 @@ mod tests {
             let error = wrong(29, op, &given, &heads(q, kv, v));
             assert!(error.contains("heads of queries"), "{error}");
         }
-        wrong(29, op, &[x(1), x(1), x(1)], &[]);
-        wrong(29, op, &[x(3), x(3), x(3)], &heads(2, 2, 0));
-        wrong(29, op, &[x(0), x(0), x(1)], &heads(1, 1, 0));
+        wrong_for("q_num_heads 0", 29, op, &[x(1), x(1), x(1)], &[]);
+        wrong_for(
+            "query of [1, 1, 3] for 2 heads",
+            29,
+            op,
+            &[x(3), x(3), x(3)],
+            &heads(2, 2, 0),
+        );
+        wrong_for(
+            "query, key and value of [1, 1, 0]",
+            29,
+            op,
+            &[x(0), x(0), x(1)],
+            &heads(1, 1, 0),
+        );
         let error = wrong(28, op, &[x(1), x(1), x(1)], &heads(1, 1, 1));
         assert!(error.contains("no attribute v_num_heads"), "{error}");
         run_in(
@@ -545,7 +576,7 @@ mod tests {
             Attr::Str("update_rule", "linear"),
         ];
         let made = attend(1 << 20, &[x(0), Some(empty(&[0, 0, 1])), x(0)], &heads, 2);
-        assert!(matches!(made, Err(Error::Value(_))), "{made:?}");
+        blamed_for(&format!("{huge} heads of {huge} numbers"), made);
         let heads = [
             Attr::Int("q_num_heads", 1),
             Attr::Int("kv_num_heads", 1),
@@ -624,7 +655,7 @@ mod tests {
             for (kernel, dilation) in [(3, 1 << 62), (5, 1 << 62), (2, i64::MAX), (2, 0), (2, -1)] {
                 let far = [Attr::Int("dilation", dilation)];
                 let error = wrong(29, CAUSAL, &[input(), x(kernel)], &far);
-                assert!(error.contains("dilation"), "{error}");
+                assert!(error.ends_with(&format!("dilation {dilation}")), "{error}");
             }
         }
     }
@@ -633,25 +664,51 @@ mod tests {
     fn inputs_that_do_not_fit_a_causal_convolution() {
         let x = |shape: &[usize]| value(shape, &vec![1.0f32; shape.iter().product()]);
         let input = || x(&[1, 2, 3]);
-        wrong(29, CAUSAL, &[x(&[2, 3]), x(&[2, 1, 2])], &[]);
+        wrong_for(
+            "an input of [2, 3] with",
+            29,
+            CAUSAL,
+            &[x(&[2, 3]), x(&[2, 1, 2])],
+            &[],
+        );
         for weight in [&[2, 1, 0][..], &[1, 1, 2], &[2, 2, 2], &[2, 2]] {
-            wrong(29, CAUSAL, &[input(), x(weight)], &[]);
+            wrong_for(
+                &format!("with a weight of {weight:?}"),
+                29,
+                CAUSAL,
+                &[input(), x(weight)],
+                &[],
+            );
         }
         let weight = || x(&[2, 1, 2]);
-        wrong(29, CAUSAL, &[input(), weight(), x(&[1])], &[]);
-        wrong(
+        wrong_for(
+            "a bias that is not",
+            29,
+            CAUSAL,
+            &[input(), weight(), x(&[1])],
+            &[],
+        );
+        wrong_for(
+            "a past state that is not [1, 2, 1]",
             29,
             CAUSAL,
             &[input(), weight(), x(&[2]), x(&[1, 2, 2])],
             &[],
         );
-        wrong(
+        wrong_for(
+            "activation \"relu\"",
             29,
             CAUSAL,
             &[input(), weight()],
             &[Attr::Str("activation", "relu")],
         );
-        wrong(29, CAUSAL, &[input(), value(&[2, 1, 2], &[1.0f64; 4])], &[]);
+        wrong_for(
+            "inputs of float and double",
+            29,
+            CAUSAL,
+            &[input(), value(&[2, 1, 2], &[1.0f64; 4])],
+            &[],
+        );
     }
 
     #[test]
@@ -708,39 +765,57 @@ mod tests {
             let by = [Attr::Int("transB", by)];
             let given = [x(), turned.clone(), picks.clone(), bias()];
             assert_eq!(made::<f32>(29, GROUPED, &given, &by).1, plain);
-            wrong(29, GROUPED, &[x(), weights(), picks.clone()], &by);
+            wrong_for(
+                "an input of [2, 2], weights of [2, 2, 3]",
+                29,
+                GROUPED,
+                &[x(), weights(), picks.clone()],
+                &by,
+            );
         }
-        wrong(29, GROUPED, &[x(), turned, picks.clone()], &[]);
+        wrong_for(
+            "an input of [2, 2], weights of [2, 3, 2]",
+            29,
+            GROUPED,
+            &[x(), turned, picks.clone()],
+            &[],
+        );
         for odd in [2, -1, i64::MIN, i64::MAX] {
+            let reason = format!("group {odd} of 2");
             let odd = value(&[2, 1], &[0i64, odd]);
             let error = wrong(29, GROUPED, &[x(), weights(), odd], &[]);
-            assert!(error.contains("of 2"), "{error}");
+            assert!(error.ends_with(&reason), "{error}");
         }
-        wrong(
+        wrong_for(
+            "group -1 of 2",
             29,
             GROUPED,
             &[x(), weights(), value(&[2, 1], &[0i32, -1])],
             &[],
         );
-        wrong(
+        wrong_for(
+            "input 2 is of float",
             29,
             GROUPED,
             &[x(), weights(), value(&[2, 1], &[0.0f32; 2])],
             &[],
         );
-        wrong(
+        wrong_for(
+            "indices of [1, 2]",
             29,
             GROUPED,
             &[x(), weights(), value(&[1, 2], &[0i64; 2])],
             &[],
         );
-        wrong(
+        wrong_for(
+            "a bias that is not [2, 3]",
             29,
             GROUPED,
             &[x(), weights(), picks.clone(), value(&[3, 2], &[0.0f32; 6])],
             &[],
         );
-        wrong(
+        wrong_for(
+            "inputs of float and double",
             29,
             GROUPED,
             &[x(), value(&[2, 2, 3], &[1.0f64; 12]), picks],
@@ -763,7 +838,7 @@ mod tests {
         let given = [empty(&[1, 0]), empty(&[1, 0, HUGE]), picks()];
         assert_eq!(made::<f32>(29, GROUPED, &given, &[]).0, [1, 0, HUGE]);
         let given = [empty(&[1, 0]), empty(&[0, 0, 1]), value(&[1, 1], &[0i64])];
-        wrong(29, GROUPED, &given, &[]);
+        wrong_for("group 0 of 0", 29, GROUPED, &given, &[]);
     }
 
     #[test]

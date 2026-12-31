@@ -444,7 +444,9 @@ pub(super) fn batch_normalization(call: &Call) -> Result<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::Error;
-    use crate::onnx::cpu::tests::{made, needs_room, refused, run, run_in, texts, wrong};
+    use crate::onnx::cpu::tests::{
+        made, needs_room, refused, run, run_in, texts, wrong, wrong_for,
+    };
     use crate::onnx::testing::{Attr, ModelBuilder};
     use crate::onnx::value::Scalar;
     use crate::onnx::{Model, Runner, RunnerOptions};
@@ -822,10 +824,28 @@ mod tests {
             [1.0, -1.0, 0.0, 0.0]
         );
         for p in [0, 3, -1] {
-            wrong(22, norm, std::slice::from_ref(&x), &[Attr::Int("p", p)]);
+            wrong_for(
+                &format!("p {p:?}, not 1 or 2"),
+                22,
+                norm,
+                std::slice::from_ref(&x),
+                &[Attr::Int("p", p)],
+            );
         }
-        wrong(22, norm, std::slice::from_ref(&x), &[Attr::Int("axis", 2)]);
-        wrong(22, norm, &[value(&[1], &[1i64])], &[]);
+        wrong_for(
+            "axis 2 of 2",
+            22,
+            norm,
+            std::slice::from_ref(&x),
+            &[Attr::Int("axis", 2)],
+        );
+        wrong_for(
+            "input 0 is of int64",
+            22,
+            norm,
+            &[value(&[1], &[1i64])],
+            &[],
+        );
         // Squares that an f64 does not have.
         for far in [1e-200, 1e200] {
             let x = value(&[2], &[3.0 * far, 4.0 * far]);
@@ -869,15 +889,17 @@ mod tests {
         assert_eq!(sums(4), [14.0, 30.0, 29.0, 25.0]);
         assert_eq!(sums(i64::MAX), [30.0; 4]);
         for size in [0, -1, i64::MIN] {
-            wrong(
+            wrong_for(
+                &format!("size {size}"),
                 13,
                 "LRN",
                 std::slice::from_ref(&x),
                 &[Attr::Int("size", size)],
             );
         }
-        wrong(13, "LRN", &[x], &[]);
-        wrong(
+        wrong_for("size 0", 13, "LRN", &[x], &[]);
+        wrong_for(
+            "an input of [1]",
             13,
             "LRN",
             &[value(&[1], &[1.0f32])],

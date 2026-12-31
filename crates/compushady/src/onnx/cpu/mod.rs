@@ -611,6 +611,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`wrong`] for this reason and no other.
+    pub(crate) fn wrong_for(
+        reason: &str,
+        opset: i64,
+        op: &str,
+        inputs: &[Value],
+        attributes: &[Attr],
+    ) {
+        let what = wrong(opset, op, inputs, attributes);
+        assert!(what.contains(reason), "{what}, not {reason}");
+    }
+
     /// The error of a node that asks for what we do not do.
     pub(crate) fn refused(opset: i64, op: &str, inputs: &[Value], attributes: &[Attr]) -> String {
         match run(opset, op, inputs, attributes) {
