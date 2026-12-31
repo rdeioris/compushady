@@ -1203,6 +1203,20 @@ fn rewritten() -> Vec<Case> {
             add("rotary", 23, "RotaryEmbedding", &shapes, &attributes);
         }
     }
+    let four = [&[2, 4, 3, 8][..], &[2, 2, 5, 8], &[2, 2, 5, 6]];
+    let three = [&[2, 3, 32][..], &[2, 5, 16], &[2, 5, 12]];
+    let heads = [Attr::Int("q_num_heads", 4), Attr::Int("kv_num_heads", 2)];
+    add("shared keys", 23, "Attention", &four, &[]);
+    add("shared keys", 24, "Attention", &three, &heads);
+    let as_many = [&[2, 3, 16][..], &[2, 5, 16], &[2, 5, 12]];
+    let heads = [
+        Attr::Int("q_num_heads", 2),
+        Attr::Int("kv_num_heads", 2),
+        Attr::Float("scale", 0.3),
+        Attr::Float("softcap", 1.5),
+        Attr::Int("left_window_size", -1),
+    ];
+    add("as many keys", 25, "Attention", &as_many, &heads);
     all
 }
 
@@ -1210,6 +1224,91 @@ fn rewritten() -> Vec<Case> {
 fn big_operators_on_the_gpu() {
     for (_, b, given) in rewritten() {
         expect(&b, &given, "G");
+    }
+}
+
+/// The masks are made on the CPU, and the scores on the GPU: with every way to hide a key, and
+/// queries that see none.
+#[test]
+fn an_attention_with_masks_and_a_device() {
+    const NONE: f32 = f32::NEG_INFINITY;
+    const LOW: f32 = f32::MIN;
+    let number = |i: usize| ((i * i * 7 + i * 3) % 23) as f32 / 4.0 - 2.0;
+    let of = |shape: &[usize]| {
+        let count = shape.iter().product::<usize>();
+        array(shape, &(0..count).map(number).collect::<Vec<_>>())
+    };
+    let booleans: Vec<bool> = (0..15).map(|i| i > 4 && i % 3 != 1).collect();
+    let rows = [
+        [NONE; 5],
+        [LOW, NONE, LOW, NONE, NONE],
+        [0.5, LOW, NONE, -1.0, 2.0],
+    ];
+    let odd = [
+        [0.0, f32::NAN, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, f32::NAN],
+        [0.0; 5],
+    ];
+    let sizes = [2, 1, 1, 5];
+    let masks = [
+        None,
+        Some(array(&[3, 5], &booleans)),
+        Some(array(&[3, 5], rows.as_flattened())),
+        Some(array(&[3, 5], odd.as_flattened())),
+        Some(array(&sizes, &booleans[..10])),
+        Some(array(&[3, 2], &booleans[..6])),
+    ];
+    for (at, mask) in masks.iter().enumerate() {
+        // A mask has all keys that are no padding.
+        let padding = list(&[2i64, if at == 5 { 1 } else { 5 }]);
+        for lengths in [None, Some(padding)] {
+            for mode in 0..4 {
+                let what = format!("mask {at}, {lengths:?}, mode {mode}");
+                let mut b = ModelBuilder::new(25);
+                let mut given = vec![
+                    ("q", of(&[2, 4, 3, 8])),
+                    ("k", of(&[2, 2, 5, 8])),
+                    ("v", of(&[2, 2, 5, 6])),
+                ];
+                let mut names = vec!["q", "k", "v", "", "", "", ""];
+                for (place, name, value) in [(3, "m", mask), (6, "n", &lengths)] {
+                    if let Some(value) = value {
+                        names[place] = name;
+                        given.push((name, value.clone()));
+                    }
+                }
+                for (name, _) in &given {
+                    b.input_of(name, 0, None);
+                }
+                b.output_of("y", FLOAT, None).output_of("s", FLOAT, None);
+                let mode = Attr::Int("qk_matmul_output_mode", mode);
+                let window = Attr::Int("left_window_size", 3);
+                let causal = Attr::Int("is_causal", 1);
+                let attributes = [causal, mode, window, Attr::Float("softcap", 2.0)];
+                b.node("Attention", &names, &["y", "", "", "s"], &attributes);
+                let expected = with(&b, RunnerOptions::default()).run(&given).unwrap();
+                for device in devices() {
+                    let runner = on(&b, &device);
+                    // The second time on a compiled island.
+                    for _ in 0..2 {
+                        let made = runner.run(&given).unwrap();
+                        for ((_, made), (name, wanted)) in made.iter().zip(&expected) {
+                            let (made, wanted) = (made.array().unwrap(), wanted.array().unwrap());
+                            assert_eq!(made.shape(), wanted.shape(), "{what}");
+                            let made = made.to_vec::<f32>().unwrap();
+                            let wanted = wanted.to_vec::<f32>().unwrap();
+                            let near = |(a, b): (&f32, &f32)| {
+                                a == b || a.is_nan() && b.is_nan() || (a - b).abs() <= 1e-5
+                            };
+                            let all = made.iter().zip(&wanted).all(near);
+                            assert!(all, "{what}, {name}: {made:?}, not {wanted:?}");
+                        }
+                    }
+                    assert_eq!(places(&runner), "C", "{:?}", runner.report());
+                    assert!(runner.compiled() > 0, "nothing of it is on the GPU");
+                }
+            }
+        }
     }
 }
 
