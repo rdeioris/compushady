@@ -125,7 +125,8 @@ pub(crate) struct Graph {
     /// The names in `inputs`.
     input_names: HashSet<String>,
     outputs: Vec<String>,
-    /// The values of the graphs around this one that it reads, or a branch inside of it, each once.
+    /// Of a branch: the values of the graphs around it that it reads, or a branch inside of it,
+    /// each once.
     outside: Vec<String>,
     /// For each node, the values of this graph that nothing reads after it.
     done: Vec<Vec<String>>,
@@ -254,9 +255,12 @@ fn attribute_tensor(name: &str, tensor: &proto::TensorProto) -> Result<Array> {
     Ok(array)
 }
 
-/// The most nodes that the calls of a model's functions may become, and the most bytes that are
-/// copied for them: a small file can call for any number.
+/// The most nodes that the calls of a model's functions may become, the most names of values in
+/// those, and the most bytes that are copied for them: a small file can call for any number. All
+/// that is done later goes over the nodes, the names or the attributes, whose bytes are counted, a
+/// fixed number of times; `Graph::reads_outside` counts what each graph does again.
 const MOST_CALLED: usize = 1 << 18;
+const MOST_NAMED: usize = 1 << 20;
 const MOST_COPIED: usize = if usize::BITS == 32 {
     256 << 20
 } else {
@@ -276,8 +280,9 @@ struct Reading<'a> {
     functions: HashMap<FunctionId<'a>, Function<'a>>,
     /// How many names were given.
     names: Cell<usize>,
-    /// The nodes that calls have become, and the bytes copied for them.
+    /// The nodes that calls have become, the names in them, and the bytes copied for them.
     called: Cell<usize>,
+    named: Cell<usize>,
     copied: Cell<usize>,
 }
 
@@ -297,6 +302,7 @@ impl<'a> Reading<'a> {
             functions: by_id,
             names: Cell::new(0),
             called: Cell::new(0),
+            named: Cell::new(0),
             copied: Cell::new(0),
         })
     }
@@ -310,11 +316,14 @@ impl<'a> Reading<'a> {
     }
 
     /// Counts what a call becomes, before it is made.
-    fn spend(&self, nodes: usize, bytes: usize) -> Result<()> {
+    fn spend(&self, nodes: usize, names: usize, bytes: usize) -> Result<()> {
         self.called.set(self.called.get().saturating_add(nodes));
+        self.named.set(self.named.get().saturating_add(names));
         self.copied.set(self.copied.get().saturating_add(bytes));
         let what = if self.called.get() > MOST_CALLED {
             format!("functions that become too many nodes, more than {MOST_CALLED}")
+        } else if self.named.get() > MOST_NAMED {
+            format!("functions that become too many names, more than {MOST_NAMED}")
         } else if self.copied.get() > MOST_COPIED {
             format!("functions that become too many bytes, more than {MOST_COPIED}")
         } else {
@@ -354,18 +363,21 @@ fn attribute_bytes(name: &str, floats: &[f32], ints: &[i64], text: &[u8]) -> usi
     size_of::<Attribute>() + name.len() + size_of_val(floats) + size_of_val(ints) + text.len()
 }
 
-/// The bytes of the names in a list.
-fn name_bytes(names: &[&str]) -> usize {
-    names.iter().map(|n| size_of::<String>() + n.len()).sum()
+/// The bytes of the names in a list. A letter counts as 8: names are looked up as well as copied,
+/// and that takes longer.
+fn name_bytes(names: &[impl AsRef<str>]) -> usize {
+    let bytes = |name: &_| size_of::<String>() + 8 * AsRef::<str>::as_ref(name).len();
+    names.iter().map(bytes).sum()
 }
 
-/// `add`, `call`, `parts`, `graphs` and `Graph::read` call one another as deep as the file nests:
-/// what they need besides is in functions of its own, or a small stack would not hold it.
+/// `add`, `call`, `parts`, `graphs`, `Graph::branch` and `Graph::read` call one another as deep as
+/// the file nests: what they need besides is in functions of its own, or a small stack would not
+/// hold it.
 impl Nodes<'_, '_> {
     /// Counts what is made in a function. The rest is in the file as often as it is made.
-    fn spend(&self, nodes: usize, bytes: usize) -> Result<()> {
+    fn spend(&self, nodes: usize, names: usize, bytes: usize) -> Result<()> {
         match self.frame {
-            Some(_) => self.reading.spend(nodes, bytes),
+            Some(_) => self.reading.spend(nodes, names, bytes),
             None => Ok(()),
         }
     }
@@ -378,7 +390,7 @@ impl Nodes<'_, '_> {
         match frame.inputs.get(name) {
             Some(at) => {
                 let given = frame.given.get(*at).cloned().unwrap_or_default();
-                self.spend(0, given.len())?;
+                self.spend(0, 0, name_bytes(&[&given]))?;
                 Ok(given)
             }
             None => Ok(format!("{}{name}", frame.prefix)),
@@ -414,7 +426,7 @@ impl Nodes<'_, '_> {
         let mut graphs = HashMap::new();
         for (at, a) in of.attributes.iter().enumerate() {
             if let Some(graph) = &a.g {
-                graphs.insert(at, Graph::read(graph, self)?);
+                graphs.insert(at, Graph::branch(graph, self)?);
             }
         }
         Ok(graphs)
@@ -428,14 +440,20 @@ impl Nodes<'_, '_> {
     ) -> Result<()> {
         let nodes = rewrite::rewritten(self.read(from, graphs)?, &self.reading.names)?;
         let each = size_of::<Node>() + from.name.len() + 2 * from.op_type.len();
-        self.spend(nodes.len(), nodes.len().saturating_mul(each))?;
+        self.spend(nodes.len(), 0, nodes.len().saturating_mul(each))?;
+        // `read` has counted those of the node itself. Many parts can have a long one again.
+        for part in nodes.iter().filter(|_| nodes.len() > 1) {
+            let bytes = name_bytes(&part.inputs) + name_bytes(&part.outputs);
+            self.spend(0, part.inputs.len() + part.outputs.len(), bytes)?;
+        }
         into.extend(nodes);
         Ok(())
     }
 
     fn read(&self, node: &NodeProto, mut graphs: HashMap<usize, Graph>) -> Result<Node> {
         graph::check_form(node, self.opset)?;
-        self.spend(0, name_bytes(&node.inputs) + name_bytes(&node.outputs))?;
+        let bytes = name_bytes(&node.inputs) + name_bytes(&node.outputs);
+        self.spend(0, node.inputs.len() + node.outputs.len(), bytes)?;
         let mut attributes = Vec::new();
         for (at, a) in node.attributes.iter().enumerate() {
             let graph = graphs.remove(&at);
@@ -459,7 +477,7 @@ impl Nodes<'_, '_> {
     /// which the call leaves out.
     fn attribute(&self, a: &AttributeProto) -> Result<Option<Attribute>> {
         if a.reference.is_empty() {
-            self.spend(0, literal_bytes(a))?;
+            self.spend(0, 0, literal_bytes(a))?;
             return literal(a).map(Some);
         }
         let refers =
@@ -467,14 +485,17 @@ impl Nodes<'_, '_> {
         let Some(frame) = self.frame else {
             return Err(Error::Value(refers("the node is in no function")));
         };
+        // Also if there is none: the call can leave out any number of them.
+        let looked_up = name_bytes(&[a.reference]);
+        self.spend(0, 0, attribute_bytes(a.name, &[], &[], &[]) + looked_up)?;
         let Some(given) = frame.attributes.get(a.reference) else {
             return Ok(None);
         };
         if given.kind == proto::AttributeType::Graph as i32 {
             return Err(Error::Unsupported(refers("a graph")));
         }
-        let bytes = attribute_bytes(a.name, &given.floats, &given.ints, &given.text);
-        self.spend(0, bytes)?;
+        let bytes = attribute_bytes("", &given.floats, &given.ints, &given.text);
+        self.spend(0, 0, bytes)?;
         Ok(Some(Attribute {
             name: a.name.to_string(),
             kind: given.kind,
@@ -520,8 +541,9 @@ impl Nodes<'_, '_> {
         }
         check_opset(of.opset.unwrap_or(self.opset))?;
         // Also of a call that is not in a function itself: many can be of one large function.
-        let names = name_bytes(&from.inputs) + from.name.len() + from.op_type.len();
-        self.reading.spend(1, size_of::<Frame>() + names)?;
+        let id = name_bytes(&[from.domain, from.op_type, from.overload]);
+        let bytes = name_bytes(&from.inputs) + from.name.len() + id;
+        (self.reading).spend(1, from.inputs.len(), size_of::<Frame>() + bytes)?;
         let mut attributes = HashMap::new();
         for a in &from.attributes {
             if let Some(given) = self.attribute(a)? {
@@ -534,7 +556,7 @@ impl Nodes<'_, '_> {
                 return Err(Error::Value(what));
             }
             if let Entry::Vacant(left_out) = attributes.entry(default.name) {
-                self.reading.spend(0, literal_bytes(default))?;
+                self.reading.spend(0, 0, literal_bytes(default))?;
                 left_out.insert(literal(default)?);
             }
         }
@@ -562,7 +584,7 @@ impl Nodes<'_, '_> {
                 continue;
             }
             let names = name_bytes(&[*inner, *outer, from.op_type]) + from.name.len();
-            self.reading.spend(1, size_of::<Node>() + names)?;
+            self.reading.spend(1, 2, size_of::<Node>() + names)?;
             into.push(Node {
                 name: from.name.to_string(),
                 op: "Identity".into(),
@@ -635,7 +657,14 @@ impl Graph {
         Graph::read(from, &around)
     }
 
-    /// `around` reads the node that this graph is a branch of.
+    /// A branch: `around` reads the node that it is of.
+    fn branch(from: &GraphProto, around: &Nodes) -> Result<Graph> {
+        let mut graph = Graph::read(from, around)?;
+        graph.outside = graph.reads_outside(around)?;
+        Ok(graph)
+    }
+
+    /// `around` is for the nodes of the graph, or reads the node that it is a branch of.
     fn read(from: &GraphProto, around: &Nodes) -> Result<Graph> {
         let mut graph = Graph::without_nodes(from, around)?;
         for (at, node) in from.nodes.iter().enumerate() {
@@ -644,7 +673,6 @@ impl Graph {
             Nodes { part_of, ..*around }.add(node, &mut graph.nodes)?;
         }
         graph.find_last_reads()?;
-        graph.outside = graph.reads_outside(around)?;
         Ok(graph)
     }
 
@@ -658,7 +686,7 @@ impl Graph {
         let mut constants = HashMap::new();
         for tensor in &from.initializers {
             let slot = size_of::<Slot>() + name_bytes(&[tensor.name]);
-            around.spend(0, tensor.stored().saturating_add(slot))?;
+            around.spend(0, 1, tensor.stored().saturating_add(slot))?;
             let array = Value::from(tensor.array()?);
             few_in(&array, &format!("ONNX initializer {:?}", tensor.name))?;
             let slot = Slot::fixed(array);
@@ -672,7 +700,7 @@ impl Graph {
         // Files of IR version 3 and older list the initializers among the inputs.
         let mut inputs = Vec::new();
         for input in &from.inputs {
-            around.spend(0, name_bytes(&[input.name]))?;
+            around.spend(0, 1, name_bytes(&[input.name]))?;
             let name = around.written(input.name)?;
             if !constants.contains_key(&name) {
                 inputs.push(name);
@@ -683,7 +711,7 @@ impl Graph {
         let reported = reported.map(|n| (n.name.to_string(), n.op_type.to_string()));
         let mut outputs = Vec::new();
         for output in &from.outputs {
-            around.spend(0, name_bytes(&[output.name]))?;
+            around.spend(0, 1, name_bytes(&[output.name]))?;
             outputs.push(around.renamed(output.name)?);
         }
         Ok(Graph {
@@ -715,11 +743,9 @@ impl Graph {
         }
         let outputs = self.outputs.iter().map(String::as_str);
         outside.extend(outputs.filter(|name| known.insert(name)));
-        // Each graph around this one looks them up and copies them again, unless it writes them
-        // itself. That takes as long as a copy of about so many bytes.
-        let letters: usize = outside.iter().map(|name| name.len()).sum();
-        let bytes = (outside.len().saturating_mul(1024)).saturating_add(letters.saturating_mul(8));
-        around.spend(0, bytes)?;
+        // These were counted when they were made. The graph around this one goes over them once
+        // more: without this a name could be gone over at every one of `MOST_NESTED` levels.
+        around.spend(0, outside.len(), name_bytes(&outside))?;
         Ok(outside.into_iter().map(str::to_string).collect())
     }
 

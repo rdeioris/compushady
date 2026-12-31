@@ -2379,7 +2379,6 @@ fn refused_soon(b: &ModelBuilder) -> String {
     let start = std::time::Instant::now();
     let error = Runner::new(&model, RunnerOptions::default()).err();
     let took = start.elapsed();
-    println!("{took:?}");
     let what = error.expect("an error").to_string();
     assert!(took < soon(), "{took:?}: {what}");
     what
@@ -2548,7 +2547,6 @@ fn a_call_of_many_attributes() {
     let model = Model::load(&b.build()).unwrap();
     let start = std::time::Instant::now();
     Runner::new(&model, RunnerOptions::default()).unwrap();
-    println!("{:?}", start.elapsed());
     assert!(start.elapsed() < soon(), "{:?}", start.elapsed());
 }
 
@@ -2590,7 +2588,6 @@ fn many_nodes_in_the_deepest_function() {
         let start = std::time::Instant::now();
         let error = Runner::new(&model, RunnerOptions::default()).err();
         let took = start.elapsed();
-        println!("{what}: {took:?}");
         assert!(took < soon(), "{what}: {took:?}");
         error.map(|e| e.to_string())
     };
@@ -2602,7 +2599,7 @@ fn many_nodes_in_the_deepest_function() {
     });
     assert_eq!(read("nodes", nodes), None);
     let mut inputs = nested(62, &|b| {
-        for at in 0..100 {
+        for at in 0..40 {
             b.node_in("own", "Wide", &["v"], &[&format!("n{at}")], &[]);
         }
         b.node("Neg", &["v"], &["t"], &[]);
@@ -2638,7 +2635,101 @@ fn many_nodes_in_the_deepest_function() {
         b.node("Neg", &["v"], &["t"], &[]);
     });
     let what = read("names", lost).expect("an error");
-    assert!(what.contains("too many bytes"), "{what}");
+    assert!(what.contains("too many names"), "{what}");
+}
+
+/// A wide node costs little in the file, but each call of its function makes all its names.
+#[test]
+fn functions_that_make_too_many_names() {
+    let names: Vec<String> = (0..20_000).map(|at| format!("n{at}")).collect();
+    let distinct: Vec<&str> = names.iter().map(String::as_str).collect();
+    for (what, names) in [("distinct", distinct), ("one", vec!["v"; 20_000])] {
+        let sum = body(|b| {
+            b.node("Sum", &names, &["w"], &[]);
+        });
+        let calls = |b: &mut ModelBuilder, x: &str| {
+            for at in 0..1600 {
+                b.node_in("own", "Wide", &[x], &[&format!("w{at}")], &[]);
+            }
+        };
+        let mut graph = calling(&["w0"]);
+        calls(&mut graph, "x");
+        let mut branch = ModelBuilder::new(17);
+        calls(&mut branch, "x");
+        branch.output("w0", &[-1]);
+        let graphs = [
+            Attr::Graph("then_branch", &branch),
+            Attr::Graph("else_branch", &branch),
+        ];
+        let mut in_a_branch = calling(&["y"]);
+        in_a_branch.input_of("yes", BOOL, None);
+        in_a_branch.node("If", &["yes"], &["y"], &graphs);
+        let in_a_function = nested(1, &|b| {
+            calls(b, "v");
+            b.node("Neg", &["v"], &["t"], &[]);
+        });
+        let places = [
+            ("graph", graph),
+            ("branch", in_a_branch),
+            ("function", in_a_function),
+        ];
+        for (place, mut b) in places {
+            b.function("own", "Wide", &["v"], &["w"], &[], &sum);
+            let error = refused_soon(&b);
+            let wanted = "too many names";
+            assert!(error.contains(wanted), "{what}, {place}: {error}");
+        }
+    }
+}
+
+/// Attributes that the calls leave out, and a domain of a million letters.
+#[test]
+fn functions_that_look_too_much_up() {
+    let of: Vec<Attr> = (0..30_000).map(|_| Attr::Of("a", "left_out", 2)).collect();
+    let refers = body(|b| {
+        b.node("Neg", &["v"], &["w"], &of);
+    });
+    let long = "d".repeat(1 << 20);
+    let calls = body(|b| {
+        b.node_in(&long, "G", &["v"], &["w"], &[]);
+    });
+    let one = body(|b| {
+        b.node("Neg", &["v"], &["w"], &[]);
+    });
+    for (what, last) in [("references", &refers), ("a domain", &calls)] {
+        let b = calls_of_calls(2, 400, |b| {
+            b.function("own", "F2", &["v"], &["w"], &[], last);
+            b.function(&long, "G", &["v"], &["w"], &[], &one);
+        });
+        let error = refused_soon(&b);
+        assert!(error.contains("too many bytes"), "{what}: {error}");
+    }
+}
+
+#[test]
+fn a_function_that_a_model_calls_often() {
+    let chain = body(|b| {
+        b.node(
+            "Constant",
+            &[],
+            &["one"],
+            &[Attr::Float("value_float", 1.0)],
+        );
+        b.node("Add", &["v", "one"], &["n0"], &[]);
+        for at in 0..48 {
+            let op = ["Neg", "Identity"][at % 2];
+            b.node(op, &[&format!("n{at}")], &[&format!("n{}", at + 1)], &[]);
+        }
+    });
+    let mut b = calling(&["y2000"]);
+    b.function("own", "Chain", &["v"], &["n48"], &[], &chain);
+    b.node("Identity", &["x"], &["y0"], &[]);
+    for at in 0..2000 {
+        let (from, to) = (format!("y{at}"), format!("y{}", at + 1));
+        b.node_in("own", "Chain", &[&from], &[&to], &[]);
+    }
+    // 24 times negated is not negated.
+    assert_eq!(floats_of(&b, &[1.0, -3.0]), [[2001.0, 1997.0]]);
 }
 
 /// A value lives until the last branch that reads it, whatever the branch itself writes.
