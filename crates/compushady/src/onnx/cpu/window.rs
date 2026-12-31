@@ -1,6 +1,8 @@
 //! Convolutions and pools, of any number of dimensions.
 
-use super::{Call, nothing, strides, walk};
+use std::ops::Range;
+
+use super::{Call, WORK, nothing, strides, walk};
 use crate::Result;
 use crate::onnx::ElementType;
 use crate::onnx::value::{Array, Numbers, Value, count};
@@ -133,14 +135,18 @@ impl Window {
 
     /// Calls `f` for each place of the window with the taps that are inside the input, as pairs of
     /// offsets into one channel and into the kernel. The taps in the padding are not walked: a
-    /// kernel can be far larger than the input. The work to find the taps counts here, that of `f`
-    /// there.
+    /// kernel can be far larger than the input.
+    ///
+    /// `f` is for some of the `lanes` of a place, in turn: all it does for one is `each` steps for
+    /// each tap. They are counted here, for many places at once: one by one, small ones would take
+    /// longer.
     fn slide(
         &self,
         call: &Call,
         input: &[usize],
         steps: &[usize],
-        mut f: impl FnMut(usize, &[(usize, usize)]) -> Result<()>,
+        [lanes, each]: [usize; 2],
+        mut f: impl FnMut(usize, &[(usize, usize)], Range<usize>),
     ) -> Result<()> {
         let offsets = strides(input);
         // Saturates only for a kernel that no weights can be of, and then it is not read.
@@ -152,33 +158,57 @@ impl Window {
         call.bytes_fit(most.saturating_mul(32), input)?;
         let mut place = vec![0; steps.len()];
         let (mut inside, mut next) = (Vec::new(), Vec::new());
-        for index in 0..count(steps).unwrap_or(0) {
-            unravel(index, steps, &mut place);
-            inside.clear();
-            if !empty {
-                inside.push((0, 0));
-            }
-            // Those of the first dimensions are found also where the last one has none.
-            let mut walked = 0usize;
-            for axis in 0..input.len() {
-                let (at, before) = (place[axis] * self.strides[axis], self.pads[axis][0]);
-                let dilation = self.dilations[axis];
-                let low = before.saturating_sub(at).div_ceil(dilation);
-                let high = before.saturating_add(input[axis]).saturating_sub(at);
-                let high = high.div_ceil(dilation).min(self.kernel[axis]);
-                next.clear();
-                for &(offset, tap) in &inside {
-                    next.extend((low..high).map(|k| {
-                        let found = at + k * dilation - before;
-                        let tap = k.saturating_mul(taps[axis]).saturating_add(tap);
-                        (offset + found * offsets[axis], tap)
-                    }));
+        // No place has more taps than this, and each dimension finds at most as many. One over
+        // padding alone still goes over its lanes.
+        let most = usize::try_from(most).unwrap_or(usize::MAX).max(1);
+        let finding = most.saturating_mul(input.len());
+        let whole = finding.saturating_add(most.saturating_mul(each).saturating_mul(lanes));
+        for places in call.room.rounds(count(steps).unwrap_or(0), whole) {
+            for index in places? {
+                unravel(index, steps, &mut place);
+                inside.clear();
+                if !empty {
+                    inside.push((0, 0));
                 }
-                walked = walked.saturating_add(next.len());
-                std::mem::swap(&mut inside, &mut next);
+                for axis in 0..input.len() {
+                    let (at, before) = (place[axis] * self.strides[axis], self.pads[axis][0]);
+                    let dilation = self.dilations[axis];
+                    let low = before.saturating_sub(at).div_ceil(dilation);
+                    let high = before.saturating_add(input[axis]).saturating_sub(at);
+                    let high = high.div_ceil(dilation).min(self.kernel[axis]);
+                    next.clear();
+                    for &(offset, tap) in &inside {
+                        next.extend((low..high).map(|k| {
+                            let found = at + k * dilation - before;
+                            let tap = k.saturating_mul(taps[axis]).saturating_add(tap);
+                            (offset + found * offsets[axis], tap)
+                        }));
+                    }
+                    std::mem::swap(&mut inside, &mut next);
+                }
+                // Where a place alone is more than between two looks at the clock its lanes are
+                // counted, some at a time. One call of `f` for both, which is then made a part of
+                // this: small places take far less time so.
+                let (mut from, mut part) = (0, lanes);
+                let each = match whole {
+                    ..=WORK => 0,
+                    _ => each.max(1).saturating_mul(inside.len().max(1)),
+                };
+                if each > 0 {
+                    part = (WORK / each).max(1);
+                }
+                loop {
+                    let to = lanes.min(part.saturating_add(from));
+                    if each > 0 {
+                        call.room.work((to - from).saturating_mul(each))?;
+                    }
+                    f(index, &inside, from..to);
+                    if to == lanes {
+                        break;
+                    }
+                    from = to;
+                }
             }
-            call.room.work(walked)?;
-            f(index, &inside)?;
         }
         Ok(())
     }
@@ -305,22 +335,21 @@ pub(super) fn conv(call: &Call) -> Result<Vec<Value>> {
         }
         return call.result(array, shape, out);
     }
-    window.slide(call, rest, &steps, |place, inside| {
-        let each = per_group.saturating_mul(inside.len().max(1));
-        for part in call.room.rounds(batch * made, each) {
-            for (at, bias) in part?.map(|at| (at, bias[at % made])) {
-                let (n, m) = (at / made, at % made);
-                let first = m / (made / group) * per_group;
-                let mut sum = bias;
-                for c in 0..per_group {
-                    let x = &x[(n * channels + first + c) * size..][..size];
-                    let w = &w[(m * per_group + c) * taps..][..taps];
-                    sum += inside.iter().map(|(i, t)| x[*i] * w[*t]).sum::<f64>();
-                }
-                out[at * places + place] = sum;
+    // Of each group.
+    let filters = made / group;
+    let work = [batch * made, per_group];
+    window.slide(call, rest, &steps, work, |place, inside, lanes| {
+        for (at, bias) in lanes.map(|at| (at, bias[at % made])) {
+            let (n, m) = (at / made, at % made);
+            let first = m / filters * per_group;
+            let mut sum = bias;
+            for c in 0..per_group {
+                let x = &x[(n * channels + first + c) * size..][..size];
+                let w = &w[(m * per_group + c) * taps..][..taps];
+                sum += inside.iter().map(|(i, t)| x[*i] * w[*t]).sum::<f64>();
             }
+            out[at * places + place] = sum;
         }
-        Ok(())
     })?;
     call.result(array, shape, out)
 }
@@ -426,32 +455,49 @@ pub(super) fn conv_transpose(call: &Call) -> Result<Vec<Value>> {
         let steps = strides(&sizes);
         let (mut place, mut tap) = (vec![0; rank], vec![0; rank]);
         let mut reached = Vec::new();
-        for index in 0..size {
-            call.room.work(taps)?;
-            unravel(index, rest, &mut place);
-            reached.clear();
-            'taps: for t in 0..taps {
-                unravel(t, &window.kernel, &mut tap);
-                let mut offset = 0;
-                for axis in 0..rank {
-                    let full =
-                        place[axis] * window.strides[axis] + tap[axis] * window.dilations[axis];
-                    match full.checked_sub(before[axis]) {
-                        Some(at) if at < sizes[axis] => offset += at * steps[axis],
-                        _ => continue 'taps,
+        // As in `slide`: no element of the input reaches more places than there are taps.
+        // The channels of the input of each group.
+        let inputs = channels / group;
+        let lanes = batch * channels;
+        let whole = lanes.saturating_mul(per_group).saturating_add(1);
+        let whole = whole.saturating_mul(taps);
+        for elements in call.room.rounds(size, whole) {
+            for index in elements? {
+                unravel(index, rest, &mut place);
+                reached.clear();
+                'taps: for t in 0..taps {
+                    unravel(t, &window.kernel, &mut tap);
+                    let mut offset = 0;
+                    for axis in 0..rank {
+                        let full =
+                            place[axis] * window.strides[axis] + tap[axis] * window.dilations[axis];
+                        match full.checked_sub(before[axis]) {
+                            Some(at) if at < sizes[axis] => offset += at * steps[axis],
+                            _ => continue 'taps,
+                        }
                     }
+                    reached.push((offset, t));
                 }
-                reached.push((offset, t));
-            }
-            for (n, c) in (0..batch * channels).map(|at| (at / channels, at % channels)) {
-                let value = x[(n * channels + c) * size + index];
-                let first = c / (channels / group) * per_group;
-                call.room
-                    .work(per_group.saturating_mul(reached.len().max(1)))?;
-                for m in 0..per_group {
-                    let out = &mut out[(n * made + first + m) * places..][..places];
-                    let w = &w[(c * per_group + m) * taps..][..taps];
-                    reached.iter().for_each(|(o, t)| out[*o] += value * w[*t]);
+                let each = per_group.max(1).saturating_mul(reached.len().max(1));
+                // Some lanes at a time are counted where a place alone is a lot. Not in a
+                // closure: small places take far longer so.
+                let (mut next, mut part) = (lanes, 0);
+                if whole > WORK {
+                    (next, part) = (0, (WORK / each).max(1));
+                }
+                for at in 0..lanes {
+                    let (n, c) = (at / channels, at % channels);
+                    if at == next {
+                        call.room.work(part.saturating_mul(each))?;
+                        next = at.saturating_add(part);
+                    }
+                    let value = x[at * size + index];
+                    let first = c / inputs * per_group;
+                    for m in 0..per_group {
+                        let out = &mut out[(n * made + first + m) * places..][..places];
+                        let w = &w[(c * per_group + m) * taps..][..taps];
+                        reached.iter().for_each(|(o, t)| out[*o] += value * w[*t]);
+                    }
                 }
             }
         }
@@ -503,19 +549,17 @@ pub(super) fn max_pool(call: &Call) -> Result<Vec<Value>> {
     };
     let mut picked = vec![0; count(&shape).unwrap_or(0)];
     let mut empty = false;
-    window.slide(call, rest, &steps, |place, inside| {
-        for lanes in call.room.rounds(shape[0] * shape[1], inside.len()) {
-            for lane in lanes? {
-                let mut taps = inside.iter().map(|(i, _)| lane * size + i);
-                let Some(first) = taps.next() else {
-                    empty = true;
-                    return Ok(());
-                };
-                picked[lane * places + place] =
-                    taps.fold(first, |best, at| if larger(at, best) { at } else { best });
-            }
+    let work = [shape[0] * shape[1], 1];
+    window.slide(call, rest, &steps, work, |place, inside, lanes| {
+        for lane in lanes {
+            let mut taps = inside.iter().map(|(i, _)| lane * size + i);
+            let Some(first) = taps.next() else {
+                empty = true;
+                return;
+            };
+            picked[lane * places + place] =
+                taps.fold(first, |best, at| if larger(at, best) { at } else { best });
         }
-        Ok(())
     })?;
     if empty {
         return Err(call.unsupported("a window over padding alone"));
@@ -560,20 +604,18 @@ pub(super) fn average_pool(call: &Call) -> Result<Vec<Value>> {
     let x = call.floats(0)?;
     let mut out = vec![0.0; count(&shape).unwrap_or(0)];
     let mut empty = false;
-    window.slide(call, rest, &steps, |place, inside| {
+    let work = [shape[0] * shape[1], 1];
+    window.slide(call, rest, &steps, work, |place, inside, lanes| {
         empty |= inside.is_empty();
         let taps = if counts_pads {
             all
         } else {
             inside.len() as f64
         };
-        for lanes in call.room.rounds(shape[0] * shape[1], inside.len()) {
-            for lane in lanes? {
-                let sum: f64 = inside.iter().map(|(i, _)| x[lane * size + i]).sum();
-                out[lane * places + place] = sum / taps;
-            }
+        for lane in lanes {
+            let sum: f64 = inside.iter().map(|(i, _)| x[lane * size + i]).sum();
+            out[lane * places + place] = sum / taps;
         }
-        Ok(())
     })?;
     if empty && !counts_pads {
         return Err(call.unsupported("a window over padding alone"));
@@ -625,6 +667,37 @@ mod tests {
     fn made(op: &str, inputs: &[Value], attributes: &[Attr]) -> (Vec<usize>, Vec<f32>) {
         let out = run(22, op, inputs, attributes).unwrap();
         (out.shape().to_vec(), out.to_vec().unwrap())
+    }
+
+    #[test]
+    fn many_places_are_counted_at_once() {
+        use crate::onnx::cpu::tests::ASKED;
+        use crate::onnx::testing::{Attr, ModelBuilder};
+        use crate::onnx::{Model, Runner, RunnerOptions};
+        // About 2^22 steps, in small places, in one place of many lanes, and in one of many taps.
+        // The last Conv has one place over the input and one over padding, which still goes over
+        // the channels.
+        for (op, x, w, pads, looks_of) in [
+            ("Conv", [1, 1, 1 << 18], [1, 1, 8], [0, 0], 3..=16),
+            ("Conv", [1, 1, 8], [1 << 19, 1, 8], [0, 0], 3..=16),
+            ("Conv", [1, 1 << 19, 8], [1, 1 << 19, 8], [0, 0], 3..=16),
+            ("Conv", [1, 2048, 1], [2048, 2048, 1], [1, 0], 8..=16),
+            ("ConvTranspose", [1, 1, 1 << 18], [1, 1, 8], [0, 0], 3..=16),
+            ("ConvTranspose", [1 << 19, 1, 1], [1, 1, 8], [0, 0], 3..=16),
+        ] {
+            let mut b = ModelBuilder::new(22);
+            b.input("x", &[-1, -1, -1]).input("w", &[-1, -1, -1]);
+            b.node(op, &["x", "w"], &["y"], &[Attr::Ints("pads", &pads)])
+                .output("y", &[-1, -1, -1]);
+            let options = RunnerOptions::default().time(std::time::Duration::MAX);
+            let runner = Runner::new(&Model::load(&b.build()).unwrap(), options).unwrap();
+            let before = ASKED.get();
+            runner.run(&[("x", ones(&x)), ("w", ones(&w))]).unwrap();
+            let looks = ASKED.get() - before;
+            println!("{op} of {x:?} by {w:?}: {looks}");
+            // Two are of the start and of the node.
+            assert!(looks_of.contains(&looks), "{op} of {x:?} by {w:?}: {looks}");
+        }
     }
 
     /// What the node is refused with.
