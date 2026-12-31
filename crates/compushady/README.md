@@ -2466,7 +2466,9 @@ describe any model, supported or not.
 convolutions, the big operators (Attention, LayerNormalization, InstanceNormalization and others) and
 models that call functions of their own. It runs on the CPU, slowly; given a device (`RunnerOptions::device`), it sends there
 what a `Session` could run, and `Runner::report` says where each node ran. Its values start and end
-in the memory of the CPU.
+in the memory of the CPU. It also runs loops (Loop, Scan and SequenceMap) and graphs in one another,
+with a limit on the passes of a run (`RunnerOptions::passes`) and, if you set one, on its time
+(`RunnerOptions::time`).
 
 The feature turns on `naga`, which reads the kernels' WGSL. On D3D12 they then go through DXC and on
 Metal through SPIRV-Cross: with `default-features = false`, enable `dxc` (and `dxc-download`, unless

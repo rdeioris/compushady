@@ -298,6 +298,19 @@ What it leaves open besides:
   | The 4 blocks, whose means are over the last axis and stay as they were | 9.0, 9.1 | 6.4, 6.3 | 6.2, 6.1 |
 
   So with two means in two steps each it is faster than it was with one mean in one step.
+
+  What a loop costs (part 4 of step 11): 100 passes of a Loop over a square matrix. Each pass
+  multiplies the state by a matrix (MatMul), adds another one from around the loop, and gives the sum
+  of each row (ReduceSum) as an output of the pass. Release build, milliseconds a pass, the best of 5
+  runs after the first (`speed` in `tests/onnx_loops.rs`). The first two cards are in one computer:
+
+  | State | CPU | RX 6650 XT | GTX 1070 Ti | CPU of the M2 Pro | Apple M2 Pro |
+  |---|---|---|---|---|---|
+  | 64x64 | 0.295 | 0.128 | 0.09 | 0.20 | 0.17 |
+  | 256x256 | 16.5 | 0.46 | 0.38 | 10 | 0.37 |
+
+  So from 64x64 on the device is faster on all three. A pass with only a scalar Add costs about
+  1.6 us on the CPU. Smaller matrices were not measured.
 - **Dependencies.** `ImageDecoder` (9 cases) reads seven kinds of file. `utils-image` has PNG, JPEG
   and TIFF; BMP and PNM are small to write; JPEG 2000 and WebP need a decoder each. `RegexFullMatch`
   (3 cases) needs a regular expression engine. Proposed: one optional Cargo feature for all of it,
