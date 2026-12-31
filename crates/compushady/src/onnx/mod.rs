@@ -168,9 +168,11 @@
 //!   8 runs in a row are not compiled for others any more, and run on the CPU.
 //! - The nodes in the body of a Loop or Scan are compiled once for all passes if their shapes stay
 //!   the same, and each pass counts as a run. So a Slice whose bounds come from the number of the
-//!   pass meets a new set in every pass. What is only carried from pass to pass stays on the GPU; a
-//!   condition that the body computes, and what is stacked, is read back in every pass, but not what
-//!   the node leaves out. The elements that a Scan walks along come from the CPU in every pass.
+//!   pass meets a new set in every pass, and is soon on the CPU with the nodes compiled with it. A
+//!   Gather that takes that number as its index is compiled once.
+//! - What is only carried from pass to pass stays on the GPU. A condition that the body computes, and
+//!   what is stacked, is read back in every pass, but not what the node leaves out. The elements that
+//!   a Scan walks along come from the CPU in every pass.
 //! - A `past_key` and `past_value` that grow by a token make every run such a set, and not only for
 //!   the Attention: the nodes around it are compiled together with its parts. After 8 of these runs
 //!   whole transformer blocks run on the CPU. A cache of one size does not change the shapes, with

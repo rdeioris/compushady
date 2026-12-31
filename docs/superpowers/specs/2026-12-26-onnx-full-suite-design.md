@@ -108,7 +108,9 @@ function is shorter and faster than a graph.
 5. If `Session` refuses a node of an island, that node becomes CPU and the island is split there.
 6. A value is copied between CPU and GPU only when the other side reads it, and at most once.
 7. `If`, `Loop`, `Scan` and `SequenceMap` run their bodies the same way, and may see values of the
-   graph around them.
+   graph around them. A pass of a loop counts as a run: islands go back after it and serve the next
+   one, so a body whose shapes stay the same is compiled once. States stay on the GPU from pass to
+   pass; a condition that the body computes and what is stacked are read back in each.
 
 **Where the GPU's answer may differ, the CPU is used.** int64 values go to the GPU only through
 operators that move data, and only if they fit 32 bits; int64 arithmetic stays on the CPU.
@@ -139,6 +141,9 @@ for node in runner.report() { /* operator, name, Place::Gpu or Place::Cpu, why *
   buffers fit in what is left, and else runs on the CPU. The values made after it do not count those
   buffers, or a run could fail with a device that succeeds without one: values and buffers together
   can take up to about twice the limit. The weights on the GPU and what stays compiled come on top.
+- `RunnerOptions::passes(most)` limits the passes of all loops of a run together, 2^24 unless given.
+  `RunnerOptions::time(duration)` limits its time, and is off unless given: with a default, slow
+  computers would fail where fast ones pass. Neither can be set from JavaScript, Python or C yet.
 - `Value` is an `Array` (type, shape, elements), a sequence of values, or nothing (an empty optional).
   Strings are arrays of strings.
 - Browsers cannot block, so there the run is asynchronous: `await runner.run({...})`. Inside, a run
@@ -198,13 +203,12 @@ Step 11 is by far the largest and is split into several plans by family:
 | 1 | 63 small operators: comparisons, booleans, bits, activations, reductions, running totals (done) | 1288 |
 | 2 | Moving data by index: GatherElements, GatherND, the Scatters, TopK, Unique, NonZero, OneHot, Tile, Trilu, Compress and the like (done) | 1404 |
 | 3 | Big operators (Attention, the normalisations, the losses, RotaryEmbedding, the windows), seven of them rewritten as small ones, and model-local functions (done) | 1747 |
-| 4 | Loop, Scan, an If inside of an If, and a limit on the time of a run | up to 1802 |
+| 4 | Loop, Scan, SequenceMap, an If inside of an If, and limits on the passes and the time of a run (done) | 1802 |
 | 5 | What needs loops of its own: GridSample, NonMaxSuppression, DFT and STFT, RNN, GRU and LSTM, the other pools, RoiAlign, DeformConv | up to 1905 |
 
-Parts 1 to 3 are done and their scores measured. 4 more cases, of AffineGrid, have all their
-operators since part 2, but an If inside of an If: they wait for part 4. Part 3 was to pass up to 1757:
-what is missing are these 4 and 6 of Attention in 16-bit floats, which are off by one step of such a
-float, as their forms spelled out are, and wait for step 12. The other parts count the cases whose
+Parts 1 to 4 are done and their scores measured. Part 3 was to pass up to 1757: 4 of AffineGrid had an
+If inside of an If and pass since part 4, and 6 of Attention in 16-bit floats are off by one step of
+such a float, as their forms spelled out are, and wait for step 12. Part 5 counts the cases whose
 operators we would then all have; some will stay open for their number types until step 12.
 
 Passing the suite and being fast are separate: after step 14 the suite passes, and step 15 onwards
@@ -220,16 +224,29 @@ What step 10 leaves:
 - In a browser a run without enough GPU memory is not done again on the CPU. The browser tells of it
   after the work was submitted: the JavaScript module rejects the run, and in Rust the error is in
   `Device::debug_messages`.
-- Nothing limits the time of a run. Step 11.
 
 What part 3 of step 11 leaves for step 15:
 
 - The masks of an Attention inside of the island, so that it is not cut in two there.
 - Kernels of Gelu and Swish, which stand between the MatMul of most transformers.
 
+What part 4 of step 11 leaves for step 15:
+
+- 144 of the 209 operators of ONNX 1.24 had no GPU version before this part: 92 ran only on the CPU,
+  and 52 were not done at all. Loop, Scan and SequenceMap leave 49 not done.
+- A Slice whose bounds come from the number of the pass, inside the island: they are constants of a
+  session, so every pass has others, and after 8 of them the nodes around it run on the CPU too. A
+  Gather with that number as its index is inside already.
+- The condition of a loop without a read back in every pass.
+
+What it leaves open besides:
+
+- The time limit does not stop an operator inside whose work is in proportion to its data. With 4 GiB
+  of values one such node can go on for seconds after the limit. Work of the device is waited for too.
+
 ## Costs and risks
 
-- **Size.** The suite needs about 150 more operators, of which step 11 has added 102 so far. The browser
+- **Size.** The suite needs about 150 more operators, of which step 11 has added 105 so far. The browser
   file grows for everyone who loads `./onnx`; step 9 measures by how much, and the CPU part can be its own Cargo feature
   (`onnx-cpu`, on by default) if that matters. Measured after step 10, against a `main` that exports no
   `Runner` to JavaScript: 3,391,149 to 3,723,160 bytes, with gzip 1,139,245 to 1,261,113 (11% more),
@@ -240,6 +257,8 @@ What part 3 of step 11 leaves for step 15:
   1,279,368 to 1,304,721 (2.0% more), measured the same way against d01a8ad.
   The big operators and the functions (part 3) take it from 3,844,163 to 3,986,020 bytes, with gzip -9
   from 1,304,732 to 1,358,297 (4.1% more), measured the same way against 2674326.
+  The loops and the limits (part 4) take it from 3,989,193 to 4,045,160 bytes, with gzip -9
+  from 1,360,304 to 1,384,227 (1.8% more), measured the same way against 27c82ec.
 - **Speed.** A model that jumps between CPU and GPU can be slower than either alone. The report
   shows where. Very small islands stay on the CPU: step 10 measured where the GPU starts to win and
   set `gpu_work` by it.
@@ -283,7 +302,9 @@ What part 3 of step 11 leaves for step 15:
   expected pixels: those cases may end up on the list.
 - **Downloads.** The 9 real models are not in the package. Step 14 asks before fetching them.
 - **Files from elsewhere.** `Loop` lets a small file run for ever, and sizes known only at run time
-  let one ask for any amount of memory. `RunnerOptions` gets limits on both, with safe defaults.
+  let one ask for any amount of memory. `RunnerOptions` has limits on the memory and on the passes of
+  loops, with safe defaults. With those a file can still ask for hours, with large nodes in a long
+  loop: whoever runs files from elsewhere sets the limit on the time too.
 - **The suite moves.** Each ONNX release adds cases. We pin 1.24.0 and move on purpose.
 - **What passing does not mean.** The suite does not test every option of every operator, so a full
   score is not a promise that every valid model runs. What the CPU version does not handle must be
