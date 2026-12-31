@@ -2463,7 +2463,8 @@ model without it) or an operator set out of range. `Model::operators`, `inputs` 
 describe any model, supported or not.
 
 `Runner` is for shapes that change from run to run and for what a `Session` refuses, such as 3D
-convolutions. It runs on the CPU, slowly; given a device (`RunnerOptions::device`), it sends there
+convolutions, the big operators (Attention, LayerNormalization, InstanceNormalization and others) and
+models that call functions of their own. It runs on the CPU, slowly; given a device (`RunnerOptions::device`), it sends there
 what a `Session` could run, and `Runner::report` says where each node ran. Its values start and end
 in the memory of the CPU.
 

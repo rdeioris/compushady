@@ -148,10 +148,12 @@
 //! ```
 //!
 //! The report has one line for each node of the file. A big operator is on the GPU when all that it
-//! is made of is, and a call of a function when all nodes of the function are; if not, the line says
-//! why the first part that is not stayed on the CPU. An Attention with a mask, `is_causal`, a window or
-//! `nonpad_kv_seqlen` is always `Cpu`: "its masks are made on the CPU". Only they need to be: what is
-//! after them can go to the GPU, and what is before them too, as another piece.
+//! is made of is, and a call of a function when all nodes of the function are. If not, the line has the
+//! reason of the first part that stayed on the CPU and had something to compute. An Attention with a
+//! mask, `is_causal`, a window or `nonpad_kv_seqlen` is always `Cpu`: "its masks are made on the CPU",
+//! unless a part before them stayed there for a reason of its own, such as too little work. Only the
+//! masks need to be there: what is after them can go to the GPU, and what is before them too, as
+//! another piece, if it is work enough.
 //!
 //! When a device is worth it:
 //!
@@ -160,6 +162,10 @@
 //!   two seconds for such a model. Values computed in the run that give shapes, axes or bounds are
 //!   part of the set: others compile again. The last 4 sets are kept. Nodes that meet a new set in
 //!   8 runs in a row are not compiled for others any more, and run on the CPU.
+//! - A `past_key` and `past_value` that grow by a token make every run such a set, and not only for
+//!   the Attention: the nodes around it are compiled together with its parts. After 8 of these runs
+//!   whole transformer blocks run on the CPU. A cache of one size does not change the shapes, with
+//!   `nonpad_kv_seqlen` to say how much of it is filled: each piece is compiled once.
 //! - Small pieces of work stay on the CPU, which does them sooner: see
 //!   [`RunnerOptions::gpu_work`].
 //! - A device without compute shaders changes nothing: all runs on the CPU.

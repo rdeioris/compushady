@@ -78,11 +78,20 @@ the like. They are used in training, run once, or have no kernels for their part
 function is shorter and faster than a graph.
 
 - The masks of an Attention are made on the CPU, by a node of our own that no file can name. So an
-  Attention with a mask is followed by an island, or has one on each side, and its line in the report is
-  always `Cpu`, with "its masks are made on the CPU".
+  Attention with a mask is followed by an island, or has one on each side, where there is work enough
+  for one. Its line in the report is always `Cpu`, with "its masks are made on the CPU" unless a part
+  before them stayed on the CPU for a reason of its own, such as too little work.
 - The normalisations subtract the mean twice, except RMSNormalization, which has none. A mean in 32
   bits is off by a rounding, and numbers that are all the same became up to 1 on the GPU instead of
   0. What that costs is below, under "Speed".
+- They take each mean in two steps, over the last dimension and then over the one before it. Not a
+  LayerNormalization or RMSNormalization of the last axis alone, and not a MeanVarianceNormalization:
+  its epsilon is so small that the second rounding shows in numbers that are all the same. One thread
+  of the GPU walks at most 1048576 values, and a channel of 1080x1920 has more. It is faster too, as
+  more threads share the work.
+- InstanceNormalization, MeanVarianceNormalization and, before operator set 21, GroupNormalization
+  compute in 32 bits what is given in 16, or the square of 300 would be infinite. The others have
+  `stash_type` for that.
 
 ## How a run works
 
@@ -237,8 +246,8 @@ What part 3 of step 11 leaves for step 15:
   What rewriting is worth (part 3 of step 11): 4 blocks of LayerNormalization, three MatMul, causal
   Attention, Add and RMSNormalization, length 256, width 512, 8 heads, one batch. Release build,
   milliseconds a run with the copies to the GPU and back, the median of 20 runs after the first, and
-  of three such medians, but one for the CPU. Other work kept the processor of the two Linux cards
-  busy: its CPU times went down to half of these in some runs.
+  of three such medians, but one for the CPU. Other work kept the processor of the Linux box, which
+  has the first two cards, busy: its CPU times went down to half of these in some runs.
 
   | | RX 6650 XT | GTX 1070 Ti | Apple M2 Pro |
   |---|---|---|---|
@@ -248,8 +257,8 @@ What part 3 of step 11 leaves for step 15:
   | With the device, the mean subtracted once | 8.57 | 6.27 | 5.19 |
 
   So the rewritten model is about as fast as one that an exporter has spelled out: 16% slower on the
-  first card, 10% faster on the second. The spelled-out one has its mask as a constant and is one
-  island; ours is five, with four masks made on the CPU.
+  RX 6650 XT, 10% faster on the GTX 1070 Ti, 2% slower on the M2 Pro. The spelled-out one has its
+  mask as a constant and is one island; ours is five, with four masks made on the CPU.
 
   The second mean matters where there is little else. Eight normalisations in a row, once and twice:
 
@@ -257,6 +266,16 @@ What part 3 of step 11 leaves for step 15:
   |---|---|---|---|
   | LayerNormalization of 1x256x512 | 3.22, 3.83 | 1.75, 2.10 | 0.66, 0.79 |
   | InstanceNormalization of 1x32x256x256 | 87.6, 152.7 | 41.2, 59.1 | 28.1, 40.9 |
+
+  Those were with each mean in one step. With two steps, measured later in the same way, before
+  (a55f22b) and after:
+
+  | | RX 6650 XT | GTX 1070 Ti | Apple M2 Pro |
+  |---|---|---|---|
+  | 8 InstanceNormalization of 1x32x256x256 | 152.5, 37.8 | 59.4, 13.9 | 52.5, 4.8 |
+  | The 4 blocks, whose means are over the last axis and stay as they were | 9.0, 9.1 | 6.4, 6.3 | 6.2, 6.1 |
+
+  So with two means in two steps each it is faster than it was with one mean in one step.
 - **Dependencies.** `ImageDecoder` (9 cases) reads seven kinds of file. `utils-image` has PNG, JPEG
   and TIFF; BMP and PNM are small to write; JPEG 2000 and WebP need a decoder each. `RegexFullMatch`
   (3 cases) needs a regular expression engine. Proposed: one optional Cargo feature for all of it,
