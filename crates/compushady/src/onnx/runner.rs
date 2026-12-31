@@ -205,6 +205,15 @@ fn at_node(error: Error, name: &str, op: &str) -> Error {
     }
 }
 
+/// What is said of a part of a node of the file, for one that knows only the file. Our own
+/// operators are in no documentation.
+fn of_part(op: &str, what: &str) -> String {
+    match op.starts_with(rewrite::OWN) {
+        true => what.to_string(),
+        false => format!("its {op}: {what}"),
+    }
+}
+
 /// Refuses a value with a tensor of too many dimensions.
 fn few_in(value: &Value, what: &str) -> Result<()> {
     match value {
@@ -260,6 +269,18 @@ impl Graph {
     pub(crate) fn new(from: &GraphProto, opset: i64) -> Result<Graph> {
         if from.sparse {
             return Err(Error::Unsupported("ONNX sparse initializers".into()));
+        }
+        // One of these could be read in the place of another.
+        let of_nodes = from
+            .nodes
+            .iter()
+            .flat_map(|n| n.inputs.iter().chain(&n.outputs));
+        let mut names = (of_nodes.copied())
+            .chain(from.initializers.iter().map(|t| t.name))
+            .chain(from.inputs.iter().chain(&from.outputs).map(|v| v.name));
+        if let Some(name) = names.find(|n| n.starts_with(rewrite::INSIDE)) {
+            let what = format!("ONNX model: a value has the name {name:?}, which is not for files");
+            return Err(Error::Value(what));
         }
         let mut constants = HashMap::new();
         for tensor in &from.initializers {
@@ -349,6 +370,22 @@ impl Graph {
         }
     }
 
+    /// The error with the node of the file before it, also when a part of that has found it.
+    fn blame(&self, error: Error, node: &Node) -> Error {
+        let op = &self.reported[node.part_of].1;
+        if *op == node.op {
+            return at_node(error, &node.name, op);
+        }
+        let own = format!("ONNX node {:?} ({}): ", node.name, node.op);
+        let part = |what: String| of_part(&node.op, what.strip_prefix(&own).unwrap_or(&what));
+        let error = match error {
+            Error::Value(what) => Error::Value(part(what)),
+            Error::Unsupported(what) => Error::Unsupported(part(what)),
+            other => other,
+        };
+        at_node(error, &node.name, op)
+    }
+
     /// The values at the start of a run.
     pub(crate) fn scope<'a>(
         &'a self,
@@ -376,10 +413,11 @@ impl Graph {
             let told = &mut report.borrow_mut()[self.first_reported + node.part_of];
             // The first part on the CPU speaks for all of them.
             if told.place != Place::Cpu {
-                let own = node.op == told.operator || why.is_empty();
-                told.why = match own {
+                // Without a device the reason is not the part's.
+                let whole = node.op == told.operator || why.is_empty() || gpu.is_none();
+                told.why = match whole {
                     true => why.to_string(),
-                    false => format!("its {}: {why}", node.op),
+                    false => of_part(&node.op, why),
                 };
                 told.place = place;
             }
@@ -436,7 +474,7 @@ impl Graph {
             }
             let inputs = slots.iter().map(|slot| slot.map(Slot::value)).collect();
             let call = Call { node, inputs, room };
-            let at = |error| at_node(error, &node.name, &node.op);
+            let at = |error| self.blame(error, node);
             let made = match cpu::kernel(&node.op) {
                 Some(kernel) => {
                     let fixed = node.op == "Constant";
@@ -487,9 +525,11 @@ impl Graph {
 
 fn take(room: &Room, bytes: u64, name: &str) -> Result<()> {
     let left = room.left.get().checked_sub(bytes).ok_or_else(|| {
-        Error::Unsupported(format!(
-            "ONNX value {name:?}: the run takes more memory than it may"
-        ))
+        let what = match name.starts_with(rewrite::INSIDE) {
+            true => "a value inside of it".to_string(),
+            false => format!("ONNX value {name:?}"),
+        };
+        Error::Unsupported(format!("{what}: the run takes more memory than it may"))
     })?;
     room.left.set(left);
     Ok(())

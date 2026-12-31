@@ -520,6 +520,8 @@ pub(crate) fn kernel(op: &str) -> Option<Kernel> {
         "LinearAttention" => recurrent::linear_attention,
         "CausalConvWithState" => recurrent::causal_conv,
         "GroupedMatMul" => recurrent::grouped_mat_mul,
+        super::rewrite::FLOATS => elementwise::only_floats,
+        super::rewrite::SAME => data::same,
         _ => return None,
     })
 }

@@ -282,6 +282,17 @@ pub(super) fn cast_like(call: &Call) -> Result<Vec<Value>> {
     cast_to(call, call.array(1)?.element_type())
 }
 
+/// `rewrite::FLOATS`: the input, if it is of floats.
+pub(super) fn only_floats(call: &Call) -> Result<Vec<Value>> {
+    let kind = call.array(0)?.element_type();
+    if !kind.is_float() {
+        return Err(call.invalid(format!("an input of {kind}, needs floats")));
+    }
+    let short = matches!(kind, ElementType::Float16 | ElementType::BFloat16);
+    let wide = short && call.flag("wide", false)?;
+    cast_to(call, if wide { ElementType::Float32 } else { kind })
+}
+
 fn cast_to(call: &Call, to: ElementType) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     if to == array.element_type() {

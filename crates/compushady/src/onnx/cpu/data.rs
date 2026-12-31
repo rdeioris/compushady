@@ -221,6 +221,26 @@ pub(super) fn eye_like(call: &Call) -> Result<Vec<Value>> {
     ])
 }
 
+/// `rewrite::SAME`: the first list, if it is the second one. One that is `allowed` is only something
+/// we do not do.
+pub(super) fn same(call: &Call) -> Result<Vec<Value>> {
+    let (given, wanted) = (call.dimensions(0)?, call.dimensions(1)?);
+    let (Some(given), Some(wanted)) = (given, wanted) else {
+        return Err(call.invalid("no two lists"));
+    };
+    if given != wanted {
+        let what = format!(
+            "{}: {given:?}, not {wanted:?}",
+            call.text("what", "a list")?
+        );
+        return Err(match call.list("allowed")? == Some(&given[..]) {
+            true => call.unsupported(what),
+            false => call.invalid(what),
+        });
+    }
+    Ok(vec![call.array(0)?.clone().into()])
+}
+
 pub(super) fn reshape(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     let given = call

@@ -11,7 +11,7 @@ use super::proto::{AttributeProto, DimProto, GraphProto, ModelProto, NodeProto, 
 use super::proto::{BOOL, UINT32, UINT64, ValueInfoProto};
 use super::runner::{Graph, Scope};
 use super::value::{Array, Value, count};
-use super::{ElementType, passes};
+use super::{ElementType, passes, rewrite};
 use crate::Error;
 
 /// The most elements of a value computed in a run that is built into an island as a constant.
@@ -109,6 +109,7 @@ fn constant_inputs(op: &str) -> std::ops::Range<usize> {
         "Slice" => 1..5,
         "Pad" | "Resize" => 1..4,
         "Range" | "Equal" => 0..3,
+        rewrite::SAME => 0..2,
         "ConstantOfShape" => 0..1,
         _ => 0..0,
     }
@@ -155,7 +156,7 @@ fn computed(node: &Node, inputs: &[Option<(ElementType, bool)>]) -> Option<Eleme
             .is_some_and(|to| to.int == i64::from(super::proto::FLOAT))
             .then_some(Float32)
             .filter(|_| kind(0).is_some_and(|kind| held(&kind))),
-        "CastLike" => all(Float32).then_some(Float32),
+        "CastLike" | rewrite::FLOATS => all(Float32).then_some(Float32),
         // The two count the last window differently.
         "AveragePool" if set("ceil_mode") && set("count_include_pad") => None,
         "Conv" | "ConvTranspose" | "MaxPool" | "AveragePool" | "GlobalAveragePool" | "Gemm"
@@ -176,7 +177,8 @@ fn known(node: &Node, inputs: &[Option<(ElementType, bool)>]) -> Option<ElementT
         // Of the second input only the type counts.
         "CastLike" => {
             let floats = [kind(0), kind(1)] == [Some(ElementType::Float32); 2];
-            return inputs[0].and_then(|(kind, known)| (known && floats).then_some(kind));
+            let from = inputs.first().copied().flatten();
+            return from.and_then(|(kind, known)| (known && floats).then_some(kind));
         }
         _ if !inputs.iter().flatten().all(|(_, known)| *known) => return None,
         "ConstantOfShape" => match attribute(node, "value").and_then(|a| a.tensor.as_ref()) {
@@ -185,7 +187,8 @@ fn known(node: &Node, inputs: &[Option<(ElementType, bool)>]) -> Option<ElementT
         },
         "Equal" => Some(ElementType::Bool),
         "Cast" => to("to"),
-        "Sqrt" => kind(0).filter(|kind| *kind == ElementType::Float32),
+        "Sqrt" | rewrite::FLOATS => kind(0).filter(|kind| *kind == ElementType::Float32),
+        rewrite::SAME => kind(0),
         "Where" => kind(1),
         "Range" | "Reshape" | "Flatten" | "Squeeze" | "Unsqueeze" | "Identity" | "Transpose"
         | "Slice" | "Split" | "Expand" | "Gather" | "Concat" | "Add" | "Sub" | "Mul" | "Div"
@@ -398,16 +401,23 @@ impl<'g> Stretch<'g> {
                     | "Identity"
                     | "Dropout"
                     | "CastLike"
+                    | rewrite::FLOATS
             );
         Ok(())
     }
 }
 
 fn node_proto(node: &Node) -> Option<NodeProto<'_>> {
-    // Only of floats like others: `computed`.
-    let same = node.op == "CastLike";
+    // Only of floats like others, `computed`, or of lists that are looked at in `agrees`.
+    let same = matches!(
+        node.op.as_str(),
+        "CastLike" | rewrite::FLOATS | rewrite::SAME
+    );
+    // No session knows it before operator set 14, and it is about tensors without elements, which
+    // are not for the GPU.
+    let late = |a: &Attribute| node.opset < 14 && node.op == "Reshape" && a.name == "allowzero";
     let mut attributes = Vec::new();
-    for a in node.attributes.iter().filter(|_| !same) {
+    for a in (node.attributes.iter()).filter(|a| !same && !late(a)) {
         attributes.push(AttributeProto {
             name: &a.name,
             kind: a.kind,

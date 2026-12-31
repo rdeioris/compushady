@@ -2,6 +2,7 @@
 //! nodes around a big one can then be of the same island. Written as ONNX defines them, but of
 //! operations that a session has where there is a choice.
 
+use super::ElementType;
 use super::cpu::{Attribute, Node};
 use super::proto::{AttributeType, FLOAT};
 use super::value::Array;
@@ -9,6 +10,14 @@ use crate::{Error, Result};
 
 /// The start of the names of operators that only this file makes.
 pub(crate) const OWN: &str = "compushady.";
+/// Gives its input, which must be of floats: others would be computed with, and cut. With `wide`
+/// those of 16 bits become float32.
+pub(crate) const FLOATS: &str = "compushady.Floats";
+/// Gives its first input, a list of integers that must be the second one: `what` says of what.
+/// Most wrong shapes would broadcast, or have as many elements as the right one.
+pub(crate) const SAME: &str = "compushady.Same";
+/// The start of the names of the values between the nodes: no file may have one.
+pub(crate) const INSIDE: &str = "\u{1}";
 
 type Rewrite = fn(&mut Body) -> Result<()>;
 
@@ -40,6 +49,11 @@ pub(crate) fn rewritten(node: Node) -> Result<Vec<Node>> {
         nodes: Vec::new(),
     };
     rewrite(&mut body)?;
+    let given = |name: &String| body.nodes.iter().any(|made| made.outputs.contains(name));
+    let missing = |name: &&String| !name.is_empty() && !given(name);
+    if node.outputs.iter().any(|name| missing(&name)) {
+        return Err(body.invalid(format!("{} outputs, has not as many", node.outputs.len())));
+    }
     Ok(body.nodes)
 }
 
@@ -68,6 +82,13 @@ fn ints(name: &str, ints: &[i64]) -> Attribute {
     Attribute {
         ints: ints.to_vec(),
         ..attribute(name, AttributeType::Ints)
+    }
+}
+
+fn text(name: &str, text: impl Into<Vec<u8>>) -> Attribute {
+    Attribute {
+        text: text.into(),
+        ..attribute(name, AttributeType::String)
     }
 }
 
@@ -134,8 +155,7 @@ impl Body<'_> {
     ) -> Vec<String> {
         let mut names = Vec::new();
         for _ in 0..outputs {
-            // No file has such a name, but for one made to: it is then written twice, an error.
-            names.push(format!("\u{1}{}.{}", self.node.part_of, self.names));
+            names.push(format!("{INSIDE}{}.{}", self.node.part_of, self.names));
             self.names += 1;
         }
         self.nodes.push(Node {
@@ -190,10 +210,31 @@ impl Body<'_> {
         self.op("CastLike", &[&number, like])
     }
 
-    /// The type that the first stage of a normalisation is computed in: `stash_type`.
+    /// The value in the type that the first stage of a normalisation is computed in: `stash_type`.
     fn stashed(&mut self, value: &str) -> Result<String> {
         let to = self.int("stash_type")?.unwrap_or(FLOAT.into());
-        Ok(self.with("Cast", &[value], vec![int("to", to)]))
+        let kind = i32::try_from(to).map(ElementType::from_onnx);
+        if !kind.is_ok_and(ElementType::is_float) {
+            return Err(self.invalid(format!("stash_type {to}")));
+        }
+        let value = self.op(FLOATS, &[value]);
+        Ok(self.with("Cast", &[&value], vec![int("to", to)]))
+    }
+
+    /// An error if the first list is not the second.
+    fn same(&mut self, what: &str, given: &str, wanted: &str) {
+        self.with(SAME, &[given, wanted], vec![text("what", what)]);
+    }
+
+    /// One size of a shape, as a list. An error if there is no such dimension.
+    fn size(&mut self, shape: &str, axis: i64) -> String {
+        let axis = self.list(&[axis]);
+        self.op("Gather", &[shape, &axis])
+    }
+
+    /// The value in a shape that is all known: a 0 is no element, and not the size it had there.
+    fn shaped(&mut self, value: &str, shape: &str) -> String {
+        self.with("Reshape", &[value, shape], vec![int("allowzero", 1)])
     }
 
     /// Dimensions `start` to `end`.
@@ -233,42 +274,51 @@ impl Body<'_> {
         (mean, rest, variance)
     }
 
-    /// Of a variance: one by the root of it and epsilon.
-    fn inverse_deviation(&mut self, variance: &str) -> Result<String> {
+    /// Of a variance: the root of it and epsilon.
+    fn deviation(&mut self, variance: &str) -> Result<String> {
         let epsilon = self.float("epsilon")?.unwrap_or(1e-5);
         let epsilon = self.number_like(epsilon, variance);
         let sum = self.op("Add", &[variance, &epsilon]);
-        let deviation = self.op("Sqrt", &[&sum]);
-        Ok(self.op("Reciprocal", &[&deviation]))
+        Ok(self.op("Sqrt", &[&sum]))
     }
 }
 
 /// The input as `[before the axis, from the axis on]`: a session reduces the last dimension of any
-/// number of them.
-fn lines(b: &mut Body, x: &str) -> Result<(String, i64)> {
+/// number of them. Gives the axis too.
+fn lines(b: &mut Body, x: &str, shape: &str) -> Result<(String, i64)> {
     let axis = b.int("axis")?.unwrap_or(-1);
+    // A Flatten takes one past the last.
+    if axis >= 0 {
+        b.size(shape, axis);
+    }
     Ok(match axis {
         -1 => (x.to_string(), axis),
         _ => (b.with("Flatten", &[x], vec![int("axis", axis)]), axis),
     })
 }
 
+/// A scale and a bias broadcast to the input, and not the input to them.
+fn as_large(b: &mut Body, y: &str, shape: &str) {
+    let made = b.op("Shape", &[y]);
+    b.same("a scale or bias makes the output", &made, shape);
+}
+
 fn layer_normalization(b: &mut Body) -> Result<()> {
     let (x, scale, bias) = (b.input(0)?, b.input(1)?, b.optional(2));
     let shape = b.op("Shape", &[&x]);
     let wide = b.stashed(&x)?;
-    let (flat, axis) = lines(b, &wide)?;
+    let (flat, axis) = lines(b, &wide, &shape)?;
     let (mean, rest, variance) = b.centred(&flat, &[-1]);
-    let inverse = b.inverse_deviation(&variance)?;
+    let deviation = b.deviation(&variance)?;
+    let inverse = b.op("Reciprocal", &[&deviation]);
     let normal = b.op("Mul", &[&rest, &inverse]);
     let normal = b.op("CastLike", &[&normal, &x]);
-    let normal = b.op("Reshape", &[&normal, &shape]);
+    let normal = b.shaped(&normal, &shape);
     let mut y = b.op("Mul", &[&normal, &scale]);
     if let Some(bias) = bias {
         y = b.op("Add", &[&y, &bias]);
     }
-    // A scale or bias that is larger than the input is an error here.
-    let y = b.op("Reshape", &[&y, &shape]);
+    as_large(b, &y, &shape);
     b.give(0, &y);
     if b.wants(1) || b.wants(2) {
         let before = b.sizes(&x, 0, Some(axis));
@@ -282,7 +332,7 @@ fn layer_normalization(b: &mut Body) -> Result<()> {
         let kept = b.joined(&[&before, &ones]);
         for (output, value) in [(1, mean), (2, inverse)] {
             if b.wants(output) {
-                let value = b.op("Reshape", &[&value, &kept]);
+                let value = b.shaped(&value, &kept);
                 b.give(output, &value);
             }
         }
@@ -294,68 +344,98 @@ fn rms_normalization(b: &mut Body) -> Result<()> {
     let (x, scale) = (b.input(0)?, b.input(1)?);
     let shape = b.op("Shape", &[&x]);
     let wide = b.stashed(&x)?;
-    let (flat, _) = lines(b, &wide)?;
+    let (flat, _) = lines(b, &wide, &shape)?;
     let squares = b.op("Mul", &[&flat, &flat]);
     let mean = b.mean(&squares, &[-1]);
-    let inverse = b.inverse_deviation(&mean)?;
-    let normal = b.op("Mul", &[&flat, &inverse]);
+    let deviation = b.deviation(&mean)?;
+    let normal = b.op("Div", &[&flat, &deviation]);
+    let scale = b.op(FLOATS, &[&scale]);
     let normal = b.op("CastLike", &[&normal, &scale]);
-    let normal = b.op("Reshape", &[&normal, &shape]);
+    let normal = b.shaped(&normal, &shape);
     let y = b.op("Mul", &[&normal, &scale]);
-    let y = b.op("Reshape", &[&y, &shape]);
+    as_large(b, &y, &shape);
     b.give(0, &y);
     Ok(())
 }
 
-/// `value`, whose dimension 1 is of channels, times and plus a number for each.
-fn by_channel(b: &mut Body, value: &str, scale: &str, bias: &str) -> String {
+/// `value`, whose dimension 1 is of `count` channels, times and plus a number for each.
+fn by_channel(b: &mut Body, value: &str, [scale, bias]: [&str; 2], count: &str) -> String {
+    for (what, one_for_each) in [("the scale", scale), ("the bias", bias)] {
+        let shape = b.op("Shape", &[one_for_each]);
+        b.same(what, &shape, count);
+    }
     let scale = b.unsqueezed(scale, 1);
     let bias = b.unsqueezed(bias, 1);
     let y = b.op("Mul", &[value, &scale]);
     b.op("Add", &[&y, &bias])
 }
 
+/// The number of elements of a channel. An error without a dimension for the channels.
+fn of_a_channel(b: &mut Body, x: &str) -> String {
+    let flat = b.with("Flatten", &[x], vec![int("axis", 2)]);
+    let flat = b.op("Shape", &[&flat]);
+    b.size(&flat, 1)
+}
+
 fn instance_normalization(b: &mut Body) -> Result<()> {
     let (x, scale, bias) = (b.input(0)?, b.input(1)?, b.input(2)?);
     let shape = b.op("Shape", &[&x]);
-    let lines = b.list(&[0, 0, -1]);
-    let flat = b.op("Reshape", &[&x, &lines]);
+    let each = of_a_channel(b, &x);
+    // Without a third dimension every element would be less its own mean.
+    b.size(&shape, 2);
+    let (batch, channels) = (b.size(&shape, 0), b.size(&shape, 1));
+    let lines = b.joined(&[&batch, &channels, &each]);
+    let flat = b.op(FLOATS, &[&x]);
+    let flat = b.shaped(&flat, &lines);
     let (_, rest, variance) = b.centred(&flat, &[-1]);
-    let inverse = b.inverse_deviation(&variance)?;
-    let normal = b.op("Mul", &[&rest, &inverse]);
-    let y = by_channel(b, &normal, &scale, &bias);
-    let y = b.op("Reshape", &[&y, &shape]);
+    let deviation = b.deviation(&variance)?;
+    let normal = b.op("Div", &[&rest, &deviation]);
+    let y = by_channel(b, &normal, [&scale, &bias], &channels);
+    let y = b.shaped(&y, &shape);
     b.give(0, &y);
     Ok(())
 }
 
 fn group_normalization(b: &mut Body) -> Result<()> {
     let (x, scale, bias) = (b.input(0)?, b.input(1)?, b.input(2)?);
-    let groups = b.positive("num_groups")?;
-    let groups = groups.ok_or_else(|| b.invalid("no num_groups"))?;
+    let count = b.positive("num_groups")?;
+    let count = count.ok_or_else(|| b.invalid("no num_groups"))?;
     let shape = b.op("Shape", &[&x]);
-    let own = b.node.opset < 21;
-    let wide = match own {
-        true => x.clone(),
+    let each = of_a_channel(b, &x);
+    let (batch, channels) = (b.size(&shape, 0), b.size(&shape, 1));
+    let what = format!("channels that {count} groups do not divide");
+    let (groups, of_group) = divided(b, &channels, count, &what);
+    let of_group = b.op("Mul", &[&of_group, &each]);
+    let lines = b.joined(&[&batch, &groups, &of_group]);
+    // Before operator set 21 there is a scale for each group, and not for each channel.
+    let by_group = b.node.opset < 21;
+    let wide = match by_group {
+        true => b.op(FLOATS, &[&x]),
         false => b.stashed(&x)?,
     };
-    let lines = b.list(&[0, groups, -1]);
-    let flat = b.op("Reshape", &[&wide, &lines]);
+    let flat = b.shaped(&wide, &lines);
     let (_, rest, variance) = b.centred(&flat, &[-1]);
-    let inverse = b.inverse_deviation(&variance)?;
-    let normal = b.op("Mul", &[&rest, &inverse]);
+    let deviation = b.deviation(&variance)?;
+    let normal = b.op("Div", &[&rest, &deviation]);
     let mut normal = b.op("CastLike", &[&normal, &x]);
-    // Before operator set 21 there is a scale for each group, and not for each channel.
-    if !own {
-        let leading = b.sizes(&x, 0, Some(2));
-        let rest = b.list(&[-1]);
-        let channels = b.joined(&[&leading, &rest]);
-        normal = b.op("Reshape", &[&normal, &channels]);
+    if !by_group {
+        let lines = b.joined(&[&batch, &channels, &each]);
+        normal = b.shaped(&normal, &lines);
     }
-    let y = by_channel(b, &normal, &scale, &bias);
-    let y = b.op("Reshape", &[&y, &shape]);
+    let count = if by_group { &groups } else { &channels };
+    let y = by_channel(b, &normal, [&scale, &bias], count);
+    let y = b.shaped(&y, &shape);
     b.give(0, &y);
     Ok(())
+}
+
+/// A size as so many parts and what each has, both as lists; an error, `what`, if it is none.
+fn divided(b: &mut Body, size: &str, parts: i64, what: &str) -> (String, String) {
+    let parts = b.list(&[parts]);
+    let each = b.op("Div", &[size, &parts]);
+    let whole = b.op("Mul", &[&each, &parts]);
+    b.same(what, size, &whole);
+    (parts, each)
 }
 
 fn mean_variance_normalization(b: &mut Body) -> Result<()> {
@@ -363,49 +443,70 @@ fn mean_variance_normalization(b: &mut Body) -> Result<()> {
     let axes = b.found("axes", AttributeType::Ints)?;
     let axes = axes.map_or(vec![0, 2, 3], |a| a.ints.clone());
     let epsilon = b.float("epsilon")?.unwrap_or(1e-9);
-    let (_, rest, variance) = b.centred(&x, &axes);
+    let wide = b.with(FLOATS, &[&x], vec![int("wide", 1)]);
+    let (_, rest, variance) = b.centred(&wide, &axes);
     let deviation = b.op("Sqrt", &[&variance]);
     let epsilon = b.number_like(epsilon, &deviation);
     let sum = b.op("Add", &[&deviation, &epsilon]);
     let y = b.op("Div", &[&rest, &sum]);
+    let y = b.op("CastLike", &[&y, &x]);
     b.give(0, &y);
     Ok(())
 }
 
 /// A tensor that must have this many dimensions, or the run is an error.
 fn of_rank(b: &mut Body, value: &str, rank: i64) -> String {
-    let same: Vec<i64> = (0..rank).collect();
-    b.with("Transpose", &[value], vec![ints("perm", &same)])
+    let shape = b.op("Shape", &[value]);
+    let (given, wanted) = (b.op("Shape", &[&shape]), b.list(&[rank]));
+    b.same("the number of dimensions", &given, &wanted);
+    value.to_string()
 }
 
 /// `[batch, length, heads * width]` as `[batch, length, heads, width]`.
 fn unpacked(b: &mut Body, value: &str, heads: i64) -> String {
     let value = of_rank(b, value, 3);
-    let sizes = b.list(&[0, 0, heads, -1]);
-    b.op("Reshape", &[&value, &sizes])
+    let (leading, all) = (b.sizes(&value, 0, Some(2)), b.sizes(&value, 2, None));
+    let what = format!("a width that {heads} heads do not divide");
+    let (heads, width) = divided(b, &all, heads, &what);
+    let sizes = b.joined(&[&leading, &heads, &width]);
+    b.shaped(&value, &sizes)
 }
 
 fn rotary_embedding(b: &mut Body) -> Result<()> {
     let (x, cos, sin) = (b.input(0)?, b.input(1)?, b.input(2)?);
     let shape = b.op("Shape", &[&x]);
+    let x = b.op(FLOATS, &[&x]);
     // [batch, length, heads, width] of a packed one, and [batch, heads, length, width].
-    let (all, heads_at) = match b.positive("num_heads")? {
-        Some(heads) => (unpacked(b, &x, heads), 2),
-        None => (of_rank(b, &x, 4), 1),
+    let (all, heads_at, length_at) = match b.int("num_heads")?.unwrap_or(0) {
+        0 => (of_rank(b, &x, 4), 1, 2),
+        heads if heads < 0 => return Err(b.invalid(format!("num_heads {heads}"))),
+        heads => {
+            let (given, packed) = (b.op("Shape", &[&shape]), b.list(&[3]));
+            let what = text("what", "with num_heads the number of dimensions");
+            let attributes = vec![what, ints("allowed", &[4])];
+            b.with(SAME, &[&given, &packed], attributes);
+            (unpacked(b, &x, heads), 2, 1)
+        }
     };
     let width = b.int("rotary_embedding_dim")?.unwrap_or(0);
     if width < 0 || width % 2 != 0 {
         return Err(b.invalid(format!("rotary_embedding_dim {width}")));
     }
+    let all_width = b.sizes(&all, -1, None);
+    let (_, mut half) = divided(b, &all_width, 2, "an odd width");
     let slice = |b: &mut Body, value: &str, from: i64, to: i64, step: i64| {
         let (from, to, step) = (b.list(&[from]), b.list(&[to]), b.list(&[step]));
         let axis = b.list(&[-1]);
         b.op("Slice", &[value, &from, &to, &axis, &step])
     };
-    let turned = match width {
-        0 => all.clone(),
-        _ => slice(b, &all, 0, width, 1),
-    };
+    let mut turned = all.clone();
+    if width != 0 {
+        turned = slice(b, &all, 0, width, 1);
+        // A Slice gives what there is.
+        let (given, wanted) = (b.sizes(&turned, -1, None), b.list(&[width]));
+        b.same("a width for rotary_embedding_dim", &given, &wanted);
+        half = b.list(&[width / 2]);
+    }
     let interleaved = b.int("interleaved")?.unwrap_or(0) != 0;
     let (first, second) = if interleaved {
         (
@@ -421,9 +522,10 @@ fn rotary_embedding(b: &mut Body) -> Result<()> {
         );
         (halves[0].clone(), halves[1].clone())
     };
-    let half = b.sizes(&second, -1, None);
     let positions = b.optional(3);
-    let angle = |b: &mut Body, cache: &str| {
+    let (batch, length) = (b.size(&shape, 0), b.size(&shape, length_at));
+    let sizes = b.joined(&[&batch, &length, &half]);
+    let angle = |b: &mut Body, cache: &str, what: &str| {
         let picked = match &positions {
             Some(positions) => {
                 let cache = of_rank(b, cache, 2);
@@ -431,13 +533,12 @@ fn rotary_embedding(b: &mut Body) -> Result<()> {
             }
             None => cache.to_string(),
         };
-        // An error if it is not of this width: one of 1 would be read as if it were.
-        let leading = b.sizes(&picked, 0, Some(2));
-        let sizes = b.joined(&[&leading, &half]);
-        let picked = b.op("Reshape", &[&picked, &sizes]);
+        // Of a width, a length or a batch of 1 it would be read as if it were larger.
+        let given = b.op("Shape", &[&picked]);
+        b.same(what, &given, &sizes);
         b.unsqueezed(&picked, heads_at)
     };
-    let (cos, sin) = (angle(b, &cos), angle(b, &sin));
+    let (cos, sin) = (angle(b, &cos, "the cosines"), angle(b, &sin, "the sines"));
     let mix = |b: &mut Body, op: &str, [a, x, c, y]: [&str; 4]| {
         let (left, right) = (b.op("Mul", &[a, x]), b.op("Mul", &[c, y]));
         b.op(op, &[&left, &right])
@@ -451,13 +552,13 @@ fn rotary_embedding(b: &mut Body) -> Result<()> {
     let mut out = b.with("Concat", &[&real, &imaginary], vec![int("axis", -1)]);
     if interleaved {
         let sizes = b.op("Shape", &[&turned]);
-        out = b.op("Reshape", &[&out, &sizes]);
+        out = b.shaped(&out, &sizes);
     }
     if width != 0 {
         let rest = slice(b, &all, width, i64::MAX, 1);
         out = b.with("Concat", &[&out, &rest], vec![int("axis", -1)]);
     }
-    let y = b.op("Reshape", &[&out, &shape]);
+    let y = b.shaped(&out, &shape);
     b.give(0, &y);
     Ok(())
 }
