@@ -736,28 +736,26 @@ fn a_run_after_one_that_took_too_long() {
         [x, m, ("n", array(&[], &[passes]))]
     };
     let expected = with(&b, cpu()).unwrap().run(&of(4)).unwrap();
-    // Long enough for the few passes, also on a computer with much else to do.
-    let time = Duration::from_secs(2);
-    let runner = with(&b, cpu().time(time)).unwrap();
-    for _ in 0..2 {
-        let what = refused(runner.run(&of(1000)));
-        assert!(what.contains(LATE), "{what}");
-        assert_close(&runner.run(&of(4)).unwrap(), &expected);
-    }
-    for device in debug_common::devices() {
-        let runner = with(&b, on(&device).time(time)).unwrap();
-        // Compiling takes of the time too, but what is compiled stays: a later run has it.
-        let good = (0..20).find_map(|_| runner.run(&of(4)).ok());
-        assert_close(&good.expect("a run in time"), &expected);
-        let compiled = runner.compiled();
-        for _ in 0..2 {
+    // A good run has far more time than it needs, also on a computer with much else to do.
+    let long = Some(Duration::from_secs(60));
+    let ends_and_runs = |runner: &mut Runner| {
+        for _ in 0..3 {
+            runner.set_time(Some(SOON));
+            // A million passes of the inner loops.
             let what = refused(runner.run(&of(1000)));
             assert!(what.contains(LATE), "{what}");
             assert!(what.starts_with("ONNX node "), "{what}");
-            let start = Instant::now();
+            runner.set_time(long);
             assert_close(&runner.run(&of(4)).unwrap(), &expected);
-            println!("{what}, and then a run of {:?}", start.elapsed());
         }
+    };
+    ends_and_runs(&mut with(&b, cpu()).unwrap());
+    for device in debug_common::devices() {
+        let mut runner = with(&b, on(&device)).unwrap();
+        // What is compiled now is there when a run ends in the middle.
+        assert_close(&runner.run(&of(4)).unwrap(), &expected);
+        let compiled = runner.compiled();
+        ends_and_runs(&mut runner);
         assert_eq!(runner.compiled(), compiled);
         debug_common::clean(&device);
     }
@@ -990,7 +988,7 @@ fn speed() {
         "MatMul 2000 x 1",
         1,
         &runner,
-        &[("x", ones(&[1500, 1500])), ("m", ones(&[2000, 1]))],
+        &[("x", ones(&[2000, 2000])), ("m", ones(&[2000, 1]))],
     );
     for size in [64, 256] {
         let b = recurrence(100, size);

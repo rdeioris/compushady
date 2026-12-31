@@ -132,6 +132,9 @@ impl RunnerOptions {
     /// end, and count: a run that has to compile takes longer than those after it. The `Runner` can
     /// run again after such an error.
     ///
+    /// Nothing looks at the time after the last node: a run that is late only there still gives its
+    /// result. In a browser the clock is that of the system, which can be set during a run.
+    ///
     /// No limit unless given: with [`passes`](Self::passes) alone, a file can still ask for hours.
     pub fn time(mut self, most: Duration) -> Self {
         self.time = Some(most);
@@ -1227,6 +1230,12 @@ impl Runner {
     pub fn compiled(&self) -> u64 {
         let compiled = self.islands.as_ref().map(|islands| &islands.compiled);
         compiled.map_or(0, |count| count.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Another limit of time for the runs after this, for tests.
+    #[doc(hidden)]
+    pub fn set_time(&mut self, most: Option<Duration>) {
+        self.options.time = most;
     }
 
     #[cfg(test)]
