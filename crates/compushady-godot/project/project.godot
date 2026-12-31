@@ -1,0 +1,9 @@
+config_version=5
+
+[application]
+config/name="compushady ONNX"
+config/features=PackedStringArray("4.4", "Forward Plus")
+run/main_scene="res://trial/trial.tscn"
+
+[display]
+window/vsync/vsync_mode=0

@@ -1,0 +1,23 @@
+[package]
+name = "compushady-godot"
+version = "1.0.0-alpha.5"
+edition = "2024"
+rust-version = "1.88"
+description = "compushady for Godot 4: ONNX models on Godot's own RenderingDevice"
+license = "MIT"
+publish = false
+
+[lib]
+name = "compushady_godot"
+crate-type = ["cdylib"]
+
+[dependencies]
+godot = { version = "0.5.5", features = ["api-4-4"] }
+# No backend of its own: Godot's RenderingDevice runs the shaders.
+compushady = { path = "../compushady", default-features = false, features = ["onnx"] }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Standalone: Godot's crates stay out of the lock file of the repository's workspace.
+[workspace]
