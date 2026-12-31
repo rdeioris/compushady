@@ -844,10 +844,10 @@ impl Graph {
         let tell = |index: usize, place: Place, why: &str| {
             let node = &self.nodes[index];
             let told = &mut report.borrow_mut()[self.first_reported + node.part_of];
-            // The first part on the CPU speaks for all of them. That there was nothing to compute
-            // before the masks of an Attention is no reason, but the masks are.
-            let masks = node.op == rewrite::ATTENTION_BIAS && told.why.ends_with(NOTHING);
-            if told.place != Place::Cpu || masks {
+            // The first part on the CPU speaks for all of them. That there was nothing to compute in
+            // those before, which only made shapes, is no reason if a later one has another.
+            let better = place == Place::Cpu && told.why.ends_with(NOTHING) && why != NOTHING;
+            if told.place != Place::Cpu || better {
                 // Without a device the reason is not the part's.
                 let whole = node.op == told.operator || why.is_empty() || gpu.is_none();
                 told.why = match whole {

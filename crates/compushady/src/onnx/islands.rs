@@ -360,6 +360,10 @@ impl Islands {
         }
         let work = work(&lowered);
         if work < self.least_work {
+            // Other shapes of the same elements are no work, and no reason for the nodes after them.
+            if work == 0 {
+                return Ok(Err(NOTHING.into()));
+            }
             return Ok(Err(format!("too little work for the GPU: {work}")));
         }
         if built.takes.all() > free {

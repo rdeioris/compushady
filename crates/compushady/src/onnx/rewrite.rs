@@ -86,7 +86,10 @@ pub(crate) fn rewritten(node: Node, names: &Cell<usize>) -> Result<Vec<Node>> {
     let given = |name: &String| body.nodes.iter().any(|made| made.outputs.contains(name));
     let missing = |name: &&String| !name.is_empty() && !given(name);
     if node.outputs.iter().any(|name| missing(&name)) {
-        return Err(body.invalid(format!("{} outputs, has not as many", node.outputs.len())));
+        return Err(invalid(format!(
+            "{} outputs, has not as many",
+            node.outputs.len()
+        )));
     }
     Ok(body.nodes)
 }
@@ -133,18 +136,18 @@ struct Body<'n> {
     nodes: Vec<Node>,
 }
 
-impl Body<'_> {
-    fn invalid(&self, what: impl std::fmt::Display) -> Error {
-        Error::Value(what.to_string())
-    }
+fn invalid(what: impl std::fmt::Display) -> Error {
+    Error::Value(what.to_string())
+}
 
+impl Body<'_> {
     fn optional(&self, index: usize) -> Option<String> {
         let name = self.node.inputs.get(index);
         name.filter(|name| !name.is_empty()).cloned()
     }
 
     fn input(&self, index: usize) -> Result<String> {
-        let missing = || self.invalid(format!("input {index} is missing"));
+        let missing = || invalid(format!("input {index} is missing"));
         self.optional(index).ok_or_else(missing)
     }
 
@@ -157,7 +160,7 @@ impl Body<'_> {
         let found = self.node.attributes.iter().find(|a| a.name == name);
         match found {
             Some(a) if a.kind != 0 && a.kind != kind as i32 => {
-                Err(self.invalid(format!("attribute {name} is of type {}", a.kind)))
+                Err(invalid(format!("attribute {name} is of type {}", a.kind)))
             }
             _ => Ok(found),
         }
@@ -174,7 +177,7 @@ impl Body<'_> {
     /// An attribute that must be of 1 or more.
     fn positive(&self, name: &str) -> Result<Option<i64>> {
         match self.int(name)? {
-            Some(other) if other < 1 => Err(self.invalid(format!("{name} {other}"))),
+            Some(other) if other < 1 => Err(invalid(format!("{name} {other}"))),
             found => Ok(found),
         }
     }
@@ -249,7 +252,7 @@ impl Body<'_> {
         let to = self.int("stash_type")?.unwrap_or(FLOAT.into());
         let kind = i32::try_from(to).map(ElementType::from_onnx);
         if !kind.is_ok_and(ElementType::is_float) {
-            return Err(self.invalid(format!("stash_type {to}")));
+            return Err(invalid(format!("stash_type {to}")));
         }
         let value = self.op(FLOATS, &[value]);
         Ok(self.with("Cast", &[&value], vec![int("to", to)]))
@@ -273,6 +276,13 @@ impl Body<'_> {
 
     /// Dimensions `start` to `end`.
     fn sizes(&mut self, of: &str, start: i64, end: Option<i64>) -> String {
+        // A session knows the attributes of a Shape from operator set 15 on, and a Slice with
+        // inputs from 10 on.
+        if (10..15).contains(&self.node.opset) {
+            let shape = self.op("Shape", &[of]);
+            let (start, end) = (self.list(&[start]), self.list(&[end.unwrap_or(i64::MAX)]));
+            return self.op("Slice", &[&shape, &start, &end]);
+        }
         let end = end.map(|end| int("end", end));
         let attributes = [int("start", start)].into_iter().chain(end).collect();
         self.with("Shape", &[of], attributes)
@@ -282,33 +292,48 @@ impl Body<'_> {
         self.with("Concat", lists, vec![int("axis", 0)])
     }
 
-    /// The mean over these axes, which are kept with a size of 1.
-    fn mean(&mut self, value: &str, axes: &[i64]) -> String {
-        if self.node.opset < 18 {
-            return self.with("ReduceMean", &[value], vec![ints("axes", axes)]);
+    /// The mean over the axes of all the steps, which are kept with a size of 1: over those of the
+    /// first step, then of these means over those of the next. They are of as many numbers each, so
+    /// it is the mean of all. One thread of the GPU walks what one mean of one step is made of: with
+    /// two steps that is less, more threads share the work, and the sums are shorter and so closer.
+    fn mean(&mut self, value: &str, steps: &[&[i64]]) -> String {
+        let mut mean = value.to_string();
+        for axes in steps {
+            mean = if self.node.opset < 18 {
+                self.with("ReduceMean", &[&mean], vec![ints("axes", axes)])
+            } else {
+                let axes = self.list(axes);
+                self.op("ReduceMean", &[&mean, &axes])
+            };
+        }
+        mean
+    }
+
+    fn unsqueezed(&mut self, value: &str, axes: &[i64]) -> String {
+        if self.node.opset < 13 {
+            return self.with("Unsqueeze", &[value], vec![ints("axes", axes)]);
         }
         let axes = self.list(axes);
-        self.op("ReduceMean", &[value, &axes])
+        self.op("Unsqueeze", &[value, &axes])
     }
 
-    fn unsqueezed(&mut self, value: &str, axis: i64) -> String {
-        if self.node.opset < 13 {
-            return self.with("Unsqueeze", &[value], vec![ints("axes", &[axis])]);
-        }
-        let axis = self.list(&[axis]);
-        self.op("Unsqueeze", &[value, &axis])
+    /// The input in floats of 32 bits or more: the largest of float16 is 65504, which the squares
+    /// of most images are above.
+    fn wide(&mut self, value: &str) -> String {
+        self.with(FLOATS, &[value], vec![int("wide", 1)])
     }
 
-    /// `value` less its mean over the axes, and the mean of the squares of that.
-    fn centred(&mut self, value: &str, axes: &[i64]) -> (String, String, String) {
-        let mean = self.mean(value, axes);
+    /// The mean of `value` as `mean` takes it, `value` less that, and the mean of the squares of
+    /// that.
+    fn centred(&mut self, value: &str, steps: &[&[i64]]) -> (String, String, String) {
+        let mean = self.mean(value, steps);
         let rest = self.op("Sub", &[value, &mean]);
         // Twice: a mean in 32 bits is off by a rounding. Of numbers that are all the same that is
         // all there is left, and the division by their deviation would make it up to 1.
-        let left = self.mean(&rest, axes);
+        let left = self.mean(&rest, steps);
         let rest = self.op("Sub", &[&rest, &left]);
         let squares = self.op("Mul", &[&rest, &rest]);
-        let variance = self.mean(&squares, axes);
+        let variance = self.mean(&squares, steps);
         (mean, rest, variance)
     }
 
@@ -321,18 +346,29 @@ impl Body<'_> {
     }
 }
 
-/// The input as `[before the axis, from the axis on]`: a session reduces the last dimension of any
-/// number of them. Gives the axis too.
-fn lines(b: &mut Body, x: &str, shape: &str) -> Result<(String, i64)> {
+/// The steps of a mean over the last two dimensions, and over the last one.
+const LAST_TWO: &[&[i64]] = &[&[-1], &[-2]];
+const LAST: &[&[i64]] = &[&[-1]];
+
+/// The input as `[before the axis, its size, after it]`, with the steps of a mean from the axis on,
+/// and the axis. With an axis of -1 it is the input as it is. A positive one can be the last too, but
+/// that is not known here: it only takes a step more.
+fn lines(b: &mut Body, x: &str, shape: &str) -> Result<(String, &'static [&'static [i64]], i64)> {
     let axis = b.int("axis")?.unwrap_or(-1);
-    // A Flatten takes one past the last.
-    if axis >= 0 {
-        b.size(shape, axis);
+    if axis == -1 {
+        return Ok((x.to_string(), LAST, axis));
     }
-    Ok(match axis {
-        -1 => (x.to_string(), axis),
-        _ => (b.with("Flatten", &[x], vec![int("axis", axis)]), axis),
-    })
+    let around = |b: &mut Body, axis: i64, side: i64| {
+        let flat = b.with("Flatten", &[x], vec![int("axis", axis)]);
+        let flat = b.op("Shape", &[&flat]);
+        b.size(&flat, side)
+    };
+    let before = around(b, axis, 0);
+    // Here one past the last is an error, which a Flatten takes.
+    let size = b.size(shape, axis);
+    let after = around(b, axis + 1, 1);
+    let lines = b.joined(&[&before, &size, &after]);
+    Ok((b.shaped(x, &lines), LAST_TWO, axis))
 }
 
 /// A scale and a bias broadcast to the input, and not the input to them.
@@ -345,8 +381,8 @@ fn layer_normalization(b: &mut Body) -> Result<()> {
     let (x, scale, bias) = (b.input(0)?, b.input(1)?, b.optional(2));
     let shape = b.op("Shape", &[&x]);
     let wide = b.stashed(&x)?;
-    let (flat, axis) = lines(b, &wide, &shape)?;
-    let (mean, rest, variance) = b.centred(&flat, &[-1]);
+    let (flat, steps, axis) = lines(b, &wide, &shape)?;
+    let (mean, rest, variance) = b.centred(&flat, steps);
     let deviation = b.deviation(&variance)?;
     let inverse = b.op("Reciprocal", &[&deviation]);
     let normal = b.op("Mul", &[&rest, &inverse]);
@@ -382,9 +418,9 @@ fn rms_normalization(b: &mut Body) -> Result<()> {
     let (x, scale) = (b.input(0)?, b.input(1)?);
     let shape = b.op("Shape", &[&x]);
     let wide = b.stashed(&x)?;
-    let (flat, _) = lines(b, &wide, &shape)?;
+    let (flat, steps, _) = lines(b, &wide, &shape)?;
     let squares = b.op("Mul", &[&flat, &flat]);
-    let mean = b.mean(&squares, &[-1]);
+    let mean = b.mean(&squares, steps);
     let deviation = b.deviation(&mean)?;
     let normal = b.op("Div", &[&flat, &deviation]);
     let scale = b.op(FLOATS, &[&scale]);
@@ -396,38 +432,43 @@ fn rms_normalization(b: &mut Body) -> Result<()> {
     Ok(())
 }
 
-/// `value`, whose dimension 1 is of `count` channels, times and plus a number for each.
+/// `value`, of four dimensions, times and plus a number for each of the `count` of dimension 1.
 fn by_channel(b: &mut Body, value: &str, [scale, bias]: [&str; 2], count: &str) -> String {
     for (what, one_for_each) in [("the scale", scale), ("the bias", bias)] {
         let shape = b.op("Shape", &[one_for_each]);
         b.same(what, &shape, count);
     }
-    let scale = b.unsqueezed(scale, 1);
-    let bias = b.unsqueezed(bias, 1);
+    let scale = b.unsqueezed(scale, &[1, 2]);
+    let bias = b.unsqueezed(bias, &[1, 2]);
     let y = b.op("Mul", &[value, &scale]);
     b.op("Add", &[&y, &bias])
 }
 
-/// The number of elements of a channel. An error without a dimension for the channels.
-fn of_a_channel(b: &mut Body, x: &str) -> String {
-    let flat = b.with("Flatten", &[x], vec![int("axis", 2)]);
+/// The elements of a channel as two sizes, the first dimension after the channels and the rest: of
+/// one that is not there, 1.
+fn of_a_channel(b: &mut Body, x: &str, shape: &str) -> (String, String) {
+    let one = b.list(&[1]);
+    let longer = b.joined(&[shape, &one]);
+    let flat = b.shaped(x, &longer);
+    let flat = b.with("Flatten", &[&flat], vec![int("axis", 3)]);
     let flat = b.op("Shape", &[&flat]);
-    b.size(&flat, 1)
+    (b.size(&longer, 2), b.size(&flat, 1))
 }
 
 fn instance_normalization(b: &mut Body) -> Result<()> {
     let (x, scale, bias) = (b.input(0)?, b.input(1)?, b.input(2)?);
     let shape = b.op("Shape", &[&x]);
-    let each = of_a_channel(b, &x);
     // Without a third dimension every element would be less its own mean.
     b.size(&shape, 2);
     let (batch, channels) = (b.size(&shape, 0), b.size(&shape, 1));
-    let lines = b.joined(&[&batch, &channels, &each]);
-    let flat = b.op(FLOATS, &[&x]);
-    let flat = b.shaped(&flat, &lines);
-    let (_, rest, variance) = b.centred(&flat, &[-1]);
+    let (first, others) = of_a_channel(b, &x, &shape);
+    let lines = b.joined(&[&batch, &channels, &first, &others]);
+    let wide = b.wide(&x);
+    let flat = b.shaped(&wide, &lines);
+    let (_, rest, variance) = b.centred(&flat, LAST_TWO);
     let deviation = b.deviation(&variance)?;
     let normal = b.op("Div", &[&rest, &deviation]);
+    let normal = b.op("CastLike", &[&normal, &x]);
     let y = by_channel(b, &normal, [&scale, &bias], &channels);
     let y = b.shaped(&y, &shape);
     b.give(0, &y);
@@ -437,27 +478,27 @@ fn instance_normalization(b: &mut Body) -> Result<()> {
 fn group_normalization(b: &mut Body) -> Result<()> {
     let (x, scale, bias) = (b.input(0)?, b.input(1)?, b.input(2)?);
     let count = b.positive("num_groups")?;
-    let count = count.ok_or_else(|| b.invalid("no num_groups"))?;
+    let count = count.ok_or_else(|| invalid("no num_groups"))?;
     let shape = b.op("Shape", &[&x]);
-    let each = of_a_channel(b, &x);
     let (batch, channels) = (b.size(&shape, 0), b.size(&shape, 1));
+    let (first, others) = of_a_channel(b, &x, &shape);
     let what = format!("channels that {count} groups do not divide");
     let (groups, of_group) = divided(b, &channels, count, &what);
-    let of_group = b.op("Mul", &[&of_group, &each]);
-    let lines = b.joined(&[&batch, &groups, &of_group]);
+    let of_group = b.op("Mul", &[&of_group, &first]);
+    let lines = b.joined(&[&batch, &groups, &of_group, &others]);
     // Before operator set 21 there is a scale for each group, and not for each channel.
     let by_group = b.node.opset < 21;
     let wide = match by_group {
-        true => b.op(FLOATS, &[&x]),
+        true => b.wide(&x),
         false => b.stashed(&x)?,
     };
     let flat = b.shaped(&wide, &lines);
-    let (_, rest, variance) = b.centred(&flat, &[-1]);
+    let (_, rest, variance) = b.centred(&flat, LAST_TWO);
     let deviation = b.deviation(&variance)?;
     let normal = b.op("Div", &[&rest, &deviation]);
     let mut normal = b.op("CastLike", &[&normal, &x]);
     if !by_group {
-        let lines = b.joined(&[&batch, &channels, &each]);
+        let lines = b.joined(&[&batch, &channels, &first, &others]);
         normal = b.shaped(&normal, &lines);
     }
     let count = if by_group { &groups } else { &channels };
@@ -481,8 +522,10 @@ fn mean_variance_normalization(b: &mut Body) -> Result<()> {
     let axes = b.found("axes", AttributeType::Ints)?;
     let axes = axes.map_or(vec![0, 2, 3], |a| a.ints.clone());
     let epsilon = b.float("epsilon")?.unwrap_or(1e-9);
-    let wide = b.with(FLOATS, &[&x], vec![int("wide", 1)]);
-    let (_, rest, variance) = b.centred(&wide, &axes);
+    let wide = b.wide(&x);
+    // In one step: the 1e-9 here hides less than the epsilon of the others. Of 224x224 numbers that
+    // are all 1000.1 two steps leave enough to become 0.3.
+    let (_, rest, variance) = b.centred(&wide, &[&axes]);
     let deviation = b.op("Sqrt", &[&variance]);
     let epsilon = b.number_like(epsilon, &deviation);
     let sum = b.op("Add", &[&deviation, &epsilon]);
@@ -517,7 +560,7 @@ fn rotary_embedding(b: &mut Body) -> Result<()> {
     // [batch, length, heads, width] of a packed one, and [batch, heads, length, width].
     let (all, heads_at, length_at) = match b.int("num_heads")?.unwrap_or(0) {
         0 => (of_rank(b, &x, 4), 1, 2),
-        heads if heads < 0 => return Err(b.invalid(format!("num_heads {heads}"))),
+        heads if heads < 0 => return Err(invalid(format!("num_heads {heads}"))),
         heads => {
             let (given, packed) = (b.op("Shape", &[&shape]), b.list(&[3]));
             let what = text("what", "with num_heads the number of dimensions");
@@ -528,7 +571,7 @@ fn rotary_embedding(b: &mut Body) -> Result<()> {
     };
     let width = b.int("rotary_embedding_dim")?.unwrap_or(0);
     if width < 0 || width % 2 != 0 {
-        return Err(b.invalid(format!("rotary_embedding_dim {width}")));
+        return Err(invalid(format!("rotary_embedding_dim {width}")));
     }
     let all_width = b.sizes(&all, -1, None);
     let (_, mut half) = divided(b, &all_width, 2, "an odd width");
@@ -574,7 +617,7 @@ fn rotary_embedding(b: &mut Body) -> Result<()> {
         // Of a width, a length or a batch of 1 it would be read as if it were larger.
         let given = b.op("Shape", &[&picked]);
         b.same(what, &given, &sizes);
-        b.unsqueezed(&picked, heads_at)
+        b.unsqueezed(&picked, &[heads_at])
     };
     let (cos, sin) = (angle(b, &cos, "the cosines"), angle(b, &sin, "the sines"));
     let mix = |b: &mut Body, op: &str, [a, x, c, y]: [&str; 4]| {
@@ -584,8 +627,8 @@ fn rotary_embedding(b: &mut Body) -> Result<()> {
     let mut real = mix(b, "Sub", [&cos, &first, &sin, &second]);
     let mut imaginary = mix(b, "Add", [&sin, &first, &cos, &second]);
     if interleaved {
-        real = b.unsqueezed(&real, -1);
-        imaginary = b.unsqueezed(&imaginary, -1);
+        real = b.unsqueezed(&real, &[-1]);
+        imaginary = b.unsqueezed(&imaginary, &[-1]);
     }
     let mut out = b.with("Concat", &[&real, &imaginary], vec![int("axis", -1)]);
     if interleaved {
@@ -624,17 +667,21 @@ fn attention(b: &mut Body) -> Result<()> {
     let past = match (b.optional(4), b.optional(5)) {
         (Some(key), Some(value)) => Some((key, value)),
         (None, None) => None,
-        _ => return Err(b.invalid("one of past_key and past_value without the other")),
+        _ => return Err(invalid("one of past_key and past_value without the other")),
     };
     if past.is_some() && lengths.is_some() {
-        return Err(b.invalid("nonpad_kv_seqlen with a past"));
+        return Err(invalid("nonpad_kv_seqlen with a past"));
     }
     let not_multiple = "heads of queries that are no multiple of those of the keys";
     let heads = match (b.positive("q_num_heads")?, b.positive("kv_num_heads")?) {
         (Some(q), Some(kv)) if q % kv == 0 => Some((q, kv)),
-        (Some(q), Some(kv)) => return Err(b.invalid(format!("{not_multiple}: {q} and {kv}"))),
+        (Some(q), Some(kv)) => return Err(invalid(format!("{not_multiple}: {q} and {kv}"))),
         (None, None) => None,
-        _ => return Err(b.invalid("one of q_num_heads and kv_num_heads without the other")),
+        _ => {
+            return Err(invalid(
+                "one of q_num_heads and kv_num_heads without the other",
+            ));
+        }
     };
     let causal = b.int("is_causal")?.unwrap_or(0);
     let left = b.int("left_window_size")?.unwrap_or(-1);
@@ -648,11 +695,11 @@ fn attention(b: &mut Body) -> Result<()> {
         ("qk_matmul_output_mode", mode, (0..=3).contains(&mode)),
     ] {
         if !fits {
-            return Err(b.invalid(format!("{name} {value}")));
+            return Err(invalid(format!("{name} {value}")));
         }
     }
     if let Some(to) = precision.filter(|to| ![1, 10, 11, 16].contains(to)) {
-        return Err(b.invalid(format!("softmax_precision {to}")));
+        return Err(invalid(format!("softmax_precision {to}")));
     }
 
     let floats = b.op(FLOATS, &[&q]);
@@ -694,7 +741,7 @@ fn attention(b: &mut Body) -> Result<()> {
         (b.shaped(&query, &of_queries), of_scores)
     });
     let together = |b: &mut Body, value: &str| match shared {
-        true => b.unsqueezed(value, 2),
+        true => b.unsqueezed(value, &[2]),
         false => value.to_string(),
     };
     // A product of the two, with the heads of the queries again.
@@ -1023,6 +1070,58 @@ pub(crate) mod tests {
         }
     }
 
+    /// The largest number of 16 bits is 65504: the square of 300 is an infinity there.
+    #[test]
+    fn squares_of_16_bits_do_not_overflow() {
+        let axis = [Attr::Int("axis", 2)];
+        let groups = [Attr::Int("num_groups", 1)];
+        for (opset, op, scales, attributes) in [
+            (7, "InstanceNormalization", 2, &[][..]),
+            (13, "InstanceNormalization", 2, &[]),
+            (22, "InstanceNormalization", 2, &[]),
+            (18, "GroupNormalization", 2, &groups),
+            (21, "GroupNormalization", 2, &groups),
+            (17, "LayerNormalization", 2, &axis),
+            (23, "RMSNormalization", 1, &axis),
+            (13, "MeanVarianceNormalization", 0, &[]),
+        ] {
+            let x = cast(
+                &value(&[1, 1, 2, 2], &[-300.0f32, 300.0, -300.0, 300.0]),
+                FLOAT16,
+            );
+            let one = |v: f32| cast(&line(&[v]), FLOAT16);
+            let inputs = &[x, one(1.0), one(0.0)][..scales + 1];
+            let y = run(opset, op, inputs, attributes).unwrap();
+            assert_eq!(y.element_type(), ElementType::Float16, "{op} {opset}");
+            let what = format!("{op} {opset}");
+            close(&floats(&y.into()), &[-1.0, 1.0, -1.0, 1.0], 1e-3, &what);
+        }
+    }
+
+    #[test]
+    fn a_mean_and_a_deviation_of_every_operator_set() {
+        let x = mixed(&[2, 3, 4]);
+        for opset in [9, 10, 13, 14, 15, 17] {
+            for axis in [-3i64, -2, -1, 0, 1, 2] {
+                let first = axis.rem_euclid(3) as usize;
+                let inputs = [value(&[2, 3, 4], &x), line(&[1.0f32])];
+                let axis = [Attr::Int("axis", axis)];
+                let made = run_in(1 << 20, opset, "LayerNormalization", &inputs, &axis, 3);
+                let made = made.unwrap_or_else(|e| panic!("{opset}: {e}"));
+                let mut kept = vec![2, 3, 4];
+                let length = kept[first..].iter().product();
+                kept[first..].fill(1);
+                let lines: Vec<_> = x.chunks(length).map(|l| standard(l, 1e-5)).collect();
+                let means: Vec<f64> = lines.iter().map(|l| l.0).collect();
+                let inverses: Vec<f64> = lines.iter().map(|l| l.1).collect();
+                for (at, wanted) in [(1, means), (2, inverses)] {
+                    assert_eq!(made[at].array().unwrap().shape(), kept);
+                    close(&floats(&made[at]), &wanted, 1e-4, &format!("{opset}, {at}"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn normalisations_of_nothing() {
         let scale = || line(&[1.0f32]);
@@ -1194,7 +1293,7 @@ pub(crate) mod tests {
         // No channels at all.
         let inputs = [counting(&[6]), counting(&[1]), counting(&[1])];
         let groups = [Attr::Int("num_groups", 1)];
-        wrong_for("axis 2 of 1", 21, "GroupNormalization", &inputs, &groups);
+        wrong_for("index 1 of 1", 21, "GroupNormalization", &inputs, &groups);
         // Of channels alone.
         let inputs = [
             value(&[1, 4], &[1.0f32, 3.0, 5.0, 9.0]),
@@ -1244,7 +1343,7 @@ pub(crate) mod tests {
             wrong_for(reason, 22, "InstanceNormalization", &inputs, &[]);
         };
         wrong("index 2 of 2", &[2, 3], &[3], &[3]);
-        wrong("axis 2 of 1", &[3], &[3], &[3]);
+        wrong("index 2 of 1", &[3], &[3], &[3]);
         // Each of these broadcasts.
         for shape in [&[1][..], &[], &[3, 1], &[1, 3], &[6]] {
             wrong("the scale", &[2, 3, 3], shape, &[3]);

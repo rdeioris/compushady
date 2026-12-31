@@ -1188,6 +1188,19 @@ fn rewritten() -> Vec<Case> {
         &[image, &[4], &[4]],
         &groups,
     );
+    // Of one dimension after the channels, and of none.
+    let (signal, none) = (&[2, 4, 3][..], &[2, 4][..]);
+    let instance = [signal, &[4], &[4]];
+    add("signal", 13, "InstanceNormalization", &instance, &[]);
+    for (opset, scales, shape) in [
+        (18, 2, signal),
+        (18, 2, none),
+        (21, 4, signal),
+        (21, 4, none),
+    ] {
+        let shapes = [shape, &[scales], &[scales]];
+        add("signal", opset, "GroupNormalization", &shapes, &groups);
+    }
     for interleaved in [0, 1] {
         for part in [0, 4] {
             let mut attributes = vec![
@@ -1429,6 +1442,172 @@ fn numbers_that_are_all_the_same_become_zeros() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Numbers around `middle`, of no order.
+fn around(middle: f32, count: usize) -> Vec<f32> {
+    let number = |i: usize| ((i as u32).wrapping_mul(2654435761) >> 7) % 4096;
+    let small = (0..count).map(|i| number(i) as f32 / 2048.0 - 1.0);
+    small.map(|v| v + middle).collect()
+}
+
+/// Each line less its mean, by the root of its variance and epsilon.
+fn normal(x: &[f32], length: usize) -> impl Iterator<Item = f64> {
+    x.chunks(length).flat_map(|line| {
+        let count = line.len() as f64;
+        let mean = line.iter().map(|v| f64::from(*v)).sum::<f64>() / count;
+        let squares = line.iter().map(|v| (f64::from(*v) - mean).powi(2));
+        let root = (squares.sum::<f64>() / count + 1e-5).sqrt();
+        line.iter().map(move |v| (f64::from(*v) - mean) / root)
+    })
+}
+
+/// A normalisation of `x` whose scales are 1 and biases 0.
+fn normalisation(opset: i64, op: &str, scales: usize, attributes: &[Attr]) -> ModelBuilder {
+    let mut b = ModelBuilder::new(opset);
+    b.input_of("x", FLOAT, None).output_of("y", 0, None);
+    let mut names = vec!["x"];
+    if scales > 0 {
+        b.floats("ones", &[scales as i64], &vec![1.0; scales]);
+        names.push("ones");
+        if op != "RMSNormalization" {
+            b.floats("zeros", &[scales as i64], &vec![0.0; scales]);
+            names.push("zeros");
+        }
+    }
+    b.node(op, &names, &["y"], attributes);
+    b
+}
+
+/// More numbers in one mean than a thread of the GPU walks, and far from 0.
+#[test]
+fn means_of_large_images_are_on_the_gpu() {
+    let groups = [Attr::Int("num_groups", 2)];
+    let axis = |axis: i64| [Attr::Int("axis", axis)];
+    let (image, channels) = ([1, 2, 1032, 1030], [1, 4, 516, 1030]);
+    let (half, all) = (1032 * 1030, 2 * 1032 * 1030);
+    let (front, back) = (axis(1), axis(-3));
+    for (opset, op, scales, attributes, shape, length) in [
+        (13, "InstanceNormalization", 2, &[][..], &image, half),
+        (18, "GroupNormalization", 2, &groups, &channels, half),
+        (21, "GroupNormalization", 4, &groups, &channels, half),
+        (17, "LayerNormalization", 1, &front, &channels, all),
+        (17, "LayerNormalization", 1, &back, &channels, all),
+    ] {
+        let b = normalisation(opset, op, scales, attributes);
+        for middle in [0.0, 1000.0] {
+            let x = around(middle, all);
+            let given = [("x", array(shape, &x))];
+            for device in devices() {
+                let runner = with(&b, RunnerOptions::default().device(&device));
+                let y = runner.run(&given).unwrap();
+                assert_eq!(places(&runner), "G", "{op} {opset}: {:?}", runner.report());
+                let y = y[0].1.array().unwrap().to_vec::<f32>().unwrap();
+                let off = y.iter().zip(normal(&x, length));
+                let off = off.map(|(y, wanted)| (f64::from(*y) - wanted).abs());
+                let most = off.fold(0.0, |a, b| if b > a || b.is_nan() { b } else { a });
+                println!("{op} {opset} around {middle}: {most:e}");
+                assert!(most <= 1e-5, "{op} {opset} around {middle}: off by {most}");
+            }
+        }
+    }
+    let b = normalisation(23, "RMSNormalization", 1, &back);
+    let given = [("x", array(&channels, &around(0.0, all)))];
+    for device in devices() {
+        let runner = with(&b, RunnerOptions::default().device(&device));
+        check(&runner, &b, &given);
+        assert_eq!(places(&runner), "G", "{:?}", runner.report());
+    }
+}
+
+/// Not the parts before it that only give another shape, or are of the shape.
+#[test]
+fn a_report_says_what_kept_a_part_out() {
+    let last = [Attr::Int("axis", -1)];
+    let long = 1_100_000;
+    for (op, opset, shape, attributes) in [
+        ("LayerNormalization", 17, &[1, long][..], &last[..]),
+        ("InstanceNormalization", 13, &[1, 1, long], &[]),
+    ] {
+        let b = normalisation(opset, op, 1, attributes);
+        let given = [("x", array(shape, &around(0.0, long)))];
+        for device in devices() {
+            let runner = with(&b, RunnerOptions::default().device(&device));
+            for _ in 0..2 {
+                runner.run(&given).unwrap();
+                assert_eq!(places(&runner), "C");
+                let why = &runner.report()[0].why;
+                let right = why.starts_with("its ReduceMean: ")
+                    && why.contains("of 1100000 values, one thread walks at most 1048576");
+                assert!(right, "{op}: {why}");
+            }
+        }
+    }
+    // Where there is nothing else to say, that is said.
+    let mut b = model(&["y"]);
+    b.node("Shape", &["x"], &["y"], &[]);
+    for device in devices() {
+        let runner = with(&b, RunnerOptions::default().device(&device));
+        runner.run(&[("x", list(&[1.0f32, 2.0]))]).unwrap();
+        assert_eq!(runner.report()[0].why, "nothing to compute on the GPU");
+    }
+}
+
+/// The numbers are computed in 32 bits, where the GPU can.
+#[test]
+fn a_normalisation_of_16_bits_with_a_device() {
+    const FLOAT16: i64 = 10;
+    let groups = [Attr::Int("num_groups", 1)];
+    let axis = [Attr::Int("axis", 1)];
+    for (opset, op, attributes) in [
+        (7, "InstanceNormalization", &[][..]),
+        (22, "InstanceNormalization", &[]),
+        (18, "GroupNormalization", &groups),
+        (21, "GroupNormalization", &groups),
+        (17, "LayerNormalization", &axis),
+        (13, "MeanVarianceNormalization", &[]),
+    ] {
+        let mut b = ModelBuilder::new(opset);
+        b.input("x", &[1, 1, 2, 2]).output("y", &[1, 1, 2, 2]);
+        b.floats("one", &[1], &[1.0]).floats("zero", &[1], &[0.0]);
+        for name in ["x", "one", "zero"] {
+            b.node("Cast", &[name], &[&format!("{name}16")], &to(FLOAT16));
+        }
+        let mut names = vec!["x16"];
+        if op != "MeanVarianceNormalization" {
+            names.extend(["one16", "zero16"]);
+        }
+        b.node(op, &names, &["y16"], attributes);
+        b.node("Cast", &["y16"], &["y"], &to(FLOAT));
+        let x = array(&[1, 1, 2, 2], &[-300.0f32, 300.0, -300.0, 300.0]);
+        for device in devices() {
+            let runner = on(&b, &device);
+            let y = runner.run(&[("x", x.clone())]).unwrap();
+            let y = y[0].1.array().unwrap().to_vec::<f32>().unwrap();
+            let mut pairs = y.iter().zip([-1.0f32, 1.0, -1.0, 1.0]);
+            let near = pairs.all(|(a, b)| (a - b).abs() < 1e-3);
+            assert!(near, "{op} {opset}: {y:?}");
+            assert!(runner.compiled() > 0, "{op} {opset} has nothing on the GPU");
+        }
+    }
+}
+
+/// Its own operator set has a Shape with `start`, but a file can have it in an older one.
+#[test]
+fn a_mean_and_a_deviation_on_the_gpu() {
+    for opset in [10, 14, 17] {
+        for axis in [-3, -1, 1] {
+            let mut b = ModelBuilder::new(opset);
+            b.input_of("x", FLOAT, None).floats("one", &[1], &[1.0]);
+            let outputs = ["y", "mean", "inverse"];
+            for name in outputs {
+                b.output_of(name, FLOAT, None);
+            }
+            let axis = [Attr::Int("axis", axis)];
+            b.node("LayerNormalization", &["x", "one"], &outputs, &axis);
+            expect(&b, &[("x", array(&[2, 3, 4], &around(0.5, 24)))], "G");
+        }
+    }
+}
+
 /// On the GPU a wrong shape would broadcast as it would on the CPU.
 #[test]
 fn wrong_shapes_are_errors_with_a_device() {
@@ -1535,7 +1714,7 @@ fn a_node_with_a_part_on_the_cpu_is_there() {
         assert_eq!(report[0].why, types, "{report:?}");
         assert_eq!(report[1].why, types, "{report:?}");
     }
-    // One of ONNX's is.
+    // Nor is the Shape before it, which is on the CPU too but had nothing to compute.
     let mut b = ModelBuilder::new(17);
     b.input_of("x", DOUBLE, None).output_of("y", 0, None);
     b.floats("one", &[1], &[1.0]);
@@ -1547,7 +1726,7 @@ fn a_node_with_a_part_on_the_cpu_is_there() {
         runner.run(&given).unwrap();
         assert_eq!(places(&runner), "C");
         let why = &runner.report()[0].why;
-        assert!(why.starts_with("its Shape: "), "{why}");
+        assert_eq!(why, "this operator, or these element types");
     }
 }
 
@@ -2909,6 +3088,134 @@ fn damaged_functions() {
         ran += usize::from(made.unwrap_or_else(|_| panic!("byte {at} as {} panics", bytes[at])));
     }
     assert!((200..1900).contains(&ran), "{ran} ran");
+}
+
+/// The mask that exporters write: 0 or minus infinity, by a condition of the caller.
+#[test]
+fn a_mask_of_zeros_and_infinities_is_in_the_island() {
+    let mut b = ModelBuilder::new(13);
+    b.input("scores", &[-1, 2, 3, 3])
+        .input_of("mask", BOOL, None);
+    b.output("y", &[-1, 2, 3, 3]);
+    b.floats("zero", &[], &[0.0])
+        .floats("none", &[], &[f32::NEG_INFINITY]);
+    b.node("Where", &["mask", "zero", "none"], &["bias"], &[]);
+    b.node("Add", &["scores", "bias"], &["masked"], &[]);
+    b.node("Softmax", &["masked"], &["y"], &[Attr::Int("axis", -1)]);
+    let causal: Vec<bool> = (0..9).map(|i| i % 3 <= i / 3).collect();
+    let given = [
+        ("scores", array(&[2, 2, 3, 3], &around(0.0, 36))),
+        ("mask", array(&[3, 3], &causal)),
+    ];
+    expect(&b, &given, "GGG");
+    for device in devices() {
+        let runner = on(&b, &device);
+        let y = runner.run(&given).unwrap();
+        assert_eq!(runner.compiled(), 1);
+        let y = y[0].1.array().unwrap().to_vec::<f32>().unwrap();
+        let mut hidden = y.iter().enumerate().filter(|(i, _)| !causal[i % 9]);
+        assert!(hidden.all(|(_, v)| *v == 0.0), "{y:?}");
+        // The first query sees one key.
+        assert!((y[0] - 1.0).abs() < 1e-6, "{y:?}");
+    }
+}
+
+/// Little work before the masks is a reason of its own.
+#[test]
+fn a_small_attention_with_masks_and_the_usual_work() {
+    let mut b = ModelBuilder::new(23);
+    b.input("x", &[2, 4, 8]).output("y", &[2, 4, 8]);
+    let heads = [
+        Attr::Int("q_num_heads", 2),
+        Attr::Int("kv_num_heads", 2),
+        Attr::Int("is_causal", 1),
+    ];
+    b.node("Attention", &["x", "x", "x"], &["y"], &heads);
+    let given = [("x", array(&[2, 4, 8], &around(0.0, 64)))];
+    for device in devices() {
+        let runner = with(&b, RunnerOptions::default().device(&device));
+        check(&runner, &b, &given);
+        assert_eq!(places(&runner), "C");
+        let why = &runner.report()[0].why;
+        assert!(why.contains("too little work for the GPU: "), "{why}");
+    }
+}
+
+/// One token after another through a block. A past that grows is a new set of shapes in every run,
+/// for what is around the Attention too; a cache of one size is not.
+#[test]
+fn a_past_that_grows_and_a_cache_that_does_not() {
+    const LENGTH: usize = 12;
+    let block = |past: bool| {
+        let mut b = ModelBuilder::new(24);
+        b.input("x", &[1, 1, 8]).output("y", &[1, 1, 8]);
+        b.input("k", &[1, 2, -1, 4]).input("v", &[1, 2, -1, 4]);
+        b.floats("scale", &[8], &[1.0; 8]);
+        b.floats("w", &[8, 8], &around(0.0, 64));
+        b.node("LayerNormalization", &["x", "scale"], &["n"], &[]);
+        b.node("MatMul", &["n", "w"], &["q"], &[]);
+        b.ints("split", &[4], &[1, 1, 2, 4]);
+        b.node("Reshape", &["q", "split"], &["parts"], &[]);
+        let perm = [Attr::Ints("perm", &[0, 2, 1, 3])];
+        b.node("Transpose", &["parts"], &["heads"], &perm);
+        if past {
+            b.output("key", &[1, 2, -1, 4])
+                .output("value", &[1, 2, -1, 4]);
+            let inputs = ["heads", "heads", "heads", "", "k", "v"];
+            let causal = [Attr::Int("is_causal", 1)];
+            b.node("Attention", &inputs, &["a", "key", "value"], &causal);
+        } else {
+            b.input_of("count", INT64, None);
+            let inputs = ["heads", "k", "v", "", "", "", "count"];
+            b.node("Attention", &inputs, &["a"], &[]);
+        }
+        b.node("Transpose", &["a"], &["back"], &perm);
+        b.ints("join", &[3], &[1, 1, 8]);
+        b.node("Reshape", &["back", "join"], &["joined"], &[]);
+        b.node("Add", &["x", "joined"], &["r"], &[]);
+        b.node("RMSNormalization", &["r", "scale"], &["y"], &[]);
+        b
+    };
+    let x = |step: usize| array(&[1, 1, 8], &around(step as f32 / 8.0, 8));
+    for device in devices() {
+        let b = block(true);
+        let (runner, cpu) = (on(&b, &device), with(&b, RunnerOptions::default()));
+        let mut past = [1.0, 2.0].map(|at| array(&[1, 2, 1, 4], &around(at, 8)));
+        for step in 0..LENGTH {
+            let given = [
+                ("x", x(step)),
+                ("k", past[0].clone()),
+                ("v", past[1].clone()),
+            ];
+            let made = runner.run(&given).unwrap();
+            assert_close(&made, &cpu.run(&given).unwrap());
+            past = [made[1].1.clone(), made[2].1.clone()];
+            let (wanted, compiled) = match step < 8 {
+                true => ("GGGGCGGGG", 2 * (step as u64 + 1)),
+                false => ("CCCCCCCCC", 16),
+            };
+            let report = runner.report();
+            assert_eq!(places(&runner), wanted, "run {step}: {report:?}");
+            assert_eq!(runner.compiled(), compiled, "run {step}");
+        }
+        let why = &runner.report()[0].why;
+        assert!(why.contains("its shapes change with every run"), "{why}");
+
+        let b = block(false);
+        let (runner, cpu) = (on(&b, &device), with(&b, RunnerOptions::default()));
+        for step in 0..LENGTH {
+            let given = [
+                ("x", x(step)),
+                ("k", array(&[1, 2, LENGTH, 4], &around(1.0, LENGTH * 8))),
+                ("v", array(&[1, 2, LENGTH, 4], &around(2.0, LENGTH * 8))),
+                ("count", list(&[step as i64 + 1])),
+            ];
+            assert_close(&runner.run(&given).unwrap(), &cpu.run(&given).unwrap());
+            let report = runner.report();
+            assert_eq!(places(&runner), "GGGGCGGGG", "run {step}: {report:?}");
+        }
+        assert_eq!(runner.compiled(), 2);
+    }
 }
 
 /// A block of a transformer: only the masks of its Attention cut it.
