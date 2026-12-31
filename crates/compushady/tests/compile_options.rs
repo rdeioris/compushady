@@ -312,6 +312,8 @@ fn explicit_spirv_env_skips_the_include_scan() {
     if no_dxc() {
         return;
     }
+    // A shader cache hit compiles nothing and asks the resolver once per file.
+    shaders::cache::set_enabled(false);
     let counting = Counting::new(IncludeMap::new([("lib/trace.hlsl", TRACE_LIB)]));
     let options = CompileOptions::default().includes(counting.clone());
     shaders::compile_hlsl_with(TRACING, "main", "cs_6_5", &options, ShaderBinaryType::Spirv).unwrap();

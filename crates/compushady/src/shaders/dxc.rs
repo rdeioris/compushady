@@ -1310,7 +1310,8 @@ RWStructuredBuffer<uint> o : register(u0);
     }
 
     /// DXC asks for the same file under two spellings twice (so the include handler's duplicate
-    /// check is needed): `compile_recording` keeps it once.
+    /// check is needed): it is recorded once. Compiled without the shader cache, whose hits ask
+    /// the resolver for each recorded file only once.
     #[test]
     fn two_spellings_are_recorded_once() {
         if !available() {
@@ -1320,10 +1321,11 @@ RWStructuredBuffer<uint> o : register(u0);
         let lib = "#ifndef A_HLSL\n#define A_HLSL\nuint A() { return 2; }\n#endif\n";
         let counting = std::sync::Arc::new(Counting(crate::shaders::IncludeMap::new([("lib/a.hlsl", lib)]), Default::default()));
         let options = CompileOptions { includes: Some(counting.clone()), ..Default::default() };
-        let (_, loaded) = compile_recording(INCLUDING_TWICE, "main", "cs_6_0", DxcOutput::Spirv, &[], &options).unwrap();
+        let (code, asked) = compile_uncached(INCLUDING_TWICE, "main", "cs_6_0", DxcOutput::Spirv, &[], &options);
+        code.unwrap();
         // DXC doesn't merge "./lib/a.hlsl" and "lib\a.hlsl": the handler sees both loads.
         assert_eq!(*counting.1.lock().unwrap(), ["lib/a.hlsl", "lib/a.hlsl"]);
-        assert_eq!(loaded, [("lib/a.hlsl".to_string(), lib.to_string())]);
+        assert_eq!(asked.loaded, [("lib/a.hlsl".to_string(), lib.to_string())]);
     }
 
     struct Panicking;

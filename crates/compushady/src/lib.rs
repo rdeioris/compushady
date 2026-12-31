@@ -1905,6 +1905,8 @@ impl Resource {
     }
 
     /// `readback` as a future: it never blocks the calling thread, so it also works in browsers.
+    /// As with `readback`, wait for the work that writes the buffer first (await its
+    /// [`Fence`]): only the browser backends wait for it by themselves.
     pub fn readback_async(&self, size: u64, offset: u64) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send + 'static {
         let lost = self.device.lost.clone();
         let pending = self.device.alive().and_then(|_| self.check_host_visible()).and_then(|_| {

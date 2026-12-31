@@ -52,7 +52,8 @@ portable_test!(
             list.write_timestamp(&q, i).unwrap();
         }
         list.resolve_timestamps(&q, 0..4, &rb, 8).unwrap();
-        device.submit(list).unwrap();
+        // Outside browsers a readback does not wait for the work that writes its buffer.
+        device.submit(list).unwrap().await.unwrap();
         let t: Vec<u64> = read(&rb).await.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
         assert!(t[1] > 0 && t[1] <= t[2] && t[2] <= t[3], "{:?}: {t:?}", device.backend());
         assert_eq!(t[4], 0, "{:?}: never written", device.backend());
