@@ -15,7 +15,7 @@ Join the Discord server for support: https://discord.gg/2WvdpkYXHW
 
 ```toml
 [dependencies]
-compushady = "1.0.0-alpha.5"
+compushady = "1.0.0-alpha.6"
 ```
 
 The version must be written in full: Cargo never picks a pre-release on its own. On Windows,
@@ -2588,7 +2588,7 @@ absolute path, makes `--test onnx_models` compare with them.
 To keep only what you need, turn off the defaults:
 
 ```toml
-compushady = { version = "1.0.0-alpha.5", default-features = false, features = ["vulkan", "naga"] }
+compushady = { version = "1.0.0-alpha.6", default-features = false, features = ["vulkan", "naga"] }
 ```
 
 ## Environment variables
