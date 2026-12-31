@@ -265,6 +265,7 @@ mod kernels;
 mod passes;
 mod plan;
 mod proto;
+mod rewrite;
 mod runner;
 mod session;
 mod stretch;

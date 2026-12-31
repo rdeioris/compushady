@@ -9,7 +9,7 @@ use super::cpu::{self, Attribute, Call, Node, Room};
 use super::islands::{Gpu, Islands, Slot};
 use super::proto::{self, GraphProto, NodeProto};
 use super::value::{Array, Value};
-use super::{Dim, ElementType, Model, ValueInfo, graph};
+use super::{Dim, ElementType, Model, ValueInfo, graph, rewrite};
 use crate::{Device, Error, Result};
 
 const GPU_WORK: u64 = 1 << 18;
@@ -111,6 +111,9 @@ pub(crate) struct Graph {
     pub nodes: Vec<Node>,
     /// The number of its first node among those of the model and of its branches.
     pub first: usize,
+    /// The names and operators of the nodes of the file, and the place of the first in the report.
+    reported: Vec<(String, String)>,
+    first_reported: usize,
     /// The last node that reads each value; not of those that live to the end.
     pub last: HashMap<String, usize>,
     constants: HashMap<String, Slot>,
@@ -218,11 +221,13 @@ fn attribute_tensor(name: &str, tensor: &proto::TensorProto) -> Result<Array> {
     Ok(array)
 }
 
-fn node(from: &NodeProto, opset: i64) -> Result<Node> {
-    read_node(from, opset).map_err(|e| at_node(e, &from.name, from.op_type))
+/// A node of a file, as those that do it.
+fn nodes(from: &NodeProto, part_of: usize, opset: i64) -> Result<Vec<Node>> {
+    let made = read_node(from, part_of, opset).and_then(rewrite::rewritten);
+    made.map_err(|e| at_node(e, &from.name, from.op_type))
 }
 
-fn read_node(node: &NodeProto, opset: i64) -> Result<Node> {
+fn read_node(node: &NodeProto, part_of: usize, opset: i64) -> Result<Node> {
     graph::check_form(node, opset)?;
     let mut attributes = Vec::new();
     for a in &node.attributes {
@@ -247,6 +252,7 @@ fn read_node(node: &NodeProto, opset: i64) -> Result<Node> {
         inputs: node.inputs.iter().map(|n| n.to_string()).collect(),
         outputs: node.outputs.iter().map(|n| n.to_string()).collect(),
         attributes,
+        part_of,
     })
 }
 
@@ -274,11 +280,12 @@ impl Graph {
             .map(|i| i.name)
             .filter(|name| !constants.contains_key(*name));
         let inputs: Vec<String> = inputs.map(str::to_string).collect();
-        let nodes = from
-            .nodes
-            .iter()
-            .map(|n| node(n, opset))
-            .collect::<Result<Vec<_>>>()?;
+        let mut nodes = Vec::new();
+        let mut reported = Vec::new();
+        for (at, node) in from.nodes.iter().enumerate() {
+            nodes.extend(self::nodes(node, at, opset)?);
+            reported.push((node.name.to_string(), node.op_type.to_string()));
+        }
         let outputs: Vec<String> = from.outputs.iter().map(|o| o.name.to_string()).collect();
 
         let mut written: HashSet<&str> = constants.keys().map(String::as_str).collect();
@@ -306,6 +313,8 @@ impl Graph {
         let last = last.flat_map(|(at, names)| names.iter().map(move |name| (name.clone(), at)));
         Ok(Graph {
             first: 0,
+            first_reported: 0,
+            reported,
             last: last.collect(),
             nodes,
             constants,
@@ -317,19 +326,20 @@ impl Graph {
     }
 
     /// Numbers the nodes from `next` on, those of a branch after its If.
-    fn number(&mut self, next: &mut usize) {
-        self.first = *next;
+    fn number(&mut self, next: &mut usize, next_reported: &mut usize) {
+        (self.first, self.first_reported) = (*next, *next_reported);
         *next += self.nodes.len();
+        *next_reported += self.reported.len();
         for node in &mut self.nodes {
             let graphs = node.attributes.iter_mut().filter_map(|a| a.graph.as_mut());
-            graphs.for_each(|graph| graph.number(next));
+            graphs.for_each(|graph| graph.number(next, next_reported));
         }
     }
 
     fn report(&self, into: &mut Vec<NodeReport>) {
-        into.extend(self.nodes.iter().map(|node| NodeReport {
-            name: node.name.clone(),
-            operator: node.op.clone(),
+        into.extend(self.reported.iter().map(|(name, operator)| NodeReport {
+            name: name.clone(),
+            operator: operator.clone(),
             place: Place::Nowhere,
             why: String::new(),
         }));
@@ -362,8 +372,17 @@ impl Graph {
     ) -> Result<Vec<Slot>> {
         let mut scope = self.scope(inputs, outer);
         let tell = |index: usize, place: Place, why: &str| {
-            let node = &mut report.borrow_mut()[self.first + index];
-            (node.place, node.why) = (place, why.to_string());
+            let node = &self.nodes[index];
+            let told = &mut report.borrow_mut()[self.first_reported + node.part_of];
+            // The first part on the CPU speaks for all of them.
+            if told.place != Place::Cpu {
+                let own = node.op == told.operator || why.is_empty();
+                told.why = match own {
+                    true => why.to_string(),
+                    false => format!("its {}: {why}", node.op),
+                };
+                told.place = place;
+            }
         };
         let free = |scope: &mut Scope, index: usize| {
             for name in &self.done[index] {
@@ -521,7 +540,10 @@ impl Runner {
         let mut graphs = vec![&parsed.graph];
         while let Some(graph) = graphs.pop() {
             for node in &graph.nodes {
-                let known = node.op_type == "If" || cpu::kernel(node.op_type).is_some();
+                let known = node.op_type == "If"
+                    || rewrite::knows(node.op_type)
+                    || cpu::kernel(node.op_type).is_some()
+                        && !node.op_type.starts_with(rewrite::OWN);
                 if !known || !proto::is_default(node.domain) {
                     missing
                         .entry(parsed.operator(node))
@@ -545,7 +567,7 @@ impl Runner {
             }
         }
         let mut graph = Graph::new(&parsed.graph, opset)?;
-        graph.number(&mut 0);
+        graph.number(&mut 0, &mut 0);
         let mut report = Vec::new();
         graph.report(&mut report);
         let device = options.device.clone();

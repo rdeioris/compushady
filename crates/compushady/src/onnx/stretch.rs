@@ -92,6 +92,8 @@ pub(crate) struct Stretch<'g> {
     pub made: HashMap<&'g str, (ElementType, bool)>,
     /// A node does more than give a tensor another shape.
     pub works: bool,
+    /// Of its nodes.
+    opset: Option<i64>,
     /// Why the node at `end` is not one of them.
     pub why: String,
     /// The input that keeps it out in this run.
@@ -153,6 +155,7 @@ fn computed(node: &Node, inputs: &[Option<(ElementType, bool)>]) -> Option<Eleme
             .is_some_and(|to| to.int == i64::from(super::proto::FLOAT))
             .then_some(Float32)
             .filter(|_| kind(0).is_some_and(|kind| held(&kind))),
+        "CastLike" => all(Float32).then_some(Float32),
         // The two count the last window differently.
         "AveragePool" if set("ceil_mode") && set("count_include_pad") => None,
         "Conv" | "ConvTranspose" | "MaxPool" | "AveragePool" | "GlobalAveragePool" | "Gemm"
@@ -170,6 +173,11 @@ fn known(node: &Node, inputs: &[Option<(ElementType, bool)>]) -> Option<ElementT
     let kind = match node.op.as_str() {
         "Shape" => return Some(ElementType::Int64),
         "EyeLike" => return to("dtype").or(kind(0)).filter(built_in),
+        // Of the second input only the type counts.
+        "CastLike" => {
+            let floats = [kind(0), kind(1)] == [Some(ElementType::Float32); 2];
+            return inputs[0].and_then(|(kind, known)| (known && floats).then_some(kind));
+        }
         _ if !inputs.iter().flatten().all(|(_, known)| *known) => return None,
         "ConstantOfShape" => match attribute(node, "value").and_then(|a| a.tensor.as_ref()) {
             Some(value) => Some(value.element_type()),
@@ -177,6 +185,7 @@ fn known(node: &Node, inputs: &[Option<(ElementType, bool)>]) -> Option<ElementT
         },
         "Equal" => Some(ElementType::Bool),
         "Cast" => to("to"),
+        "Sqrt" => kind(0).filter(|kind| *kind == ElementType::Float32),
         "Where" => kind(1),
         "Range" | "Reshape" | "Flatten" | "Squeeze" | "Unsqueeze" | "Identity" | "Transpose"
         | "Slice" | "Split" | "Expand" | "Gather" | "Concat" | "Add" | "Sub" | "Mul" | "Div"
@@ -206,6 +215,7 @@ impl<'g> Stretch<'g> {
             read: HashSet::new(),
             made: HashMap::new(),
             works: false,
+            opset: None,
             why: String::new(),
             stop: None,
         }
@@ -215,7 +225,10 @@ impl<'g> Stretch<'g> {
     pub fn grow(&mut self, graph: &'g Graph, scope: &Scope, end: usize) {
         while self.end < end && self.why.is_empty() {
             match self.add(&graph.nodes[self.end], scope) {
-                Ok(()) => self.end += 1,
+                Ok(()) => {
+                    self.opset = Some(graph.nodes[self.end].opset);
+                    self.end += 1;
+                }
                 Err(why) => self.why = why.to_string(),
             }
         }
@@ -242,6 +255,10 @@ impl<'g> Stretch<'g> {
     fn add(&mut self, node: &'g Node, scope: &Scope) -> std::result::Result<(), &'static str> {
         if node.op == "If" {
             return Err("an If");
+        }
+        // A session has one.
+        if self.opset.is_some_and(|opset| opset != node.opset) {
+            return Err("another operator set than the nodes before it");
         }
         if node.op == "Constant" {
             let value = attribute(node, "value").and_then(|a| a.tensor.as_ref());
@@ -374,15 +391,23 @@ impl<'g> Stretch<'g> {
         self.works |= !is_known
             && !matches!(
                 node.op.as_str(),
-                "Reshape" | "Flatten" | "Squeeze" | "Unsqueeze" | "Identity" | "Dropout"
+                "Reshape"
+                    | "Flatten"
+                    | "Squeeze"
+                    | "Unsqueeze"
+                    | "Identity"
+                    | "Dropout"
+                    | "CastLike"
             );
         Ok(())
     }
 }
 
 fn node_proto(node: &Node) -> Option<NodeProto<'_>> {
+    // Only of floats like others: `computed`.
+    let same = node.op == "CastLike";
     let mut attributes = Vec::new();
-    for a in &node.attributes {
+    for a in node.attributes.iter().filter(|_| !same) {
         attributes.push(AttributeProto {
             name: &a.name,
             kind: a.kind,
@@ -399,10 +424,12 @@ fn node_proto(node: &Node) -> Option<NodeProto<'_>> {
         });
     }
     Some(NodeProto {
-        inputs: node.inputs.iter().map(String::as_str).collect(),
+        inputs: (node.inputs.iter().map(String::as_str))
+            .take(if same { 1 } else { usize::MAX })
+            .collect(),
         outputs: node.outputs.iter().map(String::as_str).collect(),
         name: node.name.as_str().into(),
-        op_type: &node.op,
+        op_type: if same { "Identity" } else { &node.op },
         domain: "",
         attributes,
     })
@@ -502,6 +529,8 @@ impl Lowered<'_> {
         match node.op.as_str() {
             // Of the shape alone.
             "Constant" | "Shape" | "EyeLike" => return true,
+            // Between the same types.
+            "CastLike" => return true,
             "Resize" => return self.same_places(index, node).unwrap_or(false),
             _ => {}
         }
