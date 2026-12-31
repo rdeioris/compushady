@@ -19,6 +19,9 @@ compushady = { path = "../compushady", default-features = false, features = ["on
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[profile.release]
+strip = true
+
 [profile.dev.package."*"]
 opt-level = 2
 

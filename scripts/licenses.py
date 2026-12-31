@@ -1,6 +1,6 @@
 """Write the licence texts of the Rust crates in the wheels' native library into
 python/compushady/LICENSES.txt, and of those in the npm package's WebAssembly module into
-js/LICENSES.txt, after the part written by hand.
+js/LICENSES.txt, and of those in the Godot extension into its addon, after the part written by hand.
 
     python scripts/licenses.py            (after every change of Cargo.lock)
     python scripts/licenses.py --check    (fails when a file is not what it would write)
@@ -19,10 +19,12 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MARK = "=" * 80 + "\nLicence texts of the Rust crates in the {0} (scripts/licenses.py)\n" + "=" * 80 + "\n"
 WHEEL_TARGETS = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin")
-# File, crate, targets, and what the crates are in.
+GODOT_TARGETS = WHEEL_TARGETS + ("aarch64-pc-windows-msvc", "aarch64-linux-android", "x86_64-linux-android", "aarch64-apple-ios")
+# File, crate, targets, what the crates are in, and the folder of the crate's workspace.
 FILES = (
-    ("python/compushady/LICENSES.txt", "compushady-capi", WHEEL_TARGETS, "native library"),
-    ("js/LICENSES.txt", "compushady-wasm", ("wasm32-unknown-unknown",), "WebAssembly module"),
+    ("python/compushady/LICENSES.txt", "compushady-capi", WHEEL_TARGETS, "native library", "."),
+    ("js/LICENSES.txt", "compushady-wasm", ("wasm32-unknown-unknown",), "WebAssembly module", "."),
+    ("crates/compushady-godot/project/addons/compushady/LICENSES.txt", "compushady-godot", GODOT_TARGETS, "Godot extension", "crates/compushady-godot"),
 )
 LICENCE_FILE = re.compile(r"(licen[cs]e|copying|notice|copyright|unlicense)", re.I)
 MIT = """Permission is hereby granted, free of charge, to any person obtaining a copy of this software
@@ -43,14 +45,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SO
 SAME_EVERYWHERE = {"MPL-2.0": "Mozilla Public License", "BSL-1.0": "Boost Software License", "Apache-2.0": "Apache License"}
 
 
-def output(*cmd):
-    return subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, check=True).stdout.decode("utf8")
+def output(workspace, *cmd):
+    return subprocess.run(cmd, cwd=os.path.join(ROOT, workspace), stdout=subprocess.PIPE, check=True).stdout.decode("utf8")
 
 
-def linked_crates(package, targets):
+def linked_crates(package, targets, workspace):
     crates = set()
     for target in targets:
-        tree = output("cargo", "tree", "--locked", "-p", package, "--target", target, "-e", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}")
+        tree = output(workspace, "cargo", "tree", "--locked", "-p", package, "--target", target, "-e", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}")
         crates.update(tuple(line.split(" ")[:2]) for line in tree.splitlines() if line)
     return sorted((name, version[1:]) for name, version in crates if not name.startswith("compushady"))
 
@@ -70,10 +72,18 @@ def texts(directory, licence):
     return [read(os.path.join(directory, n)) for n in names]
 
 
-def generate(package, targets):
-    metadata = json.loads(output("cargo", "metadata", "--locked", "--format-version", "1", "--all-features"))
+def shown(path, title):
+    """The text of a licence in another of the files."""
+    with open(os.path.join(ROOT, *path.split("/")), encoding="utf8") as f:
+        parts = f.read().split("\n" + "-" * 80 + "\n")
+    found = ["\n".join(line[4:] for line in part.splitlines() if line.startswith("    ") or not line) for part in parts]
+    return [text.strip("\n") for text in found if title in text[:200] and len(text) > 1000]
+
+
+def generate(path, package, targets, workspace):
+    metadata = json.loads(output(workspace, "cargo", "metadata", "--locked", "--format-version", "1", "--all-features"))
     packages = {(p["name"], p["version"]): p for p in metadata["packages"]}
-    crates = [packages[c] for c in linked_crates(package, targets)]
+    crates = [packages[c] for c in linked_crates(package, targets, workspace)]
     # Text -> the crates under it. The key ignores line breaks.
     groups, without = {}, []
     for p in crates:
@@ -94,6 +104,8 @@ def generate(package, targets):
         else:
             title = SAME_EVERYWHERE[licence]
             whole = [t for t, _ in groups.values() if title in t[:200] and len(t) > 1000]
+            if not whole and path != FILES[0][0]:
+                whole = shown(FILES[0][0], title)
             if not whole:
                 sys.exit("{0} {1}: no text of {2} in any crate".format(p["name"], p["version"], licence))
             text = max(whole, key=len) if licence == "Apache-2.0" else min(whole, key=len)
@@ -112,12 +124,12 @@ def main():
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     stale = []
-    for name, package, targets, where in FILES:
+    for name, package, targets, where, workspace in FILES:
         path = os.path.join(ROOT, *name.split("/"))
         mark = MARK.format(where)
         with open(path, encoding="utf8") as f:
             now = f.read()
-        new = now.split(mark)[0].rstrip("\n") + "\n\n" + mark + "\n" + generate(package, targets)
+        new = now.split(mark)[0].rstrip("\n") + "\n\n" + mark + "\n" + generate(name, package, targets, workspace)
         if new != now:
             stale.append(name)
         if not args.check:

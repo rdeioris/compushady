@@ -71,6 +71,19 @@ inside the manylinux_2_28 image, so the wheel is `manylinux_2_28` (Microsoft's p
 `libdxcompiler.so` would need glibc 2.38, and there is none for aarch64); on macOS as a universal library for macOS 11+, which
 stays on the Mac in `<mac_dir>/dxc/out`. Both ship with their license files.
 
+## Godot extension
+
+`scripts/release_godot.py` builds `crates/compushady-godot` for Windows, Linux, macOS, Android and iOS
+from a git commit, on the machines above and with the same `scripts/release.local.json`; Android
+needs the NDK on this machine, iOS needs Xcode on the Mac:
+
+```
+python scripts/release_godot.py build        # --ref v1.0.0a1, --only macos,ios
+python scripts/release_godot.py pack         # dist/release/<version>/compushady-godot-<version>.zip
+```
+
+After a change of its Cargo.lock run `python scripts/licenses.py`: the zip carries the licence texts.
+
 ## Browser tests
 
 `scripts/test_web.py` runs the browser tests in headless Chrome, downloading a pinned Chrome for

@@ -5,6 +5,10 @@ reloadable = false
 
 [libraries]
 windows.x86_64 = "res://addons/compushady/bin/windows-x64/compushady_godot.dll"
+windows.arm64 = "res://addons/compushady/bin/windows-arm64/compushady_godot.dll"
 linux.x86_64 = "res://addons/compushady/bin/linux-x64/libcompushady_godot.so"
 linux.arm64 = "res://addons/compushady/bin/linux-arm64/libcompushady_godot.so"
 macos = "res://addons/compushady/bin/macos/libcompushady_godot.dylib"
+android.arm64 = "res://addons/compushady/bin/android-arm64/libcompushady_godot.so"
+android.x86_64 = "res://addons/compushady/bin/android-x64/libcompushady_godot.so"
+ios = "res://addons/compushady/bin/ios/libcompushady_godot.xcframework"

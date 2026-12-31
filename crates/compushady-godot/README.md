@@ -20,14 +20,31 @@ func _process(_delta: float) -> void:
 		session.run_async({"images": OnnxImage.create($Camera.texture, {"fit": "letterbox"})})
 ```
 
+## Install
+
+Unpack `compushady-godot-<version>.zip` into your project: it is one folder, `addons/compushady`, with
+a library for each platform. There is nothing to switch on. Exported games get the library of their
+platform.
+
+| Platform | Library |
+| --- | --- |
+| Windows x86-64, arm64 | no Visual C++ runtime needed |
+| Linux x86-64, arm64 | glibc 2.28 or later |
+| macOS 11 or later | universal: Apple and Intel processors |
+| Android arm64, x86-64 | Android 7 (API 24) or later |
+| iOS 14 or later | an xcframework, for devices and simulators |
+
+The macOS library has no Apple developer's signature. If macOS blocks it after a download:
+`xattr -dr com.apple.quarantine addons/compushady`. There is no library for the web.
+
 ## Build
 
 ```
 python build.py
 ```
 
-puts the library for this computer into `project/addons/compushady`. Copy that folder into your
-project. Rust 1.88 is needed; nothing is prebuilt yet.
+puts the library for this computer into `project/addons/compushady`. Rust 1.88 is needed.
+`scripts/release_godot.py`, in the repository, builds those of all platforms and the zip.
 
 ## Classes
 
