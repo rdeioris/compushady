@@ -172,3 +172,345 @@ pub(super) fn affine_grid(call: &Call) -> Result<Vec<Value>> {
     }
     call.result(theta, shape, out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onnx::cpu::tests::{HUGE, empty, line, made, needs_room, refused, run, run_in};
+    use crate::onnx::cpu::tests::{strings, value, wrong};
+    use crate::onnx::testing::Attr;
+
+    const LOSSES: [&str; 2] = ["NegativeLogLikelihoodLoss", "SoftmaxCrossEntropyLoss"];
+    const WINDOWS: [&str; 3] = ["HannWindow", "HammingWindow", "BlackmanWindow"];
+
+    fn scores() -> Value {
+        value(&[2, 3], &[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0])
+    }
+
+    fn likelihood(labels: Value, attributes: &[Attr]) -> (Vec<usize>, Vec<f32>) {
+        made(13, LOSSES[0], &[scores(), labels], attributes)
+    }
+
+    #[test]
+    fn a_class_that_is_not_there_is_an_error() {
+        for op in LOSSES {
+            for class in [3, -1, i64::MIN, i64::MAX] {
+                let given = [scores(), line(&[0, class])];
+                let error = wrong(13, op, &given, &[]);
+                assert!(error.contains(&format!("class {class} of 3")), "{error}");
+                // Another one is ignored.
+                wrong(13, op, &given, &[Attr::Int("ignore_index", 1)]);
+                let ignored = [
+                    Attr::Int("ignore_index", class),
+                    Attr::Str("reduction", "sum"),
+                ];
+                run(13, op, &given, &ignored).unwrap();
+            }
+            wrong(13, op, &[empty(&[1, 0]), line(&[0i64])], &[]);
+        }
+    }
+
+    #[test]
+    fn labels_are_of_int32_or_int64() {
+        let none = [Attr::Str("reduction", "none")];
+        let expected = (vec![2], vec![-3.0, -4.0]);
+        assert_eq!(likelihood(line(&[2i32, 0]), &none), expected);
+        assert_eq!(likelihood(line(&[2i64, 0]), &none), expected);
+        let ignored = [
+            Attr::Str("reduction", "none"),
+            Attr::Int("ignore_index", -7),
+        ];
+        assert_eq!(likelihood(line(&[-7i32, 0]), &ignored).1, [0.0, -4.0]);
+        for op in LOSSES {
+            wrong(13, op, &[scores(), line(&[2.0f32, 0.0])], &[]);
+            wrong(13, op, &[scores(), line(&[true, false])], &[]);
+            wrong(13, op, &[scores(), line(&[2u8, 0])], &[]);
+            // One for each place, not for each number.
+            wrong(13, op, &[scores(), line(&[0i64])], &[]);
+            wrong(13, op, &[scores(), value(&[2, 1], &[0i64, 0])], &[]);
+            wrong(13, op, &[line(&[1.0f32, 2.0]), line(&[0i64, 0])], &[]);
+        }
+    }
+
+    #[test]
+    fn a_mean_is_of_what_is_not_ignored() {
+        // Also a class that is there.
+        for ignored in [-1, 0, 9] {
+            let ignore = [Attr::Int("ignore_index", ignored)];
+            let some = likelihood(line(&[2, ignored]), &ignore);
+            assert_eq!(some, (vec![], vec![-3.0]));
+            for op in LOSSES {
+                let given = [scores(), line(&[ignored, ignored])];
+                assert!(made::<f32>(13, op, &given, &ignore).1[0].is_nan(), "{op}");
+                let sum = [
+                    Attr::Int("ignore_index", ignored),
+                    Attr::Str("reduction", "sum"),
+                ];
+                assert_eq!(made::<f32>(13, op, &given, &sum).1, [0.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_loss_of_no_places() {
+        // Dimensions that do not multiply.
+        let given = [
+            empty(&[0, HUGE, HUGE, HUGE]),
+            value::<i64>(&[0, HUGE, HUGE], &[]),
+        ];
+        for op in LOSSES {
+            assert!(made::<f32>(13, op, &given, &[]).1[0].is_nan(), "{op}");
+            let sum = made::<f32>(13, op, &given, &[Attr::Str("reduction", "sum")]).1;
+            assert_eq!(sum[0].to_bits(), 0, "{op}");
+        }
+    }
+
+    #[test]
+    fn weights_are_one_for_each_class() {
+        let labels = || line(&[2i64, 0]);
+        let weighted = [scores(), labels(), line(&[0.5f32, 9.0, 1.5])];
+        // (3 * 1.5 + 4 * 0.5) / (1.5 + 0.5)
+        assert_eq!(made::<f32>(13, LOSSES[0], &weighted, &[]).1, [-3.25]);
+        for op in LOSSES {
+            for odd in [
+                line(&[1.0f32; 2]),
+                line(&[1.0f32; 4]),
+                value(&[3, 1], &[1.0f32; 3]),
+            ] {
+                wrong(13, op, &[scores(), labels(), odd], &[]);
+            }
+            wrong(13, op, &[scores(), labels(), line(&[1.0f64; 3])], &[]);
+            wrong(
+                13,
+                op,
+                &[scores(), labels()],
+                &[Attr::Str("reduction", "most")],
+            );
+        }
+    }
+
+    #[test]
+    fn a_softmax_loss_gives_the_logarithms_too() {
+        // Two classes, one e times as likely as the other.
+        let given = [
+            value(&[1, 2, 2], &[0.0f32, 1.0, 1.0, 1.0]),
+            value(&[1, 2], &[1i64, 0]),
+        ];
+        let near = |found: &Value, shape: &[usize], expected: &[f32]| {
+            let found = found.array().unwrap();
+            assert_eq!(found.shape(), shape);
+            for (a, b) in found.to_vec::<f32>().unwrap().iter().zip(expected) {
+                assert!((a - b).abs() < 1e-6, "{a} {b}");
+            }
+        };
+        let (likely, not, even) = (-0.31326166, -1.3132616, -std::f32::consts::LN_2);
+        for reduction in ["none", "sum", "mean"] {
+            let attributes = [Attr::Str("reduction", reduction)];
+            let made = run_in(1 << 20, 13, LOSSES[1], &given, &attributes, 2).unwrap();
+            near(&made[1], &[1, 2, 2], &[not, even, likely, even]);
+            match reduction {
+                "none" => near(&made[0], &[1, 2], &[-likely, -even]),
+                "sum" => near(&made[0], &[], &[-likely - even]),
+                _ => near(&made[0], &[], &[(-likely - even) / 2.0]),
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_of_every_type() {
+        let kinds = [
+            ElementType::Float32,
+            ElementType::Float64,
+            ElementType::Float16,
+            ElementType::BFloat16,
+            ElementType::Int8,
+            ElementType::Int16,
+            ElementType::Int32,
+            ElementType::Int64,
+            ElementType::Uint8,
+            ElementType::Uint16,
+            ElementType::Uint32,
+            ElementType::Uint64,
+        ];
+        for op in WINDOWS {
+            for kind in kinds {
+                let to = [Attr::Int("output_datatype", kind.to_onnx().into())];
+                let made = run(17, op, &[value(&[], &[4i64])], &to).unwrap();
+                assert_eq!((made.element_type(), made.shape()), (kind, &[4][..]));
+                let side = match op {
+                    "HannWindow" => 0.5,
+                    "HammingWindow" => 25.0 / 46.0,
+                    _ => 0.34,
+                };
+                match made.numbers().unwrap() {
+                    Numbers::Floats(v) => {
+                        assert!(
+                            (v[1] - side).abs() < 2e-3 && (v[2] - 1.0).abs() < 1e-12,
+                            "{op} {kind}: {v:?}"
+                        );
+                    }
+                    // Cut, as a Cast does.
+                    Numbers::Integers(v) => assert_eq!(v, [0, 0, 1, 0], "{op} {kind}"),
+                }
+            }
+            // Strings, booleans, complex numbers, a float of 8 bits, and what is no type.
+            for to in [8, 9, 14, 15, 17, 0, -1, 1000, (1 << 32) + 1, i64::MIN] {
+                let to = [Attr::Int("output_datatype", to)];
+                let error = wrong(17, op, &[value(&[], &[4i64])], &to);
+                assert!(error.contains("output_datatype"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_size_of_a_window() {
+        for op in WINDOWS {
+            for size in [-1, i64::MIN] {
+                let error = wrong(17, op, &[value(&[], &[size])], &[]);
+                assert!(error.contains("a window of -"), "{error}");
+            }
+            for size in [1 << 62, i64::MAX, 1 << 40] {
+                let error = refused(17, op, &[value(&[], &[size])], &[]);
+                assert!(error.contains("this run may take"), "{error}");
+            }
+            for periodic in [0, 1] {
+                let periodic = [Attr::Int("periodic", periodic)];
+                let none = made::<f32>(17, op, &[value(&[], &[0i32])], &periodic);
+                assert_eq!(none, (vec![0], vec![]));
+            }
+            wrong(17, op, &[value(&[], &[4.0f32])], &[]);
+            wrong(17, op, &[strings(&["4"])], &[]);
+            wrong(17, op, &[line(&[4i64, 4])], &[]);
+            wrong(17, op, &[value(&[], &[4i64])], &[Attr::Int("periodic", 2)]);
+        }
+    }
+
+    #[test]
+    fn a_window_of_one_element() {
+        let one = || [value(&[], &[1i64])];
+        for (op, start) in WINDOWS.into_iter().zip([0.0, 4.0 / 46.0, 0.0f32]) {
+            let symmetric = [Attr::Int("periodic", 0)];
+            assert!(
+                made::<f32>(17, op, &one(), &symmetric).1[0].is_nan(),
+                "{op}"
+            );
+            let periodic = made::<f32>(17, op, &one(), &[]).1;
+            assert!((periodic[0] - start).abs() < 1e-7, "{op}: {periodic:?}");
+        }
+        let own = [Attr::Float("alpha", 0.75), Attr::Float("beta", 0.5)];
+        assert_eq!(made::<f32>(29, "HammingWindow", &one(), &own).1, [0.25]);
+    }
+
+    #[test]
+    fn the_numbers_of_a_hamming_window() {
+        let size = [value(&[], &[4i64])];
+        let side = |opset| made::<f32>(opset, "HammingWindow", &size, &[]).1[1];
+        assert_eq!(side(28), 25.0 / 46.0);
+        assert_eq!(side(29), 0.54);
+        for name in ["alpha", "beta"] {
+            let own = [Attr::Float(name, 0.5)];
+            let error = wrong(28, "HammingWindow", &size, &own);
+            assert!(
+                error.contains("operator set 28 has no attribute"),
+                "{error}"
+            );
+            run(29, "HammingWindow", &size, &own).unwrap();
+        }
+    }
+
+    #[test]
+    fn grids_of_two_and_three_dimensions() {
+        // x and y change places, and x is moved.
+        let theta = value(&[1, 2, 3], &[0.0f32, 1.0, 10.0, 1.0, 0.0, 0.0]);
+        let grid = made::<f32>(20, "AffineGrid", &[theta, line(&[1i64, 9, 2, 4])], &[]);
+        assert_eq!(grid.0, [1, 2, 4, 2]);
+        let x = [-0.75, -0.25, 0.25, 0.75];
+        let expected = [-0.5, 0.5].map(|y| x.map(|x| [10.0 + y, x]));
+        assert_eq!(grid.1, expected.as_flattened().as_flattened());
+        let mut same = [0.0f32; 12];
+        [0, 5, 10].iter().for_each(|i| same[*i] = 1.0);
+        let given = [value(&[1, 3, 4], &same), line(&[1i64, 9, 2, 2, 2])];
+        let corners = [Attr::Int("align_corners", 1)];
+        for (attributes, end) in [(&[][..], 0.5), (&corners[..], 1.0)] {
+            let grid = made::<f32>(20, "AffineGrid", &given, attributes);
+            assert_eq!(grid.0, [1, 2, 2, 2, 3]);
+            let side = |at: usize, bit: usize| if at & bit == 0 { -end } else { end };
+            let expected: Vec<f32> = (0..8)
+                .flat_map(|at| [side(at, 1), side(at, 2), side(at, 4)])
+                .collect();
+            assert_eq!(grid.1, expected);
+        }
+    }
+
+    #[test]
+    fn a_grid_of_one_place_with_corners() {
+        // Its start, as ONNX's function has it for a depth of 1.
+        let corners = [Attr::Int("align_corners", 1)];
+        let mut same = [0.0f32; 12];
+        [0, 5, 10].iter().for_each(|i| same[*i] = 1.0);
+        let space = [value(&[1, 3, 4], &same), line(&[1i64, 1, 1, 1, 1])];
+        assert_eq!(made::<f32>(20, "AffineGrid", &space, &corners).1, [-1.0; 3]);
+        let same = value(&[1, 2, 3], &[1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let plane = [same, line(&[1i64, 1, 1, 2])];
+        let grid = made::<f32>(20, "AffineGrid", &plane, &corners);
+        assert_eq!(grid.1, [-1.0, -1.0, 1.0, -1.0]);
+    }
+
+    #[test]
+    fn a_size_that_does_not_fit_its_grid() {
+        let grid = "AffineGrid";
+        let plane = || value(&[1, 2, 3], &[1.0f32; 6]);
+        let space = || value(&[1, 3, 4], &[1.0f32; 12]);
+        for size in [
+            &[1i64, 1, 2, 2, 2][..],
+            &[2, 1, 2, 2],
+            &[1, 1, 2],
+            &[1; 6],
+            &[],
+            &[1, 1, -2, 2],
+        ] {
+            wrong(20, grid, &[plane(), line(size)], &[]);
+        }
+        wrong(20, grid, &[space(), line(&[1i64, 1, 2, 2])], &[]);
+        wrong(
+            20,
+            grid,
+            &[value(&[1, 6], &[1.0f32; 6]), line(&[1i64, 1, 2, 2])],
+            &[],
+        );
+        wrong(
+            20,
+            grid,
+            &[value(&[1, 2, 3], &[1i64; 6]), line(&[1i64, 1, 2, 2])],
+            &[],
+        );
+        for large in [1i64 << 31, 1 << 62] {
+            let error = refused(20, grid, &[plane(), line(&[1, 1, large, large])], &[]);
+            assert!(error.contains("this run may take"), "{error}");
+        }
+        let none = [empty(&[0, 2, 3]), line(&[0, 1, HUGE as i64, HUGE as i64])];
+        assert_eq!(
+            run(20, grid, &none, &[]).unwrap().shape(),
+            [0, HUGE, HUGE, 2]
+        );
+    }
+
+    #[test]
+    fn they_need_room() {
+        let given = [value(&[100, 1], &[1.0f32; 100]), line(&[0i64; 100])];
+        for op in LOSSES {
+            needs_room(900, 13, op, &given, &[]);
+        }
+        for op in WINDOWS {
+            needs_room(900, 17, op, &[value(&[], &[100i64])], &[]);
+        }
+        let theta = value(&[1, 2, 3], &[1.0f32; 6]);
+        needs_room(
+            900,
+            20,
+            "AffineGrid",
+            &[theta, line(&[1i64, 1, 10, 5])],
+            &[],
+        );
+    }
+}

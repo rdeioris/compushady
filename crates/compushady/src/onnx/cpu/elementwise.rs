@@ -571,7 +571,7 @@ pub(super) fn p_relu(call: &Call) -> Result<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::Error;
-    use crate::onnx::cpu::tests::{run, run_in, wrong};
+    use crate::onnx::cpu::tests::{needs_room, run, run_in, wrong};
     use crate::onnx::testing::Attr;
     use crate::onnx::value::Scalar;
 
@@ -1217,5 +1217,49 @@ mod tests {
         assert!(error.to_string().contains("memory"), "{error}");
         let found = run_in(16_000, 16, "PRelu", &inputs, &[], 1).unwrap();
         assert_eq!(found[0].array().unwrap().shape(), [0, 1000]);
+    }
+
+    #[test]
+    fn a_gate_times_its_value() {
+        let (gate, by) = (value(&[1.0f32, -1.0]), value(&[2.0f32, 10.0]));
+        let given = [gate.clone(), by.clone()];
+        let near = |opset, op, attributes: &[Attr], expected: [f32; 2]| {
+            let found = run(opset, op, &given, attributes).unwrap();
+            for (a, b) in found.to_vec::<f32>().unwrap().iter().zip(expected) {
+                assert!((a - b).abs() < 1e-5, "{op}: {a} {b}");
+            }
+        };
+        near(29, "GeGLU", &[], [1.682_689_4, -1.586_552_5]);
+        let tanh = [Attr::Str("approximate", "tanh")];
+        near(29, "GeGLU", &tanh, [1.682_384, -1.588_08]);
+        near(28, "SwiGLU", &[], [1.462_117_2, -2.689_414_2]);
+        near(28, "SwiGLU", &[Attr::Float("alpha", 0.0)], [1.0, -5.0]);
+        let none = Array::new::<f32>(&[0], &[]).unwrap();
+        for other in ["", "Tanh", "sigmoid"] {
+            let other = [Attr::Str("approximate", other)];
+            wrong(29, "GeGLU", &given, &other);
+            wrong(
+                29,
+                "GeGLU",
+                &[none.clone().into(), none.clone().into()],
+                &other,
+            );
+        }
+        for op in ["GeGLU", "SwiGLU"] {
+            // One element, or one more dimension, would broadcast.
+            let row = Array::new(&[1, 2], &[1.0f32, 1.0]).unwrap().into();
+            for odd in [value(&[1.0f32]), row, value(&[1.0f64, 1.0])] {
+                wrong(29, op, &[gate.clone(), odd.clone()], &[]);
+                wrong(29, op, &[odd, gate.clone()], &[]);
+            }
+            wrong(29, op, &[value(&[1i32, 2]), value(&[1i32, 2])], &[]);
+            needs_room(
+                900,
+                29,
+                op,
+                &[value(&[1.0f32; 100]), value(&[1.0f32; 100])],
+                &[],
+            );
+        }
     }
 }

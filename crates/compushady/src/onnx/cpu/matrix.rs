@@ -166,7 +166,6 @@ pub(super) fn mat_mul(call: &Call) -> Result<Vec<Value>> {
     }
 }
 
-/// Softmax, LogSoftmax and Hardmax.
 /// LogSoftmax of the lines of a block, whose elements are `after` apart.
 pub(super) fn log_softmax(block: &mut [f64], after: usize) {
     for lane in 0..after {
@@ -248,6 +247,7 @@ pub(super) fn local_response(call: &Call) -> Result<Vec<Value>> {
     call.result(array, shape.to_vec(), out)
 }
 
+/// Softmax, LogSoftmax and Hardmax.
 pub(super) fn softmax(call: &Call) -> Result<Vec<Value>> {
     let array = call.array(0)?;
     call.numeric(&[array])?;
@@ -802,5 +802,98 @@ mod tests {
         assert!(!takes(14, [true, true, false, false]));
         assert!(takes(15, [true, true, false, false]));
         assert!(takes(15, [true, true, true, true]));
+    }
+
+    #[test]
+    fn a_line_divided_by_its_norm() {
+        let norm = "LpNormalization";
+        let x = value(&[2, 2], &[3.0f32, -4.0, 0.0, -0.0]);
+        // A line of zeros stays one, in both operator sets.
+        for opset in [7, 21, 22] {
+            for (p, line) in [(1, [3.0 / 7.0, -4.0 / 7.0]), (2, [0.6, -0.8])] {
+                let p = [Attr::Int("p", p)];
+                let found = made::<f32>(opset, norm, std::slice::from_ref(&x), &p).1;
+                assert_eq!(found, [line[0], line[1], 0.0, 0.0]);
+            }
+        }
+        let down = [Attr::Int("p", 1), Attr::Int("axis", 0)];
+        assert_eq!(
+            made::<f32>(22, norm, std::slice::from_ref(&x), &down).1,
+            [1.0, -1.0, 0.0, 0.0]
+        );
+        for p in [0, 3, -1] {
+            wrong(22, norm, std::slice::from_ref(&x), &[Attr::Int("p", p)]);
+        }
+        wrong(22, norm, std::slice::from_ref(&x), &[Attr::Int("axis", 2)]);
+        wrong(22, norm, &[value(&[1], &[1i64])], &[]);
+        // Squares that an f64 does not have.
+        for far in [1e-200, 1e200] {
+            let x = value(&[2], &[3.0 * far, 4.0 * far]);
+            let found = made::<f64>(22, norm, &[x], &[]).1;
+            assert!((found[0] - 0.6).abs() < 1e-12, "{found:?}");
+        }
+        assert_eq!(
+            made::<f32>(22, norm, &[empty(&[0, HUGE])], &[]).0,
+            [0, HUGE]
+        );
+    }
+
+    #[test]
+    fn channels_around_a_place() {
+        // The sum of squares alone: 1, 4, 9 and 16.
+        let x = value(&[1, 4, 1], &[1.0f32, 2.0, 3.0, 4.0]);
+        let sums = |size: i64| {
+            let attributes = [
+                Attr::Int("size", size),
+                Attr::Float("alpha", size as f32),
+                Attr::Float("beta", 1.0),
+                Attr::Float("bias", 0.0),
+            ];
+            let found = made::<f64>(
+                13,
+                "LRN",
+                &[value(&[1, 4, 1], &[1.0f64, 2.0, 3.0, 4.0])],
+                &attributes,
+            )
+            .1;
+            let sums = found
+                .iter()
+                .zip(1..)
+                .map(|(y, x)| (f64::from(x) / y).round());
+            sums.collect::<Vec<_>>()
+        };
+        assert_eq!(sums(1), [1.0, 4.0, 9.0, 16.0]);
+        // An even size has one more channel after than before.
+        assert_eq!(sums(2), [5.0, 13.0, 25.0, 16.0]);
+        assert_eq!(sums(3), [5.0, 14.0, 29.0, 25.0]);
+        assert_eq!(sums(4), [14.0, 30.0, 29.0, 25.0]);
+        assert_eq!(sums(i64::MAX), [30.0; 4]);
+        for size in [0, -1, i64::MIN] {
+            wrong(
+                13,
+                "LRN",
+                std::slice::from_ref(&x),
+                &[Attr::Int("size", size)],
+            );
+        }
+        wrong(13, "LRN", &[x], &[]);
+        wrong(
+            13,
+            "LRN",
+            &[value(&[1], &[1.0f32])],
+            &[Attr::Int("size", 1)],
+        );
+        let none = [empty(&[HUGE, 0, HUGE])];
+        assert_eq!(
+            made::<f32>(13, "LRN", &none, &[Attr::Int("size", 1)]).0,
+            [HUGE, 0, HUGE]
+        );
+    }
+
+    #[test]
+    fn norms_need_room() {
+        let x = [value(&[1, 100], &[1.0f32; 100])];
+        needs_room(900, 22, "LpNormalization", &x, &[]);
+        needs_room(900, 13, "LRN", &x, &[Attr::Int("size", 1)]);
     }
 }

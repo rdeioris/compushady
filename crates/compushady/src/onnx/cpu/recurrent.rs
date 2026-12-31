@@ -309,3 +309,479 @@ pub(super) fn grouped_mat_mul(call: &Call) -> Result<Vec<Value>> {
     }
     call.result(input, shape, out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+    use crate::onnx::cpu::tests::wrong;
+    use crate::onnx::cpu::tests::{HUGE, empty, line, made, needs_room, refused, run_in, value};
+    use crate::onnx::testing::{Attr, ModelBuilder};
+    use crate::onnx::value::Numbers;
+    use crate::onnx::{Model, Runner, RunnerOptions};
+
+    /// A LinearAttention of operator set 29, with inputs that are left out.
+    fn attend(
+        memory: u64,
+        inputs: &[Option<Value>],
+        attributes: &[Attr],
+        outputs: usize,
+    ) -> Result<Vec<Array>> {
+        let mut b = ModelBuilder::new(29);
+        let names: Vec<String> = (0..inputs.len()).map(|i| format!("i{i}")).collect();
+        let named = names.iter().map(String::as_str).zip(inputs);
+        for (name, _) in named.clone().filter(|(_, value)| value.is_some()) {
+            b.input_of(name, 0, None);
+        }
+        let made = &["o0", "o1", "o2"][..outputs];
+        for name in made {
+            b.output_of(name, 0, None);
+        }
+        let read = named
+            .clone()
+            .map(|(name, value)| value.as_ref().map_or("", |_| name));
+        b.node(
+            "LinearAttention",
+            &read.collect::<Vec<_>>(),
+            made,
+            attributes,
+        );
+        let options = RunnerOptions::default().memory(memory);
+        let runner = Runner::new(&Model::load(&b.build())?, options)?;
+        let given: Vec<(&str, Value)> = named
+            .filter_map(|(name, value)| Some((name, value.clone()?)))
+            .collect();
+        let made = runner.run(&given)?.into_iter();
+        Ok(made.map(|(_, v)| v.array().unwrap().clone()).collect())
+    }
+
+    fn rule(name: &str) -> [Attr<'_>; 3] {
+        [
+            Attr::Int("q_num_heads", 1),
+            Attr::Int("kv_num_heads", 1),
+            Attr::Str("update_rule", name),
+        ]
+    }
+
+    /// One number for each token.
+    fn tokens(v: &[f32]) -> Option<Value> {
+        Some(value(&[1, v.len(), 1], v))
+    }
+
+    fn of(kind: ElementType, shape: &[usize], v: &[f64]) -> Option<Value> {
+        let made = Array::of_numbers(kind, shape.to_vec(), &Numbers::Floats(v.to_vec()));
+        Some(made.unwrap().into())
+    }
+
+    #[test]
+    fn each_rule_takes_its_own_inputs() {
+        let given = |decay: bool, beta: bool| {
+            [
+                tokens(&[1.0, 1.0]),
+                tokens(&[1.0, 2.0]),
+                tokens(&[3.0, 5.0]),
+                Some(value(&[1, 1, 1, 1], &[10.0f32])),
+                tokens(&[0.0, std::f32::consts::LN_2]).filter(|_| decay),
+                tokens(&[0.5, 0.5]).filter(|_| beta),
+            ]
+        };
+        for (name, decay, beta, expected) in [
+            ("linear", false, false, [13.0, 23.0]),
+            ("gated", true, false, [13.0, 36.0]),
+            ("delta", false, true, [6.5, -1.5]),
+            ("gated_delta", true, true, [6.5, -8.0]),
+        ] {
+            let near = |found: &Array, expected: &[f32]| {
+                let found = found.to_vec::<f32>().unwrap();
+                assert_eq!(found.len(), expected.len());
+                for (a, b) in found.iter().zip(expected) {
+                    assert!((a - b).abs() < 1e-5, "{name}: {a} {b}");
+                }
+            };
+            let made = attend(1 << 20, &given(decay, beta), &rule(name), 3).unwrap();
+            near(&made[0], &expected);
+            near(&made[1], &expected[1..]);
+            near(&made[2], &expected);
+            for (d, b) in [(false, false), (false, true), (true, false), (true, true)] {
+                if (d, b) != (decay, beta) {
+                    let made = attend(1 << 20, &given(d, b), &rule(name), 2);
+                    assert!(matches!(made, Err(Error::Value(_))), "{name} {d} {b}");
+                }
+            }
+        }
+        let none = attend(1 << 20, &given(true, true), &rule("other"), 2);
+        assert!(matches!(none, Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn the_recurrence_is_in_32_bits() {
+        // 1e8 + 1 is 1e8 there.
+        let ones = || tokens(&[1.0; 3]);
+        let given = [ones(), ones(), tokens(&[1e8, 1.0, -1e8])];
+        let made = attend(1 << 20, &given, &rule("linear"), 2).unwrap();
+        assert_eq!(made[0].to_vec::<f32>().unwrap(), [1e8, 1e8, 0.0]);
+        assert_eq!(made[1].to_vec::<f32>().unwrap(), [0.0]);
+    }
+
+    #[test]
+    fn a_state_keeps_its_type() {
+        let (half, brain, single) = (
+            ElementType::Float16,
+            ElementType::BFloat16,
+            ElementType::Float32,
+        );
+        let run = |kind, past| {
+            let x = || of(kind, &[1, 2, 1], &[1.0, 1.0]);
+            attend(1 << 20, &[x(), x(), x(), past], &rule("linear"), 3).unwrap()
+        };
+        for (kind, past, state) in [
+            (half, None, half),
+            (half, Some(single), single),
+            (brain, Some(half), half),
+            (single, Some(brain), brain),
+        ] {
+            // 2049 is one more than what float16 counts to.
+            let past = past.and_then(|past| of(past, &[1, 1, 1, 1], &[2048.0]));
+            let start = if past.is_some() { 2048.0 } else { 0.0 };
+            let made = run(kind, past);
+            let kinds: Vec<_> = made.iter().map(Array::element_type).collect();
+            assert_eq!(kinds, [kind, state, state]);
+            // Not rounded between the tokens: 2048 + 1 + 1.
+            let Numbers::Floats(last) = made[1].numbers().unwrap() else {
+                panic!("a state of integers")
+            };
+            let rounded = if state == brain { 2048.0 } else { start + 2.0 };
+            assert_eq!(last, [rounded]);
+        }
+        // Neither the inputs nor the state can be of what 32 bits cut.
+        let x = |kind| of(kind, &[1, 1, 1], &[1.0]);
+        let double = ElementType::Float64;
+        let past = of(double, &[1, 1, 1, 1], &[1.0]);
+        for odd in [
+            vec![x(double), x(double), x(double)],
+            vec![x(single), x(single), x(half)],
+            vec![x(single), x(single), x(single), past],
+        ] {
+            let made = attend(1 << 20, &odd, &rule("linear"), 2);
+            assert!(matches!(made, Err(Error::Value(_))), "{made:?}");
+        }
+    }
+
+    #[test]
+    fn no_tokens_leave_the_state() {
+        let x = || Some(empty(&[1, 0, 2]));
+        let past = Some(value(&[1, 1, 2, 2], &[1.0f32, 2.0, 3.0, 4.0]));
+        for (past, state) in [(past, [1.0, 2.0, 3.0, 4.0]), (None, [0.0; 4])] {
+            let made = attend(1 << 20, &[x(), x(), x(), past], &rule("linear"), 3).unwrap();
+            assert_eq!(made[0].shape(), [1, 0, 2]);
+            assert_eq!(made[1].shape(), [1, 1, 2, 2]);
+            assert_eq!(made[1].to_vec::<f32>().unwrap(), state);
+            assert_eq!(made[2].shape(), [1, 0, 1, 2, 2]);
+        }
+    }
+
+    #[test]
+    fn heads_of_an_attention() {
+        let op = "LinearAttention";
+        let x = |n: usize| value(&[1, 1, n], &vec![1.0f32; n]);
+        let heads = |q, kv, v| {
+            [
+                Attr::Int("q_num_heads", q),
+                Attr::Int("kv_num_heads", kv),
+                Attr::Str("update_rule", "linear"),
+                Attr::Int("v_num_heads", v),
+            ]
+        };
+        let shape = |inputs: &[Value], heads: &[Attr]| {
+            let made = run_in(1 << 20, 29, op, inputs, heads, 2).unwrap();
+            [0, 1].map(|i| made[i].array().unwrap().shape().to_vec())
+        };
+        // Four queries read two states, and four states one query each two.
+        let many = shape(&[x(4), x(2), x(2)], &heads(4, 2, 0));
+        assert_eq!(many, [vec![1, 1, 4], vec![1, 2, 1, 1]]);
+        let more = shape(&[x(2), x(2), x(4)], &heads(2, 2, 4));
+        assert_eq!(more, [vec![1, 1, 4], vec![1, 4, 1, 1]]);
+        for (q, kv, v) in [
+            (0, 1, 0),
+            (1, 0, 0),
+            (-1, 1, 0),
+            (1, 1, -1),
+            (3, 2, 0),
+            (4, 2, 4),
+        ] {
+            wrong(29, op, &[x(12), x(12), x(12)], &heads(q, kv, v));
+        }
+        wrong(29, op, &[x(1), x(1), x(1)], &[]);
+        wrong(29, op, &[x(3), x(3), x(3)], &heads(2, 2, 0));
+        wrong(29, op, &[x(0), x(0), x(1)], &heads(1, 1, 0));
+        let error = wrong(28, op, &[x(1), x(1), x(1)], &heads(1, 1, 1));
+        assert!(error.contains("no attribute v_num_heads"), "{error}");
+        run_in(
+            1 << 20,
+            28,
+            op,
+            &[x(1), x(1), x(1)],
+            &heads(1, 1, 0)[..3],
+            2,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn sizes_of_no_tokens_do_not_overflow() {
+        let huge = 1 << (usize::BITS - 2);
+        let x = |batch| Some(empty(&[batch, 0, huge]));
+        let none = attend(1 << 20, &[x(0), x(0), x(0)], &rule("linear"), 3).unwrap();
+        assert_eq!(none[1].shape(), [0, 1, huge, huge]);
+        let made = attend(1 << 20, &[x(1), x(1), x(1)], &rule("linear"), 2);
+        assert!(made.unwrap_err().to_string().contains("this run may take"));
+        // The width of the output, and of a decay for each element of a key.
+        let heads = [
+            Attr::Int("q_num_heads", huge as i64),
+            Attr::Int("kv_num_heads", 1),
+            Attr::Str("update_rule", "linear"),
+        ];
+        let made = attend(1 << 20, &[x(0), Some(empty(&[0, 0, 1])), x(0)], &heads, 2);
+        assert!(matches!(made, Err(Error::Value(_))), "{made:?}");
+        let heads = [
+            Attr::Int("q_num_heads", 1),
+            Attr::Int("kv_num_heads", 1),
+            Attr::Int("v_num_heads", huge as i64),
+            Attr::Str("update_rule", "gated"),
+        ];
+        let made = attend(1 << 20, &[x(0), x(0), x(0), None, x(0)], &heads, 2).unwrap();
+        assert_eq!(made[1].shape(), [0, huge, huge, 1]);
+    }
+
+    #[test]
+    fn an_attention_needs_room() {
+        let given = [(); 3].map(|_| value(&[1, 100, 1], &[1.0f32; 100]));
+        needs_room(900, 29, "LinearAttention", &given, &rule("linear"));
+        // All the states are more than the output and one state, and made only when asked for.
+        let given = [(); 3].map(|_| Some(value(&[1, 10, 8], &[1.0f32; 80])));
+        assert!(attend(5000, &given, &rule("linear"), 2).is_ok());
+        let error = attend(5000, &given, &rule("linear"), 3).unwrap_err();
+        assert!(error.to_string().contains("this run may take"), "{error}");
+    }
+
+    const CAUSAL: &str = "CausalConvWithState";
+
+    /// The output and the state, of one batch of one channel.
+    fn causal(inputs: &[Value], dilation: i64) -> [(Vec<usize>, Vec<f32>); 2] {
+        let dilation = [Attr::Int("dilation", dilation)];
+        let made = run_in(1 << 20, 29, CAUSAL, inputs, &dilation, 2).unwrap();
+        [0, 1].map(|i| {
+            let array = made[i].array().unwrap();
+            (array.shape().to_vec(), array.to_vec().unwrap())
+        })
+    }
+
+    #[test]
+    fn a_causal_convolution_keeps_the_last_samples() {
+        let x = |v: &[f32]| value(&[1, 1, v.len()], v);
+        let weight = || x(&[1.0, 10.0, 100.0]);
+        // Shorter than the state, of nothing and of samples.
+        let first = causal(&[x(&[3.0]), weight()], 2);
+        assert_eq!(first[0], (vec![1, 1, 1], vec![300.0]));
+        assert_eq!(first[1], (vec![1, 1, 4], vec![0.0, 0.0, 0.0, 3.0]));
+        let bias = || line(&[0.5f32]);
+        let past = || x(&[4.0, 5.0, 6.0, 7.0]);
+        let next = causal(&[x(&[3.0]), weight(), bias(), past()], 2);
+        assert_eq!(next[0].1, [4.0 + 60.0 + 300.0 + 0.5]);
+        assert_eq!(next[1].1, [5.0, 6.0, 7.0, 3.0]);
+        // No samples.
+        let none = causal(&[x(&[]), weight(), bias(), past()], 2);
+        assert_eq!(none[0], (vec![1, 1, 0], vec![]));
+        assert_eq!(none[1].1, [4.0, 5.0, 6.0, 7.0]);
+        assert_eq!(causal(&[x(&[]), weight()], 2)[1].1, [0.0; 4]);
+        // A kernel of 1 has no state, however far apart its samples are.
+        for dilation in [1, 1 << 62] {
+            let one = causal(&[x(&[1.0, 2.0]), x(&[3.0]), bias(), x(&[])], dilation);
+            assert_eq!(one[0].1, [3.5, 6.5]);
+            assert_eq!(one[1], (vec![1, 1, 0], vec![]));
+        }
+        // Channels, each with its own weights.
+        let two = causal(
+            &[
+                value(&[1, 2, 1], &[1.0f32, 1.0]),
+                value(&[2, 1, 1], &[2.0f32, 3.0]),
+            ],
+            1,
+        );
+        assert_eq!(two[0].1, [2.0, 3.0]);
+    }
+
+    #[test]
+    fn a_dilation_that_is_too_far() {
+        let x = |n: usize| value(&[1, 1, n], &vec![1.0f32; n]);
+        let error = refused(29, CAUSAL, &[x(1), x(2)], &[Attr::Int("dilation", 1 << 62)]);
+        assert!(error.contains("this run may take"), "{error}");
+        for batch in [1, 0] {
+            let input = || value(&[batch, 1, 1], &vec![1.0f32; batch]);
+            for (kernel, dilation) in [(3, 1 << 62), (5, 1 << 62), (2, i64::MAX), (2, 0), (2, -1)] {
+                let far = [Attr::Int("dilation", dilation)];
+                let error = wrong(29, CAUSAL, &[input(), x(kernel)], &far);
+                assert!(error.contains("dilation"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn inputs_that_do_not_fit_a_causal_convolution() {
+        let x = |shape: &[usize]| value(shape, &vec![1.0f32; shape.iter().product()]);
+        let input = || x(&[1, 2, 3]);
+        wrong(29, CAUSAL, &[x(&[2, 3]), x(&[2, 1, 2])], &[]);
+        for weight in [&[2, 1, 0][..], &[1, 1, 2], &[2, 2, 2], &[2, 2]] {
+            wrong(29, CAUSAL, &[input(), x(weight)], &[]);
+        }
+        let weight = || x(&[2, 1, 2]);
+        wrong(29, CAUSAL, &[input(), weight(), x(&[1])], &[]);
+        wrong(
+            29,
+            CAUSAL,
+            &[input(), weight(), x(&[2]), x(&[1, 2, 2])],
+            &[],
+        );
+        wrong(
+            29,
+            CAUSAL,
+            &[input(), weight()],
+            &[Attr::Str("activation", "relu")],
+        );
+        wrong(29, CAUSAL, &[input(), value(&[2, 1, 2], &[1.0f64; 4])], &[]);
+    }
+
+    #[test]
+    fn a_causal_convolution_needs_room() {
+        let x = |n: usize| value(&[1, 1, n], &vec![1.0f32; n]);
+        needs_room(900, 29, CAUSAL, &[x(100), x(1)], &[]);
+        // Also for the state.
+        needs_room(
+            900,
+            29,
+            CAUSAL,
+            &[x(1), x(2)],
+            &[Attr::Int("dilation", 100)],
+        );
+    }
+
+    #[test]
+    fn many_batches_of_no_samples() {
+        let given = [empty(&[HUGE, 1, 0]), value(&[1, 1, 1], &[1.0f32])];
+        assert_eq!(causal(&given, 1)[0].0, [HUGE, 1, 0]);
+    }
+
+    const GROUPED: &str = "GroupedMatMul";
+
+    #[test]
+    fn groups_that_are_picked() {
+        let x = || value(&[2, 2], &[1.0f32, 0.0, 1.0, 1.0]);
+        // Two groups of two rows and three columns.
+        let weights = || {
+            value(
+                &[2, 2, 3],
+                &[
+                    1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 10., 20., 30., 40., 50., 60.,
+                ],
+            )
+        };
+        let bias = || value(&[2, 3], &[0.0f32, 0.0, 0.0, 0.5, 0.5, 0.5]);
+        let picks = value(&[2, 2], &[1i64, 0, 0, 1]);
+        let (shape, plain) =
+            made::<f32>(29, GROUPED, &[x(), weights(), picks.clone(), bias()], &[]);
+        assert_eq!(shape, [2, 2, 3]);
+        assert_eq!(
+            plain,
+            [10.5, 20.5, 30.5, 1., 2., 3., 5., 7., 9., 50.5, 70.5, 90.5]
+        );
+        // The same weights, by columns.
+        let turned = value(
+            &[2, 3, 2],
+            &[
+                1.0f32, 4.0, 2.0, 5.0, 3.0, 6.0, 10., 40., 20., 50., 30., 60.,
+            ],
+        );
+        for by in [1, 2, -1] {
+            let by = [Attr::Int("transB", by)];
+            let given = [x(), turned.clone(), picks.clone(), bias()];
+            assert_eq!(made::<f32>(29, GROUPED, &given, &by).1, plain);
+            wrong(29, GROUPED, &[x(), weights(), picks.clone()], &by);
+        }
+        wrong(29, GROUPED, &[x(), turned, picks.clone()], &[]);
+        for odd in [2, -1, i64::MIN, i64::MAX] {
+            let odd = value(&[2, 1], &[0i64, odd]);
+            let error = wrong(29, GROUPED, &[x(), weights(), odd], &[]);
+            assert!(error.contains("of 2"), "{error}");
+        }
+        wrong(
+            29,
+            GROUPED,
+            &[x(), weights(), value(&[2, 1], &[0i32, -1])],
+            &[],
+        );
+        wrong(
+            29,
+            GROUPED,
+            &[x(), weights(), value(&[2, 1], &[0.0f32; 2])],
+            &[],
+        );
+        wrong(
+            29,
+            GROUPED,
+            &[x(), weights(), value(&[1, 2], &[0i64; 2])],
+            &[],
+        );
+        wrong(
+            29,
+            GROUPED,
+            &[x(), weights(), picks.clone(), value(&[3, 2], &[0.0f32; 6])],
+            &[],
+        );
+        wrong(
+            29,
+            GROUPED,
+            &[x(), value(&[2, 2, 3], &[1.0f64; 12]), picks],
+            &[],
+        );
+    }
+
+    #[test]
+    fn groups_of_nothing() {
+        // The last of very many matrices of no columns, turned.
+        let groups = 1 << (usize::BITS - 2);
+        let given = [
+            empty(&[1, 0]),
+            empty(&[groups, 8, 0]),
+            value(&[1, 1], &[groups as i64 - 1]),
+        ];
+        let found = made::<f32>(29, GROUPED, &given, &[Attr::Int("transB", 1)]);
+        assert_eq!(found, (vec![1, 1, 8], vec![0.0; 8]));
+        let picks = || value::<i64>(&[1, 0], &[]);
+        let given = [empty(&[1, 0]), empty(&[1, 0, HUGE]), picks()];
+        assert_eq!(made::<f32>(29, GROUPED, &given, &[]).0, [1, 0, HUGE]);
+        let given = [empty(&[1, 0]), empty(&[0, 0, 1]), value(&[1, 1], &[0i64])];
+        wrong(29, GROUPED, &given, &[]);
+    }
+
+    #[test]
+    fn a_grouped_product_needs_room() {
+        let one = || value(&[1, 1], &[1.0f32]);
+        let weights = value(&[1, 1, 100], &[1.0f32; 100]);
+        needs_room(
+            900,
+            29,
+            GROUPED,
+            &[one(), weights, value(&[1, 1], &[0i64])],
+            &[],
+        );
+        // For the weights, where the output is small.
+        let weights = value(&[200, 1, 1], &[1.0f32; 200]);
+        needs_room(
+            900,
+            29,
+            GROUPED,
+            &[one(), weights, value(&[1, 1], &[0i64])],
+            &[],
+        );
+    }
+}
