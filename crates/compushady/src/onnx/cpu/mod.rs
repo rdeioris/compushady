@@ -899,12 +899,12 @@ pub(crate) mod tests {
         let room = Room::limited(1000, u64::MAX, Some(Duration::MAX));
         let parts = |count: usize, each: usize| {
             let parts = room.rounds(count, each).map(Result::unwrap);
-            parts.collect::<Vec<_>>()
+            parts.map(|p| (p.start, p.end)).collect::<Vec<_>>()
         };
         assert_eq!(parts(0, 5), []);
-        assert_eq!(parts(5, 0), [0..5]);
-        assert_eq!(parts(5, WORK / 2), [0..2, 2..4, 4..5]);
-        assert_eq!(parts(2, usize::MAX), [0..1, 1..2]);
+        assert_eq!(parts(5, 0), [(0, 5)]);
+        assert_eq!(parts(5, WORK / 2), [(0, 2), (2, 4), (4, 5)]);
+        assert_eq!(parts(2, usize::MAX), [(0, 1), (1, 2)]);
         let mut most = room.rounds(usize::MAX, usize::MAX);
         assert_eq!(most.next().unwrap().unwrap(), 0..1);
         let late = Room::limited(1000, u64::MAX, Some(Duration::ZERO));

@@ -1991,7 +1991,7 @@ fn long_names_of_sizes_in_a_function_are_counted() {
         for call in 0..calls {
             b.node_in("own", "F", &[], &[&format!("y{call}")], &[]);
         }
-        with(&b.output("y0", &[0]), cpu()).map(|_| ())
+        with(b.output("y0", &[0]), cpu()).map(|_| ())
     };
     calling(2).unwrap();
     let Err(Error::Unsupported(what)) = calling(200) else {

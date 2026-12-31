@@ -124,6 +124,8 @@ impl<'a> Running<'a> {
         self.next()
     }
 
+    // In the box it takes no place on the stack of `run`, which is there once for each graph.
+    #[allow(clippy::boxed_local)]
     fn done(self: Box<Self>) -> Result<Vec<Slot>> {
         match self.passes {
             Some(passes) => passes.done(&self.call),

@@ -1514,8 +1514,7 @@ mod tests {
             let runner = runner(b, &device);
             runner.run(inputs).unwrap();
             assert!(runner.compiled() > 0);
-            let copies = log.lock().unwrap().copies.len();
-            copies
+            log.lock().unwrap().copies.len()
         };
         let two = |inner: &mut ModelBuilder| {
             inner.node("Exp", &["s"], &["next"], &[]);

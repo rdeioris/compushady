@@ -917,7 +917,7 @@ impl Graph {
             gpu,
             report,
         });
-        while let Some(node) = Box::pin(going.to_next_graph()).await? {
+        while let Some(node) = Box::pin(going.until_graph()).await? {
             let made = {
                 let slots = read(&going.scope, node)?;
                 control::run(node, &slots, going.around()).await
@@ -953,7 +953,7 @@ impl<'a> Going<'a> {
     }
 
     /// Runs the nodes up to the next one that has graphs of its own, which it gives.
-    async fn to_next_graph(&mut self) -> Result<Option<&'a Node>> {
+    async fn until_graph(&mut self) -> Result<Option<&'a Node>> {
         while self.index < self.graph.nodes.len() {
             let node = &self.graph.nodes[self.index];
             self.room.in_time().map_err(|error| blame(error, node))?;
