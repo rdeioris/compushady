@@ -70,10 +70,13 @@ impl Default for RunnerOptions {
 
 impl RunnerOptions {
     /// The most bytes the values of one run may take together, those of the inputs and the weights
-    /// not counted: a model that asks for more is an [`Error::Unsupported`]. A value that shares its
-    /// elements with another, as that of an Identity or a Reshape does, counts too. The working
-    /// copies of a node, of up to 16 bytes an element (of strings, their length and 24 bytes), are
-    /// each checked against what is left, but come on top: the process can take more than this.
+    /// not counted: a model that asks for more is an [`Error::Unsupported`]. A value that shares
+    /// its elements with another, as that of an Identity or a Reshape does, counts too. Each value
+    /// of a sequence counts with its own size too, some 100 bytes. A sequence that is an output
+    /// more than once is copied, and the copies count, without the elements. The spare room of
+    /// lists, and what an allocator adds, may come on top. The working copies of a node, of up to
+    /// 16 bytes an element (of strings, their length and 24 bytes), are each checked against what
+    /// is left, but come on top: the process can take more than this.
     ///
     /// With a [`device`](Self::device) nodes go there only while their buffers fit in what the values
     /// and the buffers in use leave, and else run on the CPU. Buffers are in use to the end of the
@@ -1048,11 +1051,20 @@ impl<'a> Going<'a> {
     }
 
     fn outputs(self) -> Result<Vec<Slot>> {
-        let output = |name: &String| {
-            let found = self.scope.get(name).cloned();
-            found.ok_or_else(|| Error::Value(format!("ONNX output {name:?} is written by nothing")))
-        };
-        self.graph.outputs.iter().map(output).collect()
+        // Those of the model are given as values: where a name is there again, as a copy.
+        let copied = self.scope.outer.is_none();
+        let (mut seen, mut copies) = (HashSet::new(), self.room.holding());
+        let mut slots = Vec::new();
+        for name in &self.graph.outputs {
+            let slot = self.scope.get(name).cloned().ok_or_else(|| {
+                Error::Value(format!("ONNX output {name:?} is written by nothing"))
+            })?;
+            if copied && !seen.insert(name) {
+                copies.take(slot.bytes_of_copy(), name)?;
+            }
+            slots.push(slot);
+        }
+        Ok(slots)
     }
 }
 
@@ -1278,7 +1290,8 @@ impl Runner {
             gpu.fetch(outputs.iter()).await?;
         }
         *self.report.lock().unwrap() = report.into_inner();
-        let values = outputs.iter().map(|slot| slot.value().clone());
+        // The last one of a name is no copy, and `Going::outputs` has looked at the room for others.
+        let values = outputs.into_iter().map(Slot::into_value);
         Ok(self.graph.outputs.iter().cloned().zip(values).collect())
     }
 }
@@ -2069,11 +2082,54 @@ mod tests {
         let model = Model::load(&b.build()).unwrap();
         let runner = Runner::new(&model, RunnerOptions::default()).unwrap();
         let given = || vec![Slot::from(Value::Sequence(vec![floats(&[]); 1000]))];
-        // 100 sequences of 1000 values, each of its own size and that of a shape of one dimension.
-        let whole = 100 * 1000 * (size_of::<Value>() + size_of::<usize>()) as u64;
+        // 100 sequences of 1000 values, each of its own size, that of a shape of one dimension and
+        // that of the header of its elements.
+        let whole = 100 * 1000 * (size_of::<Value>() + size_of::<usize>() + 64) as u64;
         assert_eq!(left_of(&runner, given(), 0), (false, 0));
         assert_eq!(left_of(&runner, given(), whole - 1), (false, whole - 1));
         assert_eq!(left_of(&runner, given(), whole), (true, whole));
+    }
+
+    #[test]
+    fn copies_of_a_sequence_in_the_outputs_take_room() {
+        let mut inner = ModelBuilder::new(21);
+        inner.input("a", &[-1]).output("y", &[-1]);
+        inner.node("Identity", &["a"], &["y"], &[]);
+        let given = Value::Sequence(vec![floats(&[]); 100]);
+        // The sequence given and one that is computed, each so many times.
+        let run = |times: [usize; 2], memory: u64| {
+            let mut b = ModelBuilder::new(21);
+            b.input_of("s", 0, None);
+            b.node(
+                "SequenceMap",
+                &["s"],
+                &["t"],
+                &[Attr::Graph("body", &inner)],
+            );
+            for (name, times) in ["s", "t"].iter().zip(times) {
+                (0..times).for_each(|_| drop(b.output_of(name, 0, None)));
+            }
+            let model = Model::load(&b.build()).unwrap();
+            let runner = Runner::new(&model, RunnerOptions::default().memory(memory)).unwrap();
+            let made = runner.run(&[("s", given.clone())])?;
+            assert_eq!(made.len(), times[0] + times[1]);
+            assert!(made.iter().all(|(_, value)| *value == given));
+            Ok(())
+        };
+        // Once each they are no copies: the least memory is that of the values.
+        let least = given.bytes();
+        run([1, 1], least).unwrap();
+        assert!(message(run([1, 1], least - 1)).contains("memory"));
+        // A copy shares the elements, but has a list of its own.
+        let copy = 100 * (size_of::<Value>() + size_of::<usize>()) as u64;
+        for (times, name) in [([50, 1], "\"s\""), ([1, 50], "\"t\"")] {
+            run(times, least + 49 * copy).unwrap();
+            let refused = message(run(times, least + 49 * copy - 1));
+            assert!(
+                refused.contains("memory") && refused.contains(name),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

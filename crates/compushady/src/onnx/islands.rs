@@ -87,6 +87,19 @@ impl Slot {
         self.cpu.get().expect("fetched before it is read")
     }
 
+    /// The value, which is copied only if something else has this slot too.
+    pub fn into_value(self) -> Value {
+        match Arc::try_unwrap(self.cpu) {
+            Ok(cell) => cell.into_inner().expect("fetched before it is read"),
+            Err(shared) => shared.get().expect("fetched before it is read").clone(),
+        }
+    }
+
+    /// The memory of a copy of the value: tensors, all that the GPU has, share their elements.
+    pub fn bytes_of_copy(&self) -> u64 {
+        self.cpu.get().map_or(0, Value::bytes_of_copy)
+    }
+
     pub fn bytes(&self) -> u64 {
         match (self.cpu.get(), &*self.gpu.lock().unwrap()) {
             (Some(value), _) => value.bytes(),

@@ -43,10 +43,28 @@ impl Value {
         }
     }
 
-    /// The memory it takes in a sequence, which can have very many values without elements.
+    /// The memory it takes in a sequence, which can have very many values of few elements or none.
     pub(crate) fn bytes_in_sequence(&self) -> u64 {
+        // The counts of the `Arc`, `Data` itself, and what an allocator rounds up.
+        const HEADER: u64 = 64;
+        self.own_bytes() + self.bytes() + self.array().map_or(0, |_| HEADER)
+    }
+
+    /// The memory of a copy, which shares the elements of tensors. Only a sequence can be long.
+    pub(crate) fn bytes_of_copy(&self) -> u64 {
+        match self {
+            Value::Sequence(values) => {
+                let copies = values.iter().map(|v| v.own_bytes() + v.bytes_of_copy());
+                copies.sum()
+            }
+            _ => 0,
+        }
+    }
+
+    /// Of the value alone, with its shape.
+    fn own_bytes(&self) -> u64 {
         let shape = self.array().map_or(0, |array| size_of_val(array.shape()));
-        (size_of::<Value>() + shape) as u64 + self.bytes()
+        (size_of::<Value>() + shape) as u64
     }
 }
 
