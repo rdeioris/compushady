@@ -680,3 +680,75 @@ fn recorded_rays_indirect_between_one_shots() {
         clean(&device);
     }
 }
+
+/// More lists than a Metal queue has places for command buffers (512), made and dropped without
+/// a submission on one thread, whatever they recorded: each gives its place back when it drops.
+/// Metal's `commandBuffer` waits forever for a place otherwise. The objects that Metal
+/// autoreleases (command buffers, and encoders, which hold theirs) differ with its API
+/// validation: run this with `MTL_DEBUG_LAYER=1` too.
+#[test]
+fn many_dropped_lists() {
+    type Record = std::sync::Arc<dyn Fn(&mut CommandList) -> Result<()> + Send + Sync>;
+    for device in reusable_devices() {
+        let caps = device.capabilities();
+        let (count, data) = counter(&device);
+        let copy = gpu_buffer(&device, &bytes(&[0u32]), 4);
+        let mut kinds: Vec<(&str, Record)> = vec![
+            ("nothing", std::sync::Arc::new(|_| Ok(()))),
+            ("a dispatch", std::sync::Arc::new(move |list| list.dispatch(&count, 1, 1, 1, &[]))),
+            ("a copy", std::sync::Arc::new(move |list| list.copy(&data, &copy, &CopyRegion::default()))),
+            (
+                "a group",
+                std::sync::Arc::new(|list| {
+                    list.push_group("group");
+                    list.pop_group()
+                }),
+            ),
+        ];
+        if caps.rasterizer {
+            let target = device.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM)).unwrap();
+            kinds.push((
+                "a render pass",
+                std::sync::Arc::new(move |list| {
+                    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None })?;
+                    list.end_render()
+                }),
+            ));
+        }
+        if caps.raytracing {
+            let tlas = device.create_tlas(1).unwrap();
+            kinds.push(("a TLAS build", std::sync::Arc::new(move |list| list.build_tlas(&tlas, &[], BuildMode::Build))));
+        }
+        if caps.timestamps {
+            let stamps = device.create_timestamps(2).unwrap();
+            kinds.push((
+                "timestamps",
+                std::sync::Arc::new(move |list| {
+                    list.write_timestamp(&stamps, 0)?;
+                    list.write_timestamp(&stamps, 1)
+                }),
+            ));
+        }
+        for (kind, record) in kinds {
+            for finish in [true, false] {
+                let (done, finished) = std::sync::mpsc::channel();
+                let (on, record) = (device.clone(), record.clone());
+                // A thread of its own: what is autoreleased in it stays until it ends. Not
+                // joined when it is stuck.
+                std::thread::spawn(move || {
+                    for _ in 0..600 {
+                        let mut list = on.create_reusable_command_list().unwrap();
+                        record(&mut list).unwrap();
+                        if finish {
+                            list.finish().unwrap();
+                        }
+                    }
+                    done.send(()).unwrap();
+                });
+                let in_time = finished.recv_timeout(std::time::Duration::from_secs(60)).is_ok();
+                assert!(in_time, "{:?}: dropped lists with {kind} (finished: {finish}) kept their places in the queue, or a panic", device.backend());
+            }
+        }
+        clean(&device);
+    }
+}

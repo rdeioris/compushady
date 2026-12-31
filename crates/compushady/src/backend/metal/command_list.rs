@@ -327,7 +327,8 @@ impl MetalCommandList {
         // After a timestamp, encoders are chained on the fence (module docs).
         let chained = self.samples.seen;
         let touches = touches || chained;
-        // A pass descriptor sampling at the encoder's start and end, or the plain encoder.
+        // A pass descriptor sampling at the encoder's start and end, or the plain encoder (in a
+        // pool: see `new_encoder`).
         macro_rules! open {
             ($descriptor:ty, $with:ident, $plain:expr) => {
                 match &planned {
@@ -345,21 +346,21 @@ impl MetalCommandList {
                 }
             };
         }
-        let encoder = match kind {
+        let encoder = objc2::rc::autoreleasepool(|_| match kind {
             Kind::Compute => {
                 let e = open!(MTLComputePassDescriptor, computeCommandEncoderWithDescriptor, self.cb.computeCommandEncoder())
                     .ok_or_else(|| Error::Backend("unable to create a Metal compute encoder".into()))?;
                 if touches {
                     e.waitForFence(fence);
                 }
-                Encoder::Compute(e)
+                Ok(Encoder::Compute(e))
             }
             Kind::Blit => {
                 let e = open!(MTLBlitPassDescriptor, blitCommandEncoderWithDescriptor, self.cb.blitCommandEncoder()).ok_or_else(|| Error::Backend("unable to create a Metal blit encoder".into()))?;
                 if touches {
                     e.waitForFence(fence);
                 }
-                Encoder::Blit(e)
+                Ok(Encoder::Blit(e))
             }
             Kind::Accel => {
                 // The descriptor variant returns the encoder itself.
@@ -369,10 +370,10 @@ impl MetalCommandList {
                 if touches {
                     e.waitForFence(fence);
                 }
-                Encoder::Accel(e)
+                Ok(Encoder::Accel(e))
             }
             Kind::Render => unreachable!(),
-        };
+        })?;
         self.note_encoder();
         if let Some(p) = &planned {
             self.samples.opened(p);
@@ -438,6 +439,14 @@ impl MetalCommandList {
         self.close();
         self.begin(kind, touches)
     }
+}
+
+/// An encoder from `make`, whose autoreleased reference is released before returning, for the same
+/// reason as `new_command_buffer`'s: an encoder holds its command buffer. Without API validation
+/// the encoder comes back with no autoreleased reference; with it (`MTL_DEBUG_LAYER=1`) it has
+/// one, and a thread that dropped 512 recorded lists waited forever for its next command buffer.
+pub(crate) fn new_encoder<T: Message>(what: &str, make: impl FnOnce() -> Option<Retained<T>>) -> Result<Retained<T>> {
+    objc2::rc::autoreleasepool(|_| make()).ok_or_else(|| Error::Backend(format!("unable to create a Metal {what} encoder")))
 }
 
 /// A command buffer from `make`, whose autoreleased reference is released before returning: a
@@ -1056,7 +1065,7 @@ impl MetalCommandList {
                 if let Some(p) = &planned {
                     sample_render(&rpd, &p.attachment);
                 }
-                let enc = self.cb.renderCommandEncoderWithDescriptor(&rpd).ok_or_else(|| Error::Backend("unable to create a Metal render encoder".into()))?;
+                let enc = new_encoder("render", || self.cb.renderCommandEncoderWithDescriptor(&rpd))?;
                 self.note_encoder();
                 if let Some(p) = &planned {
                     self.samples.opened(p);
@@ -1283,7 +1292,7 @@ impl MetalCommandList {
         }
         // After a timestamp, the pass is chained on the fence (module docs).
         let touches = touches || self.samples.seen;
-        let enc = self.cb.renderCommandEncoderWithDescriptor(&rpd).ok_or_else(|| Error::Backend("unable to create a Metal render encoder".into()))?;
+        let enc = new_encoder("render", || self.cb.renderCommandEncoderWithDescriptor(&rpd))?;
         self.note_encoder();
         if let Some(p) = &planned {
             self.samples.opened(p);

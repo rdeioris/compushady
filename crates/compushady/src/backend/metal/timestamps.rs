@@ -253,7 +253,7 @@ impl ListSamples {
     /// Encode the trailing command buffer's work on `cb`: every deferred resolve in recording
     /// order, then every slot's latest sample into its store (for later lists).
     pub(crate) fn encode_trailing(&mut self, cb: &ProtocolObject<dyn MTLCommandBuffer>, fence: &ProtocolObject<dyn MTLFence>) -> Result<()> {
-        let blit = || cb.blitCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal blit encoder".into()));
+        let blit = || super::command_list::new_encoder("blit", || cb.blitCommandEncoder());
         let resolve = |e: &ProtocolObject<dyn MTLBlitCommandEncoder>, (c, sample): Sample, dst: &ProtocolObject<dyn MTLBuffer>, at: usize| unsafe {
             e.resolveCounters_inRange_destinationBuffer_destinationOffset(&self.chunks[c].buffer, NSRange::new(sample as usize, 1), dst, at)
         };

@@ -726,7 +726,7 @@ impl MetalRasterizer {
         if let Some(a) = samples {
             super::command_list::sample_render(&rpd, a);
         }
-        let enc = cb.renderCommandEncoderWithDescriptor(&rpd).ok_or_else(|| Error::Backend("unable to create a Metal render encoder".into()))?;
+        let enc = super::command_list::new_encoder("render", || cb.renderCommandEncoderWithDescriptor(&rpd))?;
         enc.setLabel(label.map(NSString::from_str).as_deref());
         if let Some(f) = fence {
             enc.waitForFence_beforeStages(f, self.stages());
