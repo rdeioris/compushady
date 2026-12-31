@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use super::cpu::{self, Attribute, Call, Node, Room};
 use super::islands::{Gpu, Islands, NOTHING, Slot};
-use super::proto::{self, GraphProto, NodeProto};
+use super::proto::{self, AttributeProto, FunctionProto, GraphProto, NodeProto};
 use super::value::{Array, Value};
 use super::{Dim, ElementType, Model, ValueInfo, graph, rewrite};
 use crate::{Device, Error, Result};
@@ -235,43 +235,240 @@ fn attribute_tensor(name: &str, tensor: &proto::TensorProto) -> Result<Array> {
     Ok(array)
 }
 
-/// A node of a file, as those that do it.
-fn nodes(from: &NodeProto, part_of: usize, opset: i64) -> Result<Vec<Node>> {
-    let made = read_node(from, part_of, opset).and_then(rewrite::rewritten);
-    made.map_err(|e| at_node(e, &from.name, from.op_type))
+/// The most nodes that the calls of a model's functions may become, and the bytes of the tensors in
+/// them: a small file can call for any number.
+const MOST_CALLED: usize = 1 << 20;
+const MOST_COPIED: usize = 1 << (usize::BITS / 4 + 14);
+/// The most functions that call one another.
+const MOST_NESTED: usize = 64;
+
+/// What the graphs of a model are read with.
+pub(crate) struct Reading<'a> {
+    functions: HashMap<(&'a str, &'a str, &'a str), &'a FunctionProto<'a>>,
+    names: Cell<usize>,
+    called: Cell<usize>,
+    copied: Cell<usize>,
 }
 
-fn read_node(node: &NodeProto, part_of: usize, opset: i64) -> Result<Node> {
-    graph::check_form(node, opset)?;
-    let mut attributes = Vec::new();
-    for a in &node.attributes {
-        attributes.push(Attribute {
-            name: a.name.to_string(),
-            kind: a.kind,
-            float: a.f,
-            int: a.i,
-            floats: a.floats.clone(),
-            ints: a.ints.clone(),
-            text: a.s.to_vec(),
-            tensor: (a.t.as_ref())
-                .map(|t| attribute_tensor(a.name, t))
-                .transpose()?,
-            graph: a.g.as_deref().map(|g| Graph::new(g, opset)).transpose()?,
-        });
+impl<'a> Reading<'a> {
+    pub(crate) fn new(functions: &'a [FunctionProto<'a>]) -> Reading<'a> {
+        let named = |f: &'a FunctionProto<'a>| ((domain(f.domain), f.name, f.overload), f);
+        Reading {
+            functions: functions.iter().map(named).collect(),
+            names: Cell::new(0),
+            called: Cell::new(0),
+            copied: Cell::new(0),
+        }
     }
-    Ok(Node {
-        name: node.name.to_string(),
-        op: node.op_type.to_string(),
-        opset,
-        inputs: node.inputs.iter().map(|n| n.to_string()).collect(),
-        outputs: node.outputs.iter().map(|n| n.to_string()).collect(),
-        attributes,
-        part_of,
-    })
+
+    fn function(&self, node: &NodeProto) -> Option<&'a FunctionProto<'a>> {
+        let key = (domain(node.domain), node.op_type, node.overload);
+        self.functions.get(&key).copied()
+    }
+}
+
+/// ONNX's own domain by one of its names.
+fn domain(name: &str) -> &str {
+    if proto::is_default(name) { "" } else { name }
+}
+
+/// The call of a function that nodes are read for: names are its own, but for those of its inputs.
+struct Frame<'f> {
+    inputs: HashMap<&'f str, String>,
+    prefix: String,
+    attributes: Vec<Attribute>,
+    depth: usize,
+}
+
+fn renamed(frame: Option<&Frame>, name: &str) -> String {
+    match frame {
+        Some(frame) if !name.is_empty() => match frame.inputs.get(name) {
+            Some(given) => given.clone(),
+            None => format!("{}{name}", frame.prefix),
+        },
+        _ => name.to_string(),
+    }
+}
+
+/// Reads nodes of a file, each as those that do it, up to the calls of functions.
+struct Nodes<'a, 'f> {
+    reading: &'f Reading<'a>,
+    frame: Option<&'f Frame<'f>>,
+    opset: i64,
+    part_of: usize,
+}
+
+impl Nodes<'_, '_> {
+    fn add(&self, from: &NodeProto, into: &mut Vec<Node>) -> Result<()> {
+        let made = match self.reading.function(from) {
+            Some(function) => self.call(from, function, into),
+            None => (self.read(from))
+                .and_then(|node| rewrite::rewritten(node, &self.reading.names))
+                .map(|nodes| into.extend(nodes)),
+        };
+        made.map_err(|e| at_node(e, &from.name, from.op_type))
+    }
+
+    fn attributes(&self, of: &[AttributeProto]) -> Result<Vec<Attribute>> {
+        let mut attributes = Vec::new();
+        for a in of {
+            if !a.reference.is_empty() {
+                let given = self.frame.and_then(|frame| {
+                    (frame.attributes.iter()).find(|given| given.name == a.reference)
+                });
+                // One that the call leaves out is left out here.
+                if let Some(given) = given {
+                    if given.graph.is_some() {
+                        let what =
+                            format!("a graph as the attribute {} of a function", a.reference);
+                        return Err(Error::Unsupported(what));
+                    }
+                    attributes.push(Attribute {
+                        name: a.name.to_string(),
+                        kind: given.kind,
+                        float: given.float,
+                        int: given.int,
+                        floats: given.floats.clone(),
+                        ints: given.ints.clone(),
+                        text: given.text.clone(),
+                        tensor: given.tensor.clone(),
+                        graph: None,
+                    });
+                }
+                continue;
+            }
+            let tensor = (a.t.as_ref())
+                .map(|t| attribute_tensor(a.name, t))
+                .transpose()?;
+            if let (Some(_), Some(tensor)) = (self.frame, &tensor) {
+                let bytes = Value::from(tensor.clone()).bytes() as usize;
+                spend(&self.reading.copied, bytes, MOST_COPIED)?;
+            }
+            let graph = |g| Graph::read(g, self.opset, self.reading, self.frame);
+            attributes.push(Attribute {
+                name: a.name.to_string(),
+                kind: a.kind,
+                float: a.f,
+                int: a.i,
+                floats: a.floats.clone(),
+                ints: a.ints.clone(),
+                text: a.s.to_vec(),
+                tensor,
+                graph: a.g.as_deref().map(graph).transpose()?,
+            });
+        }
+        Ok(attributes)
+    }
+
+    fn read(&self, node: &NodeProto) -> Result<Node> {
+        graph::check_form(node, self.opset)?;
+        let named = |names: &[&str]| names.iter().map(|n| renamed(self.frame, n)).collect();
+        Ok(Node {
+            name: node.name.to_string(),
+            op: node.op_type.to_string(),
+            opset: self.opset,
+            inputs: named(&node.inputs),
+            outputs: named(&node.outputs),
+            attributes: self.attributes(&node.attributes)?,
+            part_of: self.part_of,
+        })
+    }
+
+    /// The nodes of a function with the names and attributes of a call.
+    fn call(&self, from: &NodeProto, of: &FunctionProto, into: &mut Vec<Node>) -> Result<()> {
+        if from.inputs.len() > of.inputs.len() || from.outputs.len() > of.outputs.len() {
+            return Err(Error::Value(format!(
+                "{} inputs and {} outputs of a function of {} and {}",
+                from.inputs.len(),
+                from.outputs.len(),
+                of.inputs.len(),
+                of.outputs.len()
+            )));
+        }
+        let depth = self.frame.map_or(0, |frame| frame.depth) + 1;
+        if depth > MOST_NESTED {
+            let what = format!("functions that call one another more than {MOST_NESTED} deep");
+            return Err(Error::Unsupported(what));
+        }
+        let opset = of.opset.unwrap_or(self.opset);
+        check_opset(opset)?;
+        let mut attributes = self.attributes(&from.attributes)?;
+        for default in self.attributes(&of.defaults)? {
+            if attributes.iter().all(|a| a.name != default.name) {
+                attributes.push(default);
+            }
+        }
+        let given = |at: usize| from.inputs.get(at).map(|name| renamed(self.frame, name));
+        let inputs = of.inputs.iter().enumerate();
+        let frame = Frame {
+            inputs: inputs
+                .map(|(at, name)| (*name, given(at).unwrap_or_default()))
+                .collect(),
+            prefix: rewrite::own_name(&self.reading.names) + ".",
+            attributes,
+            depth,
+        };
+        let nodes = Nodes {
+            frame: Some(&frame),
+            opset,
+            ..*self
+        };
+        for node in &of.nodes {
+            spend(&self.reading.called, 1, MOST_CALLED)?;
+            nodes.add(node, into)?;
+        }
+        // An output can be an input, or the same as another one.
+        for (inner, outer) in of.outputs.iter().zip(&from.outputs) {
+            if !outer.is_empty() {
+                into.push(Node {
+                    name: from.name.to_string(),
+                    op: "Identity".into(),
+                    opset,
+                    inputs: vec![renamed(Some(&frame), inner)],
+                    outputs: vec![renamed(self.frame, outer)],
+                    attributes: Vec::new(),
+                    part_of: self.part_of,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn spend(spent: &Cell<usize>, more: usize, most: usize) -> Result<()> {
+    spent.set(spent.get().saturating_add(more));
+    match spent.get() > most {
+        true => Err(Error::Unsupported(
+            "functions that become too many nodes".into(),
+        )),
+        false => Ok(()),
+    }
+}
+
+fn check_opset(opset: i64) -> Result<()> {
+    if (graph::OLDEST_OPSET..=graph::NEWEST_OPSET).contains(&opset) {
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "ONNX operator set {opset}: {} to {} are supported",
+        graph::OLDEST_OPSET,
+        graph::NEWEST_OPSET
+    )))
 }
 
 impl Graph {
+    #[cfg(test)]
     pub(crate) fn new(from: &GraphProto, opset: i64) -> Result<Graph> {
+        Graph::read(from, opset, &Reading::new(&[]), None)
+    }
+
+    fn read(
+        from: &GraphProto,
+        opset: i64,
+        reading: &Reading,
+        frame: Option<&Frame>,
+    ) -> Result<Graph> {
+        let name_of = |name: &str| renamed(frame, name);
         if from.sparse {
             return Err(Error::Unsupported("ONNX sparse initializers".into()));
         }
@@ -292,7 +489,7 @@ impl Graph {
             let array = Value::from(tensor.array()?);
             few_in(&array, &format!("ONNX initializer {:?}", tensor.name))?;
             let slot = Slot::fixed(array);
-            if constants.insert(tensor.name.to_string(), slot).is_some() {
+            if constants.insert(name_of(tensor.name), slot).is_some() {
                 return Err(Error::Value(format!(
                     "ONNX model has two initializers named {:?}",
                     tensor.name
@@ -303,16 +500,22 @@ impl Graph {
         let inputs = from
             .inputs
             .iter()
-            .map(|i| i.name)
-            .filter(|name| !constants.contains_key(*name));
-        let inputs: Vec<String> = inputs.map(str::to_string).collect();
+            .map(|i| name_of(i.name))
+            .filter(|name| !constants.contains_key(name));
+        let inputs: Vec<String> = inputs.collect();
         let mut nodes = Vec::new();
         let mut reported = Vec::new();
         for (at, node) in from.nodes.iter().enumerate() {
-            nodes.extend(self::nodes(node, at, opset)?);
+            let read = Nodes {
+                reading,
+                frame,
+                opset,
+                part_of: at,
+            };
+            read.add(node, &mut nodes)?;
             reported.push((node.name.to_string(), node.op_type.to_string()));
         }
-        let outputs: Vec<String> = from.outputs.iter().map(|o| o.name.to_string()).collect();
+        let outputs: Vec<String> = from.outputs.iter().map(|o| name_of(o.name)).collect();
 
         let mut written: HashSet<&str> = constants.keys().map(String::as_str).collect();
         let made = nodes
@@ -575,18 +778,20 @@ impl Runner {
     pub fn new(model: &Model, options: RunnerOptions) -> Result<Runner> {
         let parsed = proto::parse_model(&model.bytes)?;
         let opset = parsed.opset;
-        if !(graph::OLDEST_OPSET..=graph::NEWEST_OPSET).contains(&opset) {
-            return Err(Error::Unsupported(format!(
-                "ONNX operator set {opset}: {} to {} are supported",
-                graph::OLDEST_OPSET,
-                graph::NEWEST_OPSET
-            )));
-        }
+        check_opset(opset)?;
+        let reading = Reading::new(&parsed.functions);
         // Before anything else of the nodes is looked at: this error says the most.
         let mut missing: BTreeMap<(String, i64), Vec<&str>> = BTreeMap::new();
-        let mut graphs = vec![&parsed.graph];
-        while let Some(graph) = graphs.pop() {
-            for node in &graph.nodes {
+        let mut lists = vec![&parsed.graph.nodes];
+        let mut called: HashSet<*const FunctionProto> = HashSet::new();
+        while let Some(nodes) = lists.pop() {
+            for node in nodes {
+                if let Some(function) = reading.function(node) {
+                    if called.insert(function) {
+                        lists.push(&function.nodes);
+                    }
+                    continue;
+                }
                 let known = node.op_type == "If"
                     || rewrite::knows(node.op_type)
                     || cpu::kernel(node.op_type).is_some()
@@ -597,14 +802,16 @@ impl Runner {
                         .or_default()
                         .push(&node.name);
                 }
-                graphs.extend(node.attributes.iter().filter_map(|a| a.g.as_deref()));
+                let graphs = node.attributes.iter().filter_map(|a| a.g.as_deref());
+                lists.extend(graphs.map(|graph| &graph.nodes));
             }
         }
         if !missing.is_empty() {
             return Err(graph::not_supported(&missing));
         }
         // The parser reads one level of graphs: an If in a branch would have none.
-        for node in parsed.graph.nodes.iter().filter(|n| n.op_type == "If") {
+        let nodes = parsed.functions.iter().flat_map(|f| &f.nodes);
+        for node in (parsed.graph.nodes.iter().chain(nodes)).filter(|n| n.op_type == "If") {
             for attribute in &node.attributes {
                 let inner = attribute.g.as_ref().map_or(&[][..], |g| &g.nodes);
                 if inner.iter().any(|n| n.op_type == "If") {
@@ -613,7 +820,7 @@ impl Runner {
                 }
             }
         }
-        let mut graph = Graph::new(&parsed.graph, opset)?;
+        let mut graph = Graph::read(&parsed.graph, opset, &reading, None)?;
         graph.number(&mut 0, &mut 0);
         let mut report = Vec::new();
         graph.report(&mut report);

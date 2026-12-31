@@ -8,6 +8,19 @@ fn varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
+fn take(from: &mut &[u8]) -> u64 {
+    let mut value = 0;
+    for shift in (0..).step_by(7) {
+        let byte = from[0];
+        *from = &from[1..];
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            break;
+        }
+    }
+    value
+}
+
 fn int_field(out: &mut Vec<u8>, number: u32, value: i64) {
     varint(out, u64::from(number) << 3);
     varint(out, value as u64);
@@ -20,6 +33,9 @@ fn bytes_field(out: &mut Vec<u8>, number: u32, bytes: &[u8]) {
 }
 
 pub enum Attr<'a> {
+    /// In a function: the attribute (the first) that is the one of the call (the second), and its
+    /// type.
+    Of(&'a str, &'a str, i64),
     Int(&'a str, i64),
     Ints(&'a str, &'a [i64]),
     Float(&'a str, f32),
@@ -39,6 +55,11 @@ pub enum Attr<'a> {
 fn attribute(attr: &Attr) -> Vec<u8> {
     let mut a = Vec::new();
     match attr {
+        Attr::Of(name, of, kind) => {
+            bytes_field(&mut a, 1, name.as_bytes());
+            int_field(&mut a, 20, *kind);
+            bytes_field(&mut a, 21, of.as_bytes());
+        }
         Attr::Int(name, value) => {
             bytes_field(&mut a, 1, name.as_bytes());
             int_field(&mut a, 3, *value);
@@ -126,6 +147,8 @@ pub struct ModelBuilder {
     /// OperatorSetIdProto messages of the other domains.
     domains: Vec<Vec<u8>>,
     graph: Vec<u8>,
+    /// FunctionProto messages.
+    functions: Vec<Vec<u8>>,
 }
 
 impl ModelBuilder {
@@ -134,6 +157,7 @@ impl ModelBuilder {
             opset,
             domains: Vec::new(),
             graph: Vec::new(),
+            functions: Vec::new(),
         }
     }
 
@@ -143,6 +167,45 @@ impl ModelBuilder {
         bytes_field(&mut opset, 1, domain.as_bytes());
         int_field(&mut opset, 2, version);
         self.domains.push(opset);
+        self
+    }
+
+    /// A function of the model: the nodes and the operator set of `body`.
+    pub fn function(
+        &mut self,
+        domain: &str,
+        name: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+        defaults: &[Attr],
+        body: &ModelBuilder,
+    ) -> &mut Self {
+        let mut f = Vec::new();
+        bytes_field(&mut f, 1, name.as_bytes());
+        inputs
+            .iter()
+            .for_each(|i| bytes_field(&mut f, 4, i.as_bytes()));
+        outputs
+            .iter()
+            .for_each(|o| bytes_field(&mut f, 5, o.as_bytes()));
+        // The nodes are field 1 of a graph and 7 of a function.
+        let mut rest = &body.graph[..];
+        while !rest.is_empty() {
+            let field = take(&mut rest) >> 3;
+            let length = take(&mut rest) as usize;
+            if field == 1 {
+                bytes_field(&mut f, 7, &rest[..length]);
+            }
+            rest = &rest[length..];
+        }
+        let mut opset = Vec::new();
+        int_field(&mut opset, 2, body.opset);
+        bytes_field(&mut f, 9, &opset);
+        bytes_field(&mut f, 10, domain.as_bytes());
+        for default in defaults {
+            bytes_field(&mut f, 11, &attribute(default));
+        }
+        self.functions.push(f);
         self
     }
 
@@ -285,6 +348,9 @@ impl ModelBuilder {
         bytes_field(&mut model, 8, &opset);
         for domain in &self.domains {
             bytes_field(&mut model, 8, domain);
+        }
+        for function in &self.functions {
+            bytes_field(&mut model, 25, function);
         }
         model
     }

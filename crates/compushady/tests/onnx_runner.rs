@@ -1833,3 +1833,169 @@ fn random_graphs_are_the_same_on_the_gpu() {
     println!("{on_the_gpu} nodes on the GPU, {on_the_cpu} on the CPU");
     assert!(devices.is_empty() || (on_the_gpu > 500 && on_the_cpu > 500));
 }
+
+fn error_of(b: &ModelBuilder) -> String {
+    let model = Model::load(&b.build());
+    let runner = model.and_then(|model| Runner::new(&model, RunnerOptions::default()));
+    runner.err().expect("an error").to_string()
+}
+
+/// x * by + 1, with `by` of the call, and what x was.
+fn scaled_function(b: &mut ModelBuilder) {
+    let mut body = ModelBuilder::new(17);
+    body.node(
+        "Constant",
+        &[],
+        &["one"],
+        &[Attr::Float("value_float", 1.0)],
+    );
+    body.node(
+        "Constant",
+        &[],
+        &["by"],
+        &[Attr::Of("value_float", "by", 1)],
+    );
+    body.node("Mul", &["x", "by"], &["y"], &[]);
+    body.node("Add", &["y", "one"], &["z"], &[]);
+    let by = Attr::Typed(1, &Attr::Float("by", 3.0));
+    b.domain_version("own", 1);
+    b.function("own", "Scaled", &["x"], &["z", "x"], &[by], &body);
+}
+
+#[test]
+fn a_function_of_the_model() {
+    let mut b = ModelBuilder::new(13);
+    scaled_function(&mut b);
+    // Names of the function are its own: this y and z are other values.
+    let mut twice = ModelBuilder::new(18);
+    twice.node_in("own", "Scaled", &["y"], &["x"], &[Attr::Float("by", 2.0)]);
+    twice.node_in("own", "Scaled", &["x"], &["z", ""], &[]);
+    b.function("own", "Twice", &["y"], &["z"], &[], &twice);
+    b.input("x", &[2]).output("z", &[2]).output("same", &[2]);
+    b.node_in("own", "Twice", &["x"], &["y"], &[]);
+    b.node_in("own", "Scaled", &["y"], &["z", "same"], &[]);
+    let runner = with(&b, RunnerOptions::default());
+    let made = runner.run(&[("x", array(&[2], &[1.0f32, 2.0]))]).unwrap();
+    let all: Vec<Vec<f32>> = made
+        .iter()
+        .map(|(_, v)| v.array().unwrap().to_vec().unwrap())
+        .collect();
+    // 2x + 1 = 3, 5; 3x + 1 = 10, 16; again 31, 49.
+    assert_eq!(all, [[31.0, 49.0], [10.0, 16.0]]);
+    let operators: Vec<String> = runner.report().iter().map(|n| n.operator.clone()).collect();
+    assert_eq!(operators, ["Twice", "Scaled"]);
+}
+
+#[test]
+fn a_function_in_place_of_an_operator_and_within_an_if() {
+    let mut b = ModelBuilder::new(17);
+    let mut body = ModelBuilder::new(17);
+    body.node("Sub", &["a", "a"], &["b"], &[]);
+    b.function("", "Relu", &["a"], &["b"], &[], &body);
+    let mut then = ModelBuilder::new(17);
+    then.node("Relu", &["x"], &["t"], &[]).output("t", &[2]);
+    let mut other = ModelBuilder::new(17);
+    other.node("Neg", &["x"], &["e"], &[]).output("e", &[2]);
+    b.input_of("c", 9, Some(&[]))
+        .input("x", &[2])
+        .output("y", &[2]);
+    let branches = [
+        Attr::Graph("then_branch", &then),
+        Attr::Graph("else_branch", &other),
+    ];
+    b.node("If", &["c"], &["y"], &branches);
+    let runner = with(&b, RunnerOptions::default());
+    for (condition, wanted) in [(true, [0.0, 0.0]), (false, [-1.0, -2.0])] {
+        let condition = Array::new(&[], &[condition]).unwrap().into();
+        let made = runner
+            .run(&[("c", condition), ("x", array(&[2], &[1.0f32, 2.0]))])
+            .unwrap();
+        assert_eq!(made[0].1.array().unwrap().to_vec::<f32>().unwrap(), wanted);
+    }
+}
+
+#[test]
+fn functions_that_do_not_end() {
+    let mut b = ModelBuilder::new(17);
+    let mut body = ModelBuilder::new(17);
+    body.node_in("own", "F", &["x"], &["y"], &[]);
+    b.domain_version("own", 1);
+    b.function("own", "F", &["x"], &["y"], &[], &body);
+    b.input("x", &[2]).output("y", &[2]);
+    b.node_in("own", "F", &["x"], &["y"], &[]);
+    assert!(error_of(&b).contains("64 deep"), "{}", error_of(&b));
+
+    // Each calls the next twice: 2^40 nodes.
+    let mut b = ModelBuilder::new(17);
+    b.domain_version("own", 1);
+    for at in 0..40 {
+        let mut body = ModelBuilder::new(17);
+        let next = format!("F{}", at + 1);
+        body.node_in("own", &next, &["x"], &["t"], &[]);
+        body.node_in("own", &next, &["t"], &["y"], &[]);
+        b.function("own", &format!("F{at}"), &["x"], &["y"], &[], &body);
+    }
+    let mut body = ModelBuilder::new(17);
+    body.node("Neg", &["x"], &["y"], &[]);
+    b.function("own", "F40", &["x"], &["y"], &[], &body);
+    b.input("x", &[2]).output("y", &[2]);
+    b.node_in("own", "F0", &["x"], &["y"], &[]);
+    assert!(error_of(&b).contains("too many nodes"), "{}", error_of(&b));
+}
+
+#[test]
+fn what_a_function_lacks_is_named() {
+    let mut b = ModelBuilder::new(17);
+    let mut body = ModelBuilder::new(17);
+    body.node("compushady.AttentionBias", &["x"], &["t"], &[]);
+    body.node("Nothing", &["t"], &["y"], &[]);
+    b.domain_version("own", 1);
+    b.function("own", "F", &["x"], &["y"], &[], &body);
+    b.input("x", &[2]).output("y", &[2]);
+    b.node_in("own", "F", &["x"], &["y"], &[]);
+    let error = error_of(&b);
+    assert!(
+        error.contains("Nothing") && error.contains("AttentionBias"),
+        "{error}"
+    );
+}
+
+/// A block of a transformer: what is around the big operators is of the same island.
+#[test]
+fn a_transformer_block_is_one_island() {
+    let mut b = ModelBuilder::new(23);
+    b.input("x", &[2, 4, 8]).output("y", &[2, 4, 8]);
+    b.floats("scale", &[8], &[1.0; 8])
+        .floats("bias", &[8], &[0.5; 8]);
+    let w: Vec<f32> = (0..64).map(|i| (i % 7) as f32 * 0.1 - 0.3).collect();
+    b.floats("w", &[8, 8], &w);
+    b.node("LayerNormalization", &["x", "scale", "bias"], &["n"], &[]);
+    for name in ["q", "k", "v"] {
+        b.node("MatMul", &["n", "w"], &[name], &[]);
+    }
+    let heads = [
+        Attr::Int("q_num_heads", 2),
+        Attr::Int("kv_num_heads", 2),
+        Attr::Int("is_causal", 1),
+    ];
+    b.node("Attention", &["q", "k", "v"], &["a"], &heads);
+    b.node("Add", &["x", "a"], &["r"], &[]);
+    b.node("RMSNormalization", &["r", "scale"], &["y"], &[]);
+    let x: Vec<f32> = (0..64).map(|i| (i * 37 % 64) as f32 / 16.0 - 2.0).collect();
+    let input = [("x", array(&[2, 4, 8], &x))];
+    let expected = with(&b, RunnerOptions::default()).run(&input).unwrap();
+    for device in devices() {
+        let runner = on(&b, &device);
+        for _ in 0..2 {
+            let made = runner.run(&input).unwrap();
+            let (made, wanted) = (made[0].1.array().unwrap(), expected[0].1.array().unwrap());
+            let pairs = made
+                .to_vec::<f32>()
+                .unwrap()
+                .into_iter()
+                .zip(wanted.to_vec::<f32>().unwrap());
+            pairs.for_each(|(a, e)| assert!((a - e).abs() < 1e-4, "{a} {e}"));
+        }
+        println!("{} {:?}", runner.compiled(), runner.report());
+    }
+}

@@ -434,6 +434,7 @@ fn node_proto(node: &Node) -> Option<NodeProto<'_>> {
             floats: a.floats.clone(),
             ints: a.ints.clone(),
             s: &a.text,
+            reference: "",
         });
     }
     Some(NodeProto {
@@ -444,6 +445,7 @@ fn node_proto(node: &Node) -> Option<NodeProto<'_>> {
         name: node.name.as_str().into(),
         op_type: if same { "Identity" } else { &node.op },
         domain: "",
+        overload: "",
         attributes,
     })
 }
@@ -661,6 +663,7 @@ pub(crate) fn prepare(graph: &Graph, stretch: &Stretch) -> std::result::Result<P
         opset: nodes[0].opset,
         domains: HashMap::new(),
         masks: true,
+        functions: Vec::new(),
         graph: GraphProto {
             nodes: nodes
                 .iter()

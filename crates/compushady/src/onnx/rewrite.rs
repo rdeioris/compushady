@@ -2,6 +2,8 @@
 //! nodes around a big one can then be of the same island. Written as ONNX defines them, but of
 //! operations that a session has where there is a choice.
 
+use std::cell::Cell;
+
 use super::ElementType;
 use super::cpu::{Attribute, Node};
 use super::proto::{AttributeType, FLOAT};
@@ -20,6 +22,13 @@ pub(crate) const SAME: &str = "compushady.Same";
 pub(crate) const ATTENTION_BIAS: &str = "compushady.AttentionBias";
 /// The start of the names of the values between the nodes: no file may have one.
 pub(crate) const INSIDE: &str = "\u{1}";
+
+/// A name that no file may have, and no other value of the model has.
+pub(crate) fn own_name(names: &Cell<usize>) -> String {
+    let number = names.get();
+    names.set(number + 1);
+    format!("{INSIDE}{number}")
+}
 
 type Rewrite = fn(&mut Body) -> Result<()>;
 
@@ -42,13 +51,14 @@ pub(crate) fn knows(op: &str) -> bool {
 }
 
 /// The nodes that do what a node does, or the node itself.
-pub(crate) fn rewritten(node: Node) -> Result<Vec<Node>> {
+/// `names` counts the values that this file names.
+pub(crate) fn rewritten(node: Node, names: &Cell<usize>) -> Result<Vec<Node>> {
     let Some(rewrite) = rewrite(&node.op) else {
         return Ok(vec![node]);
     };
     let mut body = Body {
         node: &node,
-        names: 0,
+        names,
         nodes: Vec::new(),
     };
     rewrite(&mut body)?;
@@ -98,7 +108,7 @@ fn text(name: &str, text: impl Into<Vec<u8>>) -> Attribute {
 /// The nodes in the place of one.
 struct Body<'n> {
     node: &'n Node,
-    names: usize,
+    names: &'n Cell<usize>,
     nodes: Vec<Node>,
 }
 
@@ -158,8 +168,7 @@ impl Body<'_> {
     ) -> Vec<String> {
         let mut names = Vec::new();
         for _ in 0..outputs {
-            names.push(format!("{INSIDE}{}.{}", self.node.part_of, self.names));
-            self.names += 1;
+            names.push(own_name(self.names));
         }
         self.nodes.push(Node {
             name: self.node.name.clone(),
@@ -1574,9 +1583,9 @@ pub(crate) mod tests {
                 inputs: vec!["x".into(), "one".into()],
                 outputs: vec!["y".into()],
                 attributes: Vec::new(),
-                part_of: of,
+                part_of: 0,
             };
-            rewritten(node).unwrap()[0].outputs[0].clone()
+            rewritten(node, &Cell::new(of)).unwrap()[0].outputs[0].clone()
         };
         let model = |edit: &dyn Fn(&mut ModelBuilder)| {
             let mut b = ModelBuilder::new(17);

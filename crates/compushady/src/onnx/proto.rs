@@ -395,6 +395,8 @@ pub(crate) struct AttributeProto<'a> {
     pub floats: Vec<f32>,
     pub ints: Vec<i64>,
     pub s: &'a [u8],
+    /// In a function: the attribute of the call that this one is, if the name is not empty.
+    pub reference: &'a str,
 }
 
 /// `inner`: the node is in a graph that is itself an attribute.
@@ -413,6 +415,7 @@ fn parse_attribute(data: &[u8], inner: bool) -> Result<AttributeProto<'_>> {
             (7, f) => push_floats(&mut a.floats, f)?,
             (8, f) => push_ints(&mut a.ints, f)?,
             (20, Field::Varint(v)) => a.kind = v as i32,
+            (21, Field::Bytes(b)) => a.reference = text(b)?,
             _ => {}
         }
     }
@@ -428,6 +431,8 @@ pub(crate) struct NodeProto<'a> {
     pub name: Cow<'a, str>,
     pub op_type: &'a str,
     pub domain: &'a str,
+    /// Which of the functions of this name and domain it calls.
+    pub overload: &'a str,
     pub attributes: Vec<AttributeProto<'a>>,
 }
 
@@ -442,6 +447,7 @@ fn parse_node(data: &[u8], inner: bool) -> Result<NodeProto<'_>> {
             (4, Field::Bytes(b)) => n.op_type = text(b)?,
             (5, Field::Bytes(b)) => n.attributes.push(parse_attribute(b, inner)?),
             (7, Field::Bytes(b)) => n.domain = text(b)?,
+            (8, Field::Bytes(b)) => n.overload = text(b)?,
             _ => {}
         }
     }
@@ -554,6 +560,59 @@ fn parse_graph(data: &[u8], inner: bool) -> Result<GraphProto<'_>> {
     Ok(g)
 }
 
+/// An operator that the file itself defines, by nodes.
+#[derive(Default)]
+pub(crate) struct FunctionProto<'a> {
+    pub name: &'a str,
+    pub domain: &'a str,
+    pub overload: &'a str,
+    pub inputs: Vec<&'a str>,
+    pub outputs: Vec<&'a str>,
+    /// What a call may leave out.
+    pub defaults: Vec<AttributeProto<'a>>,
+    pub nodes: Vec<NodeProto<'a>>,
+    /// The version of the default operator set, if it gives one.
+    pub opset: Option<i64>,
+}
+
+fn parse_function(data: &[u8]) -> Result<FunctionProto<'_>> {
+    let mut f = FunctionProto::default();
+    let mut reader = Reader::new(data);
+    while let Some((number, field)) = reader.next()? {
+        match (number, field) {
+            (1, Field::Bytes(b)) => f.name = text(b)?,
+            (4, Field::Bytes(b)) => f.inputs.push(text(b)?),
+            (5, Field::Bytes(b)) => f.outputs.push(text(b)?),
+            (7, Field::Bytes(b)) => f.nodes.push(parse_node(b, false)?),
+            (9, Field::Bytes(b)) => {
+                let (domain, version) = parse_opset(b)?;
+                if is_default(domain) {
+                    f.opset = Some(version);
+                }
+            }
+            (10, Field::Bytes(b)) => f.domain = text(b)?,
+            (11, Field::Bytes(b)) => f.defaults.push(parse_attribute(b, false)?),
+            (13, Field::Bytes(b)) => f.overload = text(b)?,
+            _ => {}
+        }
+    }
+    Ok(f)
+}
+
+/// A domain and its version.
+fn parse_opset(data: &[u8]) -> Result<(&str, i64)> {
+    let (mut domain, mut version) = ("", 0);
+    let mut reader = Reader::new(data);
+    while let Some((number, field)) = reader.next()? {
+        match (number, field) {
+            (1, Field::Bytes(d)) => domain = text(d)?,
+            (2, Field::Varint(v)) => version = v as i64,
+            _ => {}
+        }
+    }
+    Ok((domain, version))
+}
+
 pub(crate) struct ModelProto<'a> {
     /// The version of the default (`""` or `ai.onnx`) operator set.
     pub opset: i64,
@@ -561,6 +620,7 @@ pub(crate) struct ModelProto<'a> {
     pub domains: HashMap<&'a str, i64>,
     /// Inputs of booleans are taken, as buffers of the floats 1 and 0. No file says so.
     pub masks: bool,
+    pub functions: Vec<FunctionProto<'a>>,
     pub graph: GraphProto<'a>,
 }
 
@@ -587,27 +647,21 @@ pub(crate) fn is_default(domain: &str) -> bool {
 pub(crate) fn parse_model(data: &[u8]) -> Result<ModelProto<'_>> {
     let mut opset = 0;
     let mut domains = HashMap::new();
+    let mut functions = Vec::new();
     let mut graph = None;
     let mut reader = Reader::new(data);
     while let Some((number, field)) = reader.next()? {
         match (number, field) {
             (7, Field::Bytes(b)) => graph = Some(parse_graph(b, false)?),
             (8, Field::Bytes(b)) => {
-                let (mut domain, mut version) = ("", 0);
-                let mut opset_reader = Reader::new(b);
-                while let Some((number, field)) = opset_reader.next()? {
-                    match (number, field) {
-                        (1, Field::Bytes(d)) => domain = text(d)?,
-                        (2, Field::Varint(v)) => version = v as i64,
-                        _ => {}
-                    }
-                }
+                let (domain, version) = parse_opset(b)?;
                 if is_default(domain) {
                     opset = version;
                 } else {
                     domains.entry(domain).or_insert(version);
                 }
             }
+            (25, Field::Bytes(b)) => functions.push(parse_function(b)?),
             _ => {}
         }
     }
@@ -619,6 +673,7 @@ pub(crate) fn parse_model(data: &[u8]) -> Result<ModelProto<'_>> {
         opset,
         domains,
         masks: false,
+        functions,
         graph,
     })
 }
