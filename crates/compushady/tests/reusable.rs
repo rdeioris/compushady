@@ -681,6 +681,63 @@ fn recorded_rays_indirect_between_one_shots() {
     }
 }
 
+/// More open lists than a Metal queue has places for command buffers: the one too many is an error,
+/// not a wait without end. The lists held still run, a dropped one makes room, and so does a
+/// submitted one. Work outside lists (a TLAS creation) still runs meanwhile. Other backends have
+/// no such limit.
+#[test]
+fn too_many_open_lists() {
+    for device in reusable_devices() {
+        let backend = device.backend();
+        let (count, data) = counter(&device);
+        let (done, finished) = std::sync::mpsc::channel();
+        let on = device.clone();
+        std::thread::spawn(move || {
+            let mut lists = Vec::new();
+            let refused = loop {
+                if lists.len() == 600 {
+                    break None;
+                }
+                match on.create_command_list() {
+                    Ok(mut list) => {
+                        list.dispatch(&count, 1, 1, 1, &[]).unwrap();
+                        lists.push(list);
+                    }
+                    Err(e) => break Some(e),
+                }
+            };
+            if backend == BackendKind::Metal {
+                assert!(matches!(&refused, Some(Error::Backend(m)) if m.contains("not submitted")), "{refused:?}");
+                assert_eq!(lists.len(), 511);
+                if on.capabilities().raytracing {
+                    on.create_tlas(1).unwrap();
+                }
+                // Again an error, then room for one: a list with a timestamp needs two.
+                assert!(on.create_command_list().is_err());
+                lists.pop();
+                let mut one = on.create_command_list().unwrap();
+                if on.capabilities().timestamps {
+                    let stamps = on.create_timestamps(1).unwrap();
+                    assert!(one.write_timestamp(&stamps, 0).is_err());
+                }
+                drop(one);
+            } else {
+                assert!(refused.is_none(), "{backend:?}: {refused:?}");
+            }
+            let held = lists.len() as u32;
+            for list in lists {
+                on.submit(list).unwrap();
+                // Its place is back.
+                on.create_command_list().unwrap();
+            }
+            done.send(held).unwrap();
+        });
+        let held = finished.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|_| panic!("{backend:?}: open lists wait forever, or a panic"));
+        assert_eq!(u32s(&device, &data)[0], held, "{backend:?}: the lists held ran");
+        clean(&device);
+    }
+}
+
 /// More lists than a Metal queue has places for command buffers (512), made and dropped without
 /// a submission on one thread, whatever they recorded: each gives its place back when it drops.
 /// Metal's `commandBuffer` waits forever for a place otherwise. The objects that Metal

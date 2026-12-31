@@ -24,7 +24,7 @@ mod video_decode;
 pub use swapchain::create_metal_layer;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
@@ -39,6 +39,19 @@ pub(crate) type MtlDevice = ProtocolObject<dyn MTLDevice>;
 
 /// Command buffers a device's queue holds before `commandBuffer` blocks.
 const MAX_COMMAND_BUFFERS: usize = 512;
+
+/// The most of them that lists not submitted yet may take (`Queue::take_place`). The one left is
+/// for committed work, which completes and gives it back: `commandBuffer` never blocks forever.
+const MAX_UNSUBMITTED: usize = MAX_COMMAND_BUFFERS - 1;
+
+/// A list's command buffer that is not committed yet, in its queue's count.
+pub(crate) struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub(crate) fn mtl_format(f: Format) -> Option<MTLPixelFormat> {
     use MTLPixelFormat as P;
@@ -291,6 +304,8 @@ pub(crate) struct Queue {
     /// Shared-fence waits (`Queue::wait_shared`) every command buffer starts with until the
     /// event reaches the value (`Gpu::external_waits`).
     pub external: Mutex<Vec<(timeline::SharedEvent, u64)>>,
+    /// The command buffers of the lists not submitted yet (`take_place`).
+    unsubmitted: Arc<AtomicUsize>,
 }
 
 impl Queue {
@@ -307,7 +322,23 @@ impl Queue {
     fn with_queue(device: &MtlDevice, queue: Retained<ProtocolObject<dyn MTLCommandQueue>>) -> Self {
         let event = device.newSharedEvent().expect("Metal shared event");
         let fence = device.newFence().expect("Metal fence");
-        Self { queue, lock: Mutex::new(()), submitted: AtomicU64::new(0), event, fence, recent: Mutex::default(), external: Mutex::default() }
+        Self { queue, lock: Mutex::new(()), submitted: AtomicU64::new(0), event, fence, recent: Mutex::default(), external: Mutex::default(), unsubmitted: Arc::default() }
+    }
+
+    /// The place of a new list's command buffer, held until the list is submitted or dropped. An
+    /// error when unsubmitted lists have them all: only the caller can give one back, so
+    /// `commandBuffer` would block forever. (Lists of another copy of the crate on an adopted
+    /// queue are not counted.)
+    pub fn take_place(&self) -> Result<Place> {
+        let taken = self.unsubmitted.fetch_add(1, Ordering::AcqRel);
+        // Gives it back on the error too.
+        let place = Place(self.unsubmitted.clone());
+        if taken >= MAX_UNSUBMITTED {
+            return Err(Error::Backend(format!(
+                "too many Metal command lists that are not submitted: a queue has room for {MAX_UNSUBMITTED} (a list with timestamps counts twice); submit or drop some first"
+            )));
+        }
+        Ok(place)
     }
 
     /// The highest list number whose last command buffer completed, and every list before it.

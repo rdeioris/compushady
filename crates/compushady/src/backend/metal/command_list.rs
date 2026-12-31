@@ -63,7 +63,7 @@ use super::rasterizer::{IndexBinding, MetalRasterizer, RenderOp, VertexBinding, 
 use super::raytracing::{Buffer, MetalAccel, MetalTlasInstances, PendingTlas};
 use super::resource::{MetalResource, is_untracked};
 use super::timestamps::{self, Attachment, ListSamples, MetalTimestamps, Planned, Sample};
-use super::{Committed, Gate, Gpu, MetalFence, command_buffer_error, keep_failure, no_seqs};
+use super::{Committed, Gate, Gpu, MetalFence, Place, command_buffer_error, keep_failure, no_seqs};
 use crate::backend::{BarrierImpl, QueueIndex, BlasGeometryImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl, TimestampRun, TimestampsImpl};
 use crate::render_pass::Load;
 use crate::scratch::{ListScratch, PatchSlots};
@@ -164,6 +164,8 @@ pub(crate) struct MetalCommandList {
     /// The physical queue the list runs on (`QueueKind as usize`).
     queue: QueueIndex,
     cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    /// The places of `cb` and `trailing` among the queue's unsubmitted command buffers.
+    _places: (Place, Option<Place>),
     /// The gate `cb` waits for before its first encoder (until submit or drop).
     gate: Option<Gate>,
     open: Option<Open>,
@@ -236,6 +238,7 @@ impl MetalCommandList {
     pub fn new(gpu: Arc<Gpu>, queue: QueueIndex) -> Result<Self> {
         // Command buffers run in commit order, not creation order: created here, committed at submit.
         // With breadcrumbs, a failure tells each encoder's execution status.
+        let place = gpu.queues[queue].take_place()?;
         let q = &gpu.queues[queue].queue;
         let cb = new_command_buffer(|| {
             if gpu.breadcrumbs {
@@ -253,6 +256,7 @@ impl MetalCommandList {
             gpu,
             queue,
             cb,
+            _places: (place, None),
             gate: Some(gate),
             open: None,
             hazard: false,
@@ -287,9 +291,11 @@ impl MetalCommandList {
     /// Make the trailing command buffer (see `trailing`), once.
     fn ensure_trailing(&mut self) -> Result<()> {
         if self.trailing.is_none() {
+            let place = self.gpu.queues[self.queue].take_place()?;
             let event = self.gpu.device.newSharedEvent().ok_or_else(|| Error::Backend("unable to create a Metal shared event".into()))?;
             let cb = new_command_buffer(|| self.gpu.queues[self.queue].queue.commandBuffer())?;
             self.trailing = Some((cb, event));
+            self._places.1 = Some(place);
         }
         Ok(())
     }
