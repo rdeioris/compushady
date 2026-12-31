@@ -838,6 +838,7 @@ impl Drop for Gpu<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::copy::ResolvedCopy;
     use crate::fake::fake;
     use crate::onnx::testing::{Attr, ModelBuilder};
     use crate::onnx::{Model, Runner, RunnerOptions, proto};
@@ -1130,6 +1131,35 @@ mod tests {
                 assert!(node.why.contains("no compute shaders"), "{node:?}");
             }
         }
+    }
+
+    /// The copies of 5 floats are those of the mask: x and the outputs have 10.
+    #[test]
+    fn a_mask_of_two_nodes_is_uploaded_once() {
+        let (device, log) = fake(None);
+        let mut b = ModelBuilder::new(13);
+        b.input("x", &[2, 5]).input_of("mask", 9, Some(&[5]));
+        b.output("y", &[2, 5]).output("z", &[2, 5]);
+        b.floats("low", &[], &[-1.0]);
+        b.node("Where", &["mask", "x", "low"], &["y"], &[]);
+        b.node("Where", &["mask", "low", "x"], &["z"], &[]);
+        let runner = runner(&b, &device);
+        let x = Array::new(&[2, 5], &[1.0f32; 10]).unwrap();
+        let mask = Array::new(&[5], &[true, false, true, false, true]).unwrap();
+        for run in 1..=2 {
+            let given = [("x", x.clone().into()), ("mask", mask.clone().into())];
+            runner.run(&given).unwrap();
+            for node in &runner.report() {
+                assert_eq!(node.place, crate::onnx::Place::Gpu, "{node:?}");
+            }
+            let copies = &log.lock().unwrap().copies;
+            let of_mask = |copy: &&ResolvedCopy| {
+                matches!(copy, ResolvedCopy::BufferToBuffer { size: 20, .. })
+            };
+            let masks = copies.iter().filter(of_mask);
+            assert_eq!(masks.count(), run);
+        }
+        assert_eq!(runner.compiled(), 1);
     }
 
     #[test]

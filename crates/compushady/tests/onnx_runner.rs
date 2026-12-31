@@ -1,9 +1,11 @@
 //! A `Runner` with a device: what goes to the GPU, what does not, and that the numbers are those
 //! of a `Runner` without one.
 
-use compushady::Device;
 use compushady::onnx::testing::{Attr, ModelBuilder};
-use compushady::onnx::{Array, Model, Place, Runner, RunnerOptions, Scalar, Value};
+use compushady::onnx::{
+    Array, Model, Options, Place, Runner, RunnerOptions, Scalar, Session, Value,
+};
+use compushady::{Device, Error};
 
 mod debug_common;
 
@@ -32,6 +34,7 @@ fn devices() -> impl Iterator<Item = Checked> {
 const FLOAT: i64 = 1;
 const INT32: i64 = 6;
 const INT64: i64 = 7;
+const BOOL: i64 = 9;
 const DOUBLE: i64 = 11;
 
 fn array<T: Scalar>(shape: &[usize], elements: &[T]) -> Value {
@@ -274,7 +277,7 @@ fn islands_in_the_branches_of_an_if() {
         Attr::Graph("else_branch", &other),
     ];
     let mut b = model(&["y"]);
-    b.input_of("yes", 9, None);
+    b.input_of("yes", BOOL, None);
     b.node("Exp", &["x"], &["a"], &[]);
     b.node("If", &["yes"], &["b"], &graphs);
     b.node("Relu", &["b"], &["y"], &[]);
@@ -313,7 +316,7 @@ fn constants_of_two_branches() {
                 Attr::Graph("then_branch", &then),
                 Attr::Graph("else_branch", &other),
             ];
-            b.input_of("yes", 9, None);
+            b.input_of("yes", BOOL, None);
             b.node("If", &["yes"], &["c"], &graphs);
             b.node(op, &["x", "c"], &["y"], &[]);
             b.node("Relu", &["y"], &["after"], &[]);
@@ -365,7 +368,7 @@ fn an_island_is_found_by_what_it_reads() {
 }
 
 /// A Relu of 150,000 elements is too little work alone: it goes to the GPU with the node after it,
-/// which one of the runs has a value for that keeps it on the CPU.
+/// which one of the runs has a value for that keeps it on the CPU. `second` may add more nodes.
 fn a_run_apart(second: &dyn Fn(&mut ModelBuilder), good: Value, bad: Value) {
     const LENGTH: usize = 150_000;
     let mut b = model(&["y", "z"]);
@@ -381,11 +384,22 @@ fn a_run_apart(second: &dyn Fn(&mut ModelBuilder), good: Value, bad: Value) {
                 let v = if is_good { &good } else { &bad };
                 let given = [("x", x.clone()), ("v", v.clone())];
                 assert_close(&runner.run(&given).unwrap(), &cpu.run(&given).unwrap());
-                let wanted = if is_good { "GG" } else { "CC" };
+                let wanted = if is_good { "G" } else { "C" };
+                let wanted = wanted.repeat(runner.report().len());
                 assert_eq!(places(&runner), wanted, "{:?}", runner.report());
             }
         }
     }
+}
+
+/// An Equal needs its inputs as constants, and one of so many elements is not built in.
+#[test]
+fn a_long_constant_of_one_run() {
+    let pick = |b: &mut ModelBuilder| {
+        b.node("Equal", &["v", "v"], &["same"], &[]);
+        b.node("Where", &["same", "x", "x"], &["z"], &[]);
+    };
+    a_run_apart(&pick, list(&[1i64]), list(&vec![1i64; 150_000]));
 }
 
 #[test]
@@ -745,6 +759,172 @@ fn a_mask_that_changes_compiles_once() {
         }
         assert_eq!(runner.compiled(), 1);
     }
+}
+
+/// No file says that its booleans are a mask: a session has no buffer for them.
+#[test]
+fn a_session_takes_no_input_of_booleans() {
+    let mut b = model(&["y"]);
+    b.input_of("mask", BOOL, None);
+    b.node("Where", &["mask", "x", "x"], &["y"], &[]);
+    let file = Model::load(&b.build()).unwrap();
+    for device in devices() {
+        let Err(Error::Unsupported(why)) = Session::new(&device, &file, Options::default()) else {
+            panic!("not refused");
+        };
+        assert_eq!(
+            why,
+            "ONNX input \"mask\": element type bool (inputs of float, int32 and int64 are supported)"
+        );
+    }
+}
+
+/// Only the condition of a Where is read as floats: what else reads the mask is for the CPU.
+#[test]
+fn a_mask_is_only_a_condition() {
+    let mask = ("mask", list(&[true, false, true]));
+    let given = [
+        ("x", list(&[1.0f32, 2.0, 3.0])),
+        mask,
+        ("other", list(&[false, false, true])),
+    ];
+    let reads: [(&str, &[&str], &[Attr]); 5] = [
+        ("Where", &["other", "mask", "other"], &[]),
+        ("Where", &["other", "other", "mask"], &[]),
+        ("Where", &["mask", "mask", "other"], &[]),
+        ("Cast", &["mask"], &to(FLOAT)),
+        ("Identity", &["mask"], &[]),
+    ];
+    for (op, inputs, attributes) in reads {
+        for first in [true, false] {
+            let mut b = model(&["y", "z"]);
+            b.input_of("mask", BOOL, None).input_of("other", BOOL, None);
+            b.floats("low", &[], &[-9.0]);
+            if first {
+                b.node("Where", &["mask", "x", "low"], &["y"], &[]);
+            }
+            b.node(op, inputs, &["z"], attributes);
+            if !first {
+                b.node("Where", &["mask", "x", "low"], &["y"], &[]);
+            }
+            expect(&b, &given, if first { "GC" } else { "CG" });
+        }
+    }
+}
+
+/// The shape of a mask, before and after it is a condition. An EyeLike makes booleans of one, which
+/// a session does not, and the second Shape has no work next to it.
+#[test]
+fn a_mask_read_for_its_shape() {
+    let mut b = model(&["s", "y", "t", "e", "z"]);
+    b.input_of("mask", BOOL, None);
+    b.node("Shape", &["mask"], &["s"], &[]);
+    b.node("Where", &["mask", "x", "x"], &["y"], &[]);
+    b.node("Shape", &["mask"], &["t"], &[]);
+    b.node("EyeLike", &["mask"], &["e"], &[]);
+    b.node("Where", &["e", "x", "y"], &["z"], &[]);
+    let x = array(&[2, 2], &[1.0f32, 2.0, 3.0, 4.0]);
+    let mask = array(&[2, 2], &[true, false, false, true]);
+    expect(&b, &[("x", x), ("mask", mask)], "GGCCG");
+}
+
+/// The second island copies the mask from the first one.
+#[test]
+fn a_mask_of_two_islands() {
+    let mut b = model(&["i", "z"]);
+    b.input_of("mask", BOOL, None);
+    b.floats("low", &[], &[-9.0]);
+    b.node("Where", &["mask", "x", "low"], &["a"], &[]);
+    b.node("Cast", &["a"], &["i"], &to(INT32));
+    b.node("Cast", &["i"], &["f"], &to(FLOAT));
+    b.node("Where", &["mask", "low", "f"], &["z"], &[]);
+    let given = [
+        ("x", list(&[1.0f32, 2.0, 3.0])),
+        ("mask", list(&[true, false, true])),
+    ];
+    expect(&b, &given, "GCGG");
+}
+
+#[test]
+fn conditions_that_broadcast() {
+    let numbers = |shape: &[usize], from: f32| {
+        let count = shape.iter().product::<usize>();
+        let data: Vec<f32> = (0..count).map(|i| from + i as f32).collect();
+        array(shape, &data)
+    };
+    let mask = |shape: &[usize]| {
+        let count = shape.iter().product::<usize>();
+        array(shape, &(0..count).map(|i| i % 3 == 0).collect::<Vec<_>>())
+    };
+    for (condition, x, z, wanted) in [
+        (&[2, 1, 4][..], &[2, 3, 4][..], &[2, 3, 4][..], "G"),
+        (&[3, 1], &[2, 3, 4], &[4], "G"),
+        // The condition gives the output its shape.
+        (&[2, 3, 4], &[4], &[], "G"),
+        (&[5, 1, 1], &[3, 1], &[1, 4], "G"),
+        // One element, with and without dimensions.
+        (&[], &[2, 3], &[3], "G"),
+        (&[1], &[2, 3], &[3], "G"),
+        (&[1, 1, 1], &[3], &[], "G"),
+        (&[], &[], &[], "G"),
+        // None.
+        (&[0], &[1], &[], "C"),
+        (&[2, 0], &[2, 1], &[1], "C"),
+        // More than are built in.
+        (&[50, 60], &[60], &[50, 1], "G"),
+    ] {
+        let mut b = model(&["y"]);
+        b.input_of("z", FLOAT, None).input_of("mask", BOOL, None);
+        b.node("Where", &["mask", "x", "z"], &["y"], &[]);
+        let given = [
+            ("x", numbers(x, 1.0)),
+            ("z", numbers(z, -5000.0)),
+            ("mask", mask(condition)),
+        ];
+        expect(&b, &given, wanted);
+    }
+    // Both values of a single element, and integers to choose from.
+    for yes in [true, false] {
+        let mut b = ModelBuilder::new(13);
+        b.input_of("n", INT64, None).input_of("mask", BOOL, None);
+        b.output_of("y", INT64, None);
+        b.ints("other", &[1], &[-7]);
+        b.node("Where", &["mask", "n", "other"], &["y"], &[]);
+        let given = [("n", list(&[1i64, 2])), ("mask", array(&[], &[yes]))];
+        expect(&b, &given, "G");
+    }
+}
+
+/// Four buffers of 4000 bytes, the mask's too, those the three inputs are written through, one to
+/// read the output, and the output.
+#[test]
+fn a_mask_takes_four_bytes_for_each_element() {
+    let mut b = model(&["y"]);
+    b.input_of("z", FLOAT, None).input_of("mask", BOOL, None);
+    b.node("Where", &["mask", "x", "z"], &["y"], &[]);
+    let [x, z] = thousands();
+    let given = [x, z, ("mask", list(&[true; 1000]))];
+    for device in devices() {
+        for (memory, wanted) in [(35_999, "C"), (36_000, "G")] {
+            let options = RunnerOptions::default().device(&device).gpu_work(0);
+            let runner = with(&b, options.memory(memory));
+            check(&runner, &b, &given);
+            assert_eq!(places(&runner), wanted, "{:?}", runner.report());
+        }
+    }
+}
+
+/// The Expand is on the GPU only if its shape, which the condition of the file chooses, is known
+/// when the island is compiled.
+#[test]
+fn a_constant_condition_is_folded() {
+    let mut b = model(&["y"]);
+    b.bools("mask", &[2], &[true, false]);
+    b.ints("a", &[2], &[3, 9]).ints("b", &[2], &[9, 2]);
+    b.node("Where", &["mask", "a", "b"], &["shape"], &[]);
+    b.node("Expand", &["x", "shape"], &["wide"], &[]);
+    b.node("Relu", &["wide"], &["y"], &[]);
+    expect(&b, &[("x", list(&[-1.0f32, 1.0]))], "GGG");
 }
 
 #[test]
