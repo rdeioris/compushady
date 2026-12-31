@@ -203,7 +203,7 @@ fn reads(node: &Node) -> impl Iterator<Item = &str> {
 
 /// The error with the node it is of before it, unless one is named already: that of a branch is
 /// closer to what is wrong than its If.
-fn at_node(error: Error, name: &str, op: &str) -> Error {
+pub(crate) fn at_node(error: Error, name: &str, op: &str) -> Error {
     reworded(error, |what| match what.starts_with("ONNX node ") {
         true => what.to_string(),
         false => format!("ONNX node {name:?} ({op}): {what}"),
@@ -320,9 +320,9 @@ impl<'a> Reading<'a> {
         let what = if self.called.get() > MOST_CALLED {
             format!("functions that become too many nodes, more than {MOST_CALLED}")
         } else if self.named.get() > MOST_NAMED {
-            format!("functions that become too many names, more than {MOST_NAMED}")
+            format!("functions or graphs with too many names, more than {MOST_NAMED}")
         } else if self.copied.get() > MOST_COPIED {
-            format!("functions that become too many bytes, more than {MOST_COPIED}")
+            format!("functions or graphs with too many bytes, more than {MOST_COPIED}")
         } else {
             return Ok(());
         };
@@ -740,9 +740,18 @@ impl Graph {
         })
     }
 
-    /// The names for `outside`. Not looked for again in every graph around this one, which can be
-    /// as many as functions nest.
+    /// The names for `outside`. The graphs around this one take them from there, and do not go
+    /// through its nodes again.
     fn reads_outside(&self, around: &Nodes) -> Result<Vec<String>> {
+        // Those of the graphs inside were counted when they were read, if in a function. If not,
+        // the first copy is as long as the file, but there is one more for each graph around.
+        if around.frame.is_none() {
+            let attributes = self.nodes.iter().flat_map(|node| &node.attributes);
+            for graph in attributes.filter_map(|a| a.graph.as_ref()) {
+                let bytes = name_bytes(&graph.outside);
+                around.reading.spend(0, graph.outside.len(), bytes)?;
+            }
+        }
         // Those that are found here, and those that were outside when they were read: what is
         // written after that is another value.
         let own = self.constants.keys().chain(&self.inputs);
@@ -754,8 +763,7 @@ impl Graph {
         }
         let outputs = self.outputs.iter().map(String::as_str);
         outside.extend(outputs.filter(|name| known.insert(name)));
-        // These were counted when they were made. The graph around this one goes over them once
-        // more: without this a name could be gone over at every one of `MOST_NESTED` levels.
+        // In a function the first copy counts too: calls make any number of them.
         around.spend(0, outside.len(), name_bytes(&outside))?;
         Ok(outside.into_iter().map(str::to_string).collect())
     }

@@ -3305,6 +3305,9 @@ fn ifs_in_one_another() {
     });
     let what = error_of(&nested_ifs(65));
     assert!(what.contains("more than 64 deep"), "{what}");
+    // The innermost If, and only that one.
+    assert!(what.contains("ONNX node \"If_y1\" (If): "), "{what}");
+    assert_eq!(what.matches("ONNX node").count(), 1, "{what}");
 }
 
 /// A model of `count` graphs in one another, each the attribute of a node `op`; `in_function`:
@@ -3356,10 +3359,37 @@ fn a_file_of_very_many_graphs_in_one_another() {
                     assert!(matches!(error, Error::Unsupported(_)), "{error}");
                     let what = error.to_string();
                     assert!(what.contains("more than 64 deep"), "{what}");
+                    // A node without a name and outputs, whose operator comes before the graph.
+                    let node = format!("ONNX node \"{op}:\" ({op}): ");
+                    assert!(what.contains(&node), "{what}");
+                    assert_eq!(what.matches("ONNX node").count(), 1, "{what}");
                 }
             });
         }
     }
+}
+
+/// The fields of a message come in any order.
+#[test]
+fn too_many_graphs_before_the_name_of_their_node() {
+    let field = |number: u8, bytes: &[u8]| {
+        // A length of two bytes, also if one would do.
+        let length = [bytes.len() as u8 | 0x80, (bytes.len() >> 7) as u8];
+        [&[number << 3 | 2], &length[..], bytes].concat()
+    };
+    let mut graph = Vec::new();
+    for depth in (0..65).rev() {
+        let graphs = field(5, &field(6, &graph));
+        let name = field(3, format!("n{depth}").as_bytes());
+        graph = field(1, &[graphs, name, field(4, b"If")].concat());
+    }
+    let model = [field(7, &graph), field(8, &[0x10, 21])].concat();
+    let what = Model::load(&model).err().expect("an error").to_string();
+    assert!(
+        what.contains("ONNX node \"n64\" (If): ONNX graphs"),
+        "{what}"
+    );
+    assert_eq!(what.matches("ONNX node").count(), 1, "{what}");
 }
 
 /// As many graphs as the functions make of them, not as the file has.
@@ -3414,7 +3444,7 @@ fn three_levels() -> ModelBuilder {
         b.node("Sum", &["a", "b", "c", "hidden"], &["l3"], &[]);
     });
     let no_third = graph_of("m3", |b| {
-        b.node("Neg", &["a"], &["m3"], &[]);
+        b.node("Sub", &["x", "a"], &["m3"], &[]);
     });
     let second = graph_of("l2", |b| {
         b.node("Mul", &["b", "x"], &["c"], &[]);
@@ -3461,7 +3491,7 @@ fn a_graph_reads_those_of_all_the_graphs_around_it() {
     // x 3, a 9, hidden -6 outside; b 6; c 18, hidden 6 inside.
     let cases = [
         ([true, true, true], 9.0 + 6.0 + 18.0 + 6.0 - 6.0),
-        ([true, true, false], -9.0 - 6.0),
+        ([true, true, false], 3.0 - 9.0 - 6.0),
         ([true, false, true], 6.0 - 6.0),
         ([false, true, true], -3.0),
     ];
@@ -3495,7 +3525,7 @@ fn a_report_has_the_nodes_of_the_inner_graphs() {
         "Abs_hidden",
         "If_l2", // the second
         "Sum_l3",
-        "Neg_m3",
+        "Sub_m3",
         "Neg_m2",
         "Neg_m1",
     ];
@@ -3513,6 +3543,49 @@ fn a_report_has_the_nodes_of_the_inner_graphs() {
         runner.run(&given).unwrap();
         assert_eq!(places(&runner), wanted, "{flags:?}");
     }
+    for device in devices() {
+        let options = RunnerOptions::default().device(&device).gpu_work(0);
+        let runner = with(&three_levels(), options);
+        let yes = || array(&[], &[true]);
+        let given = [
+            ("x", list(&[3.0f32])),
+            ("p", yes()),
+            ("q", yes()),
+            ("r", array(&[], &[false])),
+        ];
+        runner.run(&given).unwrap();
+        let report = runner.report();
+        let place = |name: &str| report.iter().find(|n| n.name == name).unwrap().place;
+        // In the second graph and in the third.
+        for name in ["Mul_c", "Sub_m3"] {
+            assert_eq!(place(name), Place::Gpu, "{name}: {report:?}");
+        }
+        for name in ["Sum_l3", "Neg_m2", "Neg_m1"] {
+            assert_eq!(place(name), Place::Nowhere, "{name}: {report:?}");
+        }
+    }
+}
+
+/// Each graph between a value and who reads it has the name again.
+#[test]
+fn many_names_through_many_graphs() {
+    let names: Vec<String> = (0..100_000).map(|at| format!("n{at}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut inner = graph_of("y0", |b| {
+        b.node("Sum", &names, &["y0"], &[]);
+    });
+    let other = graph_of("other", |b| {
+        b.node("Neg", &["x"], &["other"], &[]);
+    });
+    for depth in 1..64 {
+        let to = format!("y{depth}");
+        inner = graph_of(&to, |b| choose(b, "yes", &to, &inner, &other));
+    }
+    let mut b = calling(&["y"]);
+    b.bools("yes", &[], &[true]);
+    choose(&mut b, "yes", "y", &inner, &other);
+    let what = refused_soon(&b);
+    assert!(what.contains("too many names"), "{what}");
 }
 
 #[test]

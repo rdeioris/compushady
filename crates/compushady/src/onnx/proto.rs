@@ -473,6 +473,8 @@ impl<'a> NodeProto<'a> {
 
 fn parse_node(data: &[u8], depth: usize) -> Result<NodeProto<'_>> {
     let mut n = NodeProto::default();
+    // Too many graphs. The name and the operator of the node can come after them.
+    let mut refused = None;
     let mut reader = Reader::new(data);
     while let Some((number, field)) = reader.next()? {
         match (number, field) {
@@ -480,7 +482,11 @@ fn parse_node(data: &[u8], depth: usize) -> Result<NodeProto<'_>> {
             (2, Field::Bytes(b)) => n.outputs.push(text(b)?),
             (3, Field::Bytes(b)) => n.name = text(b)?.into(),
             (4, Field::Bytes(b)) => n.op_type = text(b)?,
-            (5, Field::Bytes(b)) => n.attributes.push(parse_attribute(b, depth)?),
+            (5, Field::Bytes(b)) if refused.is_none() => match parse_attribute(b, depth) {
+                Ok(attribute) => n.attributes.push(attribute),
+                Err(error @ Error::Unsupported(_)) => refused = Some(error),
+                Err(error) => return Err(error),
+            },
             (7, Field::Bytes(b)) => n.domain = text(b)?,
             (8, Field::Bytes(b)) => n.overload = text(b)?,
             _ => {}
@@ -490,7 +496,10 @@ fn parse_node(data: &[u8], depth: usize) -> Result<NodeProto<'_>> {
         let output = n.outputs.iter().find(|name| !name.is_empty());
         n.name = format!("{}:{}", n.op_type, output.unwrap_or(&"")).into();
     }
-    Ok(n)
+    match refused {
+        Some(error) => Err(super::runner::at_node(error, &n.name, n.op_type)),
+        None => Ok(n),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

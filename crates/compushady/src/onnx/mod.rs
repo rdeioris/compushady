@@ -216,8 +216,8 @@
 //! - A function with a graph among its attributes is unsupported. Functions call one another at most
 //!   64 deep. All calls of a model together become at most 262144 nodes, with the parts of the big
 //!   operators, and 1048576 names of inputs and outputs, and copy at most 1 GiB of attributes,
-//!   constants and names, 256 MiB where `usize` has 32 bits, as in a browser. [`Runner::new`] refuses
-//!   more.
+//!   constants and names, 256 MiB where `usize` has 32 bits, as in a browser. A name that a graph
+//!   reads from further out counts again for each graph between. [`Runner::new`] refuses more.
 //! - A tensor has at most 32 dimensions.
 //!
 //! The values of one run take at most [`RunnerOptions::memory`] bytes: more is an `Unsupported`
