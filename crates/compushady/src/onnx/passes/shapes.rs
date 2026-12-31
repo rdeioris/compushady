@@ -1065,7 +1065,8 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             broadcast(node, input, shape_of(node.inputs[1])?)?
         }
         Op::Where => {
-            if graph.values[node.inputs[0]].data.is_none() {
+            let condition = &graph.values[node.inputs[0]];
+            if condition.data.is_none() && condition.element != Element::Mask {
                 return Err(unsupported(node, "Where by a condition the model computes"));
             }
             let either = broadcast(node, shape_of(node.inputs[1])?, shape_of(node.inputs[2])?)?;

@@ -28,6 +28,8 @@ pub(crate) enum Data {
 pub(crate) enum Element {
     F32,
     I32,
+    /// Booleans as the floats 1 and 0: only the condition of a Where that a `Runner` computed.
+    Mask,
 }
 
 impl Element {
@@ -1207,7 +1209,10 @@ pub(crate) fn lower_at(model: &ModelProto, at: &Cell<Option<usize>>) -> Result<G
         if constants.contains(input.name) {
             continue;
         }
-        let element = Element::from_onnx(input.elem_type);
+        let element = match input.elem_type {
+            proto::BOOL if model.masks => Some(Element::Mask),
+            other => Element::from_onnx(other),
+        };
         let element = element.ok_or_else(|| no_buffer(input, "input"))?;
         if !written.insert(input.name) {
             return Err(Error::Value(format!(

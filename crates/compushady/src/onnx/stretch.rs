@@ -106,7 +106,6 @@ fn constant_inputs(op: &str) -> std::ops::Range<usize> {
         "Dropout" | "Clip" => 1..3,
         "Slice" => 1..5,
         "Pad" | "Resize" => 1..4,
-        "Where" => 0..1,
         "Range" | "Equal" => 0..3,
         "ConstantOfShape" => 0..1,
         _ => 0..0,
@@ -322,12 +321,13 @@ impl<'g> Stretch<'g> {
                 (kind.ok_or("this operator, or these element types")?, false)
             }
         };
+        // Booleans have a buffer only as the condition of a Where.
+        let mask = (node.op == "Where").then(|| node.inputs[0].as_str());
         if !is_known
-            && inputs.iter().any(|(_, kind, _)| {
-                !matches!(
-                    kind,
-                    ElementType::Float32 | ElementType::Int32 | ElementType::Int64
-                )
+            && inputs.iter().any(|(name, kind, _)| match kind {
+                ElementType::Float32 | ElementType::Int32 | ElementType::Int64 => false,
+                ElementType::Bool => Some(*name) != mask,
+                _ => true,
             })
         {
             return Err("this operator, or these element types");
@@ -618,6 +618,7 @@ pub(crate) fn prepare(graph: &Graph, stretch: &Stretch) -> std::result::Result<P
     let proto = ModelProto {
         opset: nodes[0].opset,
         domains: HashMap::new(),
+        masks: true,
         graph: GraphProto {
             nodes: nodes
                 .iter()
@@ -633,6 +634,7 @@ pub(crate) fn prepare(graph: &Graph, stretch: &Stretch) -> std::result::Result<P
                     name,
                     elem_type: match kind {
                         ElementType::Float32 => super::proto::FLOAT,
+                        ElementType::Bool => BOOL,
                         // For the shape of a tensor any type will do.
                         _ => super::proto::INT32,
                     },

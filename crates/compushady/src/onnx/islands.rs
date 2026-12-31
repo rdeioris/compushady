@@ -23,7 +23,7 @@ const MOST_MISSES: u32 = 8;
 const MOST_IDLE: usize = 2;
 const NO_ROOM: &str = "more memory than the run may take";
 const NOTHING: &str = "nothing to compute on the GPU";
-const NEW_SHAPES: &str = "its shapes change with every run";
+const NEW_SHAPES: &str = "its shapes change with every run, or what a session needs as constants";
 
 /// A value of a run: in the memory of the CPU, on the GPU, or both. Its clones share them.
 #[derive(Clone)]
@@ -708,6 +708,12 @@ impl Gpu<'_> {
                     let numbers = array.to_vec::<i64>()?;
                     narrow = (numbers.iter())
                         .flat_map(|v| (*v as i32).to_le_bytes())
+                        .collect();
+                    &narrow
+                }
+                ElementType::Bool => {
+                    narrow = (array.to_vec::<bool>()?.iter())
+                        .flat_map(|v| f32::from(*v).to_le_bytes())
                         .collect();
                     &narrow
                 }

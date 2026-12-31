@@ -270,7 +270,7 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
 pub(crate) fn scalar(graph: &Graph, value: ValueId) -> &'static str {
     match graph.element(value) {
         Some(Element::I32) => "i32",
-        Some(Element::F32) => "f32",
+        Some(Element::F32 | Element::Mask) => "f32",
         None => unreachable!("the shape pass checked what the kernels read"),
     }
 }

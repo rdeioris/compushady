@@ -407,14 +407,6 @@ fn an_empty_tensor_of_one_run() {
     a_run_apart(&exp, list(&vec![2.0f32; 150_000]), list::<f32>(&[]));
 }
 
-#[test]
-fn a_long_condition_of_one_run() {
-    let pick = |b: &mut ModelBuilder| {
-        b.node("Where", &["v", "x", "x"], &["z"], &[]);
-    };
-    a_run_apart(&pick, list(&[true]), list(&vec![true; 150_000]));
-}
-
 /// The end of a Slice, which the GPU has made in a run of small numbers: the Slice is not of an
 /// island then. With a large one it was made on the CPU, and is built in.
 #[test]
@@ -723,6 +715,36 @@ fn a_known_condition_stays_boolean() {
     b.node("Equal", &["one", "other"], &["yes"], &[]);
     b.node("Where", &["yes", "x", "one"], &["y"], &[]);
     expect(&b, &[("x", list(&[7.0f32, 8.0]))], "GG");
+}
+
+/// A mask that the CPU computes, another one each run: it is a buffer, and nothing compiles again.
+#[test]
+fn a_mask_that_changes_compiles_once() {
+    let mut b = model(&["y"]);
+    b.input_of("n", INT64, None).input_of("m", INT64, None);
+    b.floats("low", &[], &[f32::NEG_INFINITY]);
+    b.floats("w", &[64, 64], &[0.01; 64 * 64]);
+    b.node("Less", &["n", "m"], &["mask"], &[]);
+    b.node("MatMul", &["x", "w"], &["a"], &[]);
+    b.node("Where", &["mask", "a", "low"], &["b"], &[]);
+    b.node("Softmax", &["b"], &["c"], &[]);
+    b.node("MatMul", &["c", "w"], &["y"], &[]);
+    let x = array(
+        &[64, 64],
+        &(0..4096).map(|i| (i % 17) as f32).collect::<Vec<_>>(),
+    );
+    let n = list(&(0..64i64).collect::<Vec<_>>());
+    let cpu = with(&b, RunnerOptions::default());
+    for device in devices() {
+        let runner = on(&b, &device);
+        for m in 1..=12i64 {
+            let inputs = [("x", x.clone()), ("n", n.clone()), ("m", list(&[m]))];
+            let (found, wanted) = (runner.run(&inputs).unwrap(), cpu.run(&inputs).unwrap());
+            assert_close(&found, &wanted);
+            assert_eq!(places(&runner), "CGGGG", "run {m}");
+        }
+        assert_eq!(runner.compiled(), 1);
+    }
 }
 
 #[test]

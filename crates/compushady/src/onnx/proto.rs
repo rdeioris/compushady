@@ -559,6 +559,8 @@ pub(crate) struct ModelProto<'a> {
     pub opset: i64,
     /// The versions of the other operator domains, the first one given of each.
     pub domains: HashMap<&'a str, i64>,
+    /// Inputs of booleans are taken, as buffers of the floats 1 and 0. No file says so.
+    pub masks: bool,
     pub graph: GraphProto<'a>,
 }
 
@@ -616,6 +618,7 @@ pub(crate) fn parse_model(data: &[u8]) -> Result<ModelProto<'_>> {
     Ok(ModelProto {
         opset,
         domains,
+        masks: false,
         graph,
     })
 }
