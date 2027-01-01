@@ -3812,6 +3812,16 @@ fn a_session_has_booleans_inside_only() {
             b.node("Add", &["m", "m"], &["y"], &[]).output("y", &[4]);
         });
         assert!(matches!(wrong.unwrap_err(), Error::Value(_)));
+        // Booleans have no order.
+        for op in ["Less", "LessOrEqual", "Greater", "GreaterOrEqual"] {
+            let ordered = of(&|b| {
+                b.node(op, &["m", "m"], &["n"], &[]);
+                b.node("Where", &["n", "x", "zero"], &["y"], &[]);
+                b.output("y", &[4]);
+            });
+            let error = ordered.unwrap_err();
+            assert!(matches!(error, Error::Value(_)), "{op}: {error}");
+        }
     }
 }
 

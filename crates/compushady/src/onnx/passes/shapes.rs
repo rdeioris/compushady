@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::onnx::Dim;
 use crate::onnx::graph::{
-    Activation, Arithmetic, Coordinates, Data, Element, Fill, Graph, Interpolation, Node, Op, Pool,
-    Reduction, Taps, Unary, Value, ValueId, few_dimensions,
+    Activation, Arithmetic, Comparison, Coordinates, Data, Element, Fill, Graph, Interpolation,
+    Node, Op, Pool, Reduction, Taps, Unary, Value, ValueId, few_dimensions,
 };
 use crate::onnx::passes::einsum::{Terms, terms};
 use crate::onnx::passes::{fold, resize};
@@ -1519,7 +1519,13 @@ fn output_element(graph: &Graph, node: &Node) -> Result<Element> {
             element => Ok(element),
         },
         Op::Where => same(1),
-        Op::Compare(_) => same(0).map(|_| Element::Mask),
+        Op::Compare(comparison) => {
+            let ordered = !comparison.of_booleans() && *comparison != Comparison::Equal;
+            if same(0)? == Element::Mask && ordered {
+                return Err(invalid(node, "booleans have no order"));
+            }
+            Ok(Element::Mask)
+        }
         Op::Not => match element(0)? {
             Element::Mask => Ok(Element::Mask),
             _ => Err(invalid(node, "an input that is not boolean")),
