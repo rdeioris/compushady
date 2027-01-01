@@ -3720,6 +3720,13 @@ fn a_single_boolean_stays_on_the_cpu() {
         ("n", list(&[4i64])),
     ];
     expect(&b, &given, "GC");
+    // Also when a Constant next to it gives one of the two.
+    let mut b = model(&["y", "still"]);
+    b.input_of("i", INT64, None);
+    b.node("Relu", &["x"], &["y"], &[]);
+    b.constant("n", &[1], INT64, &4i64.to_le_bytes());
+    b.node("Less", &["i", "n"], &["still"], &[]);
+    expect(&b, &given[..2], "GGC");
     // Of what the GPU has made.
     let mut b = model(&["still"]);
     b.floats("most", &[], &[3.0]);

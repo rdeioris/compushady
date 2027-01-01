@@ -362,7 +362,8 @@ impl<'g> Stretch<'g> {
             }
         };
         // One that a loop or an If reads next would have to come back from the GPU in every pass.
-        let outside = |name: &String| !self.made.contains_key(name.as_str());
+        // What a Constant or shapes give is there before the run too.
+        let outside = |name: &String| self.made.get(name.as_str()).is_none_or(|(_, known)| *known);
         if kind == ElementType::Bool
             && !is_known
             && node.inputs.iter().all(outside)
