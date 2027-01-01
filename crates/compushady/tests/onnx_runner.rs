@@ -841,8 +841,8 @@ fn a_mask_is_read_by_all_that_takes_booleans() {
     }
 }
 
-/// The shape of a mask, before and after it is a condition. An EyeLike makes booleans of one, which
-/// a session does not, and the second Shape has no work next to it.
+/// The shape of a mask, before and after it is a condition. An EyeLike of one makes booleans, in a
+/// session too, which are the condition of a Where next to it.
 #[test]
 fn a_mask_read_for_its_shape() {
     let mut b = model(&["s", "y", "t", "e", "z"]);
@@ -854,7 +854,7 @@ fn a_mask_read_for_its_shape() {
     b.node("Where", &["e", "x", "y"], &["z"], &[]);
     let x = array(&[2, 2], &[1.0f32, 2.0, 3.0, 4.0]);
     let mask = array(&[2, 2], &[true, false, false, true]);
-    expect(&b, &[("x", x), ("mask", mask)], "GGCCG");
+    expect(&b, &[("x", x), ("mask", mask)], "GGGGG");
 }
 
 /// The second island copies the mask from the first one.
@@ -3808,6 +3808,15 @@ fn a_session_has_booleans_inside_only() {
         });
         let error = untyped.unwrap_err();
         assert!(matches!(error, Error::Unsupported(_)), "{error}");
+        // The ones of an EyeLike are booleans as what it is like.
+        of(&|b| {
+            b.ints("first", &[1], &[0]);
+            b.node("Unsqueeze", &["m", "first"], &["row"], &[]);
+            b.node("EyeLike", &["row"], &["eye"], &[]);
+            b.node("Where", &["eye", "x", "zero"], &["y"], &[]);
+            b.output("y", &[1, 4]);
+        })
+        .unwrap();
         of(&|b| {
             b.node("Not", &["m"], &["n"], &[]);
             b.node("Where", &["n", "x", "zero"], &["y"], &[]);

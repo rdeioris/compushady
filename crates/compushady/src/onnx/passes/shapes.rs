@@ -1100,7 +1100,11 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
                 Some(Data::I64(_)) => proto::INT64,
                 Some(Data::U64(_)) => proto::UINT64,
                 Some(Data::Bool(_)) => proto::BOOL,
-                None if graph.element(node.inputs[0]) == Some(Element::I32) => proto::INT64,
+                None => match graph.element(node.inputs[0]) {
+                    Some(Element::I32) => proto::INT64,
+                    Some(Element::Mask) => proto::BOOL,
+                    _ => proto::FLOAT,
+                },
                 _ => proto::FLOAT,
             };
             let to = to.unwrap_or(own);
