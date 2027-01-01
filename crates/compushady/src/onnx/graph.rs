@@ -127,6 +127,31 @@ pub(crate) enum Unary {
     Erf,
     /// `log(exp(v) + 1)`
     Softplus,
+    Abs,
+    Sign,
+    Ceil,
+    Floor,
+    /// A half to the even one.
+    Round,
+    /// `v / (1 + |v|)`
+    Softsign,
+    /// `v / (1 + exp(-alpha * v))`
+    Swish {
+        alpha: f32,
+    },
+    /// The approximation of Gelu by tanh.
+    GeluTanh,
+    /// `v` above `alpha`, 0 elsewhere.
+    Threshold {
+        alpha: f32,
+    },
+    /// 0 from `-bound` to `bound`; elsewhere `v`, moved by `bias` towards 0.
+    Shrink {
+        bias: f32,
+        bound: f32,
+    },
+    /// One with a function of its own in the shader.
+    Function(Function),
     /// `v op value`, or `value op v` when `reversed`. The value is finite, the operator not Pow,
     /// Max or Min.
     Scalar {
@@ -134,6 +159,25 @@ pub(crate) enum Unary {
         value: f32,
         reversed: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Function {
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Sinh,
+    Cosh,
+    Asinh,
+    Acosh,
+    Atanh,
+    Expm1,
+    Log1p,
+    Gelu,
+    Mish,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -453,6 +497,33 @@ pub(super) const SUPPORTED: &[&str] = &[
     "Erf",
     "Reciprocal",
     "Softplus",
+    "Abs",
+    "Neg",
+    "Sign",
+    "Ceil",
+    "Floor",
+    "Round",
+    "Sin",
+    "Cos",
+    "Tan",
+    "Asin",
+    "Acos",
+    "Atan",
+    "Sinh",
+    "Cosh",
+    "Asinh",
+    "Acosh",
+    "Atanh",
+    "Expm1",
+    "Log1p",
+    "Selu",
+    "Celu",
+    "Gelu",
+    "Mish",
+    "Swish",
+    "Softsign",
+    "ThresholdedRelu",
+    "Shrink",
     "Max",
     "Min",
     "Where",
@@ -1401,6 +1472,11 @@ fn lower_nodes(
                 Err(invalid(node, format!("{name} is {value}")))
             }
         };
+        let times = |value: f32| Unary::Scalar {
+            op: Arithmetic::Mul,
+            value,
+            reversed: false,
+        };
         let (op, inputs) = match node.op_type {
             "Conv" | "ConvTranspose" => {
                 let transposed = node.op_type == "ConvTranspose";
@@ -1625,6 +1701,78 @@ fn lower_nodes(
             "Log" => (Op::Unary(vec![Unary::Log]), first()?),
             "Erf" => (Op::Unary(vec![Unary::Erf]), first()?),
             "Softplus" => (Op::Unary(vec![Unary::Softplus]), first()?),
+            "Abs" => (Op::Unary(vec![Unary::Abs]), first()?),
+            "Sign" => (Op::Unary(vec![Unary::Sign]), first()?),
+            "Ceil" => (Op::Unary(vec![Unary::Ceil]), first()?),
+            "Floor" => (Op::Unary(vec![Unary::Floor]), first()?),
+            "Round" => (Op::Unary(vec![Unary::Round]), first()?),
+            "Softsign" => (Op::Unary(vec![Unary::Softsign]), first()?),
+            "Neg" => (Op::Unary(vec![times(-1.0)]), first()?),
+            "Sin" | "Cos" | "Tan" | "Asin" | "Acos" | "Atan" | "Sinh" | "Cosh" | "Asinh"
+            | "Acosh" | "Atanh" | "Expm1" | "Log1p" | "Mish" => {
+                let function = match node.op_type {
+                    "Sin" => Function::Sin,
+                    "Cos" => Function::Cos,
+                    "Tan" => Function::Tan,
+                    "Asin" => Function::Asin,
+                    "Acos" => Function::Acos,
+                    "Atan" => Function::Atan,
+                    "Sinh" => Function::Sinh,
+                    "Cosh" => Function::Cosh,
+                    "Asinh" => Function::Asinh,
+                    "Acosh" => Function::Acosh,
+                    "Atanh" => Function::Atanh,
+                    "Expm1" => Function::Expm1,
+                    "Log1p" => Function::Log1p,
+                    _ => Function::Mish,
+                };
+                (Op::Unary(vec![Unary::Function(function)]), first()?)
+            }
+            "Gelu" => {
+                let step = match attrs.text("approximate", "none")? {
+                    "none" => Unary::Function(Function::Gelu),
+                    "tanh" => Unary::GeluTanh,
+                    other => return Err(invalid(node, format!("approximate {other:?}"))),
+                };
+                (Op::Unary(vec![step]), first()?)
+            }
+            "Selu" => {
+                let alpha = finite("alpha", 1.673_263_2)?;
+                let gamma = finite("gamma", 1.050_701)?;
+                let steps = vec![Unary::Elu { alpha }, times(gamma)];
+                (Op::Unary(steps), first()?)
+            }
+            "Celu" => {
+                let alpha = finite("alpha", 1.0)?;
+                // Of others the kernel's Elu would take the wrong side, or divide by 0.
+                if alpha.recip() <= 0.0 || !alpha.recip().is_finite() {
+                    return Err(Error::Unsupported(format!(
+                        "ONNX node {:?}: Celu with an alpha of {alpha}",
+                        node.name
+                    )));
+                }
+                let steps = vec![
+                    times(alpha.recip()),
+                    Unary::Elu { alpha: 1.0 },
+                    times(alpha),
+                ];
+                (Op::Unary(steps), first()?)
+            }
+            "Swish" => {
+                let step = match finite("alpha", 1.0)? {
+                    1.0 => Unary::TimesSigmoid,
+                    alpha => Unary::Swish { alpha },
+                };
+                (Op::Unary(vec![step]), first()?)
+            }
+            "ThresholdedRelu" => {
+                let alpha = finite("alpha", 1.0)?;
+                (Op::Unary(vec![Unary::Threshold { alpha }]), first()?)
+            }
+            "Shrink" => {
+                let (bias, bound) = (finite("bias", 0.0)?, finite("lambd", 0.5)?);
+                (Op::Unary(vec![Unary::Shrink { bias, bound }]), first()?)
+            }
             "Reciprocal" => {
                 let step = Unary::Scalar {
                     op: Arithmetic::Div,
@@ -2513,15 +2661,15 @@ mod tests {
     fn every_unsupported_operator_is_listed() {
         let mut b = ModelBuilder::new(12);
         b.input("x", &[1, 4]).output("y", &[1, 4]);
-        b.node("Cosh", &["x"], &["a"], &[])
-            .node("Cosh", &["a"], &["b"], &[])
-            .node("Asin", &["b"], &["y"], &[]);
+        b.node("IsNaN", &["x"], &["a"], &[])
+            .node("IsNaN", &["a"], &["b"], &[])
+            .node("Det", &["b"], &["y"], &[]);
         let Err(Error::Unsupported(message)) = lowered(&b) else {
             panic!()
         };
         assert!(
-            message.contains("Cosh (opset 12; nodes Cosh_a, Cosh_b)")
-                && message.contains("Asin (opset 12; nodes Asin_y)"),
+            message.contains("IsNaN (opset 12; nodes IsNaN_a, IsNaN_b)")
+                && message.contains("Det (opset 12; nodes Det_y)"),
             "{message}"
         );
     }
@@ -3685,7 +3833,7 @@ mod tests {
         assert_eq!(of("Relu", &["x"], &["y"]).unwrap().nodes[0].name, "Relu:y");
         value_error(of("Relu", &["x", "x"], &["y"]), &["\"Relu:y\""]);
         value_error(of("Constant", &[], &["y"]), &["\"Constant:y\""]);
-        unsupported_error(of("Cosh", &["x"], &["y"]), &["nodes Cosh:y"]);
+        unsupported_error(of("Det", &["x"], &["y"]), &["nodes Det:y"]);
         // The first that is not omitted.
         let graph = of("Split", &["x"], &["", "y"]).unwrap();
         assert_eq!(graph.nodes[0].name, "Split:y part 1");

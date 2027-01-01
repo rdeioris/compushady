@@ -3304,9 +3304,9 @@ mod tests {
         let refused = "ONNX node \"If_v\": an If inside else_branch";
         unsupported_error(conditional("yes", whole), refused);
         let unknown = |b: &mut ModelBuilder| {
-            b.node("Cosh", &["x"], &["z"], &[]);
+            b.node("Det", &["x"], &["z"], &[]);
         };
-        unsupported_error(conditional("yes", unknown), "nodes Cosh_z");
+        unsupported_error(conditional("yes", unknown), "nodes Det_z");
         let twice = |b: &mut ModelBuilder| {
             b.node("Relu", &["x"], &["out"], &[]);
         };

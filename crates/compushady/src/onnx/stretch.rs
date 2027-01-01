@@ -162,8 +162,11 @@ fn computed(node: &Node, inputs: &[Option<(ElementType, bool)>]) -> Option<Eleme
         "AveragePool" if set("ceil_mode") && set("count_include_pad") => None,
         "Conv" | "ConvTranspose" | "MaxPool" | "AveragePool" | "GlobalAveragePool" | "Gemm"
         | "Relu" | "Sigmoid" | "HardSigmoid" | "HardSwish" | "LeakyRelu" | "Elu" | "Tanh"
-        | "Sqrt" | "Exp" | "Log" | "Erf" | "Reciprocal" | "Softplus" | "Softmax" | "MatMul"
-        | "Einsum" | "BatchNormalization" => all(Float32).then_some(Float32),
+        | "Sqrt" | "Exp" | "Log" | "Erf" | "Reciprocal" | "Softplus" | "Abs" | "Neg" | "Sign"
+        | "Ceil" | "Floor" | "Round" | "Sin" | "Cos" | "Tan" | "Asin" | "Acos" | "Atan"
+        | "Sinh" | "Cosh" | "Asinh" | "Acosh" | "Atanh" | "Expm1" | "Log1p" | "Selu" | "Celu"
+        | "Gelu" | "Mish" | "Swish" | "Softsign" | "ThresholdedRelu" | "Shrink" | "Softmax"
+        | "MatMul" | "Einsum" | "BatchNormalization" => all(Float32).then_some(Float32),
         _ => None,
     }
 }

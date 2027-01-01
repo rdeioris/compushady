@@ -4,7 +4,7 @@
 //! Every number here comes from the file, so nothing indexes or divides without a check.
 
 use crate::onnx::ElementType;
-use crate::onnx::graph::{Activation, Arithmetic, Data, Node, Op, Unary};
+use crate::onnx::graph::{Activation, Arithmetic, Data, Function, Node, Op, Unary};
 use crate::onnx::kernels::erf;
 use crate::onnx::proto;
 use crate::onnx::view::View;
@@ -102,6 +102,27 @@ fn step(v: f32, step: &Unary) -> f32 {
         Unary::Log => v.ln(),
         Unary::Erf => erf(v),
         Unary::Softplus => v.max(0.0) + (-v.abs()).exp().ln_1p(),
+        Unary::Abs => v.abs(),
+        Unary::Sign => match v == 0.0 || v.is_nan() {
+            true => v,
+            false => v.signum(),
+        },
+        Unary::Ceil => v.ceil(),
+        Unary::Floor => v.floor(),
+        Unary::Round => v.round_ties_even(),
+        Unary::Softsign => v / (1.0 + v.abs()),
+        Unary::Swish { alpha } => v / (1.0 + (-alpha * v).exp()),
+        Unary::GeluTanh => v / (1.0 + (v * (-1.595_769_2 - 0.071_354_82 * v * v)).exp()),
+        Unary::Threshold { alpha } => match v > alpha {
+            true => v,
+            false => 0.0,
+        },
+        Unary::Shrink { bias, bound } => match v {
+            v if v < -bound => v + bias,
+            v if v > bound => v - bias,
+            _ => 0.0,
+        },
+        Unary::Function(function) => of(function, f64::from(v)) as f32,
         Unary::Scalar {
             op,
             value,
@@ -112,6 +133,26 @@ fn step(v: f32, step: &Unary) -> f32 {
             value,
             reversed: true,
         } => float(op, value, v),
+    }
+}
+
+fn of(function: Function, v: f64) -> f64 {
+    match function {
+        Function::Sin => v.sin(),
+        Function::Cos => v.cos(),
+        Function::Tan => v.tan(),
+        Function::Asin => v.asin(),
+        Function::Acos => v.acos(),
+        Function::Atan => v.atan(),
+        Function::Sinh => v.sinh(),
+        Function::Cosh => v.cosh(),
+        Function::Asinh => v.asinh(),
+        Function::Acosh => v.acosh(),
+        Function::Atanh => v.atanh(),
+        Function::Expm1 => v.exp_m1(),
+        Function::Log1p => v.ln_1p(),
+        Function::Gelu => crate::onnx::cpu::gelu(v, false),
+        Function::Mish => v * (v.max(0.0) + (-v.abs()).exp().ln_1p()).tanh(),
     }
 }
 

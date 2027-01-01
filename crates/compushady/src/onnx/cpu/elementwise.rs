@@ -387,7 +387,7 @@ fn by_tanh(call: &Call) -> Result<bool> {
     }
 }
 
-fn gelu(x: f64, by_tanh: bool) -> f64 {
+pub(crate) fn gelu(x: f64, by_tanh: bool) -> f64 {
     let inside = match by_tanh {
         true => ((2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh(),
         false => erf(x / std::f64::consts::SQRT_2),

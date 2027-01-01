@@ -3603,3 +3603,88 @@ fn a_branch_takes_no_inputs() {
         "{what}"
     );
 }
+
+/// Each operator that became one of the GPU's, with all its attributes, against the CPU.
+#[test]
+fn small_operators_on_the_gpu() {
+    let x: Vec<f32> = (0..24).map(|i| (i * 7 % 24) as f32 * 0.37 - 4.1).collect();
+    // Halves, equal ones and zeros.
+    let z: Vec<f32> = (0..24).map(|i| (i * 5 % 9) as f32 * 0.5 - 2.0).collect();
+    let unit: Vec<f32> = z.iter().map(|v| v / 2.1).collect();
+    let above: Vec<f32> = x.iter().map(|v| v.abs() + 1.0).collect();
+    let given = [
+        ("x", array(&[2, 3, 4], &x)),
+        ("z", array(&[2, 3, 4], &z)),
+        ("unit", array(&[2, 3, 4], &unit)),
+        ("above", array(&[2, 3, 4], &above)),
+        ("row", array(&[4], &[0.25f32, -1.0, 2.0, -0.5])),
+        ("column", array(&[3, 1], &[1.0f32, -0.5, 0.0])),
+        (
+            "n",
+            array(&[2, 3, 4], &(0..24).map(|i| i % 5).collect::<Vec<i64>>()),
+        ),
+        ("i", array(&[4], &[3i64, 0, 2, 1])),
+        ("j", array(&[4], &[1i32, 0, -7, i32::MAX])),
+    ];
+    let f = Attr::Float;
+    let mut cases: Vec<(&str, Vec<&str>, Vec<Attr>)> = Vec::new();
+    for op in [
+        "Abs",
+        "Neg",
+        "Sign",
+        "Ceil",
+        "Floor",
+        "Round",
+        "Softsign",
+        "Sin",
+        "Cos",
+        "Tan",
+        "Atan",
+        "Sinh",
+        "Cosh",
+        "Asinh",
+        "Expm1",
+        "Mish",
+        "Gelu",
+        "Selu",
+        "Celu",
+        "Swish",
+        "ThresholdedRelu",
+        "Shrink",
+    ] {
+        cases.push((op, vec!["x"], vec![]));
+        cases.push((op, vec!["z"], vec![]));
+    }
+    for op in ["Asin", "Acos", "Atanh", "Log1p"] {
+        cases.push((op, vec!["unit"], vec![]));
+    }
+    cases.push(("Acosh", vec!["above"], vec![]));
+    cases.push(("Gelu", vec!["x"], vec![Attr::Str("approximate", "tanh")]));
+    cases.push(("Selu", vec!["x"], vec![f("alpha", 0.5), f("gamma", -2.0)]));
+    cases.push(("Celu", vec!["x"], vec![f("alpha", 2.5)]));
+    cases.push(("Swish", vec!["x"], vec![f("alpha", -0.7)]));
+    cases.push(("ThresholdedRelu", vec!["z"], vec![f("alpha", -0.5)]));
+    cases.push(("Shrink", vec!["z"], vec![f("bias", 0.3), f("lambd", 1.0)]));
+    for device in devices() {
+        for (op, inputs, attributes) in &cases {
+            let mut b = ModelBuilder::new(24);
+            b.output_of("y", 0, None);
+            b.ints("last", &[1], &[-1]).ints("two", &[2], &[0, 2]);
+            let given: Vec<_> = (given.iter().cloned())
+                .filter(|(name, _)| inputs.contains(name))
+                .collect();
+            for (name, _) in &given {
+                b.input_of(name, 0, None);
+            }
+            b.node(op, inputs, &["y"], attributes);
+            let runner = on(&b, &device);
+            check(&runner, &b, &given);
+            assert_eq!(
+                places(&runner),
+                "G",
+                "{op} {inputs:?}: {:?}",
+                runner.report()
+            );
+        }
+    }
+}

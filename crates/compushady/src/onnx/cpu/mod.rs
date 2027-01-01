@@ -28,6 +28,7 @@ use super::value::{Array, Numbers, Value, count, element_size};
 use super::{ElementType, proto};
 use crate::{Error, Result};
 
+pub(crate) use elementwise::gelu;
 pub(crate) use resize::nearest_places;
 
 /// A node of the model, on its own: the file it came from can be dropped.

@@ -2,6 +2,7 @@
 //! the kernels are WGSL, so another emitter can replace it.
 
 mod conv;
+mod functions;
 mod gather;
 pub(crate) mod map;
 mod matrix;
@@ -203,6 +204,38 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
                     l(0.25)
                 );
             }
+            Unary::Abs => set(format!("abs({v})")),
+            Unary::Sign => set(format!("sign({v})")),
+            Unary::Ceil => set(format!("ceil({v})")),
+            Unary::Floor => set(format!("floor({v})")),
+            Unary::Round => set(format!("round({v})")),
+            Unary::Softsign => set(format!("{v} / ({} + abs({v}))", l(1.0))),
+            Unary::Swish { alpha } => set(format!(
+                "{v} / ({} + exp(min({v} * {}, {})))",
+                l(1.0),
+                l(-alpha),
+                l(87.0)
+            )),
+            // 1 + tanh(u) is 2 / (1 + exp(-2 * u)), which does not cancel: u is sqrt(2 / pi) times
+            // v + 0.044715 * v^3.
+            Unary::GeluTanh => set(format!(
+                "{v} / ({} + exp(min({v} * ({} + {v} * {v} * {}), {})))",
+                l(1.0),
+                l(-1.595_769_2),
+                l(-0.071_354_82),
+                l(87.0)
+            )),
+            Unary::Threshold { alpha } => {
+                set(format!("select({}, {v}, {v} > {})", l(0.0), l(alpha)))
+            }
+            Unary::Shrink { bias, bound } => set(format!(
+                "select(select({}, {v} - {bias}, {v} > {}), {v} + {bias}, {v} < {})",
+                l(0.0),
+                l(bound),
+                l(-bound),
+                bias = l(bias)
+            )),
+            Unary::Function(function) => set(functions::call(function, v, ty)),
             Unary::Sqrt => set(format!("sqrt({v})")),
             Unary::Square => set(format!("{v} * {v}")),
             Unary::Exp => set(format!("exp({v})")),
@@ -496,6 +529,17 @@ pub(crate) fn emit(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         return Ok(Vec::new());
     }
     fits(graph, node)?;
+    let mut kernels = kernels(graph, node)?;
+    if let Op::Conv { act, .. } | Op::Binary { act, .. } | Op::Unary(act) = &node.op {
+        let functions = functions::functions(act);
+        for kernel in &mut kernels {
+            kernel.source.insert_str(0, &functions);
+        }
+    }
+    Ok(kernels)
+}
+
+fn kernels(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
     Ok(match &node.op {
         Op::Conv { .. } => vec![conv::conv(graph, node)],
         Op::MaxPool(_) | Op::AveragePool { .. } => vec![pool::pool(graph, node)],

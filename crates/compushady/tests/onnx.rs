@@ -2788,3 +2788,119 @@ fn convolutions_and_pools_of_a_batch() {
         }
     }
 }
+
+/// Every function at many numbers of every size, against the same one in f64: alone, and after a
+/// Conv, whose kernel computes four values at once.
+#[test]
+fn functions_keep_their_digits() {
+    let around = |middle: f32, by: f32| (-200..=200).map(move |i| middle + by * i as f32 / 200.0);
+    let wide: Vec<f32> = (-30..=6)
+        .flat_map(|e| [1.0, 1.3, 1.7].map(|m| m * 2f32.powi(e)))
+        .flat_map(|v| [v, -v])
+        .chain(around(0.0, 9.0))
+        .collect();
+    let angles: Vec<f32> = (wide.iter().copied())
+        .chain((1..60).flat_map(|i| {
+            let turn = i as f32 * std::f32::consts::FRAC_PI_2;
+            [turn, -turn, turn.next_up(), turn.next_down()]
+        }))
+        .chain([1e4, 1e5, 16367173.0, 3e7, 1e10, -1e20, 3e38])
+        .collect();
+    let unit: Vec<f32> = (wide.iter().copied())
+        .filter(|v| v.abs() < 1.0)
+        .chain(around(0.0, 1.0))
+        .collect();
+    let above = |from: f32| -> Vec<f32> {
+        let more = [from + 1e-6, 1e4, 9999.0, 1e10, 3e38];
+        (wide.iter().copied().filter(|v| *v > from))
+            .chain(more)
+            .collect()
+    };
+    let big: Vec<f32> = wide
+        .iter()
+        .copied()
+        .chain([88.9, -88.9, 89.3, 1e10, -1e30])
+        .collect();
+    let gelu = |x: f64| x * 0.5 * libm_erfc(-x / std::f64::consts::SQRT_2);
+    let softplus = |x: f64| x.max(0.0) + (-x.abs()).exp().ln_1p();
+    type F<'a> = &'a dyn Fn(f64) -> f64;
+    let cases: [(&str, &[f32], F); 15] = [
+        ("Sin", &angles, &f64::sin),
+        ("Cos", &angles, &f64::cos),
+        ("Tan", &angles, &f64::tan),
+        ("Asin", &unit, &f64::asin),
+        ("Acos", &unit, &f64::acos),
+        ("Atan", &big, &f64::atan),
+        ("Sinh", &wide, &f64::sinh),
+        ("Cosh", &wide, &f64::cosh),
+        ("Asinh", &big, &f64::asinh),
+        ("Acosh", &above(1.0), &f64::acosh),
+        ("Atanh", &unit, &f64::atanh),
+        ("Expm1", &wide, &f64::exp_m1),
+        ("Log1p", &above(-0.999), &f64::ln_1p),
+        ("Gelu", &wide, &gelu),
+        ("Mish", &wide, &|x| x * softplus(x).tanh()),
+    ];
+    for device in devices() {
+        for (op, x, f) in &cases {
+            let count = x.len() as i64;
+            for conv in [false, true] {
+                let mut b = ModelBuilder::new(22);
+                b.input("x", &[1, 1, 1, count]);
+                let from = if conv {
+                    b.floats("w", &[4, 1, 1, 1], &[1.0; 4]);
+                    b.node("Conv", &["x", "w"], &["c"], &[]);
+                    b.output("y", &[1, 4, 1, count]);
+                    "c"
+                } else {
+                    b.output("y", &[1, 1, 1, count]);
+                    "x"
+                };
+                b.node(op, &[from], &["y"], &[]);
+                let model = Model::load(&b.build()).unwrap();
+                let session = Session::new(&device, &model, Options::default()).unwrap();
+                upload(&device, session.input("x").unwrap().buffer(), x);
+                session.run().unwrap();
+                let y = floats(&device, session.output("y").unwrap().buffer());
+                let mut worst = (0.0, 0.0, 0.0, 0.0);
+                for (i, y) in y
+                    .iter()
+                    .enumerate()
+                    .take(x.len() * if conv { 4 } else { 1 })
+                {
+                    let x = x[i % x.len()];
+                    let wanted = f(f64::from(x));
+                    if wanted.abs() > f64::from(f32::MAX) {
+                        continue;
+                    }
+                    let off = (f64::from(*y) - wanted).abs();
+                    // Near 88 the exp of a GPU is itself 2.8e-6 off.
+                    let allowed = 5e-6 * wanted.abs() + 1e-7;
+                    if !(off / allowed <= worst.0) {
+                        worst = (off / allowed, x, *y as f64, wanted);
+                    }
+                }
+                println!("{op} conv {conv}: {worst:?}");
+                assert!(worst.0 <= 1.0, "{op}: {worst:?} on {}", device.info().name);
+            }
+        }
+        clean(&device);
+    }
+}
+
+/// The complement of erf by its continued fraction, or its series near 0.
+fn libm_erfc(x: f64) -> f64 {
+    if x.abs() < 2.0 {
+        let (mut term, mut sum) = (x, x);
+        for n in 1..60 {
+            term *= -x * x / n as f64;
+            sum += term / (2 * n + 1) as f64;
+        }
+        return 1.0 - sum * std::f64::consts::FRAC_2_SQRT_PI;
+    }
+    if x < 0.0 {
+        return 2.0 - libm_erfc(-x);
+    }
+    let fraction = (1..80).rev().fold(x, |rest, n| x + n as f64 / 2.0 / rest);
+    (-x * x).exp() / fraction / std::f64::consts::PI.sqrt()
+}
