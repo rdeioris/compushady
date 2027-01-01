@@ -3814,3 +3814,25 @@ fn a_session_has_booleans_inside_only() {
         assert!(matches!(wrong.unwrap_err(), Error::Value(_)));
     }
 }
+
+/// Each joins two by two what it reads, in the shape that all have together.
+#[test]
+fn sums_of_many_inputs_of_many_shapes() {
+    let given = [
+        ("a", array(&[3, 1], &[1.0f32, 2.0, 3.0])),
+        ("b", array(&[4], &[0.5f32, -0.5, 4.0, 8.0])),
+        ("c", array(&[2, 1, 1], &[10.0f32, -20.0])),
+    ];
+    for op in ["Sum", "Mean", "Max", "Min"] {
+        for count in [3, 7, 200] {
+            let mut b = ModelBuilder::new(13);
+            for (name, _) in &given {
+                b.input_of(name, FLOAT, None);
+            }
+            b.output_of("y", 0, None);
+            let inputs: Vec<&str> = (0..count).map(|i| given[i % 3].0).collect();
+            b.node(op, &inputs, &["y"], &[]);
+            expect(&b, &given, "G");
+        }
+    }
+}
