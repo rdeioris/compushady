@@ -11,9 +11,7 @@ mod pool;
 mod reduce;
 mod resize;
 
-use crate::onnx::graph::{
-    Activation, Arithmetic, Element, Graph, Node, Op, Pool, Reduction, Unary, ValueId,
-};
+use crate::onnx::graph::{Activation, Arithmetic, Element, Graph, Node, Op, Pool, Unary, ValueId};
 use crate::{Error, Result};
 
 pub(crate) enum Operand {
@@ -401,26 +399,28 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
         }
     }
     let first = graph.shape(node.inputs[0]);
+    let block = match &node.op {
+        Op::Block { reduction, .. } => format!("a {} block", reduction.name()),
+        _ => String::new(),
+    };
     let walked = match &node.op {
-        Op::Arg { axis, .. } => Some(("an ArgMax line", reduce::line(first, *axis, false).1)),
-        Op::Softmax { axis, to_end, .. } => {
-            Some(("a Softmax line", reduce::line(first, *axis, *to_end).1))
-        }
-        Op::Block { reduction, axes } => Some((
-            match reduction {
-                Reduction::Mean => "a ReduceMean block",
-                Reduction::Max => "a ReduceMax block",
-                Reduction::Min => "a ReduceMin block",
-                Reduction::Sum => "a ReduceSum block",
-                Reduction::Product => "a ReduceProd block",
-                Reduction::L1 => "a ReduceL1 block",
-                Reduction::L2 => "a ReduceL2 block",
-                Reduction::SumOfSquares => "a ReduceSumSquare block",
-                Reduction::LogSum => "a ReduceLogSum block",
-                Reduction::LogSumExp => "a ReduceLogSumExp block",
+        Op::Arg { axis, largest, .. } => Some((
+            if *largest {
+                "an ArgMax line"
+            } else {
+                "an ArgMin line"
             },
-            axes.iter().map(|a| first[*a]).product(),
+            reduce::line(first, *axis, false).1,
         )),
+        Op::Softmax { axis, to_end, log } => Some((
+            if *log {
+                "a LogSoftmax line"
+            } else {
+                "a Softmax line"
+            },
+            reduce::line(first, *axis, *to_end).1,
+        )),
+        Op::Block { axes, .. } => Some((block.as_str(), axes.iter().map(|a| first[*a]).product())),
         Op::GlobalAveragePool => Some(("a GlobalAveragePool plane", first[2] * first[3])),
         Op::MatMul => first.last().map(|k| ("the inner size of a MatMul", *k)),
         Op::Product { sums, .. } => Some((
@@ -1548,11 +1548,16 @@ pub(crate) mod tests {
         let of = |op: &str, over: i64| {
             let mut b = ModelBuilder::new(13);
             let long = MOST + over;
-            b.output("y", &[-1]);
+            // ArgMax and ArgMin give int64.
+            b.output_of("y", 0, None);
             match op {
-                "Softmax" => {
+                "Softmax" | "LogSoftmax" => {
                     b.input("x", &[2, long]);
                     b.node(op, &["x"], &["y"], &[])
+                }
+                "ArgMax" | "ArgMin" => {
+                    b.input("x", &[2, long]);
+                    b.node(op, &["x"], &["y"], &[Attr::Int("axis", 1)])
                 }
                 // Two axes, whose sizes together are the block.
                 "ReduceMean" => {
@@ -1584,6 +1589,9 @@ pub(crate) mod tests {
         assert_eq!((MOST + 1) % 17, 0);
         for (op, what) in [
             ("Softmax", "a Softmax line"),
+            ("LogSoftmax", "a LogSoftmax line"),
+            ("ArgMax", "an ArgMax line"),
+            ("ArgMin", "an ArgMin line"),
             ("ReduceMean", "a ReduceMean block"),
             ("GlobalAveragePool", "a GlobalAveragePool plane"),
             ("MatMul", "the inner size of a MatMul"),

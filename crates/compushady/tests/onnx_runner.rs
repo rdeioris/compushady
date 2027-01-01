@@ -1,6 +1,8 @@
 //! A `Runner` with a device: what goes to the GPU, what does not, and that the numbers are those
 //! of a `Runner` without one.
 
+use std::collections::HashSet;
+
 use compushady::onnx::testing::{Attr, ModelBuilder};
 use compushady::onnx::{
     Array, Model, Options, Place, Runner, RunnerOptions, Scalar, Session, Value,
@@ -754,7 +756,7 @@ fn a_known_condition_stays_boolean() {
     expect(&b, &[("x", list(&[7.0f32, 8.0]))], "GG");
 }
 
-/// A mask that the CPU computes, another one each run: it is a buffer, and nothing compiles again.
+/// A mask of values from the CPU, another one each run: it is a buffer, nothing compiles again.
 #[test]
 fn a_mask_that_changes_compiles_once() {
     let mut b = model(&["y"]);
@@ -784,8 +786,6 @@ fn a_mask_that_changes_compiles_once() {
     }
 }
 
-/// No file says that its booleans are a mask: a session has no buffer for them.
-#[test]
 /// `Equal(x, x)` is the usual test for NaN, which a shader's compiler may fold to true.
 #[test]
 fn a_test_for_nan_stays_on_the_cpu() {
@@ -800,6 +800,27 @@ fn a_test_for_nan_stays_on_the_cpu() {
     expect(&b, &[("x", list(&x))], "GCG");
 }
 
+/// A value of the file may be named as the parts of a Sum of three are.
+#[test]
+fn a_name_of_the_file_is_that_of_a_part() {
+    let mut b = model(&["s", "n"]);
+    b.node("Relu", &["x"], &["a"], &[]);
+    b.node("Sum", &["a", "a", "a"], &["s"], &[]);
+    // A constant of the session that the CPU reads, which is looked up by its name.
+    b.node("Shape", &["a"], &["Sum_s (a part)"], &[]);
+    b.node("Size", &["Sum_s (a part)"], &["n"], &[]);
+    let x: Vec<f32> = (-20..20).map(|i| i as f32).collect();
+    for device in devices() {
+        let runner = on(&b, &device);
+        check(&runner, &b, &[("x", list(&x))]);
+        assert_eq!(places(&runner), "GGGC", "{:?}", runner.report());
+        // Taken for the part, the constant is none and the nodes are cut in two.
+        assert_eq!(runner.compiled(), 1);
+    }
+}
+
+/// No file says that its booleans are a mask: a session has no buffer for them.
+#[test]
 fn a_session_takes_no_input_of_booleans() {
     let mut b = model(&["y"]);
     b.input_of("mask", BOOL, None);
@@ -1983,6 +2004,8 @@ impl Mixed {
 #[test]
 fn random_graphs_are_the_same_on_the_gpu() {
     let (mut on_the_gpu, mut on_the_cpu) = (0, 0);
+    // The operators that ran on the GPU in some graph.
+    let mut there = HashSet::new();
     let devices: Vec<Checked> = devices().collect();
     for graph in 0..60u64 {
         let mut b = ModelBuilder::new(18);
@@ -2055,10 +2078,24 @@ fn random_graphs_are_the_same_on_the_gpu() {
             let places = places(&runner);
             on_the_gpu += places.matches('G').count();
             on_the_cpu += places.matches('C').count();
+            let report = runner.report().into_iter();
+            let on_it = report.filter(|node| node.place == Place::Gpu);
+            there.extend(on_it.map(|node| node.operator));
         }
     }
     println!("{on_the_gpu} nodes on the GPU, {on_the_cpu} on the CPU");
     assert!(devices.is_empty() || (on_the_gpu > 500 && on_the_cpu > 500));
+    // Each that `Mixed::grow` makes and a session has.
+    let made = "Add Sub Mul Max Min Sum PRelu Clip MatMul Relu Neg Abs Sign Floor Ceil Round \
+        Less LessOrEqual Greater GreaterOrEqual Equal And Or Xor Not Where Cast Transpose Slice \
+        Reshape Expand ReduceSum ReduceProd ReduceMin ReduceMax ReduceL1 ReduceSumSquare \
+        ArgMax ArgMin";
+    for op in made.split_whitespace() {
+        assert!(
+            devices.is_empty() || there.contains(op),
+            "{op} never ran on the GPU"
+        );
+    }
 }
 
 fn error_of(b: &ModelBuilder) -> String {
@@ -4183,7 +4220,9 @@ fn long_lines_reduced_on_the_gpu() {
             &[Attr::Int("axis", 1), Attr::Int("select_last_index", last)],
         );
         for device in devices() {
-            let y = on(&b, &device).run(&given).unwrap();
+            let runner = on(&b, &device);
+            let y = runner.run(&given).unwrap();
+            assert_eq!(places(&runner), "G");
             assert_eq!(y[0].1.array().unwrap().to_vec::<i64>().unwrap(), [wanted]);
         }
     }

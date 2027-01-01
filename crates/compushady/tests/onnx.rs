@@ -2931,36 +2931,49 @@ fn functions_keep_their_digits() {
 #[test]
 fn functions_of_constants_are_those_of_the_gpu() {
     let x: Vec<f32> = (-9..=9).map(|i| i as f32 * 0.31).collect();
+    let mut cases: Vec<(&str, Vec<Attr>)> = [
+        "Abs",
+        "Neg",
+        "Sign",
+        "Ceil",
+        "Floor",
+        "Round",
+        "Sin",
+        "Cos",
+        "Tan",
+        "Atan",
+        "Sinh",
+        "Cosh",
+        "Asinh",
+        "Expm1",
+        "Selu",
+        "Celu",
+        "Gelu",
+        "Mish",
+        "Swish",
+        "Softsign",
+        "ThresholdedRelu",
+        "Shrink",
+        "HardSigmoid",
+        "Asin",
+        "Acos",
+        "Atanh",
+        "Log1p",
+        "Acosh",
+    ]
+    .map(|op| (op, Vec::new()))
+    .into();
+    let f = Attr::Float;
+    cases.push(("Gelu", vec![Attr::Str("approximate", "tanh")]));
+    cases.push(("Selu", vec![f("alpha", 0.5), f("gamma", -2.0)]));
+    cases.push(("Celu", vec![f("alpha", 2.5)]));
+    cases.push(("Swish", vec![f("alpha", -0.7)]));
+    cases.push(("ThresholdedRelu", vec![f("alpha", -0.5)]));
+    cases.push(("Shrink", vec![f("bias", 0.3), f("lambd", 1.0)]));
+    cases.push(("HardSigmoid", vec![f("alpha", -0.7), f("beta", 0.3)]));
     for device in devices() {
-        for op in [
-            "Abs",
-            "Neg",
-            "Sign",
-            "Ceil",
-            "Floor",
-            "Round",
-            "Sin",
-            "Cos",
-            "Tan",
-            "Atan",
-            "Sinh",
-            "Cosh",
-            "Asinh",
-            "Expm1",
-            "Selu",
-            "Celu",
-            "Gelu",
-            "Mish",
-            "Swish",
-            "Softsign",
-            "ThresholdedRelu",
-            "Shrink",
-            "Asin",
-            "Acos",
-            "Atanh",
-            "Log1p",
-            "Acosh",
-        ] {
+        for (op, attributes) in &cases {
+            let op = *op;
             let mut x: Vec<f32> = match op {
                 "Asin" | "Acos" | "Atanh" | "Log1p" => x.iter().map(|v| v / 2.9).collect(),
                 "Acosh" => x.iter().map(|v| v.abs() + 1.0).collect(),
@@ -2983,9 +2996,9 @@ fn functions_of_constants_are_those_of_the_gpu() {
                 .floats("c", &[count], &x)
                 .floats("zero", &[], &[0.0]);
             b.output("y", &[count]).output("z", &[count]);
-            b.node(op, &["x"], &["y"], &[]);
+            b.node(op, &["x"], &["y"], attributes);
             // Of a constant; then the two that a session uploads beside what it computes.
-            b.node(op, &["c"], &["k"], &[]);
+            b.node(op, &["c"], &["k"], attributes);
             b.node("Mul", &["x", "zero"], &["none"], &[])
                 .node("Add", &["none", "k"], &["z"], &[]);
             let model = Model::load(&b.build()).unwrap();

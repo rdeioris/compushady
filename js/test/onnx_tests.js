@@ -867,7 +867,7 @@ function difference([name, type, shape, bytes], expected, relative, absolute, lo
   const [actual, reference] = [numbers(expected.type, bytes), numbers(expected.type, expected.bytes)];
   if (!reference) return bytes.some((byte, i) => byte !== expected.bytes[i]) ? `${name}: other values` : null;
   const near = (x, y) => x === y || Object.is(x, y) || (Number.isFinite(y) && Math.abs(x - y) <= absolute + relative * Math.abs(y));
-  const low = (x, y) => (loose === 'finite' && !Number.isFinite(y)) || (loose === 'log 0' && y === -Infinity && Number.isFinite(x) && x < -80);
+  const low = (x, y) => (loose === 'finite' && (Number.isNaN(y) || (y === -Infinity && x < -80))) || (loose === 'log 0' && y === -Infinity && Number.isFinite(x) && x < -80);
   const at = reference.findIndex((y, i) => !near(actual[i], y) && !low(actual[i], y));
   return at < 0 ? null : `${name}: value ${at} is ${actual[at]} instead of ${reference[at]}`;
 }
@@ -882,7 +882,7 @@ const ON_THE_GPU = 692;
 const LOOSE = {
   // a number below -80 for a log of 0;
   test_reduce_log_sum_empty_set_expanded: 'log 0',
-  // anything for a log of 0, of an infinity, of a NaN and of numbers below 0. The others are compared.
+  // a number below -80 for a log of 0, anything for a NaN. The others are compared, +Infinity too.
   test_log1p_special_values_float32: 'finite',
 };
 

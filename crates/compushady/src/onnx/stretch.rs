@@ -17,6 +17,10 @@ use crate::Error;
 /// The most elements of a value computed in a run that is built into an island as a constant.
 const MOST_BUILT_IN: usize = 1024;
 
+/// The most elements of a value that an Equal reads as a constant. What it picks may be a shape,
+/// which has at most as many sizes as a tensor has dimensions: longer lists are data.
+const MOST_COMPARED: usize = MOST_DIMENSIONS;
+
 /// What some nodes read from outside, the values of the file apart: what became of them holds for
 /// all that is alike.
 pub(crate) struct Key {
@@ -272,16 +276,16 @@ impl<'g> Stretch<'g> {
         }
     }
 
-    /// Whether all that an Equal reads is on the CPU and short, of no more elements than a shape
-    /// has. A session then reads it as constants: what it picks can be a shape further on, one
-    /// boolean costs no wait, and the island is not cut.
+    /// Whether all that an Equal reads is on the CPU and short, of at most `MOST_COMPARED`
+    /// elements. A session then reads it as constants: what it picks can be a shape further on,
+    /// one boolean costs no wait, and the island is not cut.
     fn compares_short(&self, node: &Node, scope: &Scope) -> bool {
         node.inputs
             .iter()
             .all(|name| match self.made.get(name.as_str()) {
                 Some((kind, known)) => *known && built_in(kind),
                 None => (scope.get(name).and_then(Slot::on_cpu)).is_some_and(|array| {
-                    built_in(&array.element_type()) && array.len() <= MOST_DIMENSIONS
+                    built_in(&array.element_type()) && array.len() <= MOST_COMPARED
                 }),
             })
     }
@@ -739,7 +743,8 @@ pub(crate) fn prepare(graph: &Graph, stretch: &Stretch) -> std::result::Result<P
     let storage = passes::prepare(&mut lowered, &[]);
     let storage = storage.map_err(refused(lowered.at.get()))?;
     let mut values: HashMap<&str, &graph::Value> = HashMap::new();
-    for value in &lowered.values {
+    // Not the parts: their names are not the file's.
+    for value in lowered.values.iter().filter(|value| !value.part) {
         // The passes give a value they convert the name of the first one.
         values.entry(&value.name).or_insert(value);
     }

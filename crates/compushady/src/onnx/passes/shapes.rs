@@ -782,7 +782,8 @@ fn with_scalar(graph: &Graph, node: &Node, op: Arithmetic, shape: &[usize]) -> O
 }
 
 /// The constants that the kernels of a node read as floats and that are not: since opset 12 the
-/// exponent of a Pow may be an integer, and booleans are the floats 1 and 0 on the GPU.
+/// exponent of a Pow may be an integer, and booleans are the floats 1 and 0 on the GPU. Fails for
+/// a condition of a Where, or an input of And, Or or Xor, that is not boolean.
 fn read_as_floats(graph: &Graph, node: &Node) -> Result<std::ops::Range<usize>> {
     let data = |id: ValueId| graph.values[id].data.as_ref();
     let is_boolean = |id: ValueId| match data(id) {
@@ -827,11 +828,11 @@ fn float_operands(
     for index in read_as_floats(graph, node)? {
         let operand = node.inputs[index];
         let old = &graph.values[operand];
-        let pow = matches!(node.op, Op::Binary { .. });
+        let binary = matches!(node.op, Op::Binary { .. });
         let (count, element) = match &old.data {
-            Some(Data::I64(data)) if pow => (data.len(), Element::F32),
-            Some(Data::U64(data)) if pow => (data.len(), Element::F32),
-            Some(Data::Bool(data)) if !pow => (data.len(), Element::Mask),
+            Some(Data::I64(data)) if binary => (data.len(), Element::F32),
+            Some(Data::U64(data)) if binary => (data.len(), Element::F32),
+            Some(Data::Bool(data)) if !binary => (data.len(), Element::Mask),
             _ => continue,
         };
         // Looked up after the type: another node may have converted it for another use.
@@ -847,6 +848,7 @@ fn float_operands(
             shape: old.shape.clone(),
             element,
             data: data.and_then(|data| fold::cast(data, proto::FLOAT)),
+            part: old.part,
         };
         converted.insert(operand, graph.values.len());
         node.inputs[index] = graph.values.len();
@@ -3192,7 +3194,9 @@ mod tests {
             none("ReduceMax").unwrap().nodes[0].op,
             Op::Identity
         ));
-        unsupported_error(none("ReduceL2"), "ReduceL2 over no axes");
+        for op in ["ReduceL1", "ReduceL2", "ReduceSumSquare", "ReduceLogSum"] {
+            unsupported_error(none(op), &format!("{op} over no axes"));
+        }
     }
 
     #[test]
@@ -3501,6 +3505,19 @@ mod tests {
         // The default is axis 1 before opset 13, which a vector does not have.
         value_error(softmax(11, &[5], &[]), "Softmax_y");
         softmax(13, &[5], &[]).unwrap();
+        // Before opset 13 a LogSoftmax too takes all from axis 1 on as one line.
+        let mut b = ModelBuilder::new(11);
+        b.input("x", &[2, 3, 4]).output("y", &[2, 3, 4]);
+        b.node("LogSoftmax", &["x"], &["y"], &[]);
+        let g = graph(&b, &[]).unwrap();
+        assert!(matches!(
+            g.nodes[0].op,
+            Op::Softmax {
+                axis: 1,
+                to_end: true,
+                log: true
+            }
+        ));
     }
 
     /// A Resize of x [1, 2, 3, 5] with these inputs after it: "" is an omitted one, "s" the

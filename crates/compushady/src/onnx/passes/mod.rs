@@ -12,7 +12,7 @@ use crate::{Error, Result};
 
 /// The most dispatches of one model. Each has a pipeline, which takes far more memory than the
 /// few bytes of a file that ask for one.
-const MOST_KERNELS: usize = 1 << 12;
+pub(crate) const MOST_KERNELS: usize = 1 << 12;
 
 /// Runs the passes. Returns, for every value, the value whose buffer it uses: itself, the
 /// input of the Identity nodes it comes through (they move no data; after the shape pass, those

@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
+use super::passes::MOST_KERNELS;
 use super::proto::{self, AttributeProto, AttributeType, GraphProto, ModelProto, NodeProto};
 use super::view::View;
 use super::{Dim, ElementType};
@@ -52,6 +53,9 @@ pub(crate) struct Value {
     pub data: Option<Data>,
     /// Of what the caller or a node writes; `Graph::element` also knows that of constants.
     pub element: Element,
+    /// Made between the nodes that one of the file becomes: its name is only for messages, and a
+    /// value of the file may have the same.
+    pub part: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -78,7 +82,7 @@ pub(crate) enum Arithmetic {
     Slope,
 }
 
-/// What a `Compare` gives booleans of.
+/// What a `Compare` gives booleans of: a comparison of numbers, or And, Or or Xor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Comparison {
     Equal,
@@ -1081,6 +1085,7 @@ impl Values<'_> {
             shape: None,
             data: None,
             element: Element::F32,
+            part: false,
         });
         self.ids.insert(name.to_string(), self.values.len() - 1);
         self.values.len() - 1
@@ -1094,6 +1099,7 @@ impl Values<'_> {
             shape: None,
             data: None,
             element: Element::F32,
+            part: true,
         });
         self.values.len() - 1
     }
@@ -1774,6 +1780,15 @@ fn lower_nodes(
                     Arithmetic::Add => Kinds::Floats,
                     _ => Kinds::Numbers,
                 };
+                // Refused before its parts are made: a model has no more dispatches anyway.
+                if all.len() > MOST_KERNELS {
+                    return Err(Error::Unsupported(format!(
+                        "ONNX node {:?}: {} of {} inputs, at most {MOST_KERNELS} are supported",
+                        node.name,
+                        node.op_type,
+                        all.len()
+                    )));
+                }
                 // One input is its own maximum, sum and mean. More than two are joined two by two.
                 let mut left = first()?[0];
                 let (last, others) = match all[1..].split_last() {
@@ -3561,6 +3576,14 @@ mod tests {
             assert_eq!(joins.count(), 3);
             assert_eq!(four.nodes.len(), 3 + usize::from(op == "Mean"));
             value_error(with_inputs(13, op, 0, &[]), &["no input"]);
+        }
+    }
+
+    #[test]
+    fn a_sum_of_more_inputs_than_a_model_has_dispatches_is_refused() {
+        for op in ["Max", "Min", "Sum", "Mean"] {
+            let node = format!("{op}_y");
+            unsupported_error(with_inputs(13, op, 4097, &[]), &[&node, "4097 inputs"]);
         }
     }
 
