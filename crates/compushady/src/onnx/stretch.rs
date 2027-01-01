@@ -269,17 +269,16 @@ impl<'g> Stretch<'g> {
         }
     }
 
-    /// Whether all that an Equal reads are integers of the CPU, no more of them than a shape has.
-    /// A session then reads them as constants: what it picks can be a shape further on, and one
-    /// boolean costs no wait.
-    fn compares_lengths(&self, node: &Node, scope: &Scope) -> bool {
-        let integers = |kind| matches!(kind, ElementType::Int32 | ElementType::Int64);
+    /// Whether all that an Equal reads is on the CPU and short, of no more elements than a shape
+    /// has. A session then reads it as constants: what it picks can be a shape further on, one
+    /// boolean costs no wait, and the island is not cut.
+    fn compares_short(&self, node: &Node, scope: &Scope) -> bool {
         node.inputs
             .iter()
             .all(|name| match self.made.get(name.as_str()) {
-                Some((kind, known)) => *known && integers(*kind),
+                Some((kind, known)) => *known && built_in(kind),
                 None => (scope.get(name).and_then(Slot::on_cpu)).is_some_and(|array| {
-                    integers(array.element_type()) && array.len() <= MOST_DIMENSIONS
+                    built_in(&array.element_type()) && array.len() <= MOST_DIMENSIONS
                 }),
             })
     }
@@ -318,7 +317,7 @@ impl<'g> Stretch<'g> {
         if node.outputs.iter().skip(1).any(|name| !name.is_empty()) && node.op != "Split" {
             return Err("more than its first output");
         }
-        let constants = match node.op == "Equal" && self.compares_lengths(node, scope) {
+        let constants = match node.op == "Equal" && self.compares_short(node, scope) {
             true => 0..2,
             false => constant_inputs(&node.op),
         };

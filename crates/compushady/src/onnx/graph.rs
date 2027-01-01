@@ -461,6 +461,18 @@ pub(crate) struct Node {
     pub outputs: Vec<ValueId>,
     /// The place of the file's node it comes from, among those of its graph.
     pub source: usize,
+    pub kinds: Kinds,
+}
+
+/// What the file's operator takes, where the nodes it became would take more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kinds {
+    /// The operator of the node says it all.
+    Any,
+    /// No booleans: Max and Min.
+    Numbers,
+    /// Sum and Mean.
+    Floats,
 }
 
 pub(crate) struct Graph {
@@ -1483,6 +1495,7 @@ fn conditional(node: &NodeProto, opset: i64, table: &mut Values, source: usize) 
         inputs: vec![condition],
         outputs: node.outputs.iter().map(|name| table.id_of(name)).collect(),
         source,
+        kinds: Kinds::Any,
     })
 }
 
@@ -1703,6 +1716,10 @@ fn lower_nodes(
                     "Min" => Arithmetic::Min,
                     _ => Arithmetic::Add,
                 };
+                let kinds = match op {
+                    Arithmetic::Add => Kinds::Floats,
+                    _ => Kinds::Numbers,
+                };
                 // One input is its own maximum, sum and mean. More than two are joined two by two.
                 let mut left = first()?[0];
                 let (last, others) = match all[1..].split_last() {
@@ -1714,6 +1731,7 @@ fn lower_nodes(
                             inputs: vec![left],
                             outputs: vec![outputs[0]],
                             source,
+                            kinds,
                         });
                         continue;
                     }
@@ -1728,6 +1746,7 @@ fn lower_nodes(
                         inputs,
                         outputs: vec![output],
                         source,
+                        kinds,
                     });
                     output
                 };
@@ -2178,6 +2197,7 @@ fn lower_nodes(
                         inputs: all.clone(),
                         outputs: vec![*output],
                         source,
+                        kinds: Kinds::Any,
                     });
                 }
                 continue;
@@ -2192,6 +2212,7 @@ fn lower_nodes(
             inputs,
             outputs: vec![outputs[0]],
             source,
+            kinds: Kinds::Any,
         });
     }
     Ok(nodes)

@@ -168,11 +168,12 @@ pub(crate) fn terms(node: &Node, equation: &str, shapes: &[&[usize]]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::onnx::graph::Op;
+    use crate::onnx::graph::{Kinds, Op};
 
     fn read(equation: &str, shapes: &[&[usize]]) -> Result<Terms> {
         let node = Node {
             source: 0,
+            kinds: Kinds::Any,
             name: "e".into(),
             op: Op::Identity,
             inputs: vec![],

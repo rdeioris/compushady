@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use crate::onnx::Dim;
 use crate::onnx::graph::{
     Activation, Arithmetic, Comparison, Coordinates, Data, Element, Fill, Graph, Interpolation,
-    Node, Op, Pool, Reduction, Taps, Unary, Value, ValueId, few_dimensions,
+    Kinds, Node, Op, Pool, Reduction, Taps, Unary, Value, ValueId, few_dimensions,
 };
 use crate::onnx::passes::einsum::{Terms, terms};
 use crate::onnx::passes::{fold, resize};
@@ -211,6 +211,7 @@ fn taken(graph: &Graph, node: Node) -> Result<Vec<Node>> {
                 inputs: vec![value],
                 outputs: vec![output],
                 source: node.source,
+                kinds: Kinds::Any,
             }),
     );
     Ok(nodes)
@@ -1436,6 +1437,27 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
     Ok(Outcome::Shape(shape))
 }
 
+/// The inputs are what the file's operator takes. Asked of constants too: they are folded.
+fn check_kinds(graph: &Graph, node: &Node) -> Result<()> {
+    let wanted = match node.kinds {
+        Kinds::Any => return Ok(()),
+        kinds => kinds,
+    };
+    for id in &node.inputs {
+        let integers = graph.element(*id) == Some(Element::I32)
+            || matches!(graph.values[*id].data, Some(Data::U64(_)));
+        let float = graph.element(*id) == Some(Element::F32);
+        if !(float || integers && wanted == Kinds::Numbers) {
+            let what = match wanted {
+                Kinds::Numbers => "inputs that are booleans",
+                _ => "inputs that are not floats",
+            };
+            return Err(invalid(node, what));
+        }
+    }
+    Ok(())
+}
+
 /// The two sides of a Binary are of one type, and the types are those the operator takes.
 fn check_operands(graph: &Graph, node: &Node, op: Arithmetic) -> Result<()> {
     let sides = [graph.element(node.inputs[0]), graph.element(node.inputs[1])];
@@ -1608,6 +1630,7 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
             waiting.extend(taken(graph, node)?.into_iter().rev());
             continue;
         }
+        check_kinds(graph, &node)?;
         folded += float_operands(graph, &mut node, &mut converted, MOST_FOLDED - folded)?;
         let output = node.outputs[0];
         // Asked before the outcome, which replaces the operator.

@@ -535,7 +535,7 @@ pub(crate) fn cast(data: &Data, to: i32) -> Option<Data> {
 mod tests {
     use super::{evaluate, filled, gather, range, range_length};
     use crate::Error;
-    use crate::onnx::graph::{Arithmetic, Data, Element, Graph, Node, Op, lower};
+    use crate::onnx::graph::{Arithmetic, Data, Element, Graph, Kinds, Node, Op, lower};
     use crate::onnx::passes::shapes::infer;
     use crate::onnx::proto::{self, parse_model};
     use crate::onnx::testing::{Attr, ModelBuilder};
@@ -1014,6 +1014,7 @@ mod tests {
     fn constants_that_do_not_fit_are_refused_without_a_panic() {
         let node = |op| Node {
             source: 0,
+            kinds: Kinds::Any,
             name: "n".into(),
             op,
             inputs: vec![],

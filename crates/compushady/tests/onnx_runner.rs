@@ -3621,6 +3621,14 @@ fn small_operators_on_the_gpu() {
         ),
         ("i", array(&[4], &[3i64, 0, 2, 1])),
         ("j", array(&[4], &[1i32, 0, -7, i32::MAX])),
+        // Longer than an Equal that is built in.
+        ("xl", array(&[4, 3, 4], &x.repeat(2))),
+        ("zl", array(&[4, 3, 4], &z.repeat(2))),
+        (
+            "nl",
+            array(&[4, 3, 4], &(0..48).map(|i| i % 5).collect::<Vec<i64>>()),
+        ),
+        ("jl", array(&[40], &[1i32, 0, -7, i32::MAX].repeat(10))),
     ];
     let f = Attr::Float;
     let mut cases: Vec<(&str, Vec<&str>, Vec<Attr>)> = Vec::new();
@@ -3681,10 +3689,15 @@ fn small_operators_on_the_gpu() {
             ["n", "i"],
             ["j", "j"],
         ] {
-            // An Equal of short lists of integers is built in, and alone is no work for the GPU.
-            if op != "Equal" || !["n", "j"].contains(&inputs[0]) {
-                cases.push((op, inputs.to_vec(), vec![]));
-            }
+            // A short Equal is built in, and alone is no work for the GPU.
+            let long = |name| match name {
+                "x" if op == "Equal" => "xl",
+                "z" if op == "Equal" => "zl",
+                "n" if op == "Equal" => "nl",
+                "j" if op == "Equal" => "jl",
+                name => name,
+            };
+            cases.push((op, inputs.map(long).to_vec(), vec![]));
         }
     }
     for device in devices() {
@@ -3730,12 +3743,28 @@ fn a_single_boolean_stays_on_the_cpu() {
     b.constant("n", &[1], INT64, &4i64.to_le_bytes());
     b.node("Less", &["i", "n"], &["still"], &[]);
     expect(&b, &given[..2], "GGC");
-    // An Equal of short lists of integers is built in: it costs no wait.
+    // A short Equal is built in, of any type: it costs no wait, and cuts no island.
     let mut b = model(&["y", "still"]);
     b.input_of("i", INT64, None).input_of("n", INT64, None);
     b.node("Relu", &["x"], &["y"], &[]);
     b.node("Equal", &["i", "n"], &["still"], &[]);
     expect(&b, &given, "GG");
+    let of = [
+        (FLOAT, array(&[], &[1.0f32]), array(&[], &[2.0f32])),
+        (BOOL, array(&[], &[true]), array(&[], &[false])),
+    ];
+    for (kind, one, other) in of {
+        let mut b = model(&["y", "still"]);
+        b.input_of("f", kind, None).input_of("one", kind, None);
+        b.node("Relu", &["x"], &["r"], &[]);
+        b.node("Equal", &["f", "one"], &["still"], &[]);
+        b.node("Where", &["still", "r", "x"], &["w"], &[]);
+        b.node("Relu", &["w"], &["y"], &[]);
+        for f in [&one, &other] {
+            let read = [("f", f.clone()), ("one", one.clone())];
+            expect(&b, &[&given[..1], &read[..]].concat(), "GGGG");
+        }
+    }
     // Of what the GPU has made.
     let mut b = model(&["still"]);
     b.floats("most", &[], &[3.0]);
@@ -3897,21 +3926,28 @@ fn a_cast_to_bool_is_of_the_bits() {
     expect(&b, &[("x", list(&x))], "GG");
 }
 
-/// What an Equal of a short list of integers picks can be the shape of the nodes after it.
+/// What a short Equal picks can be the shape of the nodes after it.
 #[test]
 fn a_shape_picked_by_an_equal_is_known() {
-    let mut b = model(&["y"]);
-    b.input_of("n", INT64, None);
-    b.ints("zero", &[], &[0]);
-    b.ints("two", &[2], &[2, 3]).ints("other", &[2], &[3, 2]);
-    b.node("Relu", &["x"], &["r"], &[]);
-    b.node("Equal", &["n", "zero"], &["e"], &[]);
-    b.node("Where", &["e", "two", "other"], &["shape"], &[]);
-    b.node("Reshape", &["r", "shape"], &["q"], &[]);
-    b.node("Relu", &["q"], &["y"], &[]);
+    let of = [
+        (INT64, list(&[0i64, 0]), list(&[1i64, 1])),
+        (FLOAT, list(&[0.0f32, 0.0]), list(&[1.0f32, 1.0])),
+        (BOOL, list(&[false, false]), list(&[true, true])),
+    ];
     let x = list(&[-1.0f32, 0.0, 1.0, 2.0, 3.0, 4.0]);
-    for n in [[0i64, 0], [1, 1]] {
-        expect(&b, &[("x", x.clone()), ("n", list(&n))], "GGGGG");
+    for (kind, same, other) in of {
+        let mut b = model(&["y"]);
+        b.input_of("n", kind, None).input_of("zero", kind, None);
+        b.ints("two", &[2], &[2, 3]).ints("three", &[2], &[3, 2]);
+        b.node("Relu", &["x"], &["r"], &[]);
+        b.node("Equal", &["n", "zero"], &["e"], &[]);
+        b.node("Where", &["e", "two", "three"], &["shape"], &[]);
+        b.node("Reshape", &["r", "shape"], &["q"], &[]);
+        b.node("Relu", &["q"], &["y"], &[]);
+        for n in [&same, &other] {
+            let given = [("x", x.clone()), ("n", n.clone()), ("zero", same.clone())];
+            expect(&b, &given, "GGGGG");
+        }
     }
 }
 
@@ -3936,5 +3972,81 @@ fn a_long_equal_compiles_once() {
             assert_eq!(places(&runner), "GG", "run {run}");
         }
         assert_eq!(runner.compiled(), 1);
+    }
+}
+
+/// The second island copies the mask that the first has computed.
+#[test]
+fn a_computed_mask_of_two_islands() {
+    let mut b = model(&["y", "at"]);
+    b.floats("zero", &[], &[0.0]);
+    b.node("Less", &["x", "zero"], &["m"], &[]);
+    b.node("NonZero", &["x"], &["at"], &[]);
+    b.node("Where", &["m", "x", "zero"], &["y"], &[]);
+    expect(&b, &[("x", list(&[-1.0f32, 0.0, 1.0, -2.0]))], "GCG");
+}
+
+/// Each pass reads the mask that the one before has computed.
+#[test]
+fn a_computed_mask_through_a_loop() {
+    let mut body = ModelBuilder::new(13);
+    body.input_of("i", INT64, Some(&[]))
+        .input_of("c", BOOL, Some(&[]));
+    body.input_of("m", BOOL, None);
+    body.output_of("c2", BOOL, Some(&[]))
+        .output_of("n", BOOL, None)
+        .output_of("s", FLOAT, None);
+    body.node("Not", &["m"], &["n"], &[]);
+    body.node("Where", &["n", "x", "zero"], &["s"], &[]);
+    body.node("Identity", &["c"], &["c2"], &[]);
+    let mut b = model(&["last", "all"]);
+    b.floats("zero", &[], &[0.0]).ints("count", &[], &[5]);
+    b.node("Less", &["x", "zero"], &["first"], &[]);
+    let graph = [Attr::Graph("body", &body)];
+    b.node("Loop", &["count", "", "first"], &["last", "all"], &graph);
+    expect(&b, &[("x", list(&[-1.0f32, 0.0, 1.0]))], "GCGGC");
+}
+
+/// The inputs of a Sum or Mean are floats, and those of a Max or Min no booleans, as on the CPU.
+#[test]
+fn a_session_refuses_sums_of_what_is_not_summed() {
+    for device in devices() {
+        let of = |op: &str, kind: i64, count: usize| {
+            let mut b = ModelBuilder::new(13);
+            b.input_of("p", kind, Some(&[4])).output_of("y", 0, None);
+            b.node(op, &vec!["p"; count], &["y"], &[]);
+            let model = Model::load(&b.build()).unwrap();
+            Session::new(&device, &model, Options::default()).map(|_| ())
+        };
+        // A computed mask, which only a node makes.
+        let of_mask = |op: &str, count: usize| {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[4]).floats("zero", &[], &[0.0]);
+            b.node("Less", &["x", "zero"], &["m"], &[]);
+            b.node(op, &vec!["m"; count], &["s"], &[]);
+            b.node("Where", &["s", "x", "zero"], &["y"], &[]);
+            b.output("y", &[4]);
+            let model = Model::load(&b.build()).unwrap();
+            Session::new(&device, &model, Options::default()).map(|_| ())
+        };
+        let refused = |result: Result<(), Error>, what: String| {
+            let error = result.expect_err(&what);
+            assert!(matches!(error, Error::Value(_)), "{what}: {error}");
+        };
+        for count in [1, 2, 3] {
+            for op in ["Sum", "Mean"] {
+                for kind in [INT32, INT64] {
+                    refused(of(op, kind, count), format!("{op} of {count} of {kind}"));
+                }
+                refused(of_mask(op, count), format!("{op} of {count} masks"));
+                of(op, FLOAT, count).unwrap();
+            }
+            for op in ["Max", "Min"] {
+                refused(of_mask(op, count), format!("{op} of {count} masks"));
+                for kind in [FLOAT, INT32, INT64] {
+                    of(op, kind, count).unwrap();
+                }
+            }
+        }
     }
 }
