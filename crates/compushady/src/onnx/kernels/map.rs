@@ -319,6 +319,10 @@ pub(crate) fn view(graph: &Graph, node: &Node) -> Kernel {
 pub(crate) fn convert(graph: &Graph, node: &Node) -> Kernel {
     let shape = graph.shape(node.outputs[0]);
     let expression = match graph.element(node.outputs[0]) {
+        // Of the bits of a float: a GPU may take a subnormal number for 0.
+        Some(Element::Mask) if graph.element(node.inputs[0]) == Some(Element::F32) => {
+            "f32((bitcast<u32>(a) & 0x7fffffffu) != 0u)".to_string()
+        }
         Some(Element::Mask) => "f32(a != 0)".to_string(),
         _ => format!("{}(a)", scalar(graph, node.outputs[0])),
     };

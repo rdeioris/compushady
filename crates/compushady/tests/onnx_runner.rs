@@ -3836,3 +3836,22 @@ fn sums_of_many_inputs_of_many_shapes() {
         }
     }
 }
+
+/// A number below the smallest normal one is not 0, which a GPU may take it for.
+#[test]
+fn a_cast_to_bool_is_of_the_bits() {
+    let mut b = model(&["y"]);
+    b.node("Cast", &["x"], &["set"], &to(BOOL));
+    b.node("Cast", &["set"], &["y"], &to(INT32));
+    let x = [
+        f32::NAN,
+        -0.0,
+        0.0,
+        1e-40,
+        -1e-45,
+        1e-38,
+        f32::INFINITY,
+        0.5,
+    ];
+    expect(&b, &[("x", list(&x))], "GG");
+}
