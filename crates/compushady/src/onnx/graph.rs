@@ -1744,8 +1744,9 @@ fn lower_nodes(
             }
             "Celu" => {
                 let alpha = finite("alpha", 1.0)?;
-                // Of others the kernel's Elu would take the wrong side, or divide by 0.
-                if alpha.recip() <= 0.0 || !alpha.recip().is_finite() {
+                // Of others the kernel's Elu would take the wrong side, or divide by 0; and a GPU
+                // may take a subnormal reciprocal for 0.
+                if alpha <= 0.0 || !alpha.recip().is_normal() {
                     return Err(Error::Unsupported(format!(
                         "ONNX node {:?}: Celu with an alpha of {alpha}",
                         node.name
@@ -2672,6 +2673,18 @@ mod tests {
                 && message.contains("Det (opset 12; nodes Det_y)"),
             "{message}"
         );
+    }
+
+    /// Of a very large one the reciprocal is 0 for many GPUs, and with it the result.
+    #[test]
+    fn a_celu_of_an_alpha_out_of_range_is_refused() {
+        for alpha in [3e38, 0.0, -1.0, 1e-39] {
+            let mut b = ModelBuilder::new(13);
+            b.input("x", &[1, 4]).output("y", &[1, 4]);
+            b.node("Celu", &["x"], &["y"], &[Attr::Float("alpha", alpha)]);
+            let refused = lowered(&b);
+            assert!(matches!(refused, Err(Error::Unsupported(_))), "{alpha}");
+        }
     }
 
     #[test]
