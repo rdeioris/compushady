@@ -1803,19 +1803,19 @@ impl Mixed {
         use Attr::{Int, Ints, Str};
         let (x, y) = (self.pick(FLOATS), self.pick(FLOATS));
         let (x, y) = (x.as_str(), y.as_str());
-        match self.below(20) {
+        match self.below(24) {
             0 => {
                 let op = self.one(&["Add", "Sub", "Mul", "Max", "Min"]);
                 let made = self.node(op, &[x, y], &[]);
                 self.float(&made);
             }
             1 => {
-                let op = self.one(&["Relu", "Neg", "Abs"]);
+                let op = self.one(&["Relu", "Neg", "Abs", "Sign", "Floor", "Ceil", "Round"]);
                 let made = self.node(op, &[x], &[]);
                 self.names[FLOATS].push(made);
             }
             2 => {
-                let op = self.one(&["Less", "GreaterOrEqual", "Equal"]);
+                let op = self.one(&["Less", "LessOrEqual", "Greater", "GreaterOrEqual", "Equal"]);
                 let made = self.node(op, &[x, y], &[]);
                 self.names[BOOLEANS].push(made);
             }
@@ -1921,6 +1921,38 @@ impl Mixed {
                 if self.shows_products {
                     self.unread.push(made);
                 }
+            }
+            19 => {
+                let z = self.pick(FLOATS);
+                let op = self.one(&["Sum", "Max", "Min"]);
+                let made = self.node(op, &[x, y, &z], &[]);
+                self.float(&made);
+            }
+            20 => {
+                let p = self.pick(BOOLEANS);
+                let made = self.node("Not", &[&p], &[]);
+                self.names[BOOLEANS].push(made);
+            }
+            21 => {
+                // At most 64 to the power of 4, which a float has.
+                let op = self.one(&[
+                    "ReduceSum",
+                    "ReduceProd",
+                    "ReduceMin",
+                    "ReduceL1",
+                    "ReduceSumSquare",
+                ]);
+                let one = self.node(op, &[x, "two"], &[]);
+                let made = self.node("PRelu", &[y, &one], &[]);
+                self.float(&made);
+            }
+            22 => {
+                let op = self.one(&["ArgMax", "ArgMin"]);
+                let last = Int("select_last_index", self.below(2) as i64);
+                let one = self.node(op, &[x], &[Int("axis", 2), last]);
+                let made = self.node("Expand", &[&one, "shape"], &[]);
+                self.names[INTEGERS].push(made.clone());
+                self.names[ORDERS].push(made);
             }
             _ => {
                 let swapped = self.node("GatherND", &[x, "swap"], &[]);

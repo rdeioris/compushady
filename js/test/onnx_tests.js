@@ -861,13 +861,13 @@ function readCase(view) {
 }
 
 /** What is wrong with an output, if anything. */
-function difference([name, type, shape, bytes], expected, relative, absolute, finiteLog0 = false) {
+function difference([name, type, shape, bytes], expected, relative, absolute, loose = '') {
   const [is, wanted] = [`${name} ${type} [${shape}]`, `${expected.name} ${TYPES[expected.type]} [${expected.shape}]`];
   if (is !== wanted) return `${is} instead of ${wanted}`;
   const [actual, reference] = [numbers(expected.type, bytes), numbers(expected.type, expected.bytes)];
   if (!reference) return bytes.some((byte, i) => byte !== expected.bytes[i]) ? `${name}: other values` : null;
   const near = (x, y) => x === y || Object.is(x, y) || (Number.isFinite(y) && Math.abs(x - y) <= absolute + relative * Math.abs(y));
-  const low = (x, y) => finiteLog0 && y === -Infinity && Number.isFinite(x) && x < -80;
+  const low = (x, y) => (loose === 'finite' && !Number.isFinite(y)) || (loose === 'log 0' && y === -Infinity && Number.isFinite(x) && x < -80);
   const at = reference.findIndex((y, i) => !near(actual[i], y) && !low(actual[i], y));
   return at < 0 ? null : `${name}: value ${at} is ${actual[at]} instead of ${reference[at]}`;
 }
@@ -876,10 +876,15 @@ function difference([name, type, shape, bytes], expected, relative, absolute, fi
 // of them pass raises these.
 const PASSED = 1792;
 /** How many of them with every node on the GPU. */
-const ON_THE_GPU = 324;
-// A shader's log(0) is a large negative number on some drivers. ONNX expects -Infinity here, and the
-// module says that infinities depend on the GPU: with a device, a number below -80 will do.
-const LOG_OF_0 = 'test_reduce_log_sum_empty_set_expanded';
+const ON_THE_GPU = 692;
+// What a shader makes of infinities and NaNs depends on the driver, as the module says. ONNX expects
+// them of these cases, but with a device will do:
+const LOOSE = {
+  // a number below -80 for a log of 0;
+  test_reduce_log_sum_empty_set_expanded: 'log 0',
+  // anything for a log of 0, of an infinity, of a NaN and of numbers below 0. The others are compared.
+  test_log1p_special_values_float32: 'finite',
+};
 
 /** The whole ONNX suite of scripts/onnx_suite.py, served at `base`, through a runner. */
 export function addSuiteTest({ test, assert }, base, log) {
@@ -897,14 +902,14 @@ export function addSuiteTest({ test, assert }, base, log) {
       const lists = readCase(view);
       if (!lists) continue;
       const [inputs, expected] = lists;
-      const run = async (runner, finiteLog0) => {
+      const run = async (runner, loose) => {
         const given = new native.OnnxValues();
         for (const v of inputs) given.add(v.name, v.type, Float64Array.from(v.shape), v.bytes);
         const values = await runner.run(given);
         const made = values.all();
         values.free();
         if (made.length !== expected.length) throw new Error(`${made.length} outputs instead of ${expected.length}`);
-        const bad = expected.map((e, i) => difference(made[i], e, relative, absolute, finiteLog0)).find((what) => what);
+        const bad = expected.map((e, i) => difference(made[i], e, relative, absolute, loose)).find((what) => what);
         if (bad) throw new Error(bad);
       };
       let model;
@@ -925,8 +930,8 @@ export function addSuiteTest({ test, assert }, base, log) {
       try {
         runner = native.OnnxRunner.onDevice(model, device.handle, 0);
         // The second time with what the first has compiled.
-        await run(runner, name === LOG_OF_0);
-        await run(runner, name === LOG_OF_0);
+        await run(runner, LOOSE[name]);
+        await run(runner, LOOSE[name]);
         counts.device++;
         const report = runner.report();
         const places = placesOf(runner);
