@@ -162,6 +162,17 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
         };
         // exp overflows above 88: past -87 the result is 0 in any case.
         let logistic = format!("({} + exp(-max({v}, {})))", l(1.0), l(-87.0));
+        // v / (1 + exp(t)), and 0 where t passes 87: v * exp(-t) is too small there to be seen,
+        // while the cut exp would leave much of a large v. A NaN stays one.
+        let over_exp = |t: String| {
+            format!(
+                "    {{ let t = {t}; {v} = select({v} / ({} + exp(min(t, {}))), {}, t > {}); }}\n",
+                l(1.0),
+                l(87.0),
+                l(0.0),
+                l(87.0)
+            )
+        };
         let mut set = |expression: String| out += &format!("    {v} = {expression};\n");
         match *step {
             Unary::Clamp(Activation { min, max }) => {
@@ -173,12 +184,7 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
                 }
             }
             Unary::Sigmoid => set(format!("{} / {logistic}", l(1.0))),
-            // Below -87 the product is under 1e-35, while the cut exp would leave much of a large v.
-            Unary::TimesSigmoid => set(format!(
-                "select({v} / {logistic}, {}, {v} < {})",
-                l(0.0),
-                l(-87.0)
-            )),
+            Unary::TimesSigmoid => out += &over_exp(format!("-{v}")),
             Unary::HardSigmoid { alpha, beta } => set(hard(alpha, beta)),
             Unary::TimesHardSigmoid { alpha, beta } => set(format!("{v} * {}", hard(alpha, beta))),
             Unary::LeakyRelu { alpha } => {
@@ -193,15 +199,18 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
                     l(0.0)
                 );
             }
-            // Where u is above -2^-24 the result rounds to v, and u itself may have become 0.
+            // Where e, which is v / alpha, is above -2^-24 the result rounds to v, and e may be 0. v is
+            // bounded before the product, as a compiler may take it that nothing is infinite.
             Unary::Celu { alpha } => {
+                let bound = (88.0 * alpha).min(f32::MAX);
                 out += &format!(
-                    "    {{ let u = {v} * {}; let e = clamp(u, {}, {}); {v} = select({v}, {} * {}, u < {}); }}\n",
-                    l(alpha.recip()),
-                    l(-87.0),
+                    "    {{ let e = clamp({v}, {}, {}) * {}; {v} = select({v}, {} * {}, ({v} < {}) & (e < {})); }}\n",
+                    l(-bound),
                     l(0.0),
+                    l(alpha.recip()),
                     l(alpha),
                     expm1(),
+                    l(0.0),
                     l(-5.960_464_5e-8)
                 );
             }
@@ -233,33 +242,25 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
             Unary::Floor => set(format!("floor({v})")),
             Unary::Round => set(format!("round({v})")),
             Unary::Softsign => set(format!("{v} / ({} + abs({v}))", l(1.0))),
-            // v / (1 + exp(t)). A small alpha leaves much of a large v where t passes 87, so the exp
-            // is not cut: above 0 it is v * exp(-t) / (1 + exp(-t)), with the exp in two halves, as
-            // the whole is 0 while v * exp(-t) is not. The division between the two keeps a
-            // compiler from making one of them.
+            // Of v further from 0 than 88 / |alpha| the result is v or 0, as at that bound.
             Unary::Swish { alpha } => {
-                out += &format!(
-                    "    {{ let t = {v} * {}; let h = exp(max(abs(t) * {}, {})); let d = {} + h * h; let g = {v} * h / d; {v} = select({v} / d, g * h, t > {}); }}\n",
-                    l(-alpha),
-                    l(-0.5),
-                    l(-100.0),
-                    l(1.0),
-                    l(0.0)
-                );
+                let bound = 88.0 / alpha.abs();
+                out += &over_exp(format!(
+                    "clamp({v}, {}, {}) * {}",
+                    l(-bound),
+                    l(bound),
+                    l(-alpha)
+                ));
             }
             // 1 + tanh(u) is 2 / (1 + exp(-2 * u)), which does not cancel: u is sqrt(2 / pi) times
-            // v + 0.044715 * v^3. Where -2 * u passes 87 the result is under 1e-35, and 0. The cube
-            // of a large v is infinite, which gives the same two results and no NaN.
+            // v + 0.044715 * v^3. Past 100 the result is v or 0, and the cube may not fit.
             Unary::GeluTanh => {
-                out += &format!(
-                    "    {{ let t = {v} * ({} + {v} * {v} * {}); {v} = select({v} / ({} + exp(min(t, {}))), {}, t > {}); }}\n",
+                let w = format!("clamp({v}, {}, {})", l(-100.0), l(100.0));
+                out += &over_exp(format!(
+                    "{w} * ({} + {w} * {w} * {})",
                     l(-1.595_769_2),
-                    l(-0.071_354_82),
-                    l(1.0),
-                    l(87.0),
-                    l(0.0),
-                    l(87.0)
-                );
+                    l(-0.071_354_82)
+                ));
             }
             Unary::Threshold { alpha } => {
                 set(format!("select({}, {v}, {v} > {})", l(0.0), l(alpha)))

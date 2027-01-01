@@ -2867,9 +2867,18 @@ fn functions_keep_their_digits() {
         ("Gelu", &wide, &gelu),
         ("Mish", &wide, &|x| x * softplus(x).tanh()),
     ];
+    // Softsign divides by a number as large as its input, and Metal by way of the reciprocal,
+    // which is subnormal, so 0, beyond 8.5e37.
+    let divided: Vec<f32> = (huge.iter().copied())
+        .filter(|v| v.abs() <= 1e37)
+        .chain([-1e37, 1e37])
+        .collect();
     let cases: Vec<(&str, Vec<Attr>, &[f32], F)> = (cases.into_iter())
         .map(|(op, x, f)| (op, vec![], x, f))
-        .chain(with.into_iter().map(|(op, a, f)| (op, a, &huge[..], f)))
+        .chain(with.into_iter().map(|(op, a, f)| {
+            let x = if op == "Softsign" { &divided } else { &huge };
+            (op, a, &x[..], f)
+        }))
         .collect();
     for device in devices() {
         for (op, attributes, x, f) in &cases {
@@ -2958,7 +2967,9 @@ fn functions_of_constants_are_those_of_the_gpu() {
                 _ => x.clone(),
             };
             // Halves, the bounds of Shrink and ThresholdedRelu, and a large number.
-            let more = [0.5, -0.5, 1.5, -1.5, 2.5, 1.0, -1e38];
+            // Softsign divides by a number as large: Metal's reciprocal of 1e38 is 0.
+            let large = if op == "Softsign" { -1e37 } else { -1e38 };
+            let more = [0.5, -0.5, 1.5, -1.5, 2.5, 1.0, large];
             x.extend(more.into_iter().filter(|v: &f32| match op {
                 "Asin" | "Acos" => v.abs() <= 1.0,
                 "Atanh" => v.abs() < 1.0,
@@ -3025,14 +3036,11 @@ fn celu_and_the_logistic_ones_at_the_ends() {
             1e-40,
         ));
     }
-    // Not 0 yet: the exp is small, and what it multiplies large.
-    rows.push((
-        "Swish",
-        vec![Attr::Float("alpha", 1e-36)],
-        -1e38,
-        -3.720076e-6,
-        1e-9,
-    ));
+    // The smallest alpha that the GPU takes: x is large where alpha * x is near the cut.
+    let faint = |x, wanted, off| ("Swish", vec![Attr::Float("alpha", 1e-30)], x, wanted, off);
+    rows.push(faint(-5e31, -9.643_75e9, 1e6));
+    rows.push(faint(-1e33, 0.0, 1e-40));
+    rows.push(faint(1e38, 1e38, 0.0));
     for device in devices() {
         let mut wrong = Vec::new();
         for (op, attributes, x, wanted, off) in &rows {

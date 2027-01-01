@@ -135,7 +135,7 @@ pub(crate) enum Unary {
     Round,
     /// `v / (1 + |v|)`
     Softsign,
-    /// `v / (1 + exp(-alpha * v))`
+    /// `v / (1 + exp(-alpha * v))`; `alpha` is at least 1e-30 from 0.
     Swish {
         alpha: f32,
     },
@@ -1762,6 +1762,14 @@ fn lower_nodes(
             "Swish" => {
                 let step = match finite("alpha", 1.0)? {
                     1.0 => Unary::TimesSigmoid,
+                    // The kernel gives 0 where exp(-alpha * v) passes e^87. The number there is at
+                    // most 1.4e-36 / |alpha|, which of a smaller alpha can be seen.
+                    alpha if alpha.abs() < 1e-30 => {
+                        return Err(Error::Unsupported(format!(
+                            "ONNX node {:?}: Swish with an alpha of {alpha}",
+                            node.name
+                        )));
+                    }
                     alpha => Unary::Swish { alpha },
                 };
                 (Op::Unary(vec![step]), first()?)
@@ -2682,6 +2690,18 @@ mod tests {
             let mut b = ModelBuilder::new(13);
             b.input("x", &[1, 4]).output("y", &[1, 4]);
             b.node("Celu", &["x"], &["y"], &[Attr::Float("alpha", alpha)]);
+            let refused = lowered(&b);
+            assert!(matches!(refused, Err(Error::Unsupported(_))), "{alpha}");
+        }
+    }
+
+    /// Where the kernel makes 0 of a small exp, x times it must be too small to matter.
+    #[test]
+    fn a_swish_of_an_alpha_near_0_is_refused() {
+        for alpha in [0.0, 1e-36, -1e-36] {
+            let mut b = ModelBuilder::new(22);
+            b.input("x", &[1, 4]).output("y", &[1, 4]);
+            b.node("Swish", &["x"], &["y"], &[Attr::Float("alpha", alpha)]);
             let refused = lowered(&b);
             assert!(matches!(refused, Err(Error::Unsupported(_))), "{alpha}");
         }
