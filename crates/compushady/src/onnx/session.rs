@@ -116,6 +116,20 @@ pub(super) fn words(data: &graph::Data) -> Vec<u8> {
     }
 }
 
+/// Refuses an output of booleans, for who takes a model: only an island of a `Runner` gives them.
+/// A file that says so of an output is refused before here, and one that leaves the type out would
+/// give floats.
+pub(super) fn no_boolean_outputs(graph: &graph::Graph) -> Result<()> {
+    let boolean = |id: &&graph::ValueId| graph.element(**id) == Some(graph::Element::Mask);
+    match graph.outputs.iter().find(boolean) {
+        Some(id) => Err(Error::Unsupported(format!(
+            "ONNX output {:?} is of booleans",
+            graph.values[*id].name
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Uploads weights into a buffer of `size` bytes.
 fn constant(device: &Device, bytes: &[u8], size: u64, stride: u32) -> Result<Buffer> {
     let size = size.max(u64::from(stride));
@@ -152,15 +166,7 @@ impl Session {
         has_compute(device)?;
         let mut graph = graph::lower(&proto::parse_model(&model.bytes)?)?;
         let storage = passes::prepare(&mut graph, &options.shapes)?;
-        // Only an island of a `Runner` gives booleans: a file that says so of an output is refused
-        // before here, and one that leaves the type out would give floats.
-        let boolean = |id: &&graph::ValueId| graph.element(**id) == Some(graph::Element::Mask);
-        if let Some(id) = graph.outputs.iter().find(boolean) {
-            return Err(Error::Unsupported(format!(
-                "ONNX output {:?} is of booleans",
-                graph.values[*id].name
-            )));
-        }
+        no_boolean_outputs(&graph)?;
         Session::compile(device, &graph, &storage)
     }
 

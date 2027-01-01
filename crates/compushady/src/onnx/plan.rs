@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::kernels::{self, Operand};
-use super::session::{buffer_bytes, float_bytes, words};
+use super::session::{buffer_bytes, float_bytes, no_boolean_outputs, words};
 use super::{
     ElementType, Model, Options, Placement, TensorToTextureDesc, TextureToTensorDesc, graph, image,
     passes, proto,
@@ -153,6 +153,7 @@ impl Plan {
     pub fn new(model: &Model, options: Options) -> Result<Plan> {
         let mut graph = graph::lower(&proto::parse_model(&model.bytes)?)?;
         let storage = passes::prepare(&mut graph, options.shapes())?;
+        no_boolean_outputs(&graph)?;
         let graph = &graph;
         let mut buffers = Buffers::default();
         let mut shaders = Vec::new();

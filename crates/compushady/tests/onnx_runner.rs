@@ -786,6 +786,20 @@ fn a_mask_that_changes_compiles_once() {
 
 /// No file says that its booleans are a mask: a session has no buffer for them.
 #[test]
+/// `Equal(x, x)` is the usual test for NaN, which a shader's compiler may fold to true.
+#[test]
+fn a_test_for_nan_stays_on_the_cpu() {
+    let mut b = model(&["y"]);
+    b.floats("zero", &[], &[0.0]);
+    b.node("Neg", &["x"], &["a"], &[]);
+    b.node("Equal", &["a", "a"], &["m"], &[]);
+    b.node("Where", &["m", "a", "zero"], &["y"], &[]);
+    // Longer than an Equal that is built in.
+    let mut x: Vec<f32> = (0..40).map(|i| i as f32).collect();
+    x[7] = f32::NAN;
+    expect(&b, &[("x", list(&x))], "GCG");
+}
+
 fn a_session_takes_no_input_of_booleans() {
     let mut b = model(&["y"]);
     b.input_of("mask", BOOL, None);

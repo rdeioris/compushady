@@ -197,6 +197,21 @@ fn free_shapes_and_unknown_operators_are_errors() {
     );
 }
 
+/// A session has no buffer of booleans for its caller, and neither has a plan.
+#[test]
+fn an_output_of_booleans_is_refused() {
+    let mut b = ModelBuilder::new(13);
+    b.input("x", &[2]).output_of("m", 0, None);
+    b.floats("zero", &[], &[0.0]);
+    b.node("Less", &["x", "zero"], &["m"], &[]);
+    let model = Model::load(&b.build()).unwrap();
+    let error = Plan::new(&model, Options::default()).err();
+    assert!(
+        matches!(&error, Some(Error::Unsupported(m)) if m == "ONNX output \"m\" is of booleans"),
+        "{error:?}"
+    );
+}
+
 /// The passes between textures and tensors do what those of a device do.
 #[test]
 fn texture_passes() {

@@ -140,6 +140,8 @@ fn computed(node: &Node, inputs: &[Option<(ElementType, bool)>]) -> Option<Eleme
         "Concat" => kind(0).filter(held).filter(|kind| all(*kind)),
         "Where" if kind(0) != Some(Bool) => None,
         "Where" => kind(1).filter(held).filter(|a| kind(2) == Some(*a)),
+        // The usual test for NaN, which the compiler of a shader may fold to true.
+        "Equal" if kind(0) == Some(Float32) && node.inputs.first() == node.inputs.get(1) => None,
         // Integers of 64 bits too: one that is on the GPU has come there whole.
         "Equal" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" => {
             let numbers =
