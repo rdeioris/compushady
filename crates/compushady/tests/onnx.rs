@@ -3091,3 +3091,27 @@ fn libm_erfc(x: f64) -> f64 {
     let fraction = (1..80).rev().fold(x, |rest, n| x + n as f64 / 2.0 / rest);
     (-x * x).exp() / fraction / std::f64::consts::PI.sqrt()
 }
+
+/// A session computes integers in 32 bits, and a PRelu of them with the rest.
+#[test]
+fn a_prelu_of_computed_integers() {
+    let mut b = ModelBuilder::new(16);
+    b.input_of("x", 6, Some(&[4])).input_of("s", 6, Some(&[4]));
+    b.output_of("y", 6, Some(&[4]));
+    b.node("PRelu", &["x", "s"], &["y"], &[]);
+    let model = Model::load(&b.build()).unwrap();
+    let words = |v: [i32; 4]| v.map(i32::to_le_bytes).concat();
+    for device in devices() {
+        let session = Session::new(&device, &model, Options::default()).unwrap();
+        for (name, values) in [("x", [-3, 0, 5, -7]), ("s", [2, 9, 9, -1])] {
+            let buffer = session.input(name).unwrap().buffer();
+            upload_bytes(&device, buffer, &words(values));
+        }
+        session.run().unwrap();
+        let output = session.output("y").unwrap();
+        assert_eq!(output.element_type(), ElementType::Int32);
+        let found = words_of(&device, output.buffer());
+        assert_eq!(found.concat(), words([-6, 0, 5, 7]));
+        clean(&device);
+    }
+}

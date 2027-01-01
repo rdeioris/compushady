@@ -199,7 +199,8 @@ pub(crate) fn binary(graph: &Graph, node: &Node) -> Kernel {
         Arithmetic::Min => ("Min", "", "min(a, b)"),
         Arithmetic::Mod => ("Mod", &modulo[..], "modulo(a, b)"),
         Arithmetic::Fmod => ("Mod", remainder, "remainder(a, b)"),
-        Arithmetic::Slope => ("PRelu", "", "select(a, a * b, a < 0.0)"),
+        // A 0 of no type: a session has PRelu of integers too.
+        Arithmetic::Slope => ("PRelu", "", "select(a, a * b, a < 0)"),
     };
     map(Map {
         graph,
