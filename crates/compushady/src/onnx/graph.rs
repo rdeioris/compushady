@@ -28,7 +28,7 @@ pub(crate) enum Data {
 pub(crate) enum Element {
     F32,
     I32,
-    /// Booleans as the floats 1 and 0: only the condition of a Where that a `Runner` computed.
+    /// Booleans as the floats 1 and 0. A constant of them has `Data::F32` and this element.
     Mask,
 }
 
@@ -74,6 +74,29 @@ pub(crate) enum Arithmetic {
     Mod,
     /// The remainder with the sign of the dividend, C's `fmod`.
     Fmod,
+    /// PRelu: the first, times the second where it is below 0.
+    Slope,
+}
+
+/// What a `Compare` gives booleans of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Comparison {
+    Equal,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+    // Of booleans.
+    And,
+    Or,
+    Xor,
+}
+
+impl Comparison {
+    /// Whether it is of booleans, and not of numbers.
+    pub(crate) fn of_booleans(self) -> bool {
+        matches!(self, Comparison::And | Comparison::Or | Comparison::Xor)
+    }
 }
 
 /// What a reduction makes of a block of values.
@@ -271,8 +294,9 @@ pub(crate) enum Op {
     Unary(Vec<Unary>),
     /// Input 1 where the condition, input 0, is not 0, and input 2 elsewhere; all three broadcast.
     Where,
-    /// Only of constants: its output is one of booleans.
-    Equal,
+    /// Booleans, of two inputs that broadcast.
+    Compare(Comparison),
+    Not,
     Concat {
         axis: i64,
     },
@@ -454,6 +478,9 @@ impl Graph {
     /// What the buffer of this value holds; `None` for constants that no kernel reads.
     pub(crate) fn element(&self, value: ValueId) -> Option<Element> {
         match &self.values[value].data {
+            Some(Data::F32(_)) if self.values[value].element == Element::Mask => {
+                Some(Element::Mask)
+            }
             Some(Data::F32(_)) => Some(Element::F32),
             Some(Data::I64(_)) => Some(Element::I32),
             Some(Data::U64(_) | Data::Bool(_)) => None,
@@ -531,8 +558,19 @@ pub(super) const SUPPORTED: &[&str] = &[
     "Shrink",
     "Max",
     "Min",
+    "Sum",
+    "Mean",
+    "PRelu",
     "Where",
     "Equal",
+    "Less",
+    "LessOrEqual",
+    "Greater",
+    "GreaterOrEqual",
+    "And",
+    "Or",
+    "Xor",
+    "Not",
     "Concat",
     "Softmax",
     "MatMul",
@@ -979,6 +1017,18 @@ impl Values<'_> {
             element: Element::F32,
         });
         self.ids.insert(name.to_string(), self.values.len() - 1);
+        self.values.len() - 1
+    }
+
+    /// A value between the nodes that one of the file becomes: no name leads to it.
+    fn unnamed(&mut self, node: &str) -> ValueId {
+        self.values.push(Value {
+            name: format!("{node} (a part)"),
+            declared: None,
+            shape: None,
+            data: None,
+            element: Element::F32,
+        });
         self.values.len() - 1
     }
 
@@ -1635,8 +1685,9 @@ fn lower_nodes(
                     first()?,
                 )
             }
-            "Add" | "Sub" | "Mul" | "Div" | "Pow" => {
+            "Add" | "Sub" | "Mul" | "Div" | "Pow" | "PRelu" => {
                 let op = match node.op_type {
+                    "PRelu" => Arithmetic::Slope,
                     "Add" => Arithmetic::Add,
                     "Sub" => Arithmetic::Sub,
                     "Mul" => Arithmetic::Mul,
@@ -1646,25 +1697,59 @@ fn lower_nodes(
                 let act = Vec::new();
                 (Op::Binary { op, act }, all.clone())
             }
-            "Max" | "Min" => {
-                // One input is its own maximum; more than two would need a value between them.
-                if all.len() > 2 {
-                    return Err(Error::Unsupported(format!(
-                        "ONNX node {:?}: {} of {} inputs (at most 2)",
-                        node.name,
-                        node.op_type,
-                        all.len()
-                    )));
-                }
+            "Max" | "Min" | "Sum" | "Mean" => {
                 let op = match node.op_type {
                     "Max" => Arithmetic::Max,
-                    _ => Arithmetic::Min,
+                    "Min" => Arithmetic::Min,
+                    _ => Arithmetic::Add,
                 };
-                let act = Vec::new();
-                match all.len() {
-                    2 => (Op::Binary { op, act }, all.clone()),
-                    _ => (Op::Identity, first()?),
+                // One input is its own maximum, sum and mean. More than two are joined two by two.
+                let mut left = first()?[0];
+                let (last, others) = match all[1..].split_last() {
+                    Some((last, others)) => (*last, others),
+                    None => {
+                        nodes.push(Node {
+                            name: short_name(&node.name),
+                            op: Op::Identity,
+                            inputs: vec![left],
+                            outputs: vec![outputs[0]],
+                            source,
+                        });
+                        continue;
+                    }
+                };
+                let mean = node.op_type == "Mean";
+                let name = short_name(&node.name);
+                let mut joined = |inputs: Vec<ValueId>, output: Option<ValueId>, op: Op| {
+                    let output = output.unwrap_or_else(|| table.unnamed(&name));
+                    nodes.push(Node {
+                        name: name.clone(),
+                        op,
+                        inputs,
+                        outputs: vec![output],
+                        source,
+                    });
+                    output
+                };
+                let both = || Op::Binary {
+                    op,
+                    act: Vec::new(),
+                };
+                for right in others {
+                    left = joined(vec![left, *right], None, both());
                 }
+                if mean {
+                    let sum = joined(vec![left, last], None, both());
+                    let share = Unary::Scalar {
+                        op: Arithmetic::Div,
+                        value: all.len() as f32,
+                        reversed: false,
+                    };
+                    joined(vec![sum], Some(outputs[0]), Op::Unary(vec![share]));
+                } else {
+                    joined(vec![left, last], Some(outputs[0]), both());
+                }
+                continue;
             }
             "Mod" => {
                 let op = match attrs.int("fmod", 0)? {
@@ -1676,7 +1761,15 @@ fn lower_nodes(
                 (Op::Binary { op, act }, all.clone())
             }
             "Where" => (Op::Where, all.clone()),
-            "Equal" => (Op::Equal, all.clone()),
+            "Equal" => (Op::Compare(Comparison::Equal), all.clone()),
+            "Less" => (Op::Compare(Comparison::Less), all.clone()),
+            "LessOrEqual" => (Op::Compare(Comparison::LessOrEqual), all.clone()),
+            "Greater" => (Op::Compare(Comparison::Greater), all.clone()),
+            "GreaterOrEqual" => (Op::Compare(Comparison::GreaterOrEqual), all.clone()),
+            "And" => (Op::Compare(Comparison::And), all.clone()),
+            "Or" => (Op::Compare(Comparison::Or), all.clone()),
+            "Xor" => (Op::Compare(Comparison::Xor), all.clone()),
+            "Not" => (Op::Not, first()?),
             "Sigmoid" => (Op::Unary(vec![Unary::Sigmoid]), first()?),
             "HardSigmoid" => {
                 let (alpha, beta) = (finite("alpha", 0.2)?, finite("beta", 0.5)?);
@@ -3372,16 +3465,16 @@ mod tests {
     }
 
     #[test]
-    fn a_maximum_takes_one_input_or_two() {
-        for op in ["Max", "Min"] {
+    fn a_maximum_or_sum_of_many_is_joined_two_by_two() {
+        for op in ["Max", "Min", "Sum", "Mean"] {
             let one = with_inputs(13, op, 1, &[]).unwrap();
             assert!(matches!(one.nodes[0].op, Op::Identity));
             let two = with_inputs(13, op, 2, &[]).unwrap();
             assert!(matches!(two.nodes[0].op, Op::Binary { .. }));
-            unsupported_error(
-                with_inputs(13, op, 3, &[]),
-                &[&format!("{op}_y"), "3 inputs"],
-            );
+            let four = with_inputs(13, op, 4, &[]).unwrap();
+            let joins = (four.nodes.iter()).filter(|n| matches!(n.op, Op::Binary { .. }));
+            assert_eq!(joins.count(), 3);
+            assert_eq!(four.nodes.len(), 3 + usize::from(op == "Mean"));
             value_error(with_inputs(13, op, 0, &[]), &["no input"]);
         }
     }
@@ -3808,9 +3901,7 @@ mod tests {
             let attrs = [Attr::Int("axis", 0), Attr::Str("equation", "")];
             let result = with_inputs(19, op, 6, &attrs);
             match *op {
-                "Concat" => assert!(result.is_ok()),
-                // Their number has no limit, but we take two.
-                "Max" | "Min" => unsupported_error(result, &["6 inputs"]),
+                "Concat" | "Max" | "Min" | "Sum" | "Mean" => assert!(result.is_ok()),
                 // As many as its equation says, which the shape pass reads.
                 "Einsum" => assert!(result.is_ok()),
                 _ => value_error(result, &[&format!("{op}_y"), "inputs"]),

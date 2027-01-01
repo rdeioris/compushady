@@ -321,7 +321,8 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
                     | Arithmetic::Max
                     | Arithmetic::Min
                     | Arithmetic::Mod
-                    | Arithmetic::Fmod => {
+                    | Arithmetic::Fmod
+                    | Arithmetic::Slope => {
                         unreachable!("the shape pass makes no such step")
                     }
                 };
@@ -584,6 +585,8 @@ fn kernels(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         Op::Binary { .. } => vec![map::binary(graph, node)],
         Op::Unary(_) => vec![map::unary(graph, node)],
         Op::Where => vec![map::choice(graph, node)],
+        Op::Compare(comparison) => vec![map::compare(graph, node, *comparison)],
+        Op::Not => vec![map::not(graph, node)],
         Op::View(_) => vec![map::view(graph, node)],
         Op::Convert { .. } => vec![map::convert(graph, node)],
         Op::Pick { axis } => vec![gather::pick(graph, node, *axis)],
@@ -618,7 +621,6 @@ fn kernels(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         | Op::Range
         | Op::ConstantOfShape { .. }
         | Op::EyeLike { .. }
-        | Op::Equal
         | Op::If { .. }
         | Op::Squeeze { .. }
         | Op::Unsqueeze { .. } => {

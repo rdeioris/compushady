@@ -44,8 +44,6 @@ pub(crate) enum Stop {
     Large,
     /// No elements.
     Empty,
-    /// A constant of more elements than are built in.
-    Long,
     /// A constant that is not on the CPU.
     OnGpu,
 }
@@ -55,7 +53,6 @@ impl Stop {
         match self {
             Stop::Large => !slot.fits(),
             Stop::Empty => (slot.tensor()).is_some_and(|(_, shape)| shape.contains(&0)),
-            Stop::Long => slot.on_cpu().is_some_and(|a| a.len() > MOST_BUILT_IN),
             Stop::OnGpu => slot.only_on_gpu(),
         }
     }
@@ -109,7 +106,7 @@ fn constant_inputs(op: &str) -> std::ops::Range<usize> {
         "Dropout" | "Clip" => 1..3,
         "Slice" => 1..5,
         "Pad" | "Resize" => 1..4,
-        "Range" | "Equal" => 0..3,
+        "Range" => 0..3,
         rewrite::SAME => 0..2,
         "ConstantOfShape" => 0..1,
         _ => 0..0,
@@ -134,29 +131,42 @@ fn attribute<'n>(node: &'n Node, name: &str) -> Option<&'n Attribute> {
 fn computed(node: &Node, inputs: &[Option<(ElementType, bool)>]) -> Option<ElementType> {
     use ElementType::*;
     let kind = |i: usize| inputs.get(i).copied().flatten().map(|(kind, _)| kind);
-    let held = |kind: &ElementType| matches!(kind, Float32 | Int32 | Int64);
+    let held = |kind: &ElementType| matches!(kind, Float32 | Int32 | Int64 | Bool);
     let all = |wanted: ElementType| inputs.iter().flatten().all(|(kind, _)| *kind == wanted);
     let set = |name: &str| attribute(node, name).is_some_and(|a| a.int != 0);
     match node.op.as_str() {
         "Reshape" | "Flatten" | "Squeeze" | "Unsqueeze" | "Identity" | "Dropout" | "Transpose"
         | "Slice" | "Split" | "Expand" | "Gather" => kind(0).filter(held),
         "Concat" => kind(0).filter(held).filter(|kind| all(*kind)),
+        "Where" if kind(0) != Some(Bool) => None,
         "Where" => kind(1).filter(held).filter(|a| kind(2) == Some(*a)),
+        // Integers of 64 bits too: one that is on the GPU has come there whole.
+        "Equal" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" => {
+            let numbers =
+                kind(0).filter(|kind| held(kind) && (*kind != Bool || node.op == "Equal"));
+            numbers.filter(|kind| all(*kind)).map(|_| Bool)
+        }
+        "And" | "Or" | "Xor" | "Not" => all(Bool).then_some(Bool),
         "Add" | "Sub" | "Mul" | "Max" | "Min" => {
             let numbers = kind(0).filter(|kind| matches!(kind, Float32 | Int32));
             numbers.filter(|kind| all(*kind))
         }
         // Integers: what a division by 0 gives differs.
-        "Div" | "Mod" => all(Float32).then_some(Float32),
+        "Div" | "Mod" | "Sum" | "Mean" | "PRelu" => all(Float32).then_some(Float32),
         "Pow" | "Clip" | "Resize" | "ReduceMean" | "ReduceMax" | "ReduceL2" => {
             kind(0).filter(|kind| *kind == Float32)
         }
         "Pad" => kind(0).filter(|kind| *kind == Float32),
         // Floats beyond int32, and all of int64, are cut on the GPU.
-        "Cast" => (attribute(node, "to"))
-            .is_some_and(|to| to.int == i64::from(super::proto::FLOAT))
-            .then_some(Float32)
-            .filter(|_| kind(0).is_some_and(|kind| held(&kind))),
+        "Cast" => {
+            let to = attribute(node, "to").map(|a| ElementType::from_onnx(a.int as i32));
+            let from = kind(0).filter(held);
+            to.filter(|to| match from {
+                Some(Bool) => held(to),
+                Some(_) => matches!(to, Float32 | Bool),
+                None => false,
+            })
+        }
         "CastLike" | rewrite::FLOATS => all(Float32).then_some(Float32),
         // The two count the last window differently.
         "AveragePool" if set("ceil_mode") && set("count_include_pad") => None,
@@ -189,7 +199,8 @@ fn known(node: &Node, inputs: &[Option<(ElementType, bool)>]) -> Option<ElementT
             Some(value) => Some(value.element_type()),
             None => Some(ElementType::Float32),
         },
-        "Equal" => Some(ElementType::Bool),
+        "Equal" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" | "And" | "Or" | "Xor"
+        | "Not" => Some(ElementType::Bool),
         "Cast" => to("to"),
         "Sqrt" | rewrite::FLOATS => kind(0).filter(|kind| *kind == ElementType::Float32),
         rewrite::SAME => kind(0),
@@ -329,9 +340,7 @@ impl<'g> Stretch<'g> {
                     self.stop = Some((name, Stop::OnGpu));
                     return Err("a shape or a bound that is on the GPU");
                 };
-                let long = array.len() > MOST_BUILT_IN;
-                if long || !built_in(&kind) {
-                    self.stop = long.then_some((name, Stop::Long));
+                if array.len() > MOST_BUILT_IN || !built_in(&kind) {
                     return Err("a computed input that a session needs as a constant");
                 }
                 built.push((name, array));
@@ -352,15 +361,17 @@ impl<'g> Stretch<'g> {
                 (kind.ok_or("this operator, or these element types")?, false)
             }
         };
-        // Booleans have a buffer only as the condition of a Where.
-        let mask = (node.op == "Where").then(|| node.inputs[0].as_str());
-        if !is_known
-            && inputs.iter().any(|(name, kind, _)| match kind {
-                ElementType::Float32 | ElementType::Int32 | ElementType::Int64 => false,
-                ElementType::Bool => Some(*name) != mask,
-                _ => true,
-            })
+        // One that a loop or an If reads next would have to come back from the GPU in every pass.
+        let outside = |name: &String| !self.made.contains_key(name.as_str());
+        if kind == ElementType::Bool
+            && !is_known
+            && node.inputs.iter().all(outside)
+            && inputs.iter().all(|(_, _, shape)| count(shape) == Some(1))
+            && fixed.iter().all(|(_, array)| array.len() == 1)
         {
+            return Err("a single boolean, of values from before");
+        }
+        if !is_known && inputs.iter().any(|(_, kind, _)| !built_in(kind)) {
             return Err("this operator, or these element types");
         }
         let mut data = inputs.iter().filter(|_| !is_known).map(|(name, ..)| *name);

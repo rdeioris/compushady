@@ -931,6 +931,9 @@ impl Gpu<'_> {
                 ElementType::Int64 => (bytes.as_chunks::<4>().0.iter())
                     .flat_map(|v| i64::from(i32::from_le_bytes(*v)).to_le_bytes())
                     .collect(),
+                ElementType::Bool => (bytes.as_chunks::<4>().0.iter())
+                    .map(|v| u8::from(f32::from_le_bytes(*v) != 0.0))
+                    .collect(),
                 _ => bytes,
             };
             let array = Array::from_bytes(held.element_type, &held.shape, bytes)?;

@@ -358,7 +358,7 @@ fn an_island_is_found_by_what_it_reads() {
     let mut b = model(&["y", "z"]);
     b.input_of("b", FLOAT, None);
     b.node("Relu", &["x"], &["y"], &[]);
-    b.node("Max", &["b", "b", "b"], &["z"], &[]);
+    b.node("Hardmax", &["b"], &["z"], &[]);
     for device in devices() {
         let runner = on(&b, &device);
         for length in 1..=12 {
@@ -396,16 +396,6 @@ fn a_run_apart(second: &dyn Fn(&mut ModelBuilder), good: Value, bad: Value) {
             }
         }
     }
-}
-
-/// An Equal needs its inputs as constants, and one of so many elements is not built in.
-#[test]
-fn a_long_constant_of_one_run() {
-    let pick = |b: &mut ModelBuilder| {
-        b.node("Equal", &["v", "v"], &["same"], &[]);
-        b.node("Where", &["same", "x", "x"], &["z"], &[]);
-    };
-    a_run_apart(&pick, list(&[1i64]), list(&vec![1i64; 150_000]));
 }
 
 #[test]
@@ -788,7 +778,7 @@ fn a_mask_that_changes_compiles_once() {
             let inputs = [("x", x.clone()), ("n", n.clone()), ("m", list(&[m]))];
             let (found, wanted) = (runner.run(&inputs).unwrap(), cpu.run(&inputs).unwrap());
             assert_close(&found, &wanted);
-            assert_eq!(places(&runner), "CGGGG", "run {m}");
+            assert_eq!(places(&runner), "GGGGG", "run {m}");
         }
         assert_eq!(runner.compiled(), 1);
     }
@@ -812,21 +802,27 @@ fn a_session_takes_no_input_of_booleans() {
     }
 }
 
-/// Only the condition of a Where is read as floats: what else reads the mask is for the CPU.
+/// What else takes booleans reads the mask on the GPU too, and gives booleans.
 #[test]
-fn a_mask_is_only_a_condition() {
+fn a_mask_is_read_by_all_that_takes_booleans() {
     let mask = ("mask", list(&[true, false, true]));
     let given = [
         ("x", list(&[1.0f32, 2.0, 3.0])),
         mask,
         ("other", list(&[false, false, true])),
     ];
-    let reads: [(&str, &[&str], &[Attr]); 5] = [
+    let reads: [(&str, &[&str], &[Attr]); 11] = [
         ("Where", &["other", "mask", "other"], &[]),
         ("Where", &["other", "other", "mask"], &[]),
         ("Where", &["mask", "mask", "other"], &[]),
         ("Cast", &["mask"], &to(FLOAT)),
+        ("Cast", &["mask"], &to(INT64)),
+        ("Cast", &["x"], &to(BOOL)),
         ("Identity", &["mask"], &[]),
+        ("Not", &["mask"], &[]),
+        ("And", &["mask", "other"], &[]),
+        ("Or", &["other", "mask"], &[]),
+        ("Xor", &["mask", "other"], &[]),
     ];
     for (op, inputs, attributes) in reads {
         for first in [true, false] {
@@ -840,7 +836,7 @@ fn a_mask_is_only_a_condition() {
             if !first {
                 b.node("Where", &["mask", "x", "low"], &["y"], &[]);
             }
-            expect(&b, &given, if first { "GC" } else { "CG" });
+            expect(&b, &given, "GG");
         }
     }
 }
@@ -3617,6 +3613,14 @@ fn small_operators_on_the_gpu() {
         ("z", array(&[2, 3, 4], &z)),
         ("unit", array(&[2, 3, 4], &unit)),
         ("above", array(&[2, 3, 4], &above)),
+        ("row", array(&[4], &[0.25f32, -1.0, 2.0, -0.5])),
+        ("column", array(&[3, 1], &[1.0f32, -0.5, 0.0])),
+        (
+            "n",
+            array(&[2, 3, 4], &(0..24).map(|i| i % 5).collect::<Vec<i64>>()),
+        ),
+        ("i", array(&[4], &[3i64, 0, 2, 1])),
+        ("j", array(&[4], &[1i32, 0, -7, i32::MAX])),
     ];
     let f = Attr::Float;
     let mut cases: Vec<(&str, Vec<&str>, Vec<Attr>)> = Vec::new();
@@ -3657,6 +3661,29 @@ fn small_operators_on_the_gpu() {
     cases.push(("Swish", vec!["x"], vec![f("alpha", -0.7)]));
     cases.push(("ThresholdedRelu", vec!["z"], vec![f("alpha", -0.5)]));
     cases.push(("Shrink", vec!["z"], vec![f("bias", 0.3), f("lambd", 1.0)]));
+    for (op, count) in [
+        ("Sum", 2),
+        ("Sum", 4),
+        ("Mean", 3),
+        ("Mean", 1),
+        ("Max", 4),
+        ("Min", 3),
+    ] {
+        cases.push((op, ["row", "x", "column", "z"][..count].to_vec(), vec![]));
+    }
+    cases.push(("PRelu", vec!["x", "row"], vec![]));
+    cases.push(("PRelu", vec!["z", "column"], vec![]));
+    for op in ["Less", "LessOrEqual", "Greater", "GreaterOrEqual", "Equal"] {
+        for inputs in [
+            ["x", "z"],
+            ["z", "row"],
+            ["column", "z"],
+            ["n", "i"],
+            ["j", "j"],
+        ] {
+            cases.push((op, inputs.to_vec(), vec![]));
+        }
+    }
     for device in devices() {
         for (op, inputs, attributes) in &cases {
             let mut b = ModelBuilder::new(24);
@@ -3677,5 +3704,113 @@ fn small_operators_on_the_gpu() {
                 runner.report()
             );
         }
+    }
+}
+
+/// What a loop or an If reads next stays where it is: nothing is waited for.
+#[test]
+fn a_single_boolean_stays_on_the_cpu() {
+    let mut b = model(&["y", "still"]);
+    b.input_of("i", INT64, None).input_of("n", INT64, None);
+    b.node("Relu", &["x"], &["y"], &[]);
+    b.node("Less", &["i", "n"], &["still"], &[]);
+    let given = [
+        ("x", list(&[1.0f32, -2.0])),
+        ("i", array(&[], &[3i64])),
+        ("n", list(&[4i64])),
+    ];
+    expect(&b, &given, "GC");
+    // Of what the GPU has made.
+    let mut b = model(&["still"]);
+    b.floats("most", &[], &[3.0]);
+    b.node("ReduceMax", &["x"], &["top"], &[]);
+    b.node("Less", &["top", "most"], &["still"], &[]);
+    expect(&b, &given[..1], "GG");
+}
+
+/// Operators that only move elements move booleans too, between what makes and what reads them.
+#[test]
+fn booleans_are_moved_on_the_gpu() {
+    let moves: [(&str, &[&str], &[Attr]); 10] = [
+        ("Reshape", &["m", "flat"], &[]),
+        ("Transpose", &["m"], &[]),
+        ("Unsqueeze", &["m", "first"], &[]),
+        ("Slice", &["m", "first", "one", "one"], &[]),
+        ("Expand", &["m", "deep"], &[]),
+        ("Gather", &["m", "swap"], &[]),
+        ("Concat", &["m", "k", "m"], &[Attr::Int("axis", 0)]),
+        ("Where", &["m", "k", "m"], &[]),
+        ("Equal", &["m", "k"], &[]),
+        ("Identity", &["m"], &[]),
+    ];
+    let given = [("x", array(&[2, 3], &[1.0f32, -2.0, 0.0, 4.0, -5.0, 6.0]))];
+    for (op, inputs, attributes) in moves {
+        let mut b = ModelBuilder::new(13);
+        b.input_of("x", FLOAT, None);
+        b.output_of("y", 0, None).output_of("z", 0, None);
+        b.floats("zero", &[], &[0.0]);
+        b.bools("k", &[2, 3], &[true, true, false, false, true, false]);
+        b.ints("flat", &[1], &[-1]).ints("first", &[1], &[0]);
+        b.ints("one", &[1], &[1]).ints("deep", &[3], &[2, 2, 3]);
+        b.ints("swap", &[2], &[1, 0]);
+        b.node("Less", &["x", "zero"], &["m"], &[]);
+        b.node(op, inputs, &["y"], attributes);
+        b.node("Cast", &["y"], &["z"], &to(INT32));
+        expect(&b, &given, "GGG");
+    }
+}
+
+/// A constant that 32 bits do not hold: the GPU would compare another number.
+#[test]
+fn a_comparison_with_a_large_integer_stays_on_the_cpu() {
+    for (limit, place) in [(1i64 << 31, "C"), ((1 << 31) - 1, "G"), (i64::MIN, "C")] {
+        let mut b = ModelBuilder::new(13);
+        b.input_of("n", INT64, None).output_of("y", 0, None);
+        b.ints("limit", &[1], &[limit]);
+        b.node("Less", &["n", "limit"], &["y"], &[]);
+        let n = list(&[1i64, -1, i64::from(i32::MAX), i64::from(i32::MIN)]);
+        expect(&b, &[("n", n)], place);
+    }
+    let mut b = ModelBuilder::new(13);
+    b.input_of("n", INT64, None).input_of("m", INT64, None);
+    b.output_of("y", 0, None);
+    b.node("Less", &["n", "m"], &["y"], &[]);
+    let of = |v: i64| list(&[v, 2]);
+    expect(&b, &[("n", of(1)), ("m", of(1 << 40))], "C");
+}
+
+/// Booleans are between the nodes of a session, not at its ends.
+#[test]
+fn a_session_has_booleans_inside_only() {
+    for device in devices() {
+        let of = |change: &dyn Fn(&mut ModelBuilder)| {
+            let mut b = ModelBuilder::new(16);
+            b.input("x", &[4]).floats("zero", &[], &[0.0]);
+            b.node("Less", &["x", "zero"], &["m"], &[]);
+            change(&mut b);
+            let model = Model::load(&b.build()).unwrap();
+            Session::new(&device, &model, Options::default()).map(|_| ())
+        };
+        let output = |b: &mut ModelBuilder| {
+            b.output_of("m", BOOL, Some(&[4]));
+        };
+        let input = |b: &mut ModelBuilder| {
+            b.input_of("p", BOOL, Some(&[4])).output("y", &[4]);
+            b.node("Where", &["p", "x", "zero"], &["y"], &[]);
+        };
+        for refused in [&output as &dyn Fn(&mut ModelBuilder), &input] {
+            let error = of(refused).unwrap_err();
+            assert!(matches!(error, Error::Unsupported(_)), "{error}");
+        }
+        of(&|b| {
+            b.node("Not", &["m"], &["n"], &[]);
+            b.node("Where", &["n", "x", "zero"], &["y"], &[]);
+            b.output("y", &[4]);
+        })
+        .unwrap();
+        let wrong = of(&|b| {
+            b.node("Add", &["m", "m"], &["y"], &[]).output("y", &[4]);
+        });
+        assert!(matches!(wrong.unwrap_err(), Error::Value(_)));
     }
 }

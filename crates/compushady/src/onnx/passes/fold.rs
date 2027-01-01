@@ -4,7 +4,7 @@
 //! Every number here comes from the file, so nothing indexes or divides without a check.
 
 use crate::onnx::ElementType;
-use crate::onnx::graph::{Activation, Arithmetic, Data, Function, Node, Op, Unary};
+use crate::onnx::graph::{Activation, Arithmetic, Comparison, Data, Function, Node, Op, Unary};
 use crate::onnx::kernels::erf;
 use crate::onnx::proto;
 use crate::onnx::view::View;
@@ -183,6 +183,10 @@ fn float(op: Arithmetic, a: f32, b: f32) -> f32 {
         Arithmetic::Max => a.max(b),
         Arithmetic::Min => a.min(b),
         Arithmetic::Fmod => a % b,
+        Arithmetic::Slope => match a < 0.0 {
+            true => a * b,
+            false => a,
+        },
         Arithmetic::Mod => match a % b {
             rest if rest != 0.0 && (rest < 0.0) != (b < 0.0) => rest + b,
             rest => rest,
@@ -197,6 +201,10 @@ fn integer(node: &Node, op: Arithmetic, a: i64, b: i64) -> Result<i64> {
         Arithmetic::Mul => a.checked_mul(b),
         Arithmetic::Div => a.checked_div(b),
         Arithmetic::Pow => u32::try_from(b).ok().and_then(|b| a.checked_pow(b)),
+        Arithmetic::Slope => match a < 0 {
+            true => a.checked_mul(b),
+            false => Some(a),
+        },
         Arithmetic::Max => Some(a.max(b)),
         Arithmetic::Min => Some(a.min(b)),
         // The one quotient that overflows, of the least integer by -1, leaves a remainder of 0.
@@ -218,8 +226,8 @@ pub(crate) fn evaluate(
     inputs: &[(&[usize], &Data)],
 ) -> Option<Result<Data>> {
     let taken = match node.op {
-        Op::Identity | Op::View(_) | Op::Unary(_) | Op::Cast { .. } => 1,
-        Op::Binary { .. } | Op::Equal => 2,
+        Op::Identity | Op::View(_) | Op::Unary(_) | Op::Not | Op::Cast { .. } => 1,
+        Op::Binary { .. } | Op::Compare(_) => 2,
         Op::Where => 3,
         Op::Concat { .. } => inputs.len().max(1),
         _ => return None,
@@ -289,11 +297,15 @@ fn computed(
                 _ => Err(mixed()),
             }
         }
-        Op::Equal => {
+        Op::Compare(comparison) => {
             let a = spread(inputs[0]).ok_or_else(inconsistent)?;
             let b = spread(inputs[1]).ok_or_else(inconsistent)?;
-            equal(&a, &b).ok_or_else(mixed)
+            compared(*comparison, &a, &b).ok_or_else(mixed)
         }
+        Op::Not => match first {
+            Data::Bool(data) => Ok(Data::Bool(data.iter().map(|v| !v).collect())),
+            _ => Err(mixed()),
+        },
         Op::Where => {
             let Data::Bool(chosen) = spread(inputs[0]).ok_or_else(inconsistent)? else {
                 return Err(invalid(node, "a condition that is not boolean"));
@@ -325,16 +337,33 @@ fn computed(
     }
 }
 
-/// `None` when the two are of different types.
-fn equal(a: &Data, b: &Data) -> Option<Data> {
-    fn each<T: PartialEq>(a: &[T], b: &[T]) -> Vec<bool> {
-        a.iter().zip(b).map(|(a, b)| a == b).collect()
+/// `None` when the two are of different types, or of one that is not compared so.
+fn compared(comparison: Comparison, a: &Data, b: &Data) -> Option<Data> {
+    fn each<T: PartialOrd>(comparison: Comparison, a: &[T], b: &[T]) -> Option<Vec<bool>> {
+        let holds: fn(&T, &T) -> bool = match comparison {
+            Comparison::Equal => |a, b| a == b,
+            Comparison::Less => |a, b| a < b,
+            Comparison::LessOrEqual => |a, b| a <= b,
+            Comparison::Greater => |a, b| a > b,
+            Comparison::GreaterOrEqual => |a, b| a >= b,
+            Comparison::And | Comparison::Or | Comparison::Xor => return None,
+        };
+        Some(a.iter().zip(b).map(|(a, b)| holds(a, b)).collect())
     }
     Some(Data::Bool(match (a, b) {
-        (Data::F32(a), Data::F32(b)) => each(a, b),
-        (Data::I64(a), Data::I64(b)) => each(a, b),
-        (Data::U64(a), Data::U64(b)) => each(a, b),
-        (Data::Bool(a), Data::Bool(b)) => each(a, b),
+        (Data::F32(a), Data::F32(b)) => each(comparison, a, b)?,
+        (Data::I64(a), Data::I64(b)) => each(comparison, a, b)?,
+        (Data::U64(a), Data::U64(b)) => each(comparison, a, b)?,
+        (Data::Bool(a), Data::Bool(b)) => {
+            let holds: fn(bool, bool) -> bool = match comparison {
+                Comparison::Equal => |a, b| a == b,
+                Comparison::And => |a, b| a && b,
+                Comparison::Or => |a, b| a || b,
+                Comparison::Xor => |a, b| a != b,
+                _ => return None,
+            };
+            a.iter().zip(b).map(|(a, b)| holds(*a, *b)).collect()
+        }
         _ => return None,
     }))
 }
@@ -623,7 +652,20 @@ mod tests {
         unsupported_error(mixed("Equal", &["f", "i"]), "Equal_z");
         unsupported_error(mixed("Where", &["t", "f", "i"]), "Where_z");
         value_error(mixed("Where", &["i", "f", "f"]), "not boolean");
-        unsupported_error(mixed("Equal", &["x", "f"]), "Equal of a tensor");
+        value_error(mixed("Or", &["t", "i"]), "not boolean");
+        let g = model(|b| {
+            b.ints("i", &[3], &[7, 8, 9]).ints("j", &[], &[8]);
+            b.node("Less", &["i", "j"], &["below"], &[])
+                .node("GreaterOrEqual", &["i", "j"], &["others"], &[])
+                .node("Xor", &["below", "others"], &["all"], &[])
+                .node("Not", &["below"], &["inverse"], &[]);
+        })
+        .unwrap();
+        let of = |values: [bool; 3]| Data::Bool(values.to_vec());
+        assert_eq!(folded(&g, "below").1, &of([true, false, false]));
+        assert_eq!(folded(&g, "others").1, &of([false, true, true]));
+        assert_eq!(folded(&g, "all").1, &of([true; 3]));
+        assert_eq!(folded(&g, "inverse").1, &of([false, true, true]));
         let g = model(|b| {
             b.floats("n", &[1], &[f32::NAN]);
             b.node("Equal", &["n", "n"], &["e"], &[]);

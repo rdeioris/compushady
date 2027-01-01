@@ -15,10 +15,6 @@ only 2D pools
  test_maxpool_3d_dilations_use_ref_impl_large
 only 1D and 2D convolutions
  test_convtranspose_3d
-Max of 3 inputs
- test_max_example
-Min of 3 inputs
- test_min_example
 Pad by -
  test_constant_pad_negative_pads
  test_negative_pad_axes

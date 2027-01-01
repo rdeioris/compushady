@@ -752,6 +752,8 @@ fn with_scalar(graph: &Graph, node: &Node, op: Arithmetic, shape: &[usize]) -> O
         Arithmetic::Pow if value == 1.0 => vec![],
         Arithmetic::Pow if value == 2.0 => vec![Unary::Square],
         Arithmetic::Pow if value == 0.5 => vec![Unary::Sqrt],
+        Arithmetic::Slope if reversed => return None,
+        Arithmetic::Slope => vec![Unary::LeakyRelu { alpha: value }],
         Arithmetic::Pow | Arithmetic::Mod | Arithmetic::Fmod => return None,
         Arithmetic::Max => vec![Unary::Clamp(Activation {
             min: Some(value),
@@ -774,58 +776,77 @@ fn with_scalar(graph: &Graph, node: &Node, op: Arithmetic, shape: &[usize]) -> O
     ))
 }
 
-/// Since opset 12 the exponent of a Pow may be an integer, and the condition of a Where is
-/// boolean. The kernels read floats, so a constant one is given to the node again as floats; the
-/// old value is left for its other readers. `converted` has the new value of each old one, so that
-/// it is uploaded once. Returns the number of values it made, at most `left`.
-fn float_operand(
+/// The constants that the kernels of a node read as floats and that are not: since opset 12 the
+/// exponent of a Pow may be an integer, and booleans are the floats 1 and 0 on the GPU.
+fn read_as_floats(graph: &Graph, node: &Node) -> Result<std::ops::Range<usize>> {
+    let data = |id: ValueId| graph.values[id].data.as_ref();
+    let is_boolean = |id: ValueId| match data(id) {
+        Some(data) => matches!(data, Data::Bool(_)),
+        None => graph.values[id].element == Element::Mask,
+    };
+    let pow = matches!(
+        node.op,
+        Op::Binary {
+            op: Arithmetic::Pow,
+            ..
+        }
+    );
+    Ok(match (&node.op, &node.inputs[..]) {
+        // Integers to integer powers are computed as integers.
+        (_, &[base, _]) if pow && matches!(data(base), None | Some(Data::F32(_))) => 1..2,
+        (Op::Where, &[condition, _, _]) if data(condition).is_some() && !is_boolean(condition) => {
+            return Err(invalid(node, "a condition that is not boolean"));
+        }
+        (Op::Compare(comparison), all)
+            if comparison.of_booleans() && !all.iter().all(|id| is_boolean(*id)) =>
+        {
+            return Err(invalid(node, "an input that is not boolean"));
+        }
+        // Of constants alone, a node is computed on the CPU.
+        (_, all) if all.iter().all(|id| data(*id).is_some()) => 0..0,
+        (Op::Where | Op::Compare(_) | Op::Concat { .. } | Op::Gather { .. }, all) => 0..all.len(),
+        _ => 0..0,
+    })
+}
+
+/// A constant of `read_as_floats` is given to the node again as floats; the old value is left for
+/// its other readers. `converted` has the new value of each old one, so that it is uploaded once.
+/// Returns the number of values it made, at most `left`.
+fn float_operands(
     graph: &mut Graph,
     node: &mut Node,
     converted: &mut HashMap<ValueId, ValueId>,
     left: usize,
 ) -> Result<usize> {
-    let data = |id: ValueId| graph.values[id].data.as_ref();
-    let index = match (&node.op, &node.inputs[..]) {
-        // Integers to integer powers are computed as integers.
-        (
-            Op::Binary {
-                op: Arithmetic::Pow,
-                ..
-            },
-            &[base, _],
-        ) if matches!(data(base), None | Some(Data::F32(_))) => 1,
-        // Of constants alone, a Where is computed on the CPU.
-        (Op::Where, &[_, a, b]) if data(a).is_none() || data(b).is_none() => 0,
-        _ => return Ok(0),
-    };
-    let operand = node.inputs[index];
-    let old = &graph.values[operand];
-    let count = match (index, &old.data) {
-        (1, Some(Data::I64(data))) => data.len(),
-        (1, Some(Data::U64(data))) => data.len(),
-        (0, Some(Data::Bool(data))) => data.len(),
-        (0, Some(_)) => return Err(invalid(node, "a condition that is not boolean")),
-        _ => return Ok(0),
-    };
-    // Looked up after the type: another node may have converted it for another use.
-    if let Some(&value) = converted.get(&operand) {
-        node.inputs[index] = value;
-        return Ok(0);
+    let mut made = 0;
+    for index in read_as_floats(graph, node)? {
+        let operand = node.inputs[index];
+        let old = &graph.values[operand];
+        let pow = matches!(node.op, Op::Binary { .. });
+        let (count, element) = match &old.data {
+            Some(Data::I64(data)) if pow => (data.len(), Element::F32),
+            Some(Data::U64(data)) if pow => (data.len(), Element::F32),
+            Some(Data::Bool(data)) if !pow => (data.len(), Element::Mask),
+            _ => continue,
+        };
+        // Looked up after the type: another node may have converted it for another use.
+        if let Some(&value) = converted.get(&operand) {
+            node.inputs[index] = value;
+            continue;
+        }
+        made += bounded(node, count, left - made)?;
+        let data = old.data.as_ref();
+        let value = Value {
+            name: old.name.clone(),
+            declared: None,
+            shape: old.shape.clone(),
+            element,
+            data: data.and_then(|data| fold::cast(data, proto::FLOAT)),
+        };
+        converted.insert(operand, graph.values.len());
+        node.inputs[index] = graph.values.len();
+        graph.values.push(value);
     }
-    let made = bounded(node, count, left)?;
-    let value = Value {
-        name: old.name.clone(),
-        declared: None,
-        shape: old.shape.clone(),
-        element: Element::F32,
-        data: old
-            .data
-            .as_ref()
-            .and_then(|data| fold::cast(data, proto::FLOAT)),
-    };
-    converted.insert(operand, graph.values.len());
-    node.inputs[index] = graph.values.len();
-    graph.values.push(value);
     Ok(made)
 }
 
@@ -926,7 +947,7 @@ fn bounded(node: &Node, count: usize, left: usize) -> Result<usize> {
 fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
     let needed = match node.op {
         Op::Binary { .. }
-        | Op::Equal
+        | Op::Compare(_)
         | Op::MatMul
         | Op::Gather { .. }
         | Op::Reshape { .. }
@@ -936,7 +957,7 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
     };
     // The kernel reads every input of a Binary, broadcast to the output: a third one would have
     // no shape, or one that does not broadcast.
-    if matches!(node.op, Op::Binary { .. }) && node.inputs.len() != 2 {
+    if matches!(node.op, Op::Binary { .. } | Op::Compare(_)) && node.inputs.len() != 2 {
         return Err(invalid(
             node,
             format!("{} inputs, takes 2", node.inputs.len()),
@@ -1053,21 +1074,19 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             vec![batch, *rows]
         }
         Op::Binary { op, .. } => {
-            let shape = broadcast(node, input, shape_of(node.inputs[1])?)?;
+            let other = shape_of(node.inputs[1])?;
+            let shape = broadcast(node, input, other)?;
             product(node, &shape)?;
+            if *op == Arithmetic::Slope && shape != input {
+                return Err(invalid(node, format!("a slope of {other:?} for {input:?}")));
+            }
             return Ok(with_scalar(graph, node, *op, &shape).unwrap_or(Outcome::Shape(shape)));
         }
-        Op::Equal => {
-            let computed = |id: &ValueId| graph.values[*id].data.is_none();
-            if node.inputs.iter().any(computed) {
-                return Err(unsupported(node, "Equal of a tensor the model computes"));
-            }
-            broadcast(node, input, shape_of(node.inputs[1])?)?
-        }
+        Op::Compare(_) => broadcast(node, input, shape_of(node.inputs[1])?)?,
         Op::Where => {
             let condition = &graph.values[node.inputs[0]];
             if condition.data.is_none() && condition.element != Element::Mask {
-                return Err(unsupported(node, "Where by a condition the model computes"));
+                return Err(invalid(node, "a condition that is not boolean"));
             }
             let either = broadcast(node, shape_of(node.inputs[1])?, shape_of(node.inputs[2])?)?;
             broadcast(node, input, &either)?
@@ -1092,7 +1111,7 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             })?;
             return Ok(Outcome::Constant(input.to_vec(), ones));
         }
-        Op::Unary(_) | Op::Identity | Op::BatchNormalization { .. } => input.to_vec(),
+        Op::Unary(_) | Op::Not | Op::Identity | Op::BatchNormalization { .. } => input.to_vec(),
         Op::Softmax { axis: a, .. } => {
             axis(node, *a, input.len())?;
             input.to_vec()
@@ -1251,7 +1270,11 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
         Op::Cast { to } => {
             // A constant is converted with the others.
             if graph.values[node.inputs[0]].data.is_none() {
-                let element = Element::from_onnx(*to).ok_or_else(|| {
+                let element = match *to {
+                    proto::BOOL => Some(Element::Mask),
+                    to => Element::from_onnx(to),
+                };
+                let element = element.ok_or_else(|| {
                     let kind = ElementType::from_onnx(*to);
                     unsupported(
                         node,
@@ -1440,7 +1463,9 @@ fn reads_data(graph: &Graph, node: &Node, fitting: &mut HashSet<ValueId>) -> Res
     // The session uploads a constant for the kernels that read their operands as they are. A
     // MatMul of two constants would be computed here, which it is not.
     let (floats, integers) = match node.op {
-        Op::Binary { .. } | Op::Where | Op::Concat { .. } | Op::Pick { .. } => (true, true),
+        Op::Binary { .. } | Op::Compare(_) | Op::Where | Op::Concat { .. } | Op::Pick { .. } => {
+            (true, true)
+        }
         Op::MatMul | Op::Product { .. } => {
             let computed = |id: &ValueId| graph.values[*id].data.is_none();
             (node.inputs.iter().any(computed), false)
@@ -1488,14 +1513,26 @@ fn output_element(graph: &Graph, node: &Node) -> Result<Element> {
     match &node.op {
         Op::Convert { to } => Ok(*to),
         Op::Identity | Op::View(_) | Op::Pick { .. } => element(0),
-        Op::Binary { .. } | Op::Concat { .. } => same(0),
+        Op::Concat { .. } => same(0),
+        Op::Binary { .. } => match same(0)? {
+            Element::Mask => Err(invalid(node, "arithmetic of booleans")),
+            element => Ok(element),
+        },
         Op::Where => same(1),
+        Op::Compare(_) => same(0).map(|_| Element::Mask),
+        Op::Not => match element(0)? {
+            Element::Mask => Ok(Element::Mask),
+            _ => Err(invalid(node, "an input that is not boolean")),
+        },
         _ => {
             for (index, id) in node.inputs.iter().enumerate() {
-                if element(index)? != Element::F32 {
-                    let name = &graph.values[*id].name;
-                    return Err(unsupported(node, format!("the integers {name:?} as data")));
-                }
+                let kind = match element(index)? {
+                    Element::F32 => continue,
+                    Element::I32 => "integers",
+                    Element::Mask => "booleans",
+                };
+                let name = &graph.values[*id].name;
+                return Err(unsupported(node, format!("the {kind} {name:?} as data")));
             }
             Ok(Element::F32)
         }
@@ -1561,7 +1598,7 @@ pub(crate) fn infer(graph: &mut Graph, given: &[(String, Vec<usize>)]) -> Result
             waiting.extend(taken(graph, node)?.into_iter().rev());
             continue;
         }
-        folded += float_operand(graph, &mut node, &mut converted, MOST_FOLDED - folded)?;
+        folded += float_operands(graph, &mut node, &mut converted, MOST_FOLDED - folded)?;
         let output = node.outputs[0];
         // Asked before the outcome, which replaces the operator.
         let resizes = matches!(node.op, Op::Resize { .. });
@@ -3038,7 +3075,7 @@ mod tests {
             "as floats"
         );
         assert_eq!(g.nodes[1].inputs[0], condition, "converted once");
-        unsupported_error(of(&["x", "x", "low"]), "a condition the model computes");
+        value_error(of(&["x", "x", "low"]), "not boolean");
         value_error(of(&["i", "x", "low"]), "not boolean");
         value_error(of(&["mask", "x", "i"]), "Where_y");
         value_error(of(&["wide", "x", "low"]), "broadcast");
@@ -3798,7 +3835,16 @@ mod tests {
         assert_eq!(element(to(7, "x")), Element::I32);
         // Both are 32 bits here.
         assert!(matches!(to(6, "i").unwrap().nodes[0].op, Op::Identity));
-        unsupported_error(to(9, "i"), "Cast to bool");
+        // A session has no output of booleans, but what it computes in between may be.
+        unsupported_error(to(10, "i"), "Cast to float16");
+        let between = |op: &str, inputs: &[&str]| {
+            element(mixed("Cast", &["m"], &[Attr::Int("to", 1)], |b| {
+                b.node(op, inputs, &["m"], &[]);
+            }))
+        };
+        for op in ["Less", "LessOrEqual", "Greater", "GreaterOrEqual", "Equal"] {
+            assert_eq!(between(op, &["i", "j"]), Element::F32, "{op}");
+        }
     }
 
     #[test]

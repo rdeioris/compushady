@@ -3,7 +3,7 @@
 //! Gather).
 
 use super::{Kernel, Operand, activation, constants, scalar, storage_of};
-use crate::onnx::graph::{Arithmetic, Element, Graph, Node, Op, Unary, ValueId};
+use crate::onnx::graph::{Arithmetic, Comparison, Element, Graph, Node, Op, Unary, ValueId};
 use crate::onnx::view::{View, collapse};
 
 /// Values a row of the dispatch: one dimension holds at most 65535 groups.
@@ -199,6 +199,7 @@ pub(crate) fn binary(graph: &Graph, node: &Node) -> Kernel {
         Arithmetic::Min => ("Min", "", "min(a, b)"),
         Arithmetic::Mod => ("Mod", &modulo[..], "modulo(a, b)"),
         Arithmetic::Fmod => ("Mod", remainder, "remainder(a, b)"),
+        Arithmetic::Slope => ("PRelu", "", "select(a, a * b, a < 0.0)"),
     };
     map(Map {
         graph,
@@ -232,6 +233,50 @@ pub(crate) fn choice(graph: &Graph, node: &Node) -> Kernel {
         expression: "select(c, b, a != 0.0)",
         act: &[],
         write: (output, View::of(shape)),
+    })
+}
+
+/// Booleans are written as the floats 1 and 0, and read as such.
+pub(crate) fn compare(graph: &Graph, node: &Node, comparison: Comparison) -> Kernel {
+    let output = node.outputs[0];
+    let shape = graph.shape(output);
+    let expression = match comparison {
+        Comparison::Equal => "f32(a == b)",
+        Comparison::Less => "f32(a < b)",
+        Comparison::LessOrEqual => "f32(a <= b)",
+        Comparison::Greater => "f32(a > b)",
+        Comparison::GreaterOrEqual => "f32(a >= b)",
+        Comparison::And => "a * b",
+        Comparison::Or => "max(a, b)",
+        Comparison::Xor => "abs(a - b)",
+    };
+    map(Map {
+        graph,
+        label: format!("{comparison:?} ({})", node.name),
+        dims: shape,
+        reads: node
+            .inputs
+            .iter()
+            .map(|id| (*id, View::broadcast(graph.shape(*id), shape)))
+            .collect(),
+        functions: "",
+        expression,
+        act: &[],
+        write: (output, View::of(shape)),
+    })
+}
+
+pub(crate) fn not(graph: &Graph, node: &Node) -> Kernel {
+    let shape = graph.shape(node.outputs[0]);
+    map(Map {
+        graph,
+        label: format!("Not ({})", node.name),
+        dims: shape,
+        reads: vec![(node.inputs[0], View::of(shape))],
+        functions: "",
+        expression: "1.0 - a",
+        act: &[],
+        write: (node.outputs[0], View::of(shape)),
     })
 }
 
@@ -273,13 +318,17 @@ pub(crate) fn view(graph: &Graph, node: &Node) -> Kernel {
 /// the range that a float holds (at most 2147483520), and a NaN gives no particular value.
 pub(crate) fn convert(graph: &Graph, node: &Node) -> Kernel {
     let shape = graph.shape(node.outputs[0]);
+    let expression = match graph.element(node.outputs[0]) {
+        Some(Element::Mask) => "f32(a != 0)".to_string(),
+        _ => format!("{}(a)", scalar(graph, node.outputs[0])),
+    };
     map(Map {
         graph,
         label: format!("Cast ({})", node.name),
         dims: shape,
         reads: vec![(node.inputs[0], View::of(shape))],
         functions: "",
-        expression: &format!("{}(a)", scalar(graph, node.outputs[0])),
+        expression: &expression,
         act: &[],
         write: (node.outputs[0], View::of(shape)),
     })

@@ -14,7 +14,7 @@ mod debug_common;
 /// How many cases of onnx 1.24.0 pass. A change that makes more of them pass raises it.
 const PASSED: usize = 1802;
 /// How many of them with every node on the GPU, on a device with compute shaders.
-const ON_THE_GPU: usize = 390;
+const ON_THE_GPU: usize = 542;
 
 /// The cases that do not pass for another reason than an operator we do not have, each with a part
 /// of what the test says of it. In the file a line that starts with a space is a case, under the
