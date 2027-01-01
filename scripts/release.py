@@ -366,14 +366,18 @@ set -e
 mkdir -p {remote}
 cd {remote}
 {clone}
-{cmake} -S src -B build {options} -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+# The assertions and errors name source files: without this machine's folders (and user).
+MAP="-ffile-prefix-map=$PWD/= -ffile-prefix-map=$HOME=~"
+{cmake} -S src -B build-universal {options} -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+    -DCMAKE_C_FLAGS="$MAP" -DCMAKE_CXX_FLAGS="$MAP" \
     -DCMAKE_OSX_DEPLOYMENT_TARGET={target} > configure.log 2>&1 || {{ tail -40 configure.log; exit 1; }}
-make -C build -j{jobs} {targets} > make.log 2>&1 || {{ grep -m5 -A5 " error" make.log; tail -20 make.log; exit 1; }}
+make -C build-universal -j{jobs} {targets} > make.log 2>&1 || {{ grep -m5 -A5 " error" make.log; tail -20 make.log; exit 1; }}
 rm -rf out && mkdir out
-cp build/lib/libdxcompiler.dylib out/ && strip -x out/libdxcompiler.dylib
+cp build-universal/lib/libdxcompiler.dylib out/ && strip -x out/libdxcompiler.dylib
 cp src/LICENSE.TXT out/LICENSE-LLVM.txt
 cp src/ThirdPartyNotices.txt out/LICENSE-ThirdPartyNotices.txt
 echo {tag} > out/VERSION
+! grep -qaF "$HOME" out/libdxcompiler.dylib || echo "warning: $HOME is named in libdxcompiler.dylib"
 lipo -info out/libdxcompiler.dylib
 ls -la out
 """.format(remote=remote, tag=VERSION, clone=DXC_CLONE.format(tag=VERSION), cmake=config["mac_cmake"],
