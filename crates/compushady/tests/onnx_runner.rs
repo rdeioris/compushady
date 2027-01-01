@@ -4087,3 +4087,58 @@ fn a_session_refuses_sums_of_what_is_not_summed() {
         }
     }
 }
+
+/// Long lines keep their digits, and of equal values the first or the last is taken.
+#[test]
+fn long_lines_reduced_on_the_gpu() {
+    const LENGTH: usize = 1_000_000;
+    let given = [("x", array(&[1, LENGTH], &vec![0.1f32; LENGTH]))];
+    let cases: [(&str, &[Attr], f64); 4] = [
+        ("ReduceSum", &[], 1e5),
+        ("ReduceL1", &[], 1e5),
+        ("ReduceSumSquare", &[], 1e4),
+        ("ReduceLogSumExp", &[], 0.1 + (LENGTH as f64).ln()),
+    ];
+    for device in devices() {
+        for (op, attributes, wanted) in &cases {
+            let mut b = ModelBuilder::new(18);
+            b.input_of("x", FLOAT, None).output_of("y", 0, None);
+            b.ints("last", &[1], &[1]);
+            b.node(op, &["x", "last"], &["y"], attributes);
+            let runner = on(&b, &device);
+            let y = runner.run(&given).unwrap();
+            let y = y[0].1.array().unwrap().to_vec::<f32>().unwrap()[0];
+            // One thread walks at most 2^20 values: more would go to the CPU.
+            assert_eq!(places(&runner), "G", "{op}");
+            assert!(
+                (f64::from(y) / wanted - 1.0).abs() < 1e-4,
+                "{op}: {y}, not {wanted}"
+            );
+        }
+        // Every value of a LogSoftmax of equal ones is the logarithm of how many there are.
+        let mut b = ModelBuilder::new(13);
+        b.input_of("x", FLOAT, None).output_of("y", 0, None);
+        b.node("LogSoftmax", &["x"], &["y"], &[]);
+        let runner = on(&b, &device);
+        let y = runner.run(&given).unwrap();
+        let y = y[0].1.array().unwrap().to_vec::<f32>().unwrap();
+        assert_eq!(places(&runner), "G");
+        let wanted = -(LENGTH as f64).ln();
+        let near = |y: &f32| (f64::from(*y) / wanted - 1.0).abs() < 1e-4;
+        assert!(y.iter().all(near), "{}, not {wanted}", y[0]);
+    }
+    for (last, wanted) in [(0, 0), (1, LENGTH as i64 - 1)] {
+        let mut b = ModelBuilder::new(13);
+        b.input_of("x", FLOAT, None).output_of("y", 0, None);
+        b.node(
+            "ArgMax",
+            &["x"],
+            &["y"],
+            &[Attr::Int("axis", 1), Attr::Int("select_last_index", last)],
+        );
+        for device in devices() {
+            let y = on(&b, &device).run(&given).unwrap();
+            assert_eq!(y[0].1.array().unwrap().to_vec::<i64>().unwrap(), [wanted]);
+        }
+    }
+}
