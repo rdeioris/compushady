@@ -149,6 +149,30 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
                 l(1.0)
             )
         };
+        // exp(e) - 1 for e at most 0. It cancels near 0: there, the first terms of its series.
+        let expm1 = || {
+            let series = [6.0, 5.0, 4.0, 3.0, 2.0].iter().fold(l(1.0), |sum, n| {
+                format!("({} + e * {} * {sum})", l(1.0), l(1.0 / n))
+            });
+            format!(
+                "select(exp(e) - {}, e * {series}, e > {})",
+                l(1.0),
+                l(-0.25)
+            )
+        };
+        // v / (1 + exp(t)). The exp of a large t does not fit, and one that is cut leaves much of
+        // a large v: above 0 it is v * exp(-t) / (1 + exp(-t)), with the exp in two halves, as the
+        // whole is 0 while v * exp(-t) is not. The division between the two keeps a compiler from
+        // making one of them.
+        let over_exp = |t: String| {
+            format!(
+                "    {{ let t = {t}; let h = exp(max(abs(t) * {}, {})); let d = {} + h * h; let g = {v} * h / d; {v} = select({v} / d, g * h, t > {}); }}\n",
+                l(-0.5),
+                l(-100.0),
+                l(1.0),
+                l(0.0)
+            )
+        };
         // exp overflows above 88: past -87 the result is 0 in any case.
         let logistic = format!("({} + exp(-max({v}, {})))", l(1.0), l(-87.0));
         let mut set = |expression: String| out += &format!("    {v} = {expression};\n");
@@ -162,24 +186,31 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
                 }
             }
             Unary::Sigmoid => set(format!("{} / {logistic}", l(1.0))),
-            Unary::TimesSigmoid => set(format!("{v} / {logistic}")),
+            Unary::TimesSigmoid => out += &over_exp(format!("-{v}")),
             Unary::HardSigmoid { alpha, beta } => set(hard(alpha, beta)),
             Unary::TimesHardSigmoid { alpha, beta } => set(format!("{v} * {}", hard(alpha, beta))),
             Unary::LeakyRelu { alpha } => {
                 set(format!("select({v}, {v} * {}, {v} < {})", l(alpha), l(0.0)))
             }
-            // exp(v) - 1 cancels near 0: there, the first terms of its series.
             Unary::Elu { alpha } => {
-                let series = [6.0, 5.0, 4.0, 3.0, 2.0].iter().fold(l(1.0), |sum, n| {
-                    format!("({} + e * {} * {sum})", l(1.0), l(1.0 / n))
-                });
                 out += &format!(
-                    "    {{ let e = min({v}, {}); {v} = select({v}, {} * select(exp(e) - {}, e * {series}, e > {}), {v} < {}); }}\n",
+                    "    {{ let e = min({v}, {}); {v} = select({v}, {} * {}, {v} < {}); }}\n",
                     l(0.0),
                     l(alpha),
-                    l(1.0),
-                    l(-0.25),
+                    expm1(),
                     l(0.0)
+                );
+            }
+            // Where u is above -2^-24 the result rounds to v, and u itself may have become 0.
+            Unary::Celu { alpha } => {
+                out += &format!(
+                    "    {{ let u = {v} * {}; let e = clamp(u, {}, {}); {v} = select({v}, {} * {}, u < {}); }}\n",
+                    l(alpha.recip()),
+                    l(-87.0),
+                    l(0.0),
+                    l(alpha),
+                    expm1(),
+                    l(-5.960_464_5e-8)
                 );
             }
             // Not WGSL's tanh: WARP's passes 1 (1.92 at 20) and Safari's is 1% off at 1e-6. The form
@@ -210,21 +241,17 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
             Unary::Floor => set(format!("floor({v})")),
             Unary::Round => set(format!("round({v})")),
             Unary::Softsign => set(format!("{v} / ({} + abs({v}))", l(1.0))),
-            Unary::Swish { alpha } => set(format!(
-                "{v} / ({} + exp(min({v} * {}, {})))",
-                l(1.0),
-                l(-alpha),
-                l(87.0)
-            )),
+            Unary::Swish { alpha } => out += &over_exp(format!("{v} * {}", l(-alpha))),
             // 1 + tanh(u) is 2 / (1 + exp(-2 * u)), which does not cancel: u is sqrt(2 / pi) times
-            // v + 0.044715 * v^3.
-            Unary::GeluTanh => set(format!(
-                "{v} / ({} + exp(min({v} * ({} + {v} * {v} * {}), {})))",
-                l(1.0),
-                l(-1.595_769_2),
-                l(-0.071_354_82),
-                l(87.0)
-            )),
+            // v + 0.044715 * v^3. Past 100 the result is v or 0, and the cube may not fit.
+            Unary::GeluTanh => {
+                let w = format!("clamp({v}, {}, {})", l(-100.0), l(100.0));
+                out += &over_exp(format!(
+                    "{w} * ({} + {w} * {w} * {})",
+                    l(-1.595_769_2),
+                    l(-0.071_354_82)
+                ));
+            }
             Unary::Threshold { alpha } => {
                 set(format!("select({}, {v}, {v} > {})", l(0.0), l(alpha)))
             }

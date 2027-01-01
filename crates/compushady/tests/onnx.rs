@@ -2823,6 +2823,32 @@ fn functions_keep_their_digits() {
         .collect();
     let gelu = |x: f64| x * 0.5 * libm_erfc(-x / std::f64::consts::SQRT_2);
     let softplus = |x: f64| x.max(0.0) + (-x.abs()).exp().ln_1p();
+    let huge: Vec<f32> = (big.iter().copied())
+        .chain([-100.0, -1e33, -1e38, 1e38, 3e38])
+        .collect();
+    let swish = |alpha: f32| move |x: f64| x / (1.0 + (-f64::from(alpha) * x).exp());
+    let (silu, steep, mirrored) = (swish(1.0), swish(2.5), swish(-0.7));
+    let by_tanh = |x: f64| {
+        let u = (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x);
+        // 1 + tanh(u), which cancels below 0.
+        x / (1.0 + (-2.0 * u).exp())
+    };
+    let elu = |x: f64, alpha: f64| if x < 0.0 { alpha * x.exp_m1() } else { x };
+    let selu = |x: f64| f64::from(1.050_701f32) * elu(x, f64::from(1.673_263_2f32));
+    let celu = |alpha: f32| move |x: f64| f64::from(alpha) * elu(x / f64::from(alpha), 1.0);
+    let (celu_1, celu_2) = (celu(1.0), celu(2.5));
+    let softsign = |x: f64| x / (1.0 + x.abs());
+    let alpha = |value| vec![Attr::Float("alpha", value)];
+    let with: [(&str, Vec<Attr>, F); 8] = [
+        ("Swish", vec![], &silu),
+        ("Swish", alpha(2.5), &steep),
+        ("Swish", alpha(-0.7), &mirrored),
+        ("Gelu", vec![Attr::Str("approximate", "tanh")], &by_tanh),
+        ("Selu", vec![], &selu),
+        ("Celu", vec![], &celu_1),
+        ("Celu", alpha(2.5), &celu_2),
+        ("Softsign", vec![], &softsign),
+    ];
     type F<'a> = &'a dyn Fn(f64) -> f64;
     let cases: [(&str, &[f32], F); 15] = [
         ("Sin", &angles, &f64::sin),
@@ -2841,8 +2867,12 @@ fn functions_keep_their_digits() {
         ("Gelu", &wide, &gelu),
         ("Mish", &wide, &|x| x * softplus(x).tanh()),
     ];
+    let cases: Vec<(&str, Vec<Attr>, &[f32], F)> = (cases.into_iter())
+        .map(|(op, x, f)| (op, vec![], x, f))
+        .chain(with.into_iter().map(|(op, a, f)| (op, a, &huge[..], f)))
+        .collect();
     for device in devices() {
-        for (op, x, f) in &cases {
+        for (op, attributes, x, f) in &cases {
             let count = x.len() as i64;
             for conv in [false, true] {
                 let mut b = ModelBuilder::new(22);
@@ -2856,7 +2886,7 @@ fn functions_keep_their_digits() {
                     b.output("y", &[1, 1, 1, count]);
                     "x"
                 };
-                b.node(op, &[from], &["y"], &[]);
+                b.node(op, &[from], &["y"], attributes);
                 let model = Model::load(&b.build()).unwrap();
                 let session = Session::new(&device, &model, Options::default()).unwrap();
                 upload(&device, session.input("x").unwrap().buffer(), x);
@@ -2922,11 +2952,20 @@ fn functions_of_constants_are_those_of_the_gpu() {
             "Log1p",
             "Acosh",
         ] {
-            let x: Vec<f32> = match op {
+            let mut x: Vec<f32> = match op {
                 "Asin" | "Acos" | "Atanh" | "Log1p" => x.iter().map(|v| v / 2.9).collect(),
                 "Acosh" => x.iter().map(|v| v.abs() + 1.0).collect(),
                 _ => x.clone(),
             };
+            // Halves, the bounds of Shrink and ThresholdedRelu, and a large number.
+            let more = [0.5, -0.5, 1.5, -1.5, 2.5, 1.0, -1e38];
+            x.extend(more.into_iter().filter(|v: &f32| match op {
+                "Asin" | "Acos" => v.abs() <= 1.0,
+                "Atanh" => v.abs() < 1.0,
+                "Log1p" => *v > -1.0,
+                "Acosh" => *v >= 1.0,
+                _ => true,
+            }));
             let count = x.len() as i64;
             let mut b = ModelBuilder::new(24);
             b.input("x", &[count])
@@ -2945,12 +2984,85 @@ fn functions_of_constants_are_those_of_the_gpu() {
             let [y, z] =
                 ["y", "z"].map(|name| floats(&device, session.output(name).unwrap().buffer()));
             for ((y, z), x) in y.iter().zip(&z).zip(&x) {
+                // Equal when both are infinite.
                 assert!(
-                    (y - z).abs() <= 5e-6 * z.abs() + 1e-7,
+                    y == z || (y - z).abs() <= 5e-6 * z.abs() + 1e-7,
                     "{op} of {x}: {y}, as a constant {z}"
                 );
             }
         }
+        clean(&device);
+    }
+}
+
+/// Numbers at the ends of f32, alone and in a vector after a Conv.
+#[test]
+fn celu_and_the_logistic_ones_at_the_ends() {
+    // The operator, its attributes, x, what it gives, and how far off it may be.
+    let celu = |alpha, x: f32, wanted: f32, off| {
+        ("Celu", vec![Attr::Float("alpha", alpha)], x, wanted, off)
+    };
+    let mut rows = vec![
+        celu(1e37, 0.05, 0.05, 0.0),
+        celu(1e37, -0.05, -0.05, 0.0),
+        celu(1e-30, 1e10, 1e10, 0.0),
+        celu(1e-30, 3.0, 3.0, 0.0),
+        celu(1e-30, -3.0, -1e-30, 1e-35),
+        celu(3.0, -1e-40, -1e-40, 1e-39),
+        celu(8e37, -8e37, -5.0569645e37, 5e32),
+        celu(1.0, -1e38, -1.0, 1e-6),
+    ];
+    // Below 0 by so much that they are 0.
+    for x in [-1e38f32, -1e33, -100.0] {
+        // With an alpha of 1 it is the step of `x * Sigmoid(x)`.
+        rows.push(("Swish", vec![], x, 0.0, 1e-40));
+        rows.push(("Swish", vec![Attr::Float("alpha", 2.5)], x, 0.0, 1e-40));
+        rows.push((
+            "Gelu",
+            vec![Attr::Str("approximate", "tanh")],
+            x,
+            0.0,
+            1e-40,
+        ));
+    }
+    // Not 0 yet: the exp is small, and what it multiplies large.
+    rows.push((
+        "Swish",
+        vec![Attr::Float("alpha", 1e-36)],
+        -1e38,
+        -3.720076e-6,
+        1e-9,
+    ));
+    for device in devices() {
+        let mut wrong = Vec::new();
+        for (op, attributes, x, wanted, off) in &rows {
+            for conv in [false, true] {
+                let mut b = ModelBuilder::new(22);
+                b.input("x", &[1, 1, 1, 1]);
+                let (from, channels) = if conv {
+                    b.floats("w", &[4, 1, 1, 1], &[1.0; 4]);
+                    b.node("Conv", &["x", "w"], &["c"], &[]);
+                    ("c", 4)
+                } else {
+                    ("x", 1)
+                };
+                b.output("y", &[1, channels, 1, 1]);
+                b.node(op, &[from], &["y"], attributes);
+                let model = Model::load(&b.build()).unwrap();
+                let session = Session::new(&device, &model, Options::default()).unwrap();
+                upload(&device, session.input("x").unwrap().buffer(), &[*x]);
+                session.run().unwrap();
+                let y = floats(&device, session.output("y").unwrap().buffer());
+                let far = |y: &f32| !((y - wanted).abs() <= *off);
+                if y.iter().take(channels as usize).any(far) {
+                    wrong.push(format!(
+                        "{op} of {x}, conv {conv}: {:?}, right {wanted}",
+                        y[0]
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?} on {}", device.info().name);
         clean(&device);
     }
 }

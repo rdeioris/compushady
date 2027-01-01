@@ -139,6 +139,11 @@ pub(crate) enum Unary {
     Swish {
         alpha: f32,
     },
+    /// `v` above 0, `alpha * (exp(v / alpha) - 1)` below; `alpha` is above 0 and `1 / alpha`
+    /// a normal f32.
+    Celu {
+        alpha: f32,
+    },
     /// The approximation of Gelu by tanh.
     GeluTanh,
     /// `v` above `alpha`, 0 elsewhere.
@@ -1744,20 +1749,15 @@ fn lower_nodes(
             }
             "Celu" => {
                 let alpha = finite("alpha", 1.0)?;
-                // Of others the kernel's Elu would take the wrong side, or divide by 0; and a GPU
-                // may take a subnormal reciprocal for 0.
+                // Of others the other side is 0, or the kernel's 1 / alpha is none: a GPU may take
+                // a subnormal number for 0.
                 if alpha <= 0.0 || !alpha.recip().is_normal() {
                     return Err(Error::Unsupported(format!(
                         "ONNX node {:?}: Celu with an alpha of {alpha}",
                         node.name
                     )));
                 }
-                let steps = vec![
-                    times(alpha.recip()),
-                    Unary::Elu { alpha: 1.0 },
-                    times(alpha),
-                ];
-                (Op::Unary(steps), first()?)
+                (Op::Unary(vec![Unary::Celu { alpha }]), first()?)
             }
             "Swish" => {
                 let step = match finite("alpha", 1.0)? {

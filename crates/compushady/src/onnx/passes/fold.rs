@@ -111,8 +111,20 @@ fn step(v: f32, step: &Unary) -> f32 {
         Unary::Floor => v.floor(),
         Unary::Round => v.round_ties_even(),
         Unary::Softsign => v / (1.0 + v.abs()),
-        Unary::Swish { alpha } => v / (1.0 + (-alpha * v).exp()),
-        Unary::GeluTanh => v / (1.0 + (v * (-1.595_769_2 - 0.071_354_82 * v * v)).exp()),
+        // In f64, where the exp of what is not yet 0 fits.
+        Unary::Swish { alpha } => over_exp(v, -f64::from(alpha) * f64::from(v)),
+        Unary::GeluTanh => {
+            let x = f64::from(v);
+            over_exp(v, x * (-1.595_769_2 - 0.071_354_82 * x * x))
+        }
+        Unary::Celu { alpha } => {
+            let u = v * alpha.recip();
+            if u < -5.960_464_5e-8 {
+                alpha * u.exp_m1()
+            } else {
+                v
+            }
+        }
         Unary::Threshold { alpha } => match v > alpha {
             true => v,
             false => 0.0,
@@ -134,6 +146,11 @@ fn step(v: f32, step: &Unary) -> f32 {
             reversed: true,
         } => float(op, value, v),
     }
+}
+
+/// `v / (1 + exp(t))`
+fn over_exp(v: f32, t: f64) -> f32 {
+    (f64::from(v) / (1.0 + t.exp())) as f32
 }
 
 fn of(function: Function, v: f64) -> f64 {
