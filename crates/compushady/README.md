@@ -2428,20 +2428,25 @@ shape if the file leaves it free, and do the suppression on the CPU from the out
 
 Supported: opsets 7 to 29, static shapes, 32-bit floats and integers, and these operators: Conv,
 ConvTranspose, MaxPool, AveragePool, GlobalAveragePool, Gemm, MatMul, Einsum (of one or two inputs,
-summing at most 8 dimensions that cannot be joined), Softmax, ReduceMean, ReduceMax, ReduceL2, Add,
-Sub, Mul, Div, Mod, Pow, Max, Min, Where, Cast, Relu, Clip, Sigmoid, HardSigmoid, HardSwish,
-LeakyRelu, Elu, Tanh, Sqrt, Exp, Log, Erf, Reciprocal, Softplus, Resize (nearest, linear), Pad
-(constant, edge, reflect), Concat, Split, Slice, Gather, Transpose, Expand, Reshape, Flatten, Squeeze,
-Unsqueeze, BatchNormalization after a Conv or ConvTranspose, Dropout and Identity. Constant,
-ConstantOfShape, EyeLike, Shape, Equal, Range and the condition of an If are computed when the
-session is built: an Equal of a tensor the model computes, or such a condition of a Where or an If,
-is unsupported. Weights must be initializers or Constant nodes. The main limits:
+summing at most 8 dimensions that cannot be joined), Softmax, LogSoftmax, ReduceSum, ReduceProd,
+ReduceMin, ReduceMax, ReduceMean, ReduceL1, ReduceL2, ReduceLogSum, ReduceLogSumExp, ReduceSumSquare,
+ArgMax, ArgMin, Add, Sub, Mul, Div, Mod, Pow, Max, Min, Sum, Mean, Where, Cast, Abs, Neg, Sign, Ceil,
+Floor, Round, Sqrt, Reciprocal, Exp, Expm1, Log, Log1p, Erf, Sin, Cos, Tan, Asin, Acos, Atan, Sinh,
+Cosh, Tanh, Asinh, Acosh, Atanh, Relu, PRelu, LeakyRelu, ThresholdedRelu, Clip, Shrink, Sigmoid,
+HardSigmoid, HardSwish, Swish, Softplus, Softsign, Mish, Gelu, Elu, Selu, Celu, Resize (nearest,
+linear), Pad (constant, edge, reflect), Concat, Split, Slice, Gather, Transpose, Expand, Reshape,
+Flatten, Squeeze, Unsqueeze, BatchNormalization after a Conv or ConvTranspose, Dropout and Identity.
+Comparisons and booleans: Equal, Less, LessOrEqual, Greater, GreaterOrEqual, And, Or, Xor, Not. A
+model has no booleans as inputs or outputs, only between its nodes. Constant, ConstantOfShape,
+EyeLike, Shape, Range and the condition of an If are computed when the session is built: a condition
+of an If that the model computes is unsupported. Weights must be initializers or Constant nodes. The
+main limits:
 
 - int32 and int64 are both signed 32-bit integers on the GPU (`Tensor::element_type` tells them from
   floats): a constant that does not fit is an error where the GPU would read it, what the GPU
   computes wraps around, and an index of a Gather that the GPU finds out of range takes the first
-  slice or the last. They go through the arithmetic (but Pow), Where, Cast, Concat, Gather and what
-  only moves data (but Pad);
+  slice or the last. They go through the arithmetic (but Pow), the comparisons, Where, Cast, Concat,
+  Gather and what only moves data (but Pad), and ArgMax and ArgMin make them;
 
 - Conv and ConvTranspose are 1D or 2D and the pools 2D, with explicit pads;
 - what depends on constants and shapes alone is computed on the CPU when the session is built (a Pad

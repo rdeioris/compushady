@@ -1929,7 +1929,8 @@ fn lower_nodes(
                 let step = match finite("alpha", 1.0)? {
                     1.0 => Unary::TimesSigmoid,
                     // The kernel gives 0 where exp(-alpha * v) passes e^87. The number there is at
-                    // most 1.4e-36 / |alpha|, which of a smaller alpha can be seen.
+                    // most 1.4e-36 / |alpha|: up to 1.4e-6 at the smallest alpha that is taken, and
+                    // more of a smaller one.
                     alpha if alpha.abs() < 1e-30 => {
                         return Err(Error::Unsupported(format!(
                             "ONNX node {:?}: Swish with an alpha of {alpha}",

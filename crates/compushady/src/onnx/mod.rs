@@ -20,16 +20,24 @@
 //! operators of classification, detection, segmentation and audio networks:
 //!
 //! - convolution and pooling: Conv, ConvTranspose, MaxPool, AveragePool, GlobalAveragePool;
-//! - elementwise, with broadcasting: Add, Sub, Mul, Div, Mod, Pow, Max, Min, Where, Cast, Relu,
-//!   Clip, Sigmoid, HardSigmoid, HardSwish, LeakyRelu, Elu, Tanh, Sqrt, Exp, Log, Erf,
-//!   Reciprocal, Softplus;
-//! - matrices and reductions: Gemm, MatMul, Einsum, Softmax, ReduceMean, ReduceMax, ReduceL2;
+//! - elementwise, with broadcasting: Add, Sub, Mul, Div, Mod, Pow, Max, Min, Sum, Mean, Where,
+//!   Cast;
+//! - elementwise, of one tensor: Abs, Neg, Sign, Ceil, Floor, Round,
+//!   Sqrt, Reciprocal, Exp, Expm1, Log, Log1p, Erf, Sin, Cos, Tan, Asin, Acos, Atan, Sinh, Cosh,
+//!   Tanh, Asinh, Acosh, Atanh;
+//! - activations: Relu, PRelu, LeakyRelu, ThresholdedRelu, Clip, Shrink, Sigmoid, HardSigmoid,
+//!   HardSwish, Swish, Softplus, Softsign, Mish, Gelu, Elu, Selu, Celu;
+//! - comparisons and booleans: Equal, Less, LessOrEqual, Greater, GreaterOrEqual, And, Or, Xor,
+//!   Not. A model has no booleans as inputs or outputs, only between its nodes;
+//! - matrices and reductions: Gemm, MatMul, Einsum, Softmax, LogSoftmax, ReduceSum, ReduceProd,
+//!   ReduceMin, ReduceMax, ReduceMean, ReduceL1, ReduceL2, ReduceLogSum, ReduceLogSumExp,
+//!   ReduceSumSquare, ArgMax, ArgMin;
 //! - resampling: Resize, nearest and linear;
 //! - moving data: Concat, Split, Slice, Gather, Pad, Transpose, Expand, Reshape, Flatten, Squeeze,
 //!   Unsqueeze, Identity;
 //! - BatchNormalization and Dropout, as a trained model has them;
-//! - computed when the session is built: Constant, ConstantOfShape, EyeLike, Shape, Equal, Range,
-//!   and which branch an If takes.
+//! - computed when the session is built: Constant, ConstantOfShape, EyeLike, Shape, Range, and
+//!   which branch an If takes.
 //!
 //! [`Session::new`] lists every operator of a model that is not supported, except for a model
 //! with NonMaxSuppression (that error only says to export the model without it) or an operator
@@ -42,29 +50,30 @@
 //! constant with a larger integer is an error where the GPU would read it, and what the GPU
 //! computes wraps around at 32 bits. Constants and shapes computed on the CPU have all 64.
 //!
-//! Integers go through Add, Sub, Mul, Div, Mod, Max, Min, Where, Cast, Concat, Gather (as the data
-//! and as the indices) and the operators that only move data; every other one takes floats. Pad and
-//! Pow of integers are unsupported. A Cast is between floats and integers: a float loses its
-//! fraction, and one the GPU finds out of range becomes the nearest end of the range that a float
-//! holds (at most 2147483520), and a NaN gives no particular value. An index of a Gather that is
-//! out of range is an error in ONNX, and in a model of constant indices here too; one the GPU reads
-//! takes the first slice or the last.
+//! Integers go through Add, Sub, Mul, Div, Mod, Max, Min, the comparisons, Where, Cast, Concat,
+//! Gather (as the data and as the indices) and the operators that only move data; every other one
+//! takes floats. ArgMax and ArgMin make integers. Pad and Pow of integers are unsupported. A Cast
+//! is between floats, integers and booleans. From a float to an integer it loses the fraction, and
+//! one the GPU finds out of range becomes the nearest end of the range that a float holds (at most
+//! 2147483520), and a NaN gives no particular value. An index of a Gather that is out of range is an
+//! error in ONNX, and in a model of constant indices here too; one the GPU reads takes the first
+//! slice or the last.
 //!
 //! # Computed when the session is built
 //!
 //! What depends on constants and shapes alone never reaches the GPU: Shape and EyeLike (of any
 //! tensor), Range, ConstantOfShape, and the elementwise and data-moving operators (Equal, Where,
 //! Cast, Concat, Gather, Reshape, Transpose, Slice and the like, except Pad) whose inputs are all
-//! constants. An Equal of a tensor the model computes is unsupported.
+//! constants.
 //!
-//! The conditions of Where and If must be constants too. Of an If only the branch it takes becomes
-//! part of the session, but both may only have supported operators, and no other If.
+//! The condition of an If must be a constant too. Of an If only the branch it takes becomes part
+//! of the session, but both may only have supported operators, and no other If.
 //!
 //! The shapes, axes, sizes, scales and pads that operators take as inputs must be constants, which
 //! may be computed this way. The weights and biases of Conv, ConvTranspose and Gemm, the statistics
 //! of BatchNormalization and the bounds of Clip must be initializers or Constant nodes themselves.
 //! The other operators do not take a constant as data (a Conv of a constant image is unsupported);
-//! the elementwise ones of two or three inputs, Concat, Gather, MatMul and Einsum read a constant
+//! the elementwise ones of two or more inputs, Concat, Gather, MatMul and Einsum read a constant
 //! beside a computed tensor.
 //!
 //! At most 4194304 values are computed on the CPU for one model. Every value made counts, so
@@ -107,14 +116,9 @@
 //! InstanceNormalization, GroupNormalization, MeanVarianceNormalization. And it has these, on the CPU
 //! alone:
 //!
-//! - comparisons and booleans: Less, LessOrEqual, Greater, GreaterOrEqual, And, Or, Xor, Not, IsInf,
-//!   IsNaN;
+//! - elementwise: IsInf, IsNaN, CastLike;
 //! - bits: BitShift, BitwiseAnd, BitwiseOr, BitwiseXor, BitwiseNot, BitCast;
-//! - elementwise: Abs, Neg, Sign, Ceil, Floor, Round, Expm1, Log1p, Sin, Cos, Tan, Asin, Acos, Atan,
-//!   Sinh, Cosh, Asinh, Acosh, Atanh, Selu, Celu, Gelu, Mish, Swish, Softsign, ThresholdedRelu,
-//!   Shrink, PRelu, Sum, Mean, CastLike;
-//! - along axes: ReduceSum, ReduceProd, ReduceMin, ReduceL1, ReduceLogSum, ReduceLogSumExp,
-//!   ReduceSumSquare, ArgMax, ArgMin, CumSum, CumProd, LogCumSumExp, LogSoftmax, Hardmax;
+//! - along axes: CumSum, CumProd, LogCumSumExp, Hardmax;
 //! - by index: GatherElements, GatherND, ScatterElements, Scatter, ScatterND, TensorScatter, Compress,
 //!   NonZero, OneHot, TopK, Unique;
 //! - moving elements: Tile, Trilu, DepthToSpace, SpaceToDepth, ReverseSequence, CenterCropPad,
@@ -132,8 +136,10 @@
 //!
 //! Without a device all of it runs on the CPU, which is written to give the right numbers and not
 //! to be fast. With one ([`RunnerOptions::device`]) neighbouring nodes that a [`Session`] could run
-//! go to the GPU together, and the CPU does the rest. [`Runner::report`] says where each node ran,
-//! and why not on the GPU:
+//! go to the GPU together, and the CPU does the rest. A node that makes a single boolean of values
+//! from before such a group, as a comparison of two numbers does, stays on the CPU: the boolean is
+//! mostly the condition of an If or a loop, which would wait for it to come back from the GPU.
+//! [`Runner::report`] says where each node ran, and why not on the GPU:
 //!
 //! ```no_run
 //! use compushady::*;
@@ -166,6 +172,9 @@
 //!   part of the set: others compile again. The last 4 sets are kept, each with up to three compiled
 //!   copies, or as many as one run had in use at once if that is more. Nodes that meet a new set in
 //!   8 runs in a row are not compiled for others any more, and run on the CPU.
+//! - An Equal of values from the CPU of at most 32 elements each is read when the nodes are
+//!   compiled, so that what it picks can be a shape: other values compile again. Longer ones are
+//!   data, and one of those with an int64 beyond 32 bits runs on the CPU.
 //! - Each pass of a loop counts as a run. A pass cannot use a compiled copy whose values the next one
 //!   still reads, so the first passes compile up to three copies of the same nodes, or more for a loop
 //!   inside of another, each with its own weights. Later passes and runs of the same shapes compile
@@ -193,8 +202,13 @@
 //! whole number do). What may still differ with a device:
 //!
 //! - the last digits of floats;
+//! - an intermediate value past the range of 32-bit floats: Sum, Mean and the reductions add and
+//!   multiply in 64 bits on the CPU and in 32 on the GPU, which then gives an infinity, or 0 for
+//!   the squares and products of very small values (ReduceL2, ReduceSumSquare, ReduceProd);
+//! - numbers at the ends of that range: a float comparison on a GPU may take a subnormal number
+//!   for 0, and on Apple's GPUs a division by a number above about 8e37 can give 0;
 //! - what becomes of a NaN or an infinity, which depends on the GPU (the logarithm of 0 may be a
-//!   large negative number);
+//!   large negative number, and ReduceLogSumExp of values that are all -inf may not be -inf);
 //! - an index of a Gather that is out of range: an error on the CPU, while the GPU takes the first
 //!   slice or the last;
 //! - a broken model: some are an error on the CPU and run with a device.
@@ -264,12 +278,14 @@
 //!   reads. What an If returns is not such an output, also when a Conv in its branch computed it.
 //! - Gemm takes an `[N, K]` input, no `transA`, and a bias of one value or one for each output
 //!   column (`[N]` or `[1, N]`, with N columns in the output).
-//! - Max, Min and Einsum take at most two inputs. Einsum sums over at most 8 dimensions, after
-//!   those that every input walks in the same order are joined into one.
-//! - What Max, Min and ReduceMax make of a NaN in a computed tensor depends on the GPU.
+//! - Einsum takes at most two inputs, and sums over at most 8 dimensions, after those that every
+//!   input walks in the same order are joined into one.
+//! - What Max, Min, ReduceMax, ReduceMin, ArgMax and ArgMin make of a NaN in a computed tensor
+//!   depends on the GPU.
+//! - Swish takes no alpha closer to 0 than 1e-30, and Celu an alpha from about 3e-39 to 8e37.
 //! - Pad takes no negative pads and no `wrap` mode, and reflects at most the size of the dimension
 //!   less one. The value it pads with must be a finite constant.
-//! - ReduceL2 over no axes is unsupported.
+//! - ReduceL1, ReduceL2, ReduceSumSquare and ReduceLogSum over no axes are unsupported.
 //! - Resize changes H and W of a 4D tensor. Cubic, `antialias`, `exclude_outside`, the
 //!   aspect-keeping policies, the `tf_` coordinate modes and Resize of opset 10 are unsupported.
 //!   Where it keeps a size with a scale other than 1, the input is resampled by the scale, as the
@@ -281,11 +297,12 @@
 //! - Each node has its own copy of the weights it takes (those of Conv, ConvTranspose, Gemm and
 //!   BatchNormalization). Together they are at most 4 times the floats in the file's constants and
 //!   4194304 more: only a model that shares one constant among very many nodes needs more.
-//! - What one thread of the GPU walks is at most 1048576 values: a Softmax line, the block of a
-//!   reduction, a GlobalAveragePool plane, a MaxPool or AveragePool kernel, the taps of a Conv or
-//!   ConvTranspose, the inner size of a MatMul, what an Einsum sums, the columns of a Gemm. Nothing
-//!   bounds the total work of one dispatch: a large enough model or batch can still make the
-//!   driver reset the device. A batch can be split over several runs.
+//! - What one thread of the GPU walks is at most 1048576 values: a line of Softmax, LogSoftmax,
+//!   ArgMax or ArgMin, the block of a reduction, a GlobalAveragePool plane, a MaxPool or AveragePool
+//!   kernel, the taps of a Conv or ConvTranspose, the inner size of a MatMul, what an Einsum sums,
+//!   the columns of a Gemm. Nothing bounds the total work of
+//!   one dispatch: a large enough model or batch can still make the driver reset the device. A
+//!   batch can be split over several runs.
 //!
 //! - A tensor has at most 32 dimensions, and a model at most 4096 dispatches.
 //!

@@ -197,7 +197,7 @@ Each is planned, reviewed and merged on its own, and leaves `main` working.
 | 12 | The other number types, and the quantized operators | most of 620 |
 | 13 | Strings, sequences, optionals, and the `ml`, preview and training domains | 55 and the rest |
 | 14 | Python, C and JavaScript for `Runner`; the 9 real models | the whole list |
-| 15 | GPU kernels for the operators that real models use most (done: batches over 1 in convolutions and pools) | the third number |
+| 15 | GPU kernels for the operators that real models use most (done: batches over 1 in convolutions and pools, and 48 small operators) | the third number |
 
 Step 11 is by far the largest and is split into several plans by family:
 
@@ -231,7 +231,7 @@ What step 10 leaves:
 What part 3 of step 11 leaves for step 15:
 
 - The masks of an Attention inside of the island, so that it is not cut in two there.
-- Kernels of Gelu and Swish, which stand between the MatMul of most transformers.
+- Kernels of Gelu and Swish, which stand between the MatMul of most transformers (done).
 
 What part 4 of step 11 leaves for step 15:
 
@@ -246,6 +246,24 @@ What it leaves open besides:
 
 - The time limit does not stop an operator inside whose work is in proportion to its data. With 4 GiB
   of values one such node can go on for seconds after the limit. Work of the device is waited for too.
+
+Step 15 has since given 48 of the operators that ran only on the CPU a GPU version: functions of one
+number, comparisons and booleans, Sum, Mean, PRelu, most reductions, ArgMax, ArgMin and LogSoftmax.
+96 operators have none now: 47 run only on the CPU and 49 are not done. Of the 1802 cases that pass,
+those with every node on the GPU went from 324 to 692. What is left needs kernels of its own, and is
+the next part of step 15: the masks of an Attention, Tile, Trilu, DepthToSpace, CumSum,
+GatherElements, ScatterElements, ScatterND, TopK and the others by index.
+
+Six layers of MatMul, the operator, MatMul, for 128 tokens, milliseconds a run, the median of 15
+runs, two rounds. Before, the operator ran on the CPU and cut the model into pieces. Measured on a
+first version of these kernels:
+
+| Between the MatMuls | Apple M2 Pro, before | after | RX 6650 XT, before | after |
+|---|---|---|---|---|
+| Gelu, 256 wide | 6.30, 4.61 | 1.28, 1.05 | 10.35, 10.49 | 1.51, 2.22 |
+| Gelu, 768 wide | 20.31, 20.39 | 7.60, 7.58 | 43.06, 43.28 | 6.41, 6.36 |
+| Less and Where, 768 wide | 20.72, 20.76 | 7.58, 7.60 | 32.73, 32.74 | 6.42, 6.84 |
+| ReduceSum and Sub, 768 wide | 10.92, 10.92 | 7.73, 7.74 | 15.09, 16.94 | 9.08, 9.10 |
 
 ## Costs and risks
 
@@ -262,6 +280,8 @@ What it leaves open besides:
   from 1,304,732 to 1,358,297 (4.1% more), measured the same way against 2674326.
   The loops and the limits (part 4) take it from 3,989,193 to 4,045,160 bytes, with gzip -9
   from 1,360,304 to 1,384,227 (1.8% more), measured the same way against 27c82ec.
+  The 48 small operators of step 15 take it from 4,049,853 to 4,087,744 bytes, with gzip -9 from
+  1,386,646 to 1,394,691 (0.6% more), measured the same way against 7e87d5c.
 - **Speed.** A model that jumps between CPU and GPU can be slower than either alone. The report
   shows where. Very small islands stay on the CPU: step 10 measured where the GPU starts to win and
   set `gpu_work` by it.

@@ -163,7 +163,8 @@ pub(crate) fn activation(variable: &str, ty: &str, act: &[Unary]) -> String {
         // exp overflows above 88: past -87 the result is 0 in any case.
         let logistic = format!("({} + exp(-max({v}, {})))", l(1.0), l(-87.0));
         // v / (1 + exp(t)), and 0 where t passes 87: v * exp(-t) is too small there to be seen,
-        // while the cut exp would leave much of a large v. A NaN stays one.
+        // while the cut exp would leave much of a large v. A NaN stays one where t is not cut: min and
+        // clamp may give a bound for one, and then Swish and GeluTanh can give 0.
         let over_exp = |t: String| {
             format!(
                 "    {{ let t = {t}; {v} = select({v} / ({} + exp(min(t, {}))), {}, t > {}); }}\n",
