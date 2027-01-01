@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 
-use crate::onnx::graph::{Arithmetic, Graph, Node, Op, Unary};
+use crate::onnx::graph::{Arithmetic, Function, Graph, Node, Op, Unary};
 use crate::{Error, Result};
 
 /// What the walk below knows of every value: how many read it (graph outputs count), and the
@@ -109,15 +109,33 @@ fn walk(nodes: &mut [Option<Node>], links: &mut Links, at: &Cell<Option<usize>>)
     Ok(())
 }
 
-/// The most steps one kernel applies to a value: each is a statement of its shader, and drivers
-/// take very long over a shader of thousands.
+/// The most steps one kernel applies to a value, counted by their `weight`: each is a statement of
+/// its shader, and drivers take very long over a shader of thousands.
 const MOST_STEPS: usize = 64;
+
+/// How much longer than a plain one a step takes to build, so that a kernel with as many as it may
+/// have is built, and run for the first time, in about a second. Measured on WARP, after a Conv of
+/// 4 channels, where a step is written for each: 8 of Sin, Cos or Tan take 1 s (32 take 6 to 13 s),
+/// 16 of Erf 0.8 s (64 take 10 s), 32 of Elu or Celu 1.2 s (64 take 2.5 to 3.4 s). The other
+/// functions take half a second or less for 16.
+fn weight(step: &Unary) -> usize {
+    match step {
+        Unary::Function(Function::Sin | Function::Cos | Function::Tan) => 8,
+        Unary::Function(_) | Unary::Erf => 4,
+        Unary::Elu { .. }
+        | Unary::Celu { .. }
+        | Unary::Tanh
+        | Unary::Softplus
+        | Unary::GeluTanh => 2,
+        _ => 1,
+    }
+}
 
 /// Makes `source` compute what `node` does with its output, if it can.
 fn join(source: &mut Node, node: &Node) -> Result<bool> {
     match (&node.op, &mut source.op) {
         (Op::Unary(steps), Op::Conv { act, .. } | Op::Binary { act, .. } | Op::Unary(act)) => {
-            if act.len() + steps.len() > MOST_STEPS {
+            if act.iter().chain(steps).map(weight).sum::<usize>() > MOST_STEPS {
                 return Ok(false);
             }
             act.extend(steps);
@@ -570,6 +588,32 @@ mod tests {
             beta: 0.5,
         };
         assert!(matches!(&node.op, Op::Unary(steps) if steps[..] == [step]));
+    }
+
+    /// A step with a function of its own takes far longer to build than one without.
+    #[test]
+    fn fewer_functions_than_other_steps_go_into_one_kernel() {
+        let kernels = |op: &str| {
+            let mut b = ModelBuilder::new(22);
+            b.input("x", &[1, 1, 1, 4]).output("v64", &[1, 1, 1, 4]);
+            b.floats("w", &[1, 1, 1, 1], &[1.0]);
+            b.node("Conv", &["x", "w"], &["v0"], &[]);
+            for i in 0..64 {
+                let (from, to) = (format!("v{i}"), format!("v{}", i + 1));
+                b.node(op, &[&from], &[&to], &[]);
+            }
+            let (graph, _) = prepared(&b).unwrap();
+            let steps = graph.nodes.iter().map(|node| match &node.op {
+                Op::Conv { act, .. } => act.len(),
+                Op::Unary(steps) => steps.len(),
+                _ => panic!("{}", node.name),
+            });
+            steps.collect::<Vec<_>>()
+        };
+        assert_eq!(kernels("Relu"), [64]);
+        let sines = kernels("Sin");
+        assert_eq!(sines.iter().sum::<usize>(), 64);
+        assert!(sines.iter().all(|steps| *steps <= 8), "{sines:?}");
     }
 
     #[test]
