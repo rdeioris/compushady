@@ -1146,7 +1146,7 @@ fn no_buffer(value: &proto::ValueInfoProto, what: &str) -> Error {
 
 /// The most dimensions a tensor may have. Every value of the graph has its shape, so without a
 /// limit a small file of many nodes on one tensor of very many dimensions fills the memory.
-const MOST_DIMENSIONS: usize = 32;
+pub(crate) const MOST_DIMENSIONS: usize = 32;
 
 /// Refuses a shape of more than `MOST_DIMENSIONS`; `what` names the tensor.
 pub(crate) fn few_dimensions(rank: usize, what: impl FnOnce() -> String) -> Result<()> {

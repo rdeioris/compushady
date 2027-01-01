@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use super::cpu::{self, Attribute, Call, Node, Room};
-use super::graph::{self, Data, Op};
+use super::graph::{self, Data, MOST_DIMENSIONS, Op};
 use super::islands::Slot;
 use super::proto::{AttributeProto, DimProto, GraphProto, ModelProto, NodeProto, TensorProto};
 use super::proto::{BOOL, UINT32, UINT64, ValueInfoProto};
@@ -269,6 +269,21 @@ impl<'g> Stretch<'g> {
         }
     }
 
+    /// Whether all that an Equal reads are integers of the CPU, no more of them than a shape has.
+    /// A session then reads them as constants: what it picks can be a shape further on, and one
+    /// boolean costs no wait.
+    fn compares_lengths(&self, node: &Node, scope: &Scope) -> bool {
+        let integers = |kind| matches!(kind, ElementType::Int32 | ElementType::Int64);
+        node.inputs
+            .iter()
+            .all(|name| match self.made.get(name.as_str()) {
+                Some((kind, known)) => *known && integers(*kind),
+                None => (scope.get(name).and_then(Slot::on_cpu)).is_some_and(|array| {
+                    integers(array.element_type()) && array.len() <= MOST_DIMENSIONS
+                }),
+            })
+    }
+
     /// Adds a node, or says why not and leaves all as it was.
     fn add(&mut self, node: &'g Node, scope: &Scope) -> std::result::Result<(), &'static str> {
         match node.op.as_str() {
@@ -303,7 +318,11 @@ impl<'g> Stretch<'g> {
         if node.outputs.iter().skip(1).any(|name| !name.is_empty()) && node.op != "Split" {
             return Err("more than its first output");
         }
-        let (constants, weights) = (constant_inputs(&node.op), weight_inputs(&node.op));
+        let constants = match node.op == "Equal" && self.compares_lengths(node, scope) {
+            true => 0..2,
+            false => constant_inputs(&node.op),
+        };
+        let weights = weight_inputs(&node.op);
         let mut kinds = Vec::new();
         let (mut inputs, mut built, mut fixed) = (Vec::new(), Vec::new(), Vec::new());
         for (index, name) in node.inputs.iter().enumerate() {

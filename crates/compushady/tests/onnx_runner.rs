@@ -3681,7 +3681,10 @@ fn small_operators_on_the_gpu() {
             ["n", "i"],
             ["j", "j"],
         ] {
-            cases.push((op, inputs.to_vec(), vec![]));
+            // An Equal of short lists of integers is built in, and alone is no work for the GPU.
+            if op != "Equal" || !["n", "j"].contains(&inputs[0]) {
+                cases.push((op, inputs.to_vec(), vec![]));
+            }
         }
     }
     for device in devices() {
@@ -3727,6 +3730,12 @@ fn a_single_boolean_stays_on_the_cpu() {
     b.constant("n", &[1], INT64, &4i64.to_le_bytes());
     b.node("Less", &["i", "n"], &["still"], &[]);
     expect(&b, &given[..2], "GGC");
+    // An Equal of short lists of integers is built in: it costs no wait.
+    let mut b = model(&["y", "still"]);
+    b.input_of("i", INT64, None).input_of("n", INT64, None);
+    b.node("Relu", &["x"], &["y"], &[]);
+    b.node("Equal", &["i", "n"], &["still"], &[]);
+    expect(&b, &given, "GG");
     // Of what the GPU has made.
     let mut b = model(&["still"]);
     b.floats("most", &[], &[3.0]);
@@ -3886,4 +3895,46 @@ fn a_cast_to_bool_is_of_the_bits() {
         0.5,
     ];
     expect(&b, &[("x", list(&x))], "GG");
+}
+
+/// What an Equal of a short list of integers picks can be the shape of the nodes after it.
+#[test]
+fn a_shape_picked_by_an_equal_is_known() {
+    let mut b = model(&["y"]);
+    b.input_of("n", INT64, None);
+    b.ints("zero", &[], &[0]);
+    b.ints("two", &[2], &[2, 3]).ints("other", &[2], &[3, 2]);
+    b.node("Relu", &["x"], &["r"], &[]);
+    b.node("Equal", &["n", "zero"], &["e"], &[]);
+    b.node("Where", &["e", "two", "other"], &["shape"], &[]);
+    b.node("Reshape", &["r", "shape"], &["q"], &[]);
+    b.node("Relu", &["q"], &["y"], &[]);
+    let x = list(&[-1.0f32, 0.0, 1.0, 2.0, 3.0, 4.0]);
+    for n in [[0i64, 0], [1, 1]] {
+        expect(&b, &[("x", x.clone()), ("n", list(&n))], "GGGGG");
+    }
+}
+
+/// A longer one is compared on the GPU: other numbers compile nothing.
+#[test]
+fn a_long_equal_compiles_once() {
+    let mut b = model(&["y"]);
+    b.input_of("n", INT64, None).input_of("m", INT64, None);
+    b.floats("low", &[], &[-1.0]);
+    b.node("Equal", &["n", "m"], &["same"], &[]);
+    b.node("Where", &["same", "x", "low"], &["y"], &[]);
+    let x = list(&(0..64).map(|i| i as f32).collect::<Vec<_>>());
+    let m = list(&(0..64i64).collect::<Vec<_>>());
+    let cpu = with(&b, RunnerOptions::default());
+    for device in devices() {
+        let runner = on(&b, &device);
+        for run in 1..=12i64 {
+            let n = list(&(0..64i64).map(|i| i % run).collect::<Vec<_>>());
+            let inputs = [("x", x.clone()), ("n", n), ("m", m.clone())];
+            let (found, wanted) = (runner.run(&inputs).unwrap(), cpu.run(&inputs).unwrap());
+            assert_close(&found, &wanted);
+            assert_eq!(places(&runner), "GG", "run {run}");
+        }
+        assert_eq!(runner.compiled(), 1);
+    }
 }
