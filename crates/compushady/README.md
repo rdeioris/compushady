@@ -1127,6 +1127,11 @@ Without hit objects, on Vulkan and D3D12:
   query runs neither.
 * Any hit shaders run in `Invoke`: what they write to the payload is not there before it.
 
+NVIDIA's Vulkan driver (595.112.07 on an RTX PRO 4000 Blackwell) can lose what an any hit shader
+wrote to the payload, when the thread is reordered between the trace and `Invoke`. It happens when
+the shader, where it lets a hit through, stores a member's own value back in it, as DXC's code
+always does. compushady removes those stores on NVIDIA devices, from SPIR-V given as bytes too.
+
 `COMPUSHADY_NO_HIT_OBJECTS=1` turns the device's hit objects off, to test a library without them.
 
 ### Indirect ray dispatches

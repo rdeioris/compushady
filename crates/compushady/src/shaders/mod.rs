@@ -64,6 +64,9 @@ pub(crate) mod msl_view_index;
 pub mod spirv_cross_compile;
 /// Shader Execution Reordering's hint (`dx::MaybeReorderThread`) on every backend.
 pub(crate) mod reorder;
+/// Any hit shaders that store only what they changed in the payload (an NVIDIA driver fault).
+#[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
+pub(crate) mod payload;
 /// Shader Execution Reordering's hit objects (`dx::HitObject`) on every backend.
 pub(crate) mod hit_object;
 #[cfg(all(feature = "dxc", feature = "spirv-cross"))]

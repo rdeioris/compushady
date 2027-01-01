@@ -1262,6 +1262,14 @@ impl VulkanCompute {
                     *words = patched;
                 }
             }
+            // A pipeline's any hit shaders may be in another library than what traces.
+            if logical.hit_objects && sources.iter().any(|(words, _, _)| crate::shaders::payload::traces_hit_objects(words)) {
+                for (words, _, _) in sources.iter_mut() {
+                    if let Some(patched) = crate::shaders::payload::without_unchanged_stores(words) {
+                        *words = patched;
+                    }
+                }
+            }
         }
         for (words, _, _) in sources.iter_mut() {
             if let Some(patched) = crate::shaders::reorder::patch(words, logical.reorder, logical.hit_objects)? {

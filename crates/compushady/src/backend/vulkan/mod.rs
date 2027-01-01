@@ -743,7 +743,8 @@ pub(crate) struct Logical {
     pub(crate) video_decode: Option<video_decode::DecodeQueue>,
     /// The device's name (VkPhysicalDeviceProperties::deviceName), for error messages.
     pub name: String,
-    /// An NVIDIA device: shaders get `compute::patch_object_ray_direction`.
+    /// An NVIDIA device: shaders get `compute::patch_object_ray_direction`, and
+    /// any hit shaders `shaders::payload::without_unchanged_stores`.
     pub nvidia: bool,
     /// What shaders' SPV_EXT_shader_invocation_reorder becomes (`shaders::reorder::patch`).
     pub(crate) reorder: crate::shaders::reorder::Reorder,
