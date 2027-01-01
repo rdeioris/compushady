@@ -827,6 +827,17 @@ pub(crate) fn check_spirv_16bit_features(words: impl IntoIterator<Item = u32>, p
     Ok(())
 }
 
+/// Vulkan: SPIR-V declaring VulkanMemoryModel (or its device scope) needs the features of those
+/// names. DXC declares it for ray tracing libraries with an intersection shader and RayTCurrent().
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) fn check_spirv_memory_model(words: impl IntoIterator<Item = u32>, memory_model: bool, device: &str) -> Result<()> {
+    const VULKAN_MEMORY_MODEL: [u32; 2] = [5345, 5346];
+    if !memory_model && spirv_capabilities(words).any(|c| VULKAN_MEMORY_MODEL.contains(&c)) {
+        return Err(Error::Unsupported(format!("shaders with Vulkan's memory model (DXC asks for it with an intersection shader and RayTCurrent() in one library) need the vulkanMemoryModel and vulkanMemoryModelDeviceScope features, which {device} lacks")));
+    }
+    Ok(())
+}
+
 /// The DXIL container's SFI0 part has D3D_SHADER_REQUIRES_NATIVE_16BIT_OPS (0x40000).
 fn dxil_uses_16bit(code: &[u8]) -> bool {
     const NATIVE_16BIT_OPS: u64 = 0x40000;
@@ -1332,6 +1343,16 @@ void main() { output[0] = 0.5; }
         check_16bit(&blob, &with, "test").unwrap();
         let plain = compile_hlsl(FLOAT, "main", "cs_6_0", ShaderBinaryType::Spirv).unwrap();
         check_16bit(&plain, &without, "test").unwrap();
+    }
+
+    #[test]
+    fn the_memory_model_needs_its_features() {
+        let module = |capability: u32| [0x0723_0203, 0x0001_0500, 0, 1, 0, 2 << 16 | 17, 1, 2 << 16 | 17, capability, 3 << 16 | 14, 0, 1];
+        for capability in [5345, 5346] {
+            check_spirv_memory_model(module(capability), true, "test").unwrap();
+            assert!(matches!(check_spirv_memory_model(module(capability), false, "test"), Err(Error::Unsupported(m)) if m.contains("vulkanMemoryModel")));
+        }
+        check_spirv_memory_model(module(4479), false, "test").unwrap();
     }
 
     // ---------------------------------------------------------------- 64-bit atomics

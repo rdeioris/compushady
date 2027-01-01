@@ -1279,6 +1279,7 @@ impl VulkanCompute {
 
         for (words, _, _) in &sources {
             crate::shaders::check_spirv_16bit_features(words.iter().copied(), logical.push_constant16, logical.input_output16, &logical.name)?;
+            crate::shaders::check_spirv_memory_model(words.iter().copied(), logical.memory_model, &logical.name)?;
         }
         let d = &logical.device;
         let mut modules = Vec::new();

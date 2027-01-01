@@ -25,14 +25,6 @@ struct Payload
 struct Slanted { float3 color; float holes; };
 struct Sphere { float3 normal; };
 
-// DXC asks for the Vulkan memory model, which compushady does not enable, when a library has both
-// an intersection shader and RayTCurrent(): the distance is compared without ANY_HIT.
-#ifdef ANY_HIT
-#define HIT_T 1
-#else
-#define HIT_T RayTCurrent()
-#endif
-
 float3 shade(float2 b)
 {
     return float3(b, InstanceIndex() * 100 + InstanceID() + GeometryIndex() * 10 + PrimitiveIndex());
@@ -77,10 +69,6 @@ void raygen()
     p.kind = first.GetHitKind();
     if (first.IsHit() == first.IsMiss() || first.IsMiss() != (p.t == 100))
         p.t = -1;
-#ifdef ANY_HIT
-    if (first.IsHit() && p.t > 0)
-        p.t = 1;
-#endif
     if (first.GetRayTMin() != 0.5 || first.GetRayFlags() != RAY_FLAG_NONE || any(first.GetWorldRayOrigin() != ray.Origin) || any(first.GetWorldRayDirection() != ray.Direction))
         p.t = -2;
 #endif
@@ -96,7 +84,7 @@ void raygen()
 
 void record(inout Payload p)
 {
-    p.t = HIT_T;
+    p.t = RayTCurrent(); // With an intersection shader in the library, DXC asks for Vulkan's memory model.
     p.instance = InstanceIndex();
     p.id = InstanceID();
     p.geometry = GeometryIndex();

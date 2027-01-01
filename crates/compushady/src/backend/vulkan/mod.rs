@@ -727,6 +727,10 @@ pub(crate) struct Logical {
     /// without them (`shaders::check_spirv_16bit_features`).
     pub push_constant16: bool,
     pub input_output16: bool,
+    /// vulkanMemoryModel and vulkanMemoryModelDeviceScope, both enabled: SPIR-V declaring
+    /// VulkanMemoryModel is refused without them (`shaders::check_spirv_memory_model`). True on
+    /// adopted devices too: what their creator enabled is not known.
+    pub memory_model: bool,
     /// Timestamps on the queue (timestampComputeAndGraphics and timestampValidBits > 0, not on
     /// portability implementations).
     pub timestamps: bool,
@@ -1107,6 +1111,9 @@ macro_rules! chosen {
             pub markers: Option<bool>,
             /// VK_EXT_device_fault (creator only, D8).
             pub fault: bool,
+            /// Vulkan's memory model with its device scope (creator only: an adopted device
+            /// leaves shaders that need it to its driver).
+            pub memory_model: bool,
             /// The video encode family and how many of its queues the device has (adopters: from
             /// the exported queues).
             pub video_family: Option<(u32, u32)>,
@@ -1742,6 +1749,19 @@ impl VulkanDevice {
                     }
                 }
             }
+            // Vulkan's memory model (core in 1.2, VK_KHR_vulkan_memory_model before): DXC asks for it
+            // in ray tracing libraries with an intersection shader and RayTCurrent(). Never without
+            // vulkanMemoryModelDeviceScope: enabling the model alone would forbid Device scope to
+            // every shader, and HLSL's atomics on buffers have it.
+            let memory_model = (vulkan12 || has(ash::khr::vulkan_memory_model::NAME)) && {
+                let mut m = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut m);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                m.vulkan_memory_model != 0 && m.vulkan_memory_model_device_scope != 0
+            };
+            if memory_model && !vulkan12 {
+                extensions.push(ash::khr::vulkan_memory_model::NAME);
+            }
             // 64-bit atomics: shaderInt64 (core, already enabled with the base features) and
             // VkPhysicalDeviceShaderAtomicInt64Features (core in 1.2, VK_KHR_shader_atomic_int64
             // before), chained with exactly the supported bits. Never on portability devices:
@@ -1783,6 +1803,7 @@ impl VulkanDevice {
                 shader_16bit,
                 push_constant16,
                 input_output16,
+                memory_model,
                 int64_atomics,
                 int64_atomics_shared,
                 draw_indirect_count,
@@ -1890,6 +1911,7 @@ impl VulkanDevice {
                 .uniform_and_storage_buffer16_bit_access(true)
                 .storage_push_constant16(c.push_constant16)
                 .storage_input_output16(c.input_output16);
+            let mut memory_model_features = vk::PhysicalDeviceVulkanMemoryModelFeatures::default().vulkan_memory_model(true).vulkan_memory_model_device_scope(true);
             let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
             let mut atomic_int64_features = vk::PhysicalDeviceShaderAtomicInt64Features::default()
                 .shader_buffer_int64_atomics(c.int64_atomics)
@@ -1952,6 +1974,9 @@ impl VulkanDevice {
             if c.shader_16bit {
                 features2 = features2.push_next(&mut float16_features).push_next(&mut storage16_features);
             }
+            if c.memory_model {
+                features2 = features2.push_next(&mut memory_model_features);
+            }
             if c.fault {
                 features2 = features2.push_next(&mut fault_features);
             }
@@ -1960,7 +1985,7 @@ impl VulkanDevice {
             }
             let extensions: Vec<*const std::ffi::c_char> = c.extensions.iter().map(|e| e.as_ptr()).collect();
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if c.bindless || c.timeline || c.raytracing || c.mesh || c.dynamic_rendering || c.astc_hdr || c.ycbcr || c.multiview || c.portability || c.shader_16bit || c.fault || c.int64_atomics || c.shading_rate || c.density_map || c.present_wait {
+            if c.bindless || c.timeline || c.raytracing || c.mesh || c.dynamic_rendering || c.astc_hdr || c.ycbcr || c.multiview || c.portability || c.shader_16bit || c.memory_model || c.fault || c.int64_atomics || c.shading_rate || c.density_map || c.present_wait {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -2264,6 +2289,7 @@ impl VulkanDevice {
                 int64_atomics_shared: chosen.int64_atomics_shared,
                 push_constant16: chosen.push_constant16,
                 input_output16: chosen.input_output16,
+                memory_model: chosen.memory_model || !owned,
                 name: self.info.name.clone(),
                 nvidia: self.info.vendor_id == 0x10de,
                 reorder: if chosen.reorder_ext {
