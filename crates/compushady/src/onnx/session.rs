@@ -152,6 +152,15 @@ impl Session {
         has_compute(device)?;
         let mut graph = graph::lower(&proto::parse_model(&model.bytes)?)?;
         let storage = passes::prepare(&mut graph, &options.shapes)?;
+        // Only an island of a `Runner` gives booleans: a file that says so of an output is refused
+        // before here, and one that leaves the type out would give floats.
+        let boolean = |id: &&graph::ValueId| graph.element(**id) == Some(graph::Element::Mask);
+        if let Some(id) = graph.outputs.iter().find(boolean) {
+            return Err(Error::Unsupported(format!(
+                "ONNX output {:?} is of booleans",
+                graph.values[*id].name
+            )));
+        }
         Session::compile(device, &graph, &storage)
     }
 

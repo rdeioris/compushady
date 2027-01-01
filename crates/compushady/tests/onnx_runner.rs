@@ -3802,6 +3802,12 @@ fn a_session_has_booleans_inside_only() {
             let error = of(refused).unwrap_err();
             assert!(matches!(error, Error::Unsupported(_)), "{error}");
         }
+        // Also when the file leaves the type of the output out.
+        let untyped = of(&|b| {
+            b.output_of("m", 0, None);
+        });
+        let error = untyped.unwrap_err();
+        assert!(matches!(error, Error::Unsupported(_)), "{error}");
         of(&|b| {
             b.node("Not", &["m"], &["n"], &[]);
             b.node("Where", &["n", "x", "zero"], &["y"], &[]);
