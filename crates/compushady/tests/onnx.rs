@@ -2888,6 +2888,73 @@ fn functions_keep_their_digits() {
     }
 }
 
+/// What is computed when the session is built is what the GPU would have made.
+#[test]
+fn functions_of_constants_are_those_of_the_gpu() {
+    let x: Vec<f32> = (-9..=9).map(|i| i as f32 * 0.31).collect();
+    for device in devices() {
+        for op in [
+            "Abs",
+            "Neg",
+            "Sign",
+            "Ceil",
+            "Floor",
+            "Round",
+            "Sin",
+            "Cos",
+            "Tan",
+            "Atan",
+            "Sinh",
+            "Cosh",
+            "Asinh",
+            "Expm1",
+            "Selu",
+            "Celu",
+            "Gelu",
+            "Mish",
+            "Swish",
+            "Softsign",
+            "ThresholdedRelu",
+            "Shrink",
+            "Asin",
+            "Acos",
+            "Atanh",
+            "Log1p",
+            "Acosh",
+        ] {
+            let x: Vec<f32> = match op {
+                "Asin" | "Acos" | "Atanh" | "Log1p" => x.iter().map(|v| v / 2.9).collect(),
+                "Acosh" => x.iter().map(|v| v.abs() + 1.0).collect(),
+                _ => x.clone(),
+            };
+            let count = x.len() as i64;
+            let mut b = ModelBuilder::new(24);
+            b.input("x", &[count])
+                .floats("c", &[count], &x)
+                .floats("zero", &[], &[0.0]);
+            b.output("y", &[count]).output("z", &[count]);
+            b.node(op, &["x"], &["y"], &[]);
+            // Of a constant; then the two that a session uploads beside what it computes.
+            b.node(op, &["c"], &["k"], &[]);
+            b.node("Mul", &["x", "zero"], &["none"], &[])
+                .node("Add", &["none", "k"], &["z"], &[]);
+            let model = Model::load(&b.build()).unwrap();
+            let session = Session::new(&device, &model, Options::default()).unwrap();
+            upload(&device, session.input("x").unwrap().buffer(), &x);
+            session.run().unwrap();
+            let [y, z] =
+                ["y", "z"].map(|name| floats(&device, session.output(name).unwrap().buffer()));
+            for ((y, z), x) in y.iter().zip(&z).zip(&x) {
+                assert!(
+                    (y - z).abs() <= 5e-6 * z.abs() + 1e-7,
+                    "{op} of {x}: {y}, as a constant {z}"
+                );
+            }
+        }
+        clean(&device);
+    }
+}
+
 /// The complement of erf by its continued fraction, or its series near 0.
 fn libm_erfc(x: f64) -> f64 {
     if x.abs() < 2.0 {
