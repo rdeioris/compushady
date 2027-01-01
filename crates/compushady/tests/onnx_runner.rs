@@ -3617,14 +3617,6 @@ fn small_operators_on_the_gpu() {
         ("z", array(&[2, 3, 4], &z)),
         ("unit", array(&[2, 3, 4], &unit)),
         ("above", array(&[2, 3, 4], &above)),
-        ("row", array(&[4], &[0.25f32, -1.0, 2.0, -0.5])),
-        ("column", array(&[3, 1], &[1.0f32, -0.5, 0.0])),
-        (
-            "n",
-            array(&[2, 3, 4], &(0..24).map(|i| i % 5).collect::<Vec<i64>>()),
-        ),
-        ("i", array(&[4], &[3i64, 0, 2, 1])),
-        ("j", array(&[4], &[1i32, 0, -7, i32::MAX])),
     ];
     let f = Attr::Float;
     let mut cases: Vec<(&str, Vec<&str>, Vec<Attr>)> = Vec::new();
@@ -3669,7 +3661,6 @@ fn small_operators_on_the_gpu() {
         for (op, inputs, attributes) in &cases {
             let mut b = ModelBuilder::new(24);
             b.output_of("y", 0, None);
-            b.ints("last", &[1], &[-1]).ints("two", &[2], &[0, 2]);
             let given: Vec<_> = (given.iter().cloned())
                 .filter(|(name, _)| inputs.contains(name))
                 .collect();

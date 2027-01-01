@@ -39,7 +39,9 @@ fn quarter(x: f32) -> Quarter {
     let bits = bitcast<u32>(x);
     let mantissa = (bits & 0x7fffffu) | 0x800000u;
     let skip = ((bits >> 23u) & 255u) - 120u;
-    var table = array<u32, 9>(0u, 0xa2f9836eu, 0x4e441529u, 0xfc2757d1u, 0xf534ddc0u, 0xdb629599u, 0x3c439041u, 0xfe5163abu, 0xdebbc561u);
+    // A zero, then 2/pi. The last word read is the 8th: infinity and NaN have the largest
+    // exponent, 255, so `skip` is at most 135 and `at + 3` at most 7.
+    var table = array<u32, 8>(0u, 0xa2f9836eu, 0x4e441529u, 0xfc2757d1u, 0xf534ddc0u, 0xdb629599u, 0x3c439041u, 0xfe5163abu);
     let at = skip / 32u;
     let by = skip % 32u;
     // In two steps: a shift by 32 is none.
