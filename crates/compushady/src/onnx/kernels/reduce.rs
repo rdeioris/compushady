@@ -1,8 +1,9 @@
-//! Kernels that read a line or a block of the input for what they write: Softmax, and the
-//! reductions ReduceMean, ReduceMax and ReduceL2.
+//! Kernels that read a line or a block of the input for what they write: Softmax and LogSoftmax,
+//! ArgMax and ArgMin, and the reductions.
 
+use super::functions::LOG1P;
 use super::map::{ROW, address, coordinates, groups};
-use super::{Kernel, Operand, constants, storage, sum};
+use super::{Kernel, Operand, constants, storage, storage_of, sum};
 use crate::onnx::graph::{Graph, Node, Op, Reduction};
 use crate::onnx::view::{View, collapse};
 
@@ -21,7 +22,7 @@ pub(crate) fn line(shape: &[usize], axis: i64, to_end: bool) -> (usize, usize, u
 /// One thread per line. It writes the whole line, so nothing is read twice: with one thread per
 /// value, as many times as the line is long.
 pub(crate) fn softmax(graph: &Graph, node: &Node) -> Kernel {
-    let Op::Softmax { axis, to_end } = node.op else {
+    let Op::Softmax { axis, to_end, log } = node.op else {
         unreachable!()
     };
     let shape = graph.shape(node.inputs[0]);
@@ -30,20 +31,43 @@ pub(crate) fn softmax(graph: &Graph, node: &Node) -> Kernel {
     let lines = count / line;
     let total = sum(
         "    for (var k = 0u; k < C; k++) {\n",
-        "exp(x[first + k * STRIDE] - top)",
+        match log {
+            true => "select(exp(x[first + k * STRIDE] - top), 0.0, k == at)",
+            false => "exp(x[first + k * STRIDE] - top)",
+        },
         "    }\n",
     );
+    // The logarithm of a sum next to 1 is that of what there is beside the largest, whose own 1
+    // would drop its digits.
+    let (name, functions, value) = match log {
+        true => (
+            "LogSoftmax",
+            LOG1P,
+            "x[first + k * STRIDE] - top - log1p_of(acc)",
+        ),
+        false => ("Softmax", "", "exp(x[first + k * STRIDE] - top) / acc"),
+    };
+    let largest = match log {
+        true => {
+            "var at = 0u;
+    for (var k = 1u; k < C; k++) {
+        let value = x[first + k * STRIDE];
+        if (value > top) { top = value; at = k; }
+    }"
+        }
+        false => "for (var k = 1u; k < C; k++) { top = max(top, x[first + k * STRIDE]); }",
+    };
     let source = format!(
-        "{header}{decl}
+        "{header}{decl}{functions}
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     let i = id.y * ROW + id.x;
     if (id.x >= ROW || i >= LINES) {{ return; }}
     let first = (i / STRIDE) * STRIDE * C + i % STRIDE;
     var top = x[first];
-    for (var k = 1u; k < C; k++) {{ top = max(top, x[first + k * STRIDE]); }}
+    {largest}
 {total}    for (var k = 0u; k < C; k++) {{
-        y[first + k * STRIDE] = exp(x[first + k * STRIDE] - top) / acc;
+        y[first + k * STRIDE] = {value};
     }}
 }}
 ",
@@ -59,7 +83,64 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
         decl = storage(&["x: array<f32>"], "y"),
     );
     Kernel {
-        label: format!("Softmax of {line} ({})", node.name),
+        label: format!("{name} of {line} ({})", node.name),
+        source,
+        reads: vec![Operand::Value(node.inputs[0])],
+        write: node.outputs[0],
+        groups: groups(lines),
+    }
+}
+
+/// One thread per line.
+pub(crate) fn arg(graph: &Graph, node: &Node) -> Kernel {
+    let Op::Arg {
+        axis,
+        largest,
+        last,
+        ..
+    } = node.op
+    else {
+        unreachable!()
+    };
+    let shape = graph.shape(node.inputs[0]);
+    let (_, line, stride) = line(shape, axis, false);
+    let lines = shape.iter().product::<usize>() / line;
+    let beats = match (largest, last) {
+        (true, false) => ">",
+        (true, true) => ">=",
+        (false, false) => "<",
+        (false, true) => "<=",
+    };
+    let source = format!(
+        "{header}{decl}
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+    let i = id.y * ROW + id.x;
+    if (id.x >= ROW || i >= LINES) {{ return; }}
+    let first = (i / STRIDE) * STRIDE * C + i % STRIDE;
+    var best = x[first];
+    var at = 0u;
+    for (var k = 1u; k < C; k++) {{
+        let value = x[first + k * STRIDE];
+        if (value {beats} best) {{ best = value; at = k; }}
+    }}
+    y[i] = i32(at);
+}}
+",
+        header = constants(
+            &[
+                ("LINES", lines),
+                ("ROW", ROW),
+                ("C", line),
+                ("STRIDE", stride)
+            ],
+            &[]
+        ),
+        decl = storage_of(&["x: array<f32>"], "y", "i32"),
+    );
+    let name = if largest { "ArgMax" } else { "ArgMin" };
+    Kernel {
+        label: format!("{name} of {line} ({})", node.name),
         source,
         reads: vec![Operand::Value(node.inputs[0])],
         write: node.outputs[0],
@@ -97,15 +178,30 @@ pub(crate) fn block(graph: &Graph, node: &Node) -> Kernel {
     }
     let close = "    }\n".repeat(reduced.len());
     let value = format!("x[{at}]");
+    let squares = || sum(&open, &format!("{value} * {value}"), &close);
+    // Every value joins what the first one is: with itself, a largest or smallest one stays.
+    let extreme = |name: &str, pick: &str| {
+        format!(
+            "    var {name} = x[first];\n{open}        {name} = {pick}({name}, {value});\n{close}"
+        )
+    };
     let (total, result) = match reduction {
         Reduction::Mean => (sum(&open, &value, &close), "acc / f32(EACH)"),
-        Reduction::L2 => (
-            sum(&open, &format!("{value} * {value}"), &close),
-            "sqrt(acc)",
-        ),
-        Reduction::Max => (
-            format!("    var acc = x[first];\n{open}        acc = max(acc, {value});\n{close}"),
+        Reduction::Sum => (sum(&open, &value, &close), "acc"),
+        Reduction::LogSum => (sum(&open, &value, &close), "log(acc)"),
+        Reduction::L1 => (sum(&open, &format!("abs({value})"), &close), "acc"),
+        Reduction::L2 => (squares(), "sqrt(acc)"),
+        Reduction::SumOfSquares => (squares(), "acc"),
+        Reduction::Product => (
+            format!("    var acc = 1.0;\n{open}        acc *= {value};\n{close}"),
             "acc",
+        ),
+        Reduction::Max => (extreme("acc", "max"), "acc"),
+        Reduction::Min => (extreme("acc", "min"), "acc"),
+        // Less the largest: exp alone is infinite above 88.
+        Reduction::LogSumExp => (
+            extreme("top", "max") + &sum(&open, &format!("exp({value} - top)"), &close),
+            "log(acc) + top",
         ),
     };
     let source = format!(

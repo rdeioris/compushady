@@ -86,7 +86,8 @@ const ASIN_NEAR: &str = "fn asin_near(x: f32) -> f32 {
 }
 ";
 
-const LOG1P: &str = "fn log1p_of(x: f32) -> f32 {
+/// `log1p_of`.
+pub(super) const LOG1P: &str = "fn log1p_of(x: f32) -> f32 {
     if (x < -0.29289323 || x > 0.41421357) { return log(1.0 + x); }
     let s = x * x;
     let p = 0.33333332 + x * (-0.24999994 + x * (0.20000714 + x * (-0.16668057 + x * (0.14249323 + x * (-0.12420141 + x * (0.116769984 + x * (-0.11514611 + x * 0.07037684)))))));

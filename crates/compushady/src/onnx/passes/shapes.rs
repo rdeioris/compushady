@@ -472,9 +472,13 @@ fn reduced(
     }
     let chosen: Vec<usize> = (0..input.len()).filter(|a| reduced[*a]).collect();
     if chosen.is_empty() {
-        // Of one value alone it is the absolute value, which nobody asks for this way.
-        if reduction == Reduction::L2 {
-            return Err(unsupported(node, "ReduceL2 over no axes"));
+        // Of one value alone some are another function of it, which nobody asks for this way.
+        if matches!(
+            reduction,
+            Reduction::L1 | Reduction::L2 | Reduction::SumOfSquares | Reduction::LogSum
+        ) {
+            let name = reduction.name();
+            return Err(unsupported(node, format!("{name} over no axes")));
         }
         return Ok(reshaped(node, input.to_vec()));
     }
@@ -1117,6 +1121,15 @@ fn node_outcome(graph: &Graph, node: &Node, left: usize) -> Result<Outcome> {
             return Ok(Outcome::Constant(input.to_vec(), ones));
         }
         Op::Unary(_) | Op::Not | Op::Identity | Op::BatchNormalization { .. } => input.to_vec(),
+        Op::Arg { axis: a, keep, .. } => {
+            let a = axis(node, *a, input.len())?;
+            let mut shape = input.to_vec();
+            match keep {
+                true => shape[a] = 1,
+                false => drop(shape.remove(a)),
+            }
+            shape
+        }
         Op::Softmax { axis: a, .. } => {
             axis(node, *a, input.len())?;
             input.to_vec()
@@ -1566,7 +1579,10 @@ fn output_element(graph: &Graph, node: &Node) -> Result<Element> {
                 let name = &graph.values[*id].name;
                 return Err(unsupported(node, format!("the {kind} {name:?} as data")));
             }
-            Ok(Element::F32)
+            Ok(match node.op {
+                Op::Arg { .. } => Element::I32,
+                _ => Element::F32,
+            })
         }
     }
 }

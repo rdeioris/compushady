@@ -102,7 +102,7 @@ pub(crate) struct Stretch<'g> {
 fn constant_inputs(op: &str) -> std::ops::Range<usize> {
     match op {
         "Reshape" | "Expand" | "Squeeze" | "Unsqueeze" | "Split" => 1..2,
-        "ReduceMean" | "ReduceMax" | "ReduceL2" => 1..2,
+        op if op.starts_with("Reduce") => 1..2,
         "Dropout" | "Clip" => 1..3,
         "Slice" => 1..5,
         "Pad" | "Resize" => 1..4,
@@ -153,9 +153,10 @@ fn computed(node: &Node, inputs: &[Option<(ElementType, bool)>]) -> Option<Eleme
         }
         // Integers: what a division by 0 gives differs.
         "Div" | "Mod" | "Sum" | "Mean" | "PRelu" => all(Float32).then_some(Float32),
-        "Pow" | "Clip" | "Resize" | "ReduceMean" | "ReduceMax" | "ReduceL2" => {
-            kind(0).filter(|kind| *kind == Float32)
-        }
+        "Pow" | "Clip" | "Resize" | "ReduceMean" | "ReduceMax" | "ReduceMin" | "ReduceSum"
+        | "ReduceProd" | "ReduceL1" | "ReduceL2" | "ReduceSumSquare" | "ReduceLogSum"
+        | "ReduceLogSumExp" => kind(0).filter(|kind| *kind == Float32),
+        "ArgMax" | "ArgMin" => all(Float32).then_some(Int64),
         "Pad" => kind(0).filter(|kind| *kind == Float32),
         // Floats beyond int32, and all of int64, are cut on the GPU.
         "Cast" => {
@@ -172,11 +173,11 @@ fn computed(node: &Node, inputs: &[Option<(ElementType, bool)>]) -> Option<Eleme
         "AveragePool" if set("ceil_mode") && set("count_include_pad") => None,
         "Conv" | "ConvTranspose" | "MaxPool" | "AveragePool" | "GlobalAveragePool" | "Gemm"
         | "Relu" | "Sigmoid" | "HardSigmoid" | "HardSwish" | "LeakyRelu" | "Elu" | "Tanh"
-        | "Sqrt" | "Exp" | "Log" | "Erf" | "Reciprocal" | "Softplus" | "Abs" | "Neg" | "Sign"
-        | "Ceil" | "Floor" | "Round" | "Sin" | "Cos" | "Tan" | "Asin" | "Acos" | "Atan"
-        | "Sinh" | "Cosh" | "Asinh" | "Acosh" | "Atanh" | "Expm1" | "Log1p" | "Selu" | "Celu"
-        | "Gelu" | "Mish" | "Swish" | "Softsign" | "ThresholdedRelu" | "Shrink" | "Softmax"
-        | "MatMul" | "Einsum" | "BatchNormalization" => all(Float32).then_some(Float32),
+        | "Sqrt" | "Exp" | "Log" | "Erf" | "LogSoftmax" | "Reciprocal" | "Softplus" | "Abs"
+        | "Neg" | "Sign" | "Ceil" | "Floor" | "Round" | "Sin" | "Cos" | "Tan" | "Asin" | "Acos"
+        | "Atan" | "Sinh" | "Cosh" | "Asinh" | "Acosh" | "Atanh" | "Expm1" | "Log1p" | "Selu"
+        | "Celu" | "Gelu" | "Mish" | "Swish" | "Softsign" | "ThresholdedRelu" | "Shrink"
+        | "Softmax" | "MatMul" | "Einsum" | "BatchNormalization" => all(Float32).then_some(Float32),
         _ => None,
     }
 }

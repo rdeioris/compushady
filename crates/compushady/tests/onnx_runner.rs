@@ -3629,6 +3629,9 @@ fn small_operators_on_the_gpu() {
             array(&[4, 3, 4], &(0..48).map(|i| i % 5).collect::<Vec<i64>>()),
         ),
         ("jl", array(&[40], &[1i32, 0, -7, i32::MAX].repeat(10))),
+        // Axes of reductions.
+        ("last", list(&[-1i64])),
+        ("two", list(&[0i64, 2])),
     ];
     let f = Attr::Float;
     let mut cases: Vec<(&str, Vec<&str>, Vec<Attr>)> = Vec::new();
@@ -3699,6 +3702,40 @@ fn small_operators_on_the_gpu() {
             };
             cases.push((op, inputs.map(long).to_vec(), vec![]));
         }
+    }
+    for op in [
+        "ReduceSum",
+        "ReduceProd",
+        "ReduceMin",
+        "ReduceMax",
+        "ReduceMean",
+        "ReduceL1",
+        "ReduceL2",
+        "ReduceSumSquare",
+        "ReduceLogSum",
+        "ReduceLogSumExp",
+    ] {
+        let of = if op == "ReduceLogSum" { "above" } else { "x" };
+        for axes in ["last", "two"] {
+            cases.push((op, vec![of, axes], vec![]));
+            cases.push((op, vec![of, axes], vec![Attr::Int("keepdims", 0)]));
+        }
+        cases.push((op, vec![of], vec![]));
+    }
+    for op in ["ArgMax", "ArgMin"] {
+        for axis in [0, 1, -1] {
+            for (keep, last) in [(0, 0), (1, 1), (1, 0)] {
+                let attributes = vec![
+                    Attr::Int("axis", axis),
+                    Attr::Int("keepdims", keep),
+                    Attr::Int("select_last_index", last),
+                ];
+                cases.push((op, vec!["z"], attributes));
+            }
+        }
+    }
+    for axis in [0, 1, 2] {
+        cases.push(("LogSoftmax", vec!["x"], vec![Attr::Int("axis", axis)]));
     }
     for device in devices() {
         for (op, inputs, attributes) in &cases {

@@ -104,8 +104,18 @@ impl Comparison {
 pub(crate) enum Reduction {
     Mean,
     Max,
+    Min,
+    Sum,
+    Product,
+    /// The sum of the absolute values.
+    L1,
     /// The square root of the sum of the squares.
     L2,
+    SumOfSquares,
+    /// The logarithm of the sum.
+    LogSum,
+    /// The logarithm of the sum of the exponentials.
+    LogSumExp,
 }
 
 impl Reduction {
@@ -114,8 +124,32 @@ impl Reduction {
         match self {
             Reduction::Mean => "ReduceMean",
             Reduction::Max => "ReduceMax",
+            Reduction::Min => "ReduceMin",
+            Reduction::Sum => "ReduceSum",
+            Reduction::Product => "ReduceProd",
+            Reduction::L1 => "ReduceL1",
             Reduction::L2 => "ReduceL2",
+            Reduction::SumOfSquares => "ReduceSumSquare",
+            Reduction::LogSum => "ReduceLogSum",
+            Reduction::LogSumExp => "ReduceLogSumExp",
         }
+    }
+
+    fn of(op: &str) -> Option<Reduction> {
+        use Reduction::*;
+        let all = [
+            Mean,
+            Max,
+            Min,
+            Sum,
+            Product,
+            L1,
+            L2,
+            SumOfSquares,
+            LogSum,
+            LogSumExp,
+        ];
+        all.into_iter().find(|reduction| reduction.name() == op)
     }
 }
 
@@ -304,6 +338,16 @@ pub(crate) enum Op {
         axis: i64,
         /// Before opset 13 the dimensions from the axis on are one line.
         to_end: bool,
+        /// LogSoftmax.
+        log: bool,
+    },
+    /// ArgMax and ArgMin.
+    Arg {
+        axis: i64,
+        largest: bool,
+        /// Of equal ones the last, instead of the first.
+        last: bool,
+        keep: bool,
     },
     MatMul,
     /// As the file gives it, until the shape pass makes it a `Product` or a `View`.
@@ -587,9 +631,19 @@ pub(super) const SUPPORTED: &[&str] = &[
     "Softmax",
     "MatMul",
     "Einsum",
+    "LogSoftmax",
     "ReduceMean",
     "ReduceMax",
+    "ReduceMin",
+    "ReduceSum",
+    "ReduceProd",
+    "ReduceL1",
     "ReduceL2",
+    "ReduceSumSquare",
+    "ReduceLogSum",
+    "ReduceLogSumExp",
+    "ArgMax",
+    "ArgMin",
     "BatchNormalization",
     "Reshape",
     "Flatten",
@@ -1950,8 +2004,18 @@ fn lower_nodes(
                     .i;
                 (Op::Concat { axis }, all.clone())
             }
-            "Softmax" => (
+            "ArgMax" | "ArgMin" => (
+                Op::Arg {
+                    axis: attrs.int("axis", 0)?,
+                    largest: node.op_type == "ArgMax",
+                    last: attrs.int("select_last_index", 0)? != 0,
+                    keep: attrs.int("keepdims", 1)? != 0,
+                },
+                first()?,
+            ),
+            "Softmax" | "LogSoftmax" => (
                 Op::Softmax {
+                    log: node.op_type == "LogSoftmax",
                     axis: attrs.int("axis", if opset >= 13 { -1 } else { 1 })?,
                     to_end: opset < 13,
                 },
@@ -1967,18 +2031,17 @@ fn lower_nodes(
                 first()?;
                 (Op::Einsum { equation }, all.clone())
             }
-            "ReduceMean" | "ReduceMax" | "ReduceL2" => (
+            reduce if Reduction::of(reduce).is_some() => (
                 Op::Reduce {
-                    reduction: match node.op_type {
-                        "ReduceMean" => Reduction::Mean,
-                        "ReduceMax" => Reduction::Max,
-                        _ => Reduction::L2,
-                    },
+                    reduction: Reduction::of(reduce).expect("just found"),
                     axes: attrs.ints("axes")?.map(<[i64]>::to_vec),
                     keep: attrs.int("keepdims", 1)? != 0,
                     noop: attrs.int("noop_with_empty_axes", 0)? != 0,
                 },
-                if opset >= 18 { all.clone() } else { first()? },
+                match axes_are_an_input(reduce, opset) {
+                    true => all.clone(),
+                    false => first()?,
+                },
             ),
             "BatchNormalization" => {
                 // Training computes the statistics from the batch; `spatial` 0 (opsets 7 and 8)
@@ -3611,7 +3674,10 @@ mod tests {
     fn softmax_before_opset_13_joins_the_dimensions_after_its_axis() {
         for (opset, axis, to_end) in [(11, 1, true), (12, 1, true), (13, -1, false)] {
             let graph = with_inputs(opset, "Softmax", 1, &[]).unwrap();
-            let Op::Softmax { axis: a, to_end: t } = graph.nodes[0].op else {
+            let Op::Softmax {
+                axis: a, to_end: t, ..
+            } = graph.nodes[0].op
+            else {
                 panic!()
             };
             assert_eq!((a, t), (axis, to_end), "opset {opset}");

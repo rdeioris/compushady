@@ -401,14 +401,22 @@ fn fits(graph: &Graph, node: &Node) -> Result<()> {
     }
     let first = graph.shape(node.inputs[0]);
     let walked = match &node.op {
-        Op::Softmax { axis, to_end } => {
+        Op::Arg { axis, .. } => Some(("an ArgMax line", reduce::line(first, *axis, false).1)),
+        Op::Softmax { axis, to_end, .. } => {
             Some(("a Softmax line", reduce::line(first, *axis, *to_end).1))
         }
         Op::Block { reduction, axes } => Some((
             match reduction {
                 Reduction::Mean => "a ReduceMean block",
                 Reduction::Max => "a ReduceMax block",
+                Reduction::Min => "a ReduceMin block",
+                Reduction::Sum => "a ReduceSum block",
+                Reduction::Product => "a ReduceProd block",
+                Reduction::L1 => "a ReduceL1 block",
                 Reduction::L2 => "a ReduceL2 block",
+                Reduction::SumOfSquares => "a ReduceSumSquare block",
+                Reduction::LogSum => "a ReduceLogSum block",
+                Reduction::LogSumExp => "a ReduceLogSumExp block",
             },
             axes.iter().map(|a| first[*a]).product(),
         )),
@@ -600,6 +608,7 @@ fn kernels(graph: &Graph, node: &Node) -> Result<Vec<Kernel>> {
         Op::MatMul => vec![matrix::matmul(graph, node)],
         Op::Product { views, sums } => vec![matrix::product(graph, node, views, sums)],
         Op::Softmax { .. } => vec![reduce::softmax(graph, node)],
+        Op::Arg { .. } => vec![reduce::arg(graph, node)],
         Op::Block { .. } => vec![reduce::block(graph, node)],
         Op::Sample { .. } => vec![resize::sample(graph, node)],
         Op::Padded { .. } => vec![pad::pad(graph, node)],
