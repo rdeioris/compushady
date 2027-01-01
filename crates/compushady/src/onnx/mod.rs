@@ -50,14 +50,14 @@
 //! constant with a larger integer is an error where the GPU would read it, and what the GPU
 //! computes wraps around at 32 bits. Constants and shapes computed on the CPU have all 64.
 //!
-//! Integers go through Add, Sub, Mul, Div, Mod, Max, Min, the comparisons, Where, Cast, Concat,
-//! Gather (as the data and as the indices) and the operators that only move data; every other one
-//! takes floats. ArgMax and ArgMin make integers. Pad and Pow of integers are unsupported. A Cast
-//! is between floats, integers and booleans. From a float to an integer it loses the fraction, and
-//! one the GPU finds out of range becomes the nearest end of the range that a float holds (at most
-//! 2147483520), and a NaN gives no particular value. An index of a Gather that is out of range is an
-//! error in ONNX, and in a model of constant indices here too; one the GPU reads takes the first
-//! slice or the last.
+//! Integers go through Add, Sub, Mul, Div, Mod, Max, Min, PRelu, the comparisons, Where, Cast,
+//! Concat, Gather (as the data and as the indices) and the operators that only move data; every
+//! other one takes floats. A [`Runner`] keeps a PRelu of integers on the CPU. ArgMax and ArgMin
+//! make integers. Pad and Pow of integers are unsupported. A Cast is between floats, integers and
+//! booleans. From a float to an integer it loses the fraction, and one the GPU finds out of range
+//! becomes the nearest end of the range that a float holds (at most 2147483520), and a NaN gives no
+//! particular value. An index of a Gather that is out of range is an error in ONNX, and in a model
+//! of constant indices here too; one the GPU reads takes the first slice or the last.
 //!
 //! # Computed when the session is built
 //!
@@ -197,9 +197,10 @@
 //! the values of a Runner start and end in the memory of the CPU.
 //!
 //! Where the GPU's numbers may be others than the CPU's, the CPU is used: for arithmetic of int64,
-//! Div and Mod of integers, a Cast from floats to integers, and a Resize to the nearest that would
-//! pick other elements with places in 32-bit floats than in 64-bit ones (many scales that are no
-//! whole number do). What may still differ with a device:
+//! Div and Mod of integers, a Cast from floats to integers, an Equal of a tensor of floats with
+//! itself (the usual test for NaN, as IsNaN, which is on the CPU alone), and a Resize to the
+//! nearest that would pick other elements with places in 32-bit floats than in 64-bit ones (many
+//! scales that are no whole number do). What may still differ with a device:
 //!
 //! - the last digits of floats;
 //! - an intermediate value past the range of 32-bit floats: Sum, Mean and the reductions add and
@@ -209,6 +210,8 @@
 //!   for 0, and on Apple's GPUs a division by a number above about 8e37 can give 0;
 //! - what becomes of a NaN or an infinity, which depends on the GPU (the logarithm of 0 may be a
 //!   large negative number, and ReduceLogSumExp of values that are all -inf may not be -inf);
+//! - what ReduceLogSumExp loses of values far below the largest one: of [0, -20] it gives 0, not
+//!   2e-9. LogSoftmax does not lose it;
 //! - an index of a Gather that is out of range: an error on the CPU, while the GPU takes the first
 //!   slice or the last;
 //! - a broken model: some are an error on the CPU and run with a device.
@@ -282,6 +285,8 @@
 //!   input walks in the same order are joined into one.
 //! - What Max, Min, ReduceMax, ReduceMin, ArgMax and ArgMin make of a NaN in a computed tensor
 //!   depends on the GPU.
+//! - An Equal of a tensor with itself is no test for NaN: the compiler of the GPU may take it for
+//!   true.
 //! - Swish takes no alpha closer to 0 than 1e-30, and Celu an alpha from about 3e-39 to 8e37.
 //! - Pad takes no negative pads and no `wrap` mode, and reflects at most the size of the dimension
 //!   less one. The value it pads with must be a finite constant.

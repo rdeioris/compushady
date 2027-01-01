@@ -255,15 +255,19 @@ the next part of step 15: the masks of an Attention, Tile, Trilu, DepthToSpace, 
 GatherElements, ScatterElements, ScatterND, TopK and the others by index.
 
 Six layers of MatMul, the operator, MatMul, for 128 tokens, milliseconds a run, the median of 15
-runs, two rounds. Before, the operator ran on the CPU and cut the model into pieces. Measured on a
-first version of these kernels:
+runs, two rounds. Before, the operator ran on the CPU and cut the model into pieces.
 
 | Between the MatMuls | Apple M2 Pro, before | after | RX 6650 XT, before | after |
 |---|---|---|---|---|
-| Gelu, 256 wide | 6.30, 4.61 | 1.28, 1.05 | 10.35, 10.49 | 1.51, 2.22 |
-| Gelu, 768 wide | 20.31, 20.39 | 7.60, 7.58 | 43.06, 43.28 | 6.41, 6.36 |
-| Less and Where, 768 wide | 20.72, 20.76 | 7.58, 7.60 | 32.73, 32.74 | 6.42, 6.84 |
-| ReduceSum and Sub, 768 wide | 10.92, 10.92 | 7.73, 7.74 | 15.09, 16.94 | 9.08, 9.10 |
+| Gelu, 256 wide | 7.59, 5.27 | 2.17, 1.04 | 10.43, 10.61 | 1.35, 1.53 |
+| Gelu, 768 wide | 20.38, 20.25 | 8.71, 8.71 | 42.84, 42.84 | 6.26, 6.44 |
+| Less and Where, 768 wide | 21.21, 21.42 | 8.66, 8.57 | 31.28, 31.00 | 6.43, 6.42 |
+| ReduceSum and Sub, 768 wide | 12.18, 12.11 | 8.86, 8.76 | 17.72, 15.47 | 9.08, 9.10 |
+
+The older operators stayed as they were: on the RX 6650 XT, 12 layers of 64x160x160, medians of 7
+rounds in turn, before and after: Conv and Relu 7.92, 7.83; pointwise Conv and Relu 6.02, 5.95;
+MaxPool 5.22, 5.23; Transpose and Add 5.05, 5.06; pointwise Conv and SiLU 6.02, 6.07. Their WGSL is
+the same text, but for one line of x * Sigmoid(x).
 
 ## Costs and risks
 
