@@ -1104,6 +1104,22 @@ image without reordering: on Vulkan and D3D12 `Invoke` does the whole `TraceRay`
 emulation keeps the hit until `Invoke`. There is nothing to gain there, so a renderer may prefer
 its plain `TraceRay` library.
 
+Reordering has a cost, so it pays only where threads want different shaders and those take long.
+`examples/hit_objects_bench.rs`, a path tracer over 8000 cubes of 16 materials with a closest hit
+shader each, 1920x1080 on an RTX PRO 4000 Blackwell SFF (Vulkan, driver 595.112.07), median GPU ms:
+
+| Rays per path | Shader loop | `TraceRay` | hit objects | reordered by hit | gain |
+|---|---|---|---|---|---|
+| 1 (camera rays) | 0 | 0.24 | 0.25 | 0.39 | 0.62x |
+| 1 | 32 | 0.28 | 0.29 | 0.51 | 0.56x |
+| 1 | 256 | 1.14 | 1.15 | 1.24 | 0.92x |
+| up to 8 | 0 | 1.90 | 1.94 | 2.39 | 0.79x |
+| up to 8 | 32 | 6.54 | 6.61 | 2.89 | 2.3x |
+| up to 8 | 256 | 46.3 | 45.7 | 5.6 | 8.3x |
+
+Runs differ by up to a tenth. Hit objects alone cost next to nothing. Camera rays, whose neighbours hit the same things, and
+cheap shaders are better off without the reordering: measure it in your own renderer.
+
 On D3D12 the library is raised to `lib_6_9` as for the hint, when its own source has the type. DXIL
 given as bytes (the C API) has the hit objects only if it was compiled as `lib_6_9`.
 
