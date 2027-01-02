@@ -23,8 +23,34 @@ fn io(what: &str, e: HidError) -> Error {
     Error::Io(format!("{what}: {e}"))
 }
 
+/// On macOS hidapi stays in the run loop of the thread that used it first, and crashes when it
+/// lists devices after that thread has ended: one thread that never ends makes all the calls.
+#[cfg(target_os = "macos")]
+fn with_api<T: Send + 'static>(f: impl FnOnce(&mut HidApi) -> Result<T> + Send + 'static) -> Result<T> {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::sync::mpsc::{Sender, channel};
+    type Job = Box<dyn FnOnce() + Send>;
+    static THREAD: Mutex<Option<Sender<Job>>> = Mutex::new(None);
+    let (done, result) = channel();
+    let job: Job = Box::new(move || drop(done.send(catch_unwind(AssertUnwindSafe(|| with_api_here(f))))));
+    {
+        let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
+        if thread.is_none() {
+            let (jobs, queue) = channel::<Job>();
+            let run = move || queue.into_iter().for_each(|job| job());
+            std::thread::Builder::new().name("compushady hid".into()).spawn(run).map_err(|e| Error::Io(format!("the HID thread: {e}")))?;
+            *thread = Some(jobs);
+        }
+        thread.as_ref().unwrap().send(job).expect("the HID thread never ends");
+    }
+    result.recv().expect("the HID thread answers every job").unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+#[cfg(not(target_os = "macos"))]
+use with_api_here as with_api;
+
 /// hidapi lists every device when its context is made (100 ms is common): make it once.
-fn with_api<T>(f: impl FnOnce(&mut HidApi) -> Result<T>) -> Result<T> {
+fn with_api_here<T>(f: impl FnOnce(&mut HidApi) -> Result<T>) -> Result<T> {
     static API: Mutex<Option<HidApi>> = Mutex::new(None);
     let mut api = API.lock().unwrap_or_else(|e| e.into_inner());
     if api.is_none() {
@@ -67,8 +93,10 @@ impl HidDevice {
 
     pub fn open_path(path: &str) -> Result<HidDevice> {
         let c = CString::new(path).map_err(|_| Error::Value("a NUL in a HID device path".into()))?;
-        let device = with_api(|api| api.open_path(&c).map_err(|e| io(path, e)))?;
-        Ok(HidDevice { device, path: path.to_string() })
+        let path = path.to_string();
+        let what = path.clone();
+        let device = with_api(move |api| api.open_path(&c).map_err(|e| io(&what, e)))?;
+        Ok(HidDevice { device, path })
     }
 
     fn check<T>(&self, r: hidapi::HidResult<T>) -> Result<T> {
@@ -120,5 +148,17 @@ mod tests {
         }
         assert!(matches!(HidDevice::open_path("a\0b"), Err(Error::Value(_))));
         assert!(matches!(not_empty(&[]), Err(Error::Value(_))));
+    }
+
+    /// The C API's tests crashed on macOS once the thread that had used hidapi first was gone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn one_thread_makes_all_the_calls() {
+        let caller = || std::thread::spawn(|| with_api(|_| Ok(std::thread::current().id())).unwrap()).join().unwrap();
+        let first = caller();
+        assert_ne!(first, std::thread::current().id());
+        assert!(std::panic::catch_unwind(|| with_api(|_| -> Result<()> { panic!("reaches the caller") })).is_err());
+        assert_eq!(caller(), first, "after a panic too");
+        devices().unwrap();
     }
 }
