@@ -379,6 +379,81 @@ fn procedural_hit_groups() {
     }
 }
 
+// A library for two pipelines, each leaving out shaders that use types of their own. In the
+// second a hit group has only an intersection shader: the ray asks whether something is there.
+const SHARED_LIBRARY: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float> result : register(u0);
+struct Near { float t; };
+struct Shadow { float lit; };
+struct Box { float side; };
+struct Nothing { uint unused; };
+
+RayDesc down(uint i)
+{
+    RayDesc ray = { float3(i * 5.0, 5, 0), 0, float3(0, -1, 0), 100 };
+    return ray;
+}
+
+// Intersection shaders may run for rays that miss the box.
+bool inside() { return abs(ObjectRayOrigin().x) <= 1; }
+
+[shader("raygeneration")] void nearest()
+{
+    uint i = DispatchRaysIndex().x;
+    Near p = { 0 };
+    TraceRay(scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, down(i), p);
+    result[i] = p.t;
+}
+[shader("miss")] void nearest_miss(inout Near p) { p.t = -1; }
+[shader("closesthit")] void nearest_hit(inout Near p, Box b) { p.t = RayTCurrent() + b.side; }
+[shader("intersection")] void box() { Box b = { 0.5 }; if (inside()) ReportHit(4, 0, b); }
+
+[shader("raygeneration")] void shadows()
+{
+    uint i = DispatchRaysIndex().x;
+    Shadow p = { 0 };
+    TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0xff, 0, 1, 0, down(i), p);
+    result[i] = 10 + p.lit;
+}
+[shader("miss")] void lit(inout Shadow p) { p.lit = 1; }
+[shader("intersection")] void blocker() { Nothing n = { 0 }; if (inside()) ReportHit(4, 0, n); }
+"#;
+
+#[test]
+fn pipelines_of_one_library_with_types_of_their_own() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for backend in BackendKind::for_tests() {
+        let Ok(device) = Device::best(backend) else { continue };
+        if !device.capabilities().raytracing_pipeline {
+            continue;
+        }
+        let boxes = gpu_buffer(&device, &floats(&[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]));
+        let blas = device.create_blas(&[BlasGeometry::Aabbs { aabbs: &boxes, offset: 0, stride: 24, count: 1 }]).unwrap();
+        let tlas = device.create_tlas(1).unwrap();
+        tlas.build(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)]).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 8, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        for (raygen, miss, group, want) in [
+            ("nearest", "nearest_miss", HitGroup { intersection: Some("box"), ..HitGroup::closest_hit("nearest_hit") }, [4.5, -1.0]),
+            ("shadows", "lit", HitGroup { intersection: Some("blocker"), ..Default::default() }, [10.0, 11.0]),
+        ] {
+            let out = device.create_buffer(BufferDesc { size: 8, stride: 4, ..Default::default() }).unwrap();
+            let rt = device
+                .create_raytracer(
+                    &shaders::hlsl(SHARED_LIBRARY, "", "lib_6_3"),
+                    RayTracerDesc { raygen, miss: &[miss], hit_groups: &[group], max_attribute_size: 4, srv: &[tlas.resource()], uav: &[&out], ..Default::default() },
+                )
+                .unwrap_or_else(|e| panic!("{}, {raygen}: {e}", backend.name()));
+            rt.dispatch_rays(2, 1, 1, &[]).unwrap();
+            out.copy_to(&rb, &CopyRegion::default()).unwrap();
+            let r: Vec<f32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            assert_eq!(r, want, "{}, {raygen}", backend.name());
+        }
+    }
+}
+
 // Spec §3.2: a library with a define and an include, on every device with ray tracing
 // pipelines (Metal goes through the emulation, which must see the same options).
 const OPTIONS_LIBRARY: &str = r#"#include "params.hlsl"

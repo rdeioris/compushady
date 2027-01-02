@@ -14,7 +14,9 @@
 //!   bound late through templates, so a closest hit shader may trace rays with *another*
 //!   payload type (shadow rays): true recursion (tracing its own payload type) is not possible;
 //! - the ray generation shader runs on an 8x8 grid, `DispatchRaysDimensions()` comes from a
-//!   constant buffer at `b1023` that the backend fills per dispatch.
+//!   constant buffer at `b1023` that the backend fills per dispatch;
+//! - the whole library is compiled, with the shaders the pipeline leaves out: types that only
+//!   those use go to `OTHER_TYPES`.
 //!
 //! Triangles are opaque (as on D3D12/Vulkan), so any hit shaders run for procedural hits only.
 
@@ -405,7 +407,7 @@ bool cs_rt_traverse(RaytracingAccelerationStructure scene, uint flags, uint mask
     cs_rt.flags = flags;
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(scene, flags & ~RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, mask, ray);
-    cs_rt_store_payload(payload);
+    cs_rt_store_payload(payload, 0u);
     while (q.Proceed())
     {
         uint user = q.CandidateInstanceID();
@@ -424,7 +426,7 @@ bool cs_rt_traverse(RaytracingAccelerationStructure scene, uint flags, uint mask
             cs_rt.t = cs_rt_limit;
             cs_rt_reported = false;
             cs_rt_end = false;
-            cs_rt_intersection(cs_rt_group, payload);
+            cs_rt_intersection(cs_rt_group, payload, 0u);
             if (cs_rt_reported)
             {
                 q.CommitProceduralPrimitiveHit(cs_rt_report_t);
@@ -440,7 +442,7 @@ bool cs_rt_traverse(RaytracingAccelerationStructure scene, uint flags, uint mask
             cs_rt.barycentrics = q.CandidateTriangleBarycentrics();
             cs_rt.hit_kind = q.CandidateTriangleFrontFace() ? HIT_KIND_TRIANGLE_FRONT_FACE : HIT_KIND_TRIANGLE_BACK_FACE;
             cs_rt_action = 0;
-            cs_rt_triangle_any_hit(cs_rt_group, payload);
+            cs_rt_triangle_any_hit(cs_rt_group, payload, 0u);
             if (cs_rt_action != 1)
             {
                 q.CommitNonOpaqueTriangleHit();
@@ -449,7 +451,7 @@ bool cs_rt_traverse(RaytracingAccelerationStructure scene, uint flags, uint mask
             }
         }
     }
-    cs_rt_load_payload(payload);
+    cs_rt_load_payload(payload, 0u);
     if (q.CommittedStatus() == COMMITTED_NOTHING)
     {
         cs_rt.t = ray.TMax;
@@ -482,9 +484,9 @@ template<typename P>
 void cs_rt_shade(bool hit, uint flags, uint group, uint miss_index, inout P payload)
 {
     if (!hit)
-        cs_rt_miss(miss_index, payload);
+        cs_rt_miss(miss_index, payload, 0u);
     else if ((flags & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) == 0)
-        cs_rt_closest_hit(group, payload);
+        cs_rt_closest_hit(group, payload, 0u);
 }
 
 template<typename P>
@@ -564,17 +566,64 @@ static void cs_rt_MaybeReorderThread(cs_rt_HitObject h, uint hint, uint bits) {}
 template<typename A>
 bool cs_rt_ReportHit(float t, uint kind, A attributes)
 {
-    return cs_rt_report(t, kind, attributes);
+    return cs_rt_report(t, kind, attributes, 0u);
 }
 
 template<typename C>
 void cs_rt_CallShader(uint index, inout C parameter)
 {
-    cs_rt_callable(index, parameter);
+    cs_rt_callable(index, parameter, 0u);
 }
 // ---- end of the compushady prelude
 
 "#;
+
+/// The dispatch of types that no shader of the pipeline takes, where the overloads before it do
+/// not fit (calls end in a uint, which fits those better than a float does). Shaders of the
+/// library that the pipeline leaves out may use such types: DXC checks these calls and then
+/// drops them with the shader. In a shader that runs they are a mistake: the atomic, which
+/// nothing optimizes away, leaves [`OTHER_TYPE`] in the SPIR-V to tell.
+const OTHER_TYPES: &str = r#"groupshared uint cs_rt_other;
+void cs_rt_other_type() { InterlockedXor(cs_rt_other, 0x7c5a11edu); }
+template<typename P> void cs_rt_store_payload(P p, float) { cs_rt_other_type(); }
+template<typename P> void cs_rt_load_payload(inout P p, float) {}
+template<typename P> void cs_rt_miss(uint index, inout P payload, float) {}
+template<typename P> void cs_rt_closest_hit(uint group, inout P payload, float) {}
+template<typename P> void cs_rt_intersection(uint group, P payload, float) {}
+template<typename P> void cs_rt_triangle_any_hit(uint group, P payload, float) {}
+template<typename C> void cs_rt_callable(uint index, inout C parameter, float) { cs_rt_other_type(); }
+"#;
+const OTHER_TYPE: u32 = 0x7c5a11ed;
+
+/// What `ReportHit` calls: the hit is taken unless it is too far or `any_hit` ignores it.
+fn report(parameters: &str, any_hit: &str, store: &str) -> String {
+    format!(
+        r#"bool cs_rt_report(float t, uint kind, {parameters})
+{{
+    if (t < cs_rt.tmin || t > cs_rt_limit)
+        return false;
+    float previous = cs_rt.t;
+    cs_rt.t = t;
+    cs_rt.hit_kind = kind;
+    cs_rt_action = 0;
+    {any_hit}
+    if (cs_rt_action == 1)
+    {{
+        cs_rt.t = previous;
+        return false;
+    }}
+    {store}
+    cs_rt_reported = true;
+    cs_rt_report_t = t;
+    cs_rt_report_kind = kind;
+    cs_rt_limit = t;
+    if (cs_rt_action == 2 || (cs_rt.flags & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0)
+        cs_rt_end = true;
+    return true;
+}}
+"#
+    )
+}
 
 /// The compute shader (HLSL) emulating the ray tracing pipeline described by `desc`.
 pub fn emulation_hlsl(source: &str, desc: &RayTracerDescImpl<'_>) -> Result<String> {
@@ -647,21 +696,21 @@ pub fn emulation_hlsl(source: &str, desc: &RayTracerDescImpl<'_>) -> Result<Stri
     let attribute_index = |a: &str| attributes.iter().position(|t| t == a);
     for (k, p) in payloads.iter().enumerate() {
         epilogue += &format!(
-            "static {p} cs_rt_payload_{k};\nvoid cs_rt_store_payload({p} p) {{ cs_rt_payload_{k} = p; }}\nvoid cs_rt_load_payload(inout {p} p) {{ p = cs_rt_payload_{k}; }}\n"
+            "static {p} cs_rt_payload_{k};\nvoid cs_rt_store_payload({p} p, uint) {{ cs_rt_payload_{k} = p; }}\nvoid cs_rt_load_payload(inout {p} p, uint) {{ p = cs_rt_payload_{k}; }}\n"
         );
     }
     for (a, ty) in attributes.iter().enumerate() {
         epilogue += &format!("static {ty} cs_rt_attributes_{a};\n");
     }
     for (k, p) in payloads.iter().enumerate() {
-        epilogue += &format!("void cs_rt_miss(uint index, inout {p} payload)\n{{\n    switch (index)\n    {{\n");
+        epilogue += &format!("void cs_rt_miss(uint index, inout {p} payload, uint)\n{{\n    switch (index)\n    {{\n");
         for (i, pk, name) in &misses {
             if *pk == k {
                 epilogue += &format!("    case {i}: {name}(payload); break;\n");
             }
         }
         epilogue += "    default: break;\n    }\n}\n";
-        epilogue += &format!("void cs_rt_closest_hit(uint group, inout {p} payload)\n{{\n    switch (group)\n    {{\n");
+        epilogue += &format!("void cs_rt_closest_hit(uint group, inout {p} payload, uint)\n{{\n    switch (group)\n    {{\n");
         for (i, g) in groups.iter().enumerate() {
             let Some((name, pk, a)) = &g.closest else { continue };
             if *pk != k {
@@ -676,7 +725,7 @@ pub fn emulation_hlsl(source: &str, desc: &RayTracerDescImpl<'_>) -> Result<Stri
         }
         epilogue += "    default: break;\n    }\n}\n";
         // Payload-typed only so that the call from the TraceRay template binds late.
-        epilogue += &format!("void cs_rt_intersection(uint group, {p} payload)\n{{\n    switch (group)\n    {{\n");
+        epilogue += &format!("void cs_rt_intersection(uint group, {p} payload, uint)\n{{\n    switch (group)\n    {{\n");
         for (i, g) in groups.iter().enumerate() {
             if let Some(name) = g.intersection {
                 epilogue += &format!("    case {i}: {name}(); break;\n");
@@ -684,7 +733,7 @@ pub fn emulation_hlsl(source: &str, desc: &RayTracerDescImpl<'_>) -> Result<Stri
         }
         epilogue += "    default: break;\n    }\n}\n";
         // Payload-typed only so that the call from the TraceRay template binds late.
-        epilogue += &format!("void cs_rt_triangle_any_hit(uint group, {p} payload)\n{{\n    switch (group)\n    {{\n");
+        epilogue += &format!("void cs_rt_triangle_any_hit(uint group, {p} payload, uint)\n{{\n    switch (group)\n    {{\n");
         for (i, g) in groups.iter().enumerate() {
             if g.intersection.is_some() {
                 continue;
@@ -710,41 +759,23 @@ pub fn emulation_hlsl(source: &str, desc: &RayTracerDescImpl<'_>) -> Result<Stri
             }
         }
         epilogue += "    default: break;\n    }\n}\n";
-        epilogue += &format!(
-            r#"bool cs_rt_report(float t, uint kind, {ty} attributes)
-{{
-    if (t < cs_rt.tmin || t > cs_rt_limit)
-        return false;
-    float previous = cs_rt.t;
-    cs_rt.t = t;
-    cs_rt.hit_kind = kind;
-    cs_rt_action = 0;
-    cs_rt_any_hit(cs_rt_group, attributes);
-    if (cs_rt_action == 1)
-    {{
-        cs_rt.t = previous;
-        return false;
-    }}
-    cs_rt_attributes_{a} = attributes;
-    cs_rt_reported = true;
-    cs_rt_report_t = t;
-    cs_rt_report_kind = kind;
-    cs_rt_limit = t;
-    if (cs_rt_action == 2 || (cs_rt.flags & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0)
-        cs_rt_end = true;
-    return true;
-}}
-"#
-        );
+        epilogue += &report(&format!("{ty} attributes, uint"), "cs_rt_any_hit(cs_rt_group, attributes);", &format!("cs_rt_attributes_{a} = attributes;"));
     }
     for (c, ty) in parameters.iter().enumerate() {
-        epilogue += &format!("void cs_rt_callable(uint index, inout {ty} parameter)\n{{\n    switch (index)\n    {{\n");
+        epilogue += &format!("void cs_rt_callable(uint index, inout {ty} parameter, uint)\n{{\n    switch (index)\n    {{\n");
         for (i, pc, name) in &callables {
             if *pc == c {
                 epilogue += &format!("    case {i}: {name}(parameter); break;\n");
             }
         }
         epilogue += "    default: break;\n    }\n}\n";
+    }
+    epilogue += OTHER_TYPES;
+    if groups.iter().any(|g| g.intersection.is_some() && g.closest.is_none() && g.any.is_none()) {
+        // Nothing reads the attributes of these groups: any type will do.
+        epilogue += &format!("template<typename A> {}", report("A attributes, float", "", ""));
+    } else {
+        epilogue += "template<typename A> bool cs_rt_report(float t, uint kind, A attributes, float) { cs_rt_other_type(); return false; }\n";
     }
     epilogue += &format!(
         r#"
@@ -777,6 +808,12 @@ pub fn compile_msl(source: &str, profile: &str, options: &CompileOptions, desc: 
         )),
         e => e,
     })?;
+    let words = spirv.chunks_exact(4).skip(5).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+    if words.clone().zip(words.skip(3)).any(|(op, value)| op == (4 << 16 | 43) && value == OTHER_TYPE) {
+        return Err(Error::Value(
+            "a shader of the ray tracing pipeline calls TraceRay, ReportHit or CallShader with a payload, attributes or parameter of a type that none of the pipeline's shaders takes".into(),
+        ));
+    }
     super::refuse_byte_address_int64(&hlsl, &includes, ENTRY, &profile, options)?;
     let (msl, entry, workgroup_size) = super::spirv_cross_compile::to_msl_with(&spirv, true)?;
     Ok(ShaderBlob { binary_type: ShaderBinaryType::Msl, code: msl.into_bytes(), entry_point: Some(entry), workgroup_size })
@@ -938,6 +975,44 @@ void raygen()
         let blob = compile_msl(EMULATED_LIBRARY, "lib_6_3", &CompileOptions::default().warnings_as_errors(), &emulated_desc(&hit_groups))
             .unwrap_or_else(|e| panic!("{e}: {e:?}"));
         assert_eq!(blob.entry_point.as_deref(), Some(ENTRY));
+    }
+
+    // Shaders of the library that the pipeline leaves out may use types that none of its shaders
+    // takes. In a shader that runs that is an error, at every optimization level.
+    #[test]
+    fn shaders_left_out_may_use_other_types() {
+        if !crate::shaders::dxc::available() {
+            println!("skipped: no dxc");
+            return;
+        }
+        let library = format!(
+            "{EMULATED_LIBRARY}{}",
+            r#"
+struct Other { float value; };
+[shader("raygeneration")] void other_payload() { RayDesc r = (RayDesc)0; Other o; o.value = 0; TraceRay(scene, 0, 255, 0, 1, 0, r, o); result[0] = o.value; }
+[shader("raygeneration")] void other_hit_object() { RayDesc r = (RayDesc)0; Other o; o.value = 0; dx::HitObject::Invoke(dx::HitObject::TraceRay(scene, 0, 255, 0, 1, 0, r, o), o); result[0] = o.value; }
+[shader("raygeneration")] void other_parameter() { Other o; o.value = 0; CallShader(0, o); result[0] = o.value; }
+[shader("intersection")] void other_attributes() { Other o; o.value = 0; ReportHit(1, 0, o); }
+"#
+        );
+        for optimization in [Optimization::O0, Optimization::O1, Optimization::O3] {
+            let options = CompileOptions::default().warnings_as_errors().optimization(optimization);
+            let compile = |raygen, intersection| {
+                let mut hit_groups = emulated_hit_groups();
+                hit_groups[1].intersection = intersection;
+                // Without the intersection shader: triangles only.
+                let used = if intersection.is_some() { 2 } else { 1 };
+                compile_msl(&library, "lib_6_3", &options, &RayTracerDescImpl { raygen, ..emulated_desc(&hit_groups[..used]) })
+            };
+            compile("raygen", Some("box_intersection")).unwrap_or_else(|e| panic!("{optimization:?}: {e:?}"));
+            compile("raygen", None).unwrap_or_else(|e| panic!("{optimization:?}, no intersection shader used: {e:?}"));
+            for (raygen, intersection) in [("other_payload", "box_intersection"), ("other_hit_object", "box_intersection"), ("other_parameter", "box_intersection"), ("raygen", "other_attributes")] {
+                match compile(raygen, Some(intersection)) {
+                    Err(Error::Value(m)) => assert!(m.contains("none of the pipeline's shaders takes"), "{m}"),
+                    other => panic!("{optimization:?}, {raygen}, {intersection}: {:?}", other.map(|_| ())),
+                }
+            }
+        }
     }
 
     #[test]

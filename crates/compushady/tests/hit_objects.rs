@@ -106,7 +106,7 @@ bool hole(float2 b) { return frac(b.x * 4) > 0.5; }
 [shader("anyhit")] void holes(inout Payload p, BuiltInTriangleIntersectionAttributes a) { if (hole(a.barycentrics)) { p.holes++; IgnoreHit(); } }
 [shader("anyhit")] void slanted_holes(inout Slanted p, BuiltInTriangleIntersectionAttributes a) { if (hole(a.barycentrics)) { p.holes++; IgnoreHit(); } }
 
-#ifdef ANY_HIT // Metal compiles no intersection shader that the pipeline leaves out.
+// Only the pipelines with any hit shaders use it.
 [shader("intersection")]
 void sphere()
 {
@@ -119,7 +119,6 @@ void sphere()
     s.normal = o + d * t;
     ReportHit(t, 5, s);
 }
-#endif
 "#;
 
 const WIDTH: u32 = 160;
@@ -189,8 +188,7 @@ fn hit_groups(any_hit: bool) -> Vec<HitGroup<'static>> {
 fn draw(device: &Device, scene: &Scene, defines: &str, any_hit: bool) -> Result<Vec<f32>> {
     let out = device.create_buffer(BufferDesc { size: (WIDTH * HEIGHT) as u64 * 64, stride: 16, ..Default::default() })?;
     // lib_6_5: GeometryIndex(). Where hit objects need more, compushady raises it.
-    let any = if any_hit { "#define ANY_HIT\n" } else { "" };
-    let library = shaders::hlsl(format!("{any}{defines}{LIBRARY}"), "", "lib_6_5");
+    let library = shaders::hlsl(format!("{defines}{LIBRARY}"), "", "lib_6_5");
     let rt = device.create_raytracer(
         &library,
         RayTracerDesc {

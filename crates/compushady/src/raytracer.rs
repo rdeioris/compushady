@@ -21,8 +21,8 @@ use crate::{BindingClass, Device, Error, Resource, Result, Sampler};
 /// layout of `VkTraceRaysIndirectCommandKHR` and the tail of `D3D12_DISPATCH_RAYS_DESC`.
 pub const DISPATCH_RAYS_ARGS_SIZE: u32 = 12;
 
-/// Shaders run when a ray hits an instance: at least a closest hit or an any hit shader;
-/// `intersection` makes it a procedural (AABB) hit group.
+/// Shaders run when a ray hits an instance, at least one. `intersection` makes it a procedural
+/// (AABB) hit group; alone it is enough for rays that only ask whether something is there.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct HitGroup<'a> {
     pub closest_hit: Option<&'a str>,
